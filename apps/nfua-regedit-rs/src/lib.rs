@@ -38,6 +38,7 @@ use nfua_common_rs::context_menu::{
 use nfua_common_rs::dialogs::{self as common_dialogs, AboutInfo};
 use nfua_common_rs::icon_loader::IconLoader;
 use nfua_common_rs::ipc::{self, AskResult, InstanceLock, LineServer};
+use nfua_common_rs::monitor_scale::WindowScale;
 use nfua_common_rs::paths::{self, XdgKind};
 use nfua_common_rs::shm_surface::{
     configure_glibc_allocator, detect_scale_strict, PhysicalKeys, ShmSurface, XK_DOWN, XK_END,
@@ -434,6 +435,7 @@ struct App {
     theme_override: Option<bool>,
     pal: Palette,
     scale: f32,
+    win_scale: WindowScale,
     width: u32,
     height: u32,
 
@@ -472,7 +474,13 @@ impl App {
         let screen = &conn.setup().roots[screen_num];
         let root = screen.root;
         let depth = screen.root_depth;
-        let scale = detect_scale_strict(Some(&conn), screen_num);
+        let geom_store = WindowGeomStore::for_app(APP).ok();
+        let fallback_scale = detect_scale_strict(Some(&conn), screen_num);
+        let place_hint = geom_store
+            .as_ref()
+            .and_then(|st| st.load("main", fallback_scale))
+            .map(|g| (g.x + g.w as i32 / 2, g.y + g.h as i32 / 2));
+        let scale = WindowScale::guess(&conn, screen_num, place_hint);
 
         let mut text = TextEngine::new(None).ok_or_else(|| "Failed to initialize TextEngine".to_string())?;
         let icons_loader = IconLoader::new();
@@ -532,7 +540,6 @@ impl App {
         }
 
         // Default / restored geometry via window_geom
-        let geom_store = WindowGeomStore::for_app(APP).ok();
         let def_w = (860.0 * scale).round() as u32;
         let def_h = (560.0 * scale).round() as u32;
         let g = geom_store
@@ -567,6 +574,7 @@ impl App {
         let title = Self::window_title(&reg);
         window_geom::set_window_title(&conn, zfw.window, &title);
         window_geom::set_wm_class(&conn, zfw.window, APP, APP);
+        let win_scale = WindowScale::attach(&conn, root, zfw.window, scale);
 
         let wm_protocols = conn
             .intern_atom(false, b"WM_PROTOCOLS")
@@ -650,6 +658,7 @@ impl App {
             theme_override,
             pal,
             scale,
+            win_scale,
             width: ww,
             height: wh,
             reg,
@@ -3023,6 +3032,35 @@ impl App {
         while self.running {
             // Drain all pending X11 events
             while let Some(ev) = carry.take().or_else(|| self.conn.poll_for_event().ok().flatten()) {
+                if let Some(ch) = self.win_scale.on_event(&self.conn, &ev) {
+                    let ratio = if ch.old > 0.0 { ch.new / ch.old } else { 1.0 };
+                    self.scale = ch.new;
+                    self.icons_loader.clear();
+                    self.cursors.release(&self.conn);
+                    self.cursors = CursorManager::new(&self.conn, self.screen_num, self.scale);
+                    let min_w = (480.0 * self.scale).round() as u32;
+                    let min_h = (320.0 * self.scale).round() as u32;
+                    let mut hints = [0u32; 18];
+                    hints[0] = 1 << 4; // PMinSize
+                    hints[5] = min_w;
+                    hints[6] = min_h;
+                    let _ = self.conn.change_property32(
+                        PropMode::REPLACE,
+                        self.win,
+                        AtomEnum::WM_NORMAL_HINTS,
+                        AtomEnum::WM_SIZE_HINTS,
+                        &hints,
+                    );
+                    self.ui.tree_scroll_y =
+                        ((self.ui.tree_scroll_y as f32) * ratio).round().max(0.0) as i32;
+                    self.ui.vals_scroll_y =
+                        ((self.ui.vals_scroll_y as f32) * ratio).round().max(0.0) as i32;
+                    self.ui.drag = DragMode::None;
+                    self.ui.hovered_menu = None;
+                    self.ui.tree_hover = None;
+                    self.ui.vals_hover = None;
+                    self.repaint();
+                }
                 match ev {
                     Event::Expose(e) if e.window == self.win && e.count == 0 => {
                         self.present_only();
@@ -3438,5 +3476,42 @@ mod tests {
         assert_eq!(light.tree, (0xff, 0xff, 0xff));
         assert_eq!(dark.danger_band, (0xc4, 0x2b, 0x1c));
         assert_eq!(light.danger_band, (0xc4, 0x2b, 0x1c));
+    }
+
+    #[test]
+    fn scale_change_renders_crisp_and_preserves_focus() {
+        use nfua_common_rs::monitor_scale::{WindowScale, WindowScaleValue};
+        let Some(mut text) = TextEngine::new(None) else {
+            return;
+        };
+        let mut reg = Registry::new();
+        let mut ui = UiState::new();
+        ui.rebuild_tree(&mut reg);
+        ui.fill_values(&mut reg, None);
+        ui.focus = PaneFocus::Values;
+        let pal = Palette::for_palette_style(
+            nfua_common_rs::modern_ui::ModernPaletteId::TitaniumNeon,
+            true,
+            "#0078d7",
+            false,
+        );
+        let mut ws = WindowScale::detached(1, 2.0);
+        for &(pct, want) in &[(100u16, 1.0f32), (150, 1.5), (200, 2.0)] {
+            let ch = ws
+                .apply(WindowScaleValue { pct, gen: 1, monitor: 1 })
+                .expect("scale change");
+            assert!((ch.new - want).abs() < 1e-4);
+            let w = (860.0 * ch.new).round() as u32;
+            let h = (560.0 * ch.new).round() as u32;
+            let layout = MainLayout::compute(w as i32, h as i32, ch.new, &ui, &mut text);
+            let mut surf = ShmSurface::new_offscreen(w, h);
+            render_main_window(&mut surf, &mut text, &ui, &layout, &pal);
+            assert!(surf.pixels().iter().any(|&b| b != 0));
+            assert_eq!(ui.focus, PaneFocus::Values);
+        }
+        let src = include_str!("lib.rs");
+        let code = src.split("#[cfg(test)]").next().unwrap();
+        assert!(code.contains("WindowScale::attach(&conn, root, zfw.window, scale)"));
+        assert!(code.contains("self.win_scale.on_event(&self.conn, &ev)"));
     }
 }

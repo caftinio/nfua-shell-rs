@@ -570,21 +570,21 @@ fn test_cli_contract_safety_gate_and_apply_restore() {
     assert_eq!(list["presets"].as_array().unwrap().len(), 3);
     assert_eq!(list["may_apply"], Value::Bool(true));
 
-    // 2. Agent-session dry-run safety gate refuses --apply and --set, allows --plan and --list
+    // 2. CLAUDE* dry-run safety gate refuses --apply and --set, allows --plan and --list
     let gated = env
         .cmd()
         .env("CLAUDECODE", "1")
         .args(["--apply", "max-fps"])
         .output()
         .unwrap();
-    assert_eq!(gated.status.code(), Some(1), "agent gate must refuse --apply");
+    assert_eq!(gated.status.code(), Some(1), "CLAUDE* gate must refuse --apply");
     let gated_set = env
         .cmd()
         .env("CLAUDECODE", "1")
         .args(["--set", "osd=false"])
         .output()
         .unwrap();
-    assert_eq!(gated_set.status.code(), Some(1), "agent gate must refuse --set");
+    assert_eq!(gated_set.status.code(), Some(1), "CLAUDE* gate must refuse --set");
 
     let plan = env
         .cmd()
@@ -592,7 +592,7 @@ fn test_cli_contract_safety_gate_and_apply_restore() {
         .args(["--apply", "max-fps", "--plan"])
         .output()
         .unwrap();
-    assert!(plan.status.success(), "--plan must succeed under the agent gate");
+    assert!(plan.status.success(), "--plan must succeed under CLAUDE* gate");
     let pl_json: Value = serde_json::from_slice(&plan.stdout).unwrap();
     assert_eq!(pl_json["id"], json!("max-fps"));
     assert!(pl_json["gate"].is_string());

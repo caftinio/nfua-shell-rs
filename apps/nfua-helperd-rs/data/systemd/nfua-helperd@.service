@@ -28,7 +28,8 @@ Restart=no
 #                        other systems, and kexec_load_disabled is a CAP_SYS_ADMIN sysctl
 #   CAP_NET_ADMIN        firewall: nftables, cgroup socket hooks, closing connections (sock_diag);
 #                        hwsetup: wireless country (nl80211)
-#   CAP_BPF, CAP_PERFMON firewall: App Guard loads and pins its programs (as nfua-firewall.service)
+#   CAP_BPF, CAP_PERFMON, CAP_SYS_RESOURCE
+#                        firewall: App Guard loads and pins its programs (as nfua-firewall.service)
 #   CAP_SYS_PTRACE       memory: /proc/<pid>/environ of the running game; firewall: program identity
 #                        of other users' processes; all: caller details for polkit
 #   CAP_DAC_OVERRIDE,    accounts: copy a removed user's files into another home; firewall: identify
@@ -41,9 +42,12 @@ Restart=no
 #   CAP_AUDIT_WRITE      shadow tools (groupadd, gpasswd, chage) record changes in the audit log
 #   CAP_IPC_LOCK         LVM tools run by os-prober lock their memory while scanning
 # Not given: module loading, raw I/O, reboot/kexec, clock, mknod, raw sockets, MAC policy,
-# chroot, nice, resource limits. NVIDIA device nodes and modules come from the driver's own
-# udev rules at boot, never from this helper.
-CapabilityBoundingSet=CAP_SYS_ADMIN CAP_NET_ADMIN CAP_BPF CAP_PERFMON CAP_SYS_PTRACE CAP_DAC_OVERRIDE CAP_DAC_READ_SEARCH CAP_CHOWN CAP_FOWNER CAP_FSETID CAP_SETUID CAP_SETGID CAP_AUDIT_WRITE CAP_IPC_LOCK
+# chroot, nice. NVIDIA device nodes and modules come from the driver's own udev rules at boot,
+# never from this helper.
+# Note: this template bounding set is the outer union across the 11 non-package services; immediately
+# on startup (before opening D-Bus or spawning threads), `nfua-helperd --service %i` drops its
+# effective/permitted/inheritable sets via `capset(2)` to the exact minimal subset for `%i`.
+CapabilityBoundingSet=CAP_SYS_ADMIN CAP_NET_ADMIN CAP_BPF CAP_PERFMON CAP_SYS_RESOURCE CAP_SYS_PTRACE CAP_DAC_OVERRIDE CAP_DAC_READ_SEARCH CAP_CHOWN CAP_FOWNER CAP_FSETID CAP_SETUID CAP_SETGID CAP_AUDIT_WRITE CAP_IPC_LOCK
 AmbientCapabilities=
 # Every program runs as root already; a setuid bit can give it nothing more.
 NoNewPrivileges=yes

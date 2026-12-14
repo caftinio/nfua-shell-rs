@@ -34,6 +34,7 @@ use nfua_common_rs::dialogs::{self, AboutInfo, ConfirmOpts};
 use nfua_common_rs::i18n;
 use nfua_common_rs::inotify::FileWatcher;
 use nfua_common_rs::ipc::{self, AskResult, InstanceLock, LineServer};
+use nfua_common_rs::monitor_scale::WindowScale;
 use nfua_common_rs::paths;
 use nfua_common_rs::shm_surface::{
     self, detect_scale_strict, PhysicalKeys, ShmSurface, XK_DELETE, XK_DOWN, XK_END, XK_ESCAPE,
@@ -56,9 +57,10 @@ use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 use x11rb::connection::Connection;
-use x11rb::protocol::xproto::{ConnectionExt, EventMask, KeyButMask, Mapping};
+use x11rb::protocol::xproto::{AtomEnum, ConnectionExt, EventMask, KeyButMask, Mapping, PropMode};
 use x11rb::protocol::Event;
 use x11rb::rust_connection::RustConnection;
+use x11rb::wrapper::ConnectionExt as WrapperConnectionExt;
 
 const APP: &str = "nfua-programs";
 const FILES: &str = "programs";
@@ -548,7 +550,13 @@ fn run_gui(
         eprintln!("{APP}: cannot connect to X11 display");
         return 1;
     };
-    let scale = detect_scale_strict(Some(&conn), screen_num);
+    let geom_store = WindowGeomStore::for_app(FILES).ok();
+    let fallback_scale = detect_scale_strict(Some(&conn), screen_num);
+    let place_hint = geom_store
+        .as_ref()
+        .and_then(|st| st.load("main", fallback_scale))
+        .map(|g| (g.x + g.w as i32 / 2, g.y + g.h as i32 / 2));
+    let mut scale = WindowScale::guess(&conn, screen_num, place_hint);
     let mut theme_watcher = ThemeCache::new();
     let mut corner_style = CornerStyle::current("programs");
     let mut pal = Palette::current_with_corners(corner_style);
@@ -585,7 +593,6 @@ fn run_gui(
     }
 
     // Drift-free geometry restore
-    let geom_store = WindowGeomStore::for_app(FILES).ok();
     let def_w = ((DEFAULT_W_LOGICAL as f32) * scale).round() as u32;
     let def_h = ((DEFAULT_H_LOGICAL as f32) * scale).round() as u32;
     let min_w = ((MIN_W_LOGICAL as f32) * scale).round() as u32;
@@ -617,6 +624,7 @@ fn run_gui(
     };
     window_geom::set_window_title(&conn, zwin.window, i18n::tr(TITLE));
     window_geom::set_wm_class(&conn, zwin.window, APP, APP);
+    let mut win_scale = WindowScale::attach(&conn, zwin.root, zwin.window, scale);
 
     let mut surf = ShmSurface::new(&conn);
     surf.ensure_size(&conn, ww, wh);
@@ -885,6 +893,32 @@ fn run_gui(
         let mut need_hover_sync = false;
 
         while let Some(ev) = stashed_event.take().or_else(|| conn.poll_for_event().ok().flatten()) {
+            if let Some(ch) = win_scale.on_event(&conn, &ev) {
+                let ratio = if ch.old > 0.0 { ch.new / ch.old } else { 1.0 };
+                scale = ch.new;
+                icons_mgr.clear();
+                cursors.release(&conn);
+                cursors = CursorManager::new(&conn, screen_num, scale);
+                let min_w = ((MIN_W_LOGICAL as f32) * scale).round() as u32;
+                let min_h = ((MIN_H_LOGICAL as f32) * scale).round() as u32;
+                let mut hints = [0u32; 18];
+                hints[0] = 1 << 4; // PMinSize
+                hints[5] = min_w;
+                hints[6] = min_h;
+                let _ = conn.change_property32(
+                    PropMode::REPLACE,
+                    zwin.window,
+                    AtomEnum::WM_NORMAL_HINTS,
+                    AtomEnum::WM_SIZE_HINTS,
+                    &hints,
+                );
+                ui_state.scroll_px =
+                    ((ui_state.scroll_px as f32) * ratio).round().max(0.0) as i32;
+                ui_state.resizing_col = None;
+                ui_state.dragging_scroll = None;
+                ui_state.hover = HitTarget::None;
+                ui_state.dirty = true;
+            }
             match ev {
                 Event::Expose(_) => {
                     pending_expose = true;
@@ -2945,5 +2979,46 @@ Description: simple note taking
             assert!(ui_state.layout.cmd_uninstall.w > 60);
             assert!(ui_state.layout.cmd_organize.w > 60);
         }
+    }
+
+    #[test]
+    fn scale_change_renders_crisp_and_preserves_selection() {
+        use nfua_common_rs::monitor_scale::{WindowScale, WindowScaleValue};
+        let Some(mut text) = TextEngine::new(None) else {
+            return;
+        };
+        let ctx = EnvCtx {
+            root: "/tmp/nonexistent".into(),
+            bin: String::new(),
+            home: "/tmp/nonexistent".into(),
+            shell_dir: "/tmp/nonexistent/shell".into(),
+            xdg_config_home: "/tmp/nonexistent/.config".into(),
+            xdg_data_home: "/tmp/nonexistent/.local/share".into(),
+        };
+        let (inv, _prot) = scan_with_protection(&ctx, false);
+        let mut ui_state = AppUi::new(false, false, ALSO_LIMIT_DEFAULT as usize, true);
+        ui_state.rebuild_filtered(&inv);
+        ui_state.selected_key = Some("deb:demo".into());
+        let mut icons_mgr = ProgramIcons::new();
+        let pal = Palette::current_with_corners(CornerStyle::Rounded);
+        let mut ws = WindowScale::detached(1, 2.0);
+        for &(pct, want) in &[(100u16, 1.0f32), (150, 1.5), (200, 2.0)] {
+            let ch = ws
+                .apply(WindowScaleValue { pct, gen: 1, monitor: 1 })
+                .expect("scale change");
+            assert!((ch.new - want).abs() < 1e-4);
+            icons_mgr.clear();
+            let w = ((DEFAULT_W_LOGICAL as f32) * ch.new).round() as u32;
+            let h = ((DEFAULT_H_LOGICAL as f32) * ch.new).round() as u32;
+            let mut surf = ShmSurface::new_offscreen(w, h);
+            ui_state.compute_layout(w as i32, h as i32, ch.new, &mut text, &ctx, &inv);
+            ui_state.render(&mut surf, &mut text, &mut icons_mgr, &pal, ch.new, &ctx, &inv);
+            assert!(surf.pixels().iter().any(|&b| b != 0));
+            assert_eq!(ui_state.selected_key.as_deref(), Some("deb:demo"));
+        }
+        let src = include_str!("lib.rs");
+        let code = src.split("#[cfg(test)]").next().unwrap();
+        assert!(code.contains("WindowScale::attach(&conn, zwin.root, zwin.window, scale)"));
+        assert!(code.contains("win_scale.on_event(&conn, &ev)"));
     }
 }

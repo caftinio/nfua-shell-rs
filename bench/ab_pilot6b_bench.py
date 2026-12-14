@@ -31,8 +31,8 @@ from pathlib import Path
 from PIL import Image, ImageDraw, ImageFont
 
 LAB_ROOT = Path(__file__).resolve().parent.parent
-REF_STARTMENU = Path.home() / "src" / "nfua-startmenu" / "nfua-startmenu.py"
-REF_TASKBAR = Path.home() / "src" / "nfua-taskbar" / "taskbar.py"
+REF_STARTMENU = Path.home() / "Claude" / "nfua-startmenu" / "nfua-startmenu.py"
+REF_TASKBAR = Path.home() / "Claude" / "nfua-taskbar" / "taskbar.py"
 RUST_STARTMENU = LAB_ROOT / "target" / "release" / "nfua-startmenu-rs"
 RUST_TASKBAR = LAB_ROOT / "target" / "release" / "nfua-taskbar-rs"
 OUT_DIR = LAB_ROOT / "bench" / "out" / "pilot6b"

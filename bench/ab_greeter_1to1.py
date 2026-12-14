@@ -27,7 +27,7 @@ from PIL import Image, ImageDraw, ImageFont
 
 ROOT = Path(__file__).resolve().parent.parent
 RUST_BIN = ROOT / "target" / "release" / "nfua-greeter-rs"
-PY_GREETER = Path.home() / "src" / "nfua-greeter" / "greeter" / "greeter.py"
+PY_GREETER = Path.home() / "Claude" / "nfua-greeter" / "greeter" / "greeter.py"
 OUT_DIR = ROOT / "bench" / "out" / "greeter_1to1"
 FIXED_TIME = "2026-12-02 10:24"
 

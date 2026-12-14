@@ -1,0 +1,4 @@
+# PAM configuration for nfua-lockscreen (xsecurelock unlock authentication).
+@include common-auth
+-auth    optional pam_gnome_keyring.so
+@include common-account

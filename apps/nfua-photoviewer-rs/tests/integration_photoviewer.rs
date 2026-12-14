@@ -1401,3 +1401,213 @@ fn test_missing_broken_link_and_fifo_show_their_own_error_never_a_neighbour() {
     }
     assert!(p1.exists());
 }
+
+#[test]
+fn test_annotate_highlight_per_slide_persistence_save_overwrite_and_close_guard() {
+    let env = XvfbEnv::start("annotate");
+    let bin = env!("CARGO_BIN_EXE_nfua-photoviewer-rs");
+    let pics = env.tmp.join("pics");
+    fs::create_dir_all(&pics).unwrap();
+
+    // Two distinct 800x600 solid-color PNG slides inside `/tmp/nfua-rust-lab-*`
+    let p1 = pics.join("slide1.png");
+    let p2 = pics.join("slide2.png");
+    let img1 = image::RgbaImage::from_pixel(800, 600, image::Rgba([36, 48, 72, 255]));
+    let img2 = image::RgbaImage::from_pixel(800, 600, image::Rgba([44, 62, 54, 255]));
+    img1.save(&p1).unwrap();
+    img2.save(&p2).unwrap();
+    let p2_orig_bytes = fs::read(&p2).unwrap();
+
+    let ready = env.tmp.join("ready_annot.txt");
+    // Logical 1000x700+80+60 at 200% scale -> physical 2000x1400 at (160, 120).
+    // TopBar: y=120..184 (64px). MarkupBar (when ON): y=184..260 (76px, center y=222).
+    // BottomBar: y=1412..1520 (108px).
+    // Canvas (when Markup ON): x=160..2160, y=260..1412 (2000x1152).
+    // 800x600 image in 2000x1152 canvas at fit=1.0: ox=160+600=760, oy=260+276=536 -> (760..1560, 536..1136).
+    let mut child = env
+        .base_cmd(bin)
+        .env("NFUA_PHOTOVIEWER_READY_FILE", &ready)
+        .args(["--geometry", "1000x700+80+60"])
+        .arg(&p1)
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn viewer");
+
+    let dl = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < dl && !ready.exists() {
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    assert!(ready.exists(), "viewer ready");
+    std::thread::sleep(Duration::from_millis(100));
+
+    let st0 = env.query_status(bin);
+    assert_eq!(st0["annotate_mode"], false);
+    assert_eq!(st0["annot_dirty"], false);
+    assert_eq!(st0["annot_dirty_slides"], 0);
+
+    // 1. Toggle Markup ON via 'H' -> default Highlighter (Yellow), draw horizontal highlight across slide1
+    send_xtest_script(
+        &env.display,
+        r#"
+move(1160, 836)
+key(0x0068) # 'h' toggles annotate mode ON
+time.sleep(0.08)
+# Draw yellow highlighter stroke across center of slide1 (img y ~ 200 -> screen y ~ 736)
+move(860, 736)
+button(1, True)
+for x in range(860, 1461, 40):
+    move(x, 736)
+    time.sleep(0.01)
+button(1, False)
+time.sleep(0.08)
+"#,
+    );
+    let st_hl = env.query_status(bin);
+    assert_eq!(st_hl["annotate_mode"], true, "{st_hl}");
+    assert_eq!(st_hl["annot_tool"], "highlighter", "{st_hl}");
+    assert_eq!(st_hl["annot_strokes"], 1, "{st_hl}");
+    assert_eq!(st_hl["annot_dirty"], true, "{st_hl}");
+    assert_eq!(st_hl["annot_dirty_slides"], 1, "{st_hl}");
+
+    // 2. Click Arrow tool on MarkupBar (index 2 of 5 tools), draw red arrow on slide1
+    // MarkupBar width at 200% (~1300px centered in 2000px starting at x=160 -> bar center x=1160).
+    // Let's compute exact tool click x dynamically or click via tool layout:
+    // Actually we can verify tool switched via IPC! Let's probe Arrow button x:
+    // At 200% scale: tool_w=60, gap=6 -> tools_w=324, sep=22, colors_w=7*48+6*4=360, sep=22,
+    // sizes_w=3*52+4=160, sep=22, acts_w=56*2+12+clear(~92)+12+save(~136) ~= 364.
+    // inner_w ~= 324+22+360+22+160+22+364 = 1274 -> start_x = 160 + (2000-1274)/2 = 523.
+    // Tool 0 (Highlighter): 523..583, Tool 1 (Pen): 589..649, Tool 2 (Arrow): 655..715, Tool 3 (Rect): 721..781.
+    send_xtest_script(
+        &env.display,
+        r#"
+move(685, 222) # Arrow tool button
+time.sleep(0.04)
+button(1, True)
+button(1, False)
+time.sleep(0.06)
+# Draw red arrow on slide1 (img y ~ 400 -> screen y ~ 936)
+move(900, 936)
+button(1, True)
+move(1360, 936)
+time.sleep(0.04)
+button(1, False)
+time.sleep(0.08)
+"#,
+    );
+    let st_s1 = env.query_status(bin);
+    assert_eq!(st_s1["annot_tool"], "arrow", "{st_s1}");
+    assert_eq!(st_s1["annot_strokes"], 2, "slide1 should have highlight + arrow: {st_s1}");
+    assert_eq!(st_s1["annot_dirty_slides"], 1);
+
+    // 3. Navigate Next -> slide2.png, pick Rect tool + Green swatch (swatch index 2), draw green rect
+    // Tool 3 (Rect): 721..781 (center ~751).
+    // Colors start at 523 + 324 + 22 = 869: swatch 0 (Red) 869..917, swatch 1 (Yellow) 921..969, swatch 2 (Green) 973..1021 (center ~997).
+    send_xtest_script(
+        &env.display,
+        r#"
+key(0xff53) # Right -> slide2.png
+time.sleep(0.22)
+move(751, 222) # Rect tool
+time.sleep(0.04)
+button(1, True)
+button(1, False)
+time.sleep(0.05)
+move(997, 222) # Green color swatch
+time.sleep(0.04)
+button(1, True)
+button(1, False)
+time.sleep(0.05)
+# Draw green rectangle on slide2
+move(920, 680)
+button(1, True)
+move(1320, 980)
+time.sleep(0.04)
+button(1, False)
+time.sleep(0.08)
+"#,
+    );
+    let st_s2 = env.query_status(bin);
+    assert_eq!(st_s2["file"], p2.to_string_lossy().as_ref(), "{st_s2}");
+    assert_eq!(st_s2["annot_tool"], "rect", "{st_s2}");
+    assert_eq!(st_s2["annot_strokes"], 1, "slide2 should have 1 rect stroke: {st_s2}");
+    assert_eq!(st_s2["annot_dirty"], true);
+    assert_eq!(st_s2["annot_dirty_slides"], 2, "both slides dirty: {st_s2}");
+
+    // 4. Back & forth navigation: slide2 -> slide1 -> slide2 -> slide1 preserves EVERY slide's strokes!
+    send_xtest_script(&env.display, "key(0xff51) # Left -> slide1\ntime.sleep(0.18)\n");
+    let st_back1 = env.query_status(bin);
+    assert_eq!(st_back1["file"], p1.to_string_lossy().as_ref());
+    assert_eq!(st_back1["annot_strokes"], 2, "slide1 sketches preserved: {st_back1}");
+    assert_eq!(st_back1["annot_dirty"], true);
+    assert_eq!(st_back1["annot_dirty_slides"], 2);
+
+    send_xtest_script(&env.display, "key(0xff53) # Right -> slide2\ntime.sleep(0.18)\n");
+    let st_back2 = env.query_status(bin);
+    assert_eq!(st_back2["file"], p2.to_string_lossy().as_ref());
+    assert_eq!(st_back2["annot_strokes"], 1, "slide2 sketches preserved: {st_back2}");
+    assert_eq!(st_back2["annot_dirty"], true);
+
+    // 5. Back to slide1 -> Ctrl+S overwrites slide1.png on disk while slide2.png stays untouched on disk & dirty in memory!
+    send_xtest_script(
+        &env.display,
+        r#"
+key(0xff51) # Left -> slide1
+time.sleep(0.18)
+key(0x0073, 0xffe3) # Ctrl+S
+time.sleep(0.25)
+"#,
+    );
+    let st_saved = env.query_status(bin);
+    assert_eq!(st_saved["file"], p1.to_string_lossy().as_ref());
+    assert_eq!(st_saved["annot_dirty"], false, "slide1 cleared after save: {st_saved}");
+    assert_eq!(st_saved["annot_strokes"], 0);
+    assert_eq!(st_saved["annot_dirty_slides"], 1, "slide2 MUST remain dirty in memory: {st_saved}");
+
+    // Verify slide1.png pixels on disk have BOTH yellow highlight (at img y=200) and red arrow (at img y=400)
+    let saved_img1 = image::open(&p1).expect("reopen saved slide1.png").to_rgba8();
+    let hl_px = saved_img1.get_pixel(400, 200);
+    assert!(
+        hl_px[0] > 100 && hl_px[1] > 100 && hl_px[2] < 100,
+        "slide1.png on disk must contain translucent yellow highlight at (400,200), got {hl_px:?}"
+    );
+    let arr_px = saved_img1.get_pixel(350, 400);
+    assert!(
+        arr_px[0] > 200 && arr_px[1] < 40 && arr_px[2] < 60,
+        "slide1.png on disk must contain opaque red arrow at (350,400), got {arr_px:?}"
+    );
+    // Verify slide2.png on disk is still byte-for-byte untouched!
+    assert_eq!(fs::read(&p2).unwrap(), p2_orig_bytes, "slide2.png on disk must remain untouched");
+
+    // 6. Navigate to slide2 -> verify unsaved green rect is STILL intact, test Undo/Redo, and test Unsaved Close Guard!
+    send_xtest_script(&env.display, "key(0xff53) # Right -> slide2\ntime.sleep(0.18)\n");
+    let st_s2_still = env.query_status(bin);
+    assert_eq!(st_s2_still["annot_strokes"], 1);
+    assert_eq!(st_s2_still["annot_dirty"], true);
+
+    // Ctrl+Z undoes sketch stroke; Ctrl+Y redoes it
+    send_xtest_script(&env.display, "key(0x007a, 0xffe3) # Ctrl+Z\ntime.sleep(0.08)\n");
+    let st_undone = env.query_status(bin);
+    assert_eq!(st_undone["annot_strokes"], 0, "Ctrl+Z must undo sketch stroke: {st_undone}");
+    assert_eq!(st_undone["annot_can_redo"], true);
+
+    send_xtest_script(&env.display, "key(0x0079, 0xffe3) # Ctrl+Y\ntime.sleep(0.08)\n");
+    let st_redone = env.query_status(bin);
+    assert_eq!(st_redone["annot_strokes"], 1, "Ctrl+Y must redo sketch stroke: {st_redone}");
+    assert_eq!(st_redone["annot_dirty"], true);
+
+    // Ctrl+W with dirty slide2 must open UnsavedAnnotations modal instead of losing data!
+    send_xtest_script(&env.display, "key(0x0077, 0xffe3) # Ctrl+W\ntime.sleep(0.12)\n");
+    let st_modal = env.query_status(bin);
+    assert_eq!(
+        st_modal["modal"], "unsaved_annotations",
+        "closing with dirty slide must open unsaved_annotations guard modal: {st_modal}"
+    );
+    // Esc dismisses modal cleanly without quitting
+    send_xtest_script(&env.display, "key(0xff1b) # Esc\ntime.sleep(0.08)\n");
+    let st_dismissed = env.query_status(bin);
+    assert_eq!(st_dismissed["modal"], "none");
+
+    let _ = env.base_cmd(bin).arg("--quit").output();
+    let _ = child.wait();
+}

@@ -64,20 +64,87 @@ const PAIR_NOTIFY_PEER_COOLDOWN: Duration = Duration::from_secs(30);
 const PAIR_NOTIFY_GLOBAL_COOLDOWN: Duration = Duration::from_secs(3);
 const GREETING_READ_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_TCP_CONNS: usize = 32;
+const MAX_TCP_CONNS_PER_IP: usize = 4;
+const UNPAIRED_LINK_IDLE_TIMEOUT: Duration = Duration::from_secs(35);
+const MAX_CONCURRENT_TRANSFERS: usize = 4;
+const MAX_PAYLOAD_DOWNLOAD_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 const MAX_UNPAIRED_DEVICES: usize = 64;
 
 static STOP: AtomicBool = AtomicBool::new(false);
-static ACTIVE_TCP_CONNS: AtomicUsize = AtomicUsize::new(0);
+static ACTIVE_TRANSFERS: AtomicUsize = AtomicUsize::new(0);
 
-struct TcpConnGuard;
+struct ConnLimiter {
+    total: usize,
+    per_ip: HashMap<String, usize>,
+}
+
+impl ConnLimiter {
+    fn new() -> Self {
+        Self {
+            total: 0,
+            per_ip: HashMap::new(),
+        }
+    }
+
+    fn try_acquire(&mut self, ip: &str, max_total: usize, max_per_ip: usize) -> bool {
+        if self.total >= max_total {
+            return false;
+        }
+        let count = self.per_ip.get(ip).copied().unwrap_or(0);
+        if count >= max_per_ip {
+            return false;
+        }
+        self.total += 1;
+        *self.per_ip.entry(ip.to_string()).or_insert(0) += 1;
+        true
+    }
+
+    fn release(&mut self, ip: &str) {
+        self.total = self.total.saturating_sub(1);
+        if let Some(c) = self.per_ip.get_mut(ip) {
+            *c = c.saturating_sub(1);
+            if *c == 0 {
+                self.per_ip.remove(ip);
+            }
+        }
+    }
+}
+
+static TCP_LIMITER: std::sync::OnceLock<Mutex<ConnLimiter>> = std::sync::OnceLock::new();
+
+fn tcp_limiter() -> &'static Mutex<ConnLimiter> {
+    TCP_LIMITER.get_or_init(|| Mutex::new(ConnLimiter::new()))
+}
+
+struct TcpConnGuard {
+    ip: String,
+}
 impl TcpConnGuard {
+    fn try_acquire(peer_ip: &str) -> Option<Self> {
+        let mut g = tcp_limiter().lock().unwrap_or_else(|e| e.into_inner());
+        if g.try_acquire(peer_ip, MAX_TCP_CONNS, MAX_TCP_CONNS_PER_IP) {
+            Some(Self { ip: peer_ip.to_string() })
+        } else {
+            None
+        }
+    }
+}
+impl Drop for TcpConnGuard {
+    fn drop(&mut self) {
+        let mut g = tcp_limiter().lock().unwrap_or_else(|e| e.into_inner());
+        g.release(&self.ip);
+    }
+}
+
+struct TransferSlotGuard;
+impl TransferSlotGuard {
     fn try_acquire() -> Option<Self> {
-        let mut cur = ACTIVE_TCP_CONNS.load(Ordering::Relaxed);
+        let mut cur = ACTIVE_TRANSFERS.load(Ordering::Relaxed);
         loop {
-            if cur >= MAX_TCP_CONNS {
+            if cur >= MAX_CONCURRENT_TRANSFERS {
                 return None;
             }
-            match ACTIVE_TCP_CONNS.compare_exchange_weak(
+            match ACTIVE_TRANSFERS.compare_exchange_weak(
                 cur,
                 cur + 1,
                 Ordering::AcqRel,
@@ -89,9 +156,9 @@ impl TcpConnGuard {
         }
     }
 }
-impl Drop for TcpConnGuard {
+impl Drop for TransferSlotGuard {
     fn drop(&mut self) {
-        ACTIVE_TCP_CONNS.fetch_sub(1, Ordering::AcqRel);
+        ACTIVE_TRANSFERS.fetch_sub(1, Ordering::AcqRel);
     }
 }
 
@@ -193,6 +260,7 @@ pub struct PeerLink {
     pub peer_der: Vec<u8>,
     pub peer_spki: Vec<u8>,
     pub address: String,
+    pub local_ip: Option<IpAddr>,
     pub link_id: u64,
 }
 
@@ -329,8 +397,45 @@ fn broadcast_addresses() -> Vec<Ipv4Addr> {
     broadcast_addresses_for(&private_interfaces())
 }
 
-/// True only when `peer_addr` is permitted on a Private network interface (or loopback in tests).
-fn peer_on_private_network(peer_addr: &str, allow_lo: bool) -> bool {
+fn normalize_ip(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V6(v6) => v6.to_ipv4_mapped().map(IpAddr::V4).unwrap_or(IpAddr::V6(v6)),
+        IpAddr::V4(v4) => IpAddr::V4(v4),
+    }
+}
+
+/// Pure matcher verifying that `peer_ip` lies in a private interface's subnet AND, when
+/// `local_ip` (the socket's receiving local IP via `getsockname`) is known, that the receiving
+/// interface ITSELF is that private interface (defeating dual-homed subnet-overlap bypasses).
+fn match_private_interface_entry(
+    ifaces: &[(String, IpAddr, IpAddr)],
+    private_ifaces: &HashSet<String>,
+    local_ip: Option<IpAddr>,
+    peer_ip: IpAddr,
+) -> bool {
+    let norm_local = local_ip.map(normalize_ip);
+    let norm_peer = normalize_ip(peer_ip);
+    ifaces.iter().any(|(ifname, if_addr, if_mask)| {
+        if !private_ifaces.contains(ifname.as_str()) {
+            return false;
+        }
+        let norm_if = normalize_ip(*if_addr);
+        if let Some(lip) = norm_local {
+            if lip != norm_if {
+                return false;
+            }
+        }
+        ip_in_subnet(norm_peer, norm_if, *if_mask)
+    })
+}
+
+/// True only when `peer_addr` is permitted on a Private network interface (or loopback in tests),
+/// and when `local_ip` is provided, the receiving local interface itself is Private.
+fn local_and_peer_on_private_network(
+    local_ip: Option<IpAddr>,
+    peer_addr: &str,
+    allow_lo: bool,
+) -> bool {
     let trimmed = peer_addr.trim().trim_start_matches('[').trim_end_matches(']');
     let (host, zone) = match trimmed.split_once('%') {
         Some((h, z)) => (h, Some(z)),
@@ -339,11 +444,9 @@ fn peer_on_private_network(peer_addr: &str, allow_lo: bool) -> bool {
     let Ok(raw_ip) = host.parse::<IpAddr>() else {
         return false;
     };
-    let peer_ip = match raw_ip {
-        IpAddr::V6(v6) => v6.to_ipv4_mapped().map(IpAddr::V4).unwrap_or(IpAddr::V6(v6)),
-        IpAddr::V4(v4) => IpAddr::V4(v4),
-    };
-    if allow_lo && peer_ip.is_loopback() {
+    let peer_ip = normalize_ip(raw_ip);
+    let norm_local = local_ip.map(normalize_ip);
+    if allow_lo && peer_ip.is_loopback() && norm_local.is_none_or(|l| l.is_loopback()) {
         return true;
     }
     if !model::address_allowed(peer_addr, allow_lo) {
@@ -356,7 +459,7 @@ fn peer_on_private_network(peer_addr: &str, allow_lo: bool) -> bool {
     if let Some(z) = zone {
         return private_ifaces.contains(z);
     }
-    let mut matched = false;
+    let mut entries = Vec::new();
     unsafe {
         let mut ifap: *mut libc::ifaddrs = std::ptr::null_mut();
         if libc::getifaddrs(&mut ifap) == 0 && !ifap.is_null() {
@@ -367,32 +470,21 @@ fn peer_on_private_network(peer_addr: &str, allow_lo: bool) -> bool {
                 let up = (flags & libc::IFF_UP) != 0;
                 let lo = (flags & libc::IFF_LOOPBACK) != 0;
                 let ifname = if !ifa.ifa_name.is_null() {
-                    std::ffi::CStr::from_ptr(ifa.ifa_name).to_string_lossy()
+                    std::ffi::CStr::from_ptr(ifa.ifa_name).to_string_lossy().into_owned()
                 } else {
-                    std::borrow::Cow::Borrowed("")
+                    String::new()
                 };
-                if up
-                    && !lo
-                    && private_ifaces.contains(ifname.as_ref())
-                    && !ifa.ifa_addr.is_null()
-                    && !ifa.ifa_netmask.is_null()
-                {
+                if up && !lo && !ifa.ifa_addr.is_null() && !ifa.ifa_netmask.is_null() {
                     let family = (*ifa.ifa_addr).sa_family as i32;
                     let mask_family = (*ifa.ifa_netmask).sa_family as i32;
                     if family == libc::AF_INET && mask_family == libc::AF_INET {
                         let a = Ipv4Addr::from(u32::from_be((*(ifa.ifa_addr as *const libc::sockaddr_in)).sin_addr.s_addr));
                         let m = Ipv4Addr::from(u32::from_be((*(ifa.ifa_netmask as *const libc::sockaddr_in)).sin_addr.s_addr));
-                        if ip_in_subnet(peer_ip, IpAddr::V4(a), IpAddr::V4(m)) {
-                            matched = true;
-                            break;
-                        }
+                        entries.push((ifname, IpAddr::V4(a), IpAddr::V4(m)));
                     } else if family == libc::AF_INET6 && mask_family == libc::AF_INET6 {
                         let a = std::net::Ipv6Addr::from((*(ifa.ifa_addr as *const libc::sockaddr_in6)).sin6_addr.s6_addr);
                         let m = std::net::Ipv6Addr::from((*(ifa.ifa_netmask as *const libc::sockaddr_in6)).sin6_addr.s6_addr);
-                        if ip_in_subnet(peer_ip, IpAddr::V6(a), IpAddr::V6(m)) {
-                            matched = true;
-                            break;
-                        }
+                        entries.push((ifname, IpAddr::V6(a), IpAddr::V6(m)));
                     }
                 }
                 cur = ifa.ifa_next;
@@ -400,7 +492,12 @@ fn peer_on_private_network(peer_addr: &str, allow_lo: bool) -> bool {
             libc::freeifaddrs(ifap);
         }
     }
-    matched
+    match_private_interface_entry(&entries, &private_ifaces, norm_local, peer_ip)
+}
+
+/// True only when `peer_addr` is permitted on a Private network interface (or loopback in tests).
+fn peer_on_private_network(peer_addr: &str, allow_lo: bool) -> bool {
+    local_and_peer_on_private_network(None, peer_addr, allow_lo)
 }
 
 fn is_forbidden_filename_char(c: char) -> bool {
@@ -1139,11 +1236,19 @@ pub fn send_files_with_state(
     let mut count = 0u32;
 
     if let (Some(link), Some(bundle)) = (live_link, cert_bundle) {
+        if link.peer_der.is_empty() {
+            return Err("device certificate is not pinned".into());
+        }
         for (path, fname, size) in file_specs {
-            let bind_ip: [u8; 4] = if link.address == "127.0.0.1" {
-                [127, 0, 0, 1]
-            } else {
-                [0, 0, 0, 0]
+            let Some(slot_guard) = TransferSlotGuard::try_acquire() else {
+                return Err("too many concurrent file transfers".into());
+            };
+            let bind_ip: [u8; 4] = match link.local_ip.map(normalize_ip) {
+                Some(IpAddr::V4(v4)) => v4.octets(),
+                _ if link.address == "127.0.0.1" => [127, 0, 0, 1],
+                _ => {
+                    return Err("cannot bind upload listener without a verified local IPv4 interface".into());
+                }
             };
             let Some((listener, port)) = bind_payload_listener(bind_ip) else {
                 return Err("no free payload port in 1739-1764".into());
@@ -1192,6 +1297,7 @@ pub fn send_files_with_state(
             let b_t = bundle.clone();
             let tag_t = tag.clone();
             std::thread::spawn(move || {
+                let _slot = slot_guard;
                 run_payload_upload(st_t, listener, path, size, pinned, b_t, tag_t);
             });
             count += 1;
@@ -1242,41 +1348,57 @@ fn run_payload_upload(
     bundle: CertBundle,
     tag: String,
 ) {
-    let _ = listener.set_nonblocking(false);
-    // Accept with timeout by polling the listener fd
-    let mut pfd = libc::pollfd {
-        fd: listener.as_raw_fd(),
-        events: libc::POLLIN,
-        revents: 0,
-    };
-    let rc = unsafe { libc::poll(&mut pfd, 1, 30_000) };
-    if rc <= 0 {
-        lock_state(&state).update_transfer(&tag, 0, Some(false), Some("timed out waiting for peer".into()));
-        return;
-    }
-    let Ok((stream, _peer)) = listener.accept() else {
-        lock_state(&state).update_transfer(&tag, 0, Some(false), Some("accept failed".into()));
-        return;
-    };
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
-
-    let mut tls = match TlsStream::accept(stream, &bundle) {
-        Ok(t) => t,
-        Err(e) => {
-            lock_state(&state).update_transfer(&tag, 0, Some(false), Some(e));
-            return;
-        }
-    };
-    if !pinned_der.is_empty() && tls.peer_cert_der() != pinned_der.as_slice() {
+    if pinned_der.is_empty() {
         lock_state(&state).update_transfer(
             &tag,
             0,
             Some(false),
-            Some("certificate differs from paired device".into()),
+            Some("missing pinned peer certificate".into()),
         );
         return;
     }
+    let _ = listener.set_nonblocking(true);
+    let deadline = Instant::now() + Duration::from_secs(30);
+    // Retry accept() until deadline if an unpinned/rogue LAN peer connects before the real phone.
+    let mut tls = loop {
+        let now = Instant::now();
+        if now >= deadline {
+            lock_state(&state).update_transfer(&tag, 0, Some(false), Some("timed out waiting for peer".into()));
+            return;
+        }
+        let rem_ms = (deadline - now).as_millis().clamp(1, i32::MAX as u128) as libc::c_int;
+        let mut pfd = libc::pollfd {
+            fd: listener.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let rc = unsafe { libc::poll(&mut pfd, 1, rem_ms) };
+        if rc == 0 {
+            lock_state(&state).update_transfer(&tag, 0, Some(false), Some("timed out waiting for peer".into()));
+            return;
+        }
+        if rc < 0 {
+            if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            lock_state(&state).update_transfer(&tag, 0, Some(false), Some("poll failed".into()));
+            return;
+        }
+        let Ok((stream, _peer)) = listener.accept() else {
+            continue;
+        };
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
+        let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
+        let rem = deadline.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            lock_state(&state).update_transfer(&tag, 0, Some(false), Some("timed out waiting for peer".into()));
+            return;
+        }
+        match TlsStream::setup_with_timeout(stream, &bundle, true, rem.min(Duration::from_secs(15))) {
+            Ok(t) if t.peer_cert_der() == pinned_der.as_slice() => break t,
+            Ok(_) | Err(_) => continue,
+        }
+    };
     let mut file = match File::open(&path) {
         Ok(f) => f,
         Err(e) => {
@@ -1363,7 +1485,7 @@ fn run_payload_download(state: Arc<Mutex<DaemonState>>, job: DownloadJob) {
             return;
         }
     };
-    if !pinned_der.is_empty() && tls.peer_cert_der() != pinned_der.as_slice() {
+    if pinned_der.is_empty() || tls.peer_cert_der() != pinned_der.as_slice() {
         lock_state(&state).update_transfer(
             &tag,
             0,
@@ -1513,23 +1635,88 @@ fn peer_socket_addr(addr: &str, port: u16) -> Option<SocketAddr> {
     ip.parse::<IpAddr>().ok().map(|ip| SocketAddr::new(ip, port))
 }
 
+fn recv_udp_with_ifname(sock: &UdpSocket, buf: &mut [u8]) -> io::Result<(usize, SocketAddr, Option<String>)> {
+    let mut src: libc::sockaddr_in = unsafe { std::mem::zeroed() };
+    let mut iov = libc::iovec {
+        iov_base: buf.as_mut_ptr().cast(),
+        iov_len: buf.len(),
+    };
+    let mut cbuf = [0u8; 128];
+    let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
+    msg.msg_name = (&mut src as *mut libc::sockaddr_in).cast();
+    msg.msg_namelen = std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t;
+    msg.msg_iov = &mut iov;
+    msg.msg_iovlen = 1;
+    msg.msg_control = cbuf.as_mut_ptr().cast();
+    msg.msg_controllen = cbuf.len();
+    let n = unsafe { libc::recvmsg(sock.as_raw_fd(), &mut msg, 0) };
+    if n < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let ip = Ipv4Addr::from(u32::from_be(src.sin_addr.s_addr));
+    let port = u16::from_be(src.sin_port);
+    let mut ifname = None;
+    unsafe {
+        let mut cmsg = libc::CMSG_FIRSTHDR(&msg);
+        while !cmsg.is_null() {
+            if (*cmsg).cmsg_level == libc::IPPROTO_IP && (*cmsg).cmsg_type == libc::IP_PKTINFO {
+                let mut pktinfo: libc::in_pktinfo = std::mem::zeroed();
+                std::ptr::copy_nonoverlapping(
+                    libc::CMSG_DATA(cmsg),
+                    (&mut pktinfo as *mut libc::in_pktinfo).cast::<u8>(),
+                    std::mem::size_of::<libc::in_pktinfo>(),
+                );
+                let mut name_buf = [0 as libc::c_char; libc::IFNAMSIZ];
+                if !libc::if_indextoname(pktinfo.ipi_ifindex as libc::c_uint, name_buf.as_mut_ptr()).is_null() {
+                    ifname = Some(
+                        std::ffi::CStr::from_ptr(name_buf.as_ptr())
+                            .to_string_lossy()
+                            .into_owned(),
+                    );
+                }
+                break;
+            }
+            cmsg = libc::CMSG_NXTHDR(&msg, cmsg);
+        }
+    }
+    Ok((n as usize, SocketAddr::from((ip, port)), ifname))
+}
+
 fn spawn_udp_discovery_listener(state: Arc<Mutex<DaemonState>>, udp_port: u16, allow_lo: bool) {
     let bind_ip: [u8; 4] = if allow_lo { [127, 0, 0, 1] } else { [0, 0, 0, 0] };
     let Ok(sock) = UdpSocket::bind(SocketAddr::from((bind_ip, udp_port))) else {
         return;
     };
+    let one: libc::c_int = 1;
+    unsafe {
+        let _ = libc::setsockopt(
+            sock.as_raw_fd(),
+            libc::IPPROTO_IP,
+            libc::IP_PKTINFO,
+            (&one as *const libc::c_int).cast(),
+            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+        );
+    }
     let _ = sock.set_broadcast(true);
     let _ = sock.set_read_timeout(Some(Duration::from_millis(LINK_IDLE_POLL_MS as u64)));
     std::thread::spawn(move || {
         let mut buf = vec![0u8; MAX_IDENTITY_BYTES + 1];
         while !STOP.load(Ordering::Relaxed) {
-            let Ok((n, src)) = sock.recv_from(&mut buf) else {
+            let Ok((n, src, rx_ifname)) = recv_udp_with_ifname(&sock, &mut buf) else {
                 continue;
             };
             if n == 0 || n > MAX_IDENTITY_BYTES {
                 continue;
             }
             let addr_str = src.ip().to_string();
+            if !(allow_lo && src.ip().is_loopback()) {
+                let Some(ref iface) = rx_ifname else {
+                    continue;
+                };
+                if !private_interfaces().contains(iface.as_str()) {
+                    continue;
+                }
+            }
             if !peer_on_private_network(&addr_str, allow_lo) {
                 continue;
             }
@@ -1750,7 +1937,8 @@ pub fn connect_to_peer(
 /// Otherwise handles single-shot JSON test packets cleanly.
 pub fn handle_inbound_tcp(state: Arc<Mutex<DaemonState>>, mut stream: TcpStream, peer_addr: String) {
     let allow_lo = cfg!(test) || model::in_test_harness();
-    if !peer_on_private_network(&peer_addr, allow_lo) {
+    let local_ip = stream.local_addr().ok().map(|a| a.ip());
+    if !local_and_peer_on_private_network(local_ip, &peer_addr, allow_lo) {
         return;
     }
     let _ = stream.set_read_timeout(Some(GREETING_READ_TIMEOUT));
@@ -1897,8 +2085,8 @@ fn finish_tls_link(
     }
     let peer_der = tls.peer_cert_der().to_vec();
     let peer_spki = tls.peer_spki_der().to_vec();
-    if peer_der.is_empty() {
-        return Err("peer certificate DER is empty".into());
+    if peer_der.is_empty() || peer_spki.is_empty() {
+        return Err("peer certificate DER or SPKI is empty".into());
     }
 
     // If paired, verify pinned X.509 DER certificate matches; fail closed if cert is missing!
@@ -1991,12 +2179,14 @@ fn finish_tls_link(
         entry.protocol = peer_proto;
         entry.incoming = incoming_caps;
 
+        let local_ip = tls.local_addr().ok().map(|a| a.ip());
         let link = PeerLink {
             tx,
             wake: Arc::clone(&wake),
             peer_der: peer_der.clone(),
             peer_spki: peer_spki.clone(),
             address: peer_addr.clone(),
+            local_ip,
             link_id: lid,
         };
         g.links.insert(peer_id.clone(), link);
@@ -2008,17 +2198,30 @@ fn finish_tls_link(
     let tls_fd = tls.raw_fd();
     let wake_fd = wake.read_fd;
     let mut read_buf = [0u8; 16 * 1024];
+    let mut last_activity = Instant::now();
 
     // Process any packets already buffered after the TLS identity line
     drain_framed_lines(&state, &peer_id, link_id, &peer_addr, &peer_der, &mut leftover);
 
     while !STOP.load(Ordering::Relaxed) {
+        // Close idle unpaired links after UNPAIRED_LINK_IDLE_TIMEOUT (prevents slot exhaustion).
+        if last_activity.elapsed() >= UNPAIRED_LINK_IDLE_TIMEOUT {
+            let is_paired = lock_state(&state)
+                .devices
+                .get(&peer_id)
+                .is_some_and(|d| d.paired);
+            if !is_paired {
+                break;
+            }
+        }
+
         // Flush any pending outbound packets
         while let Ok(bytes) = rx.try_recv() {
             if tls.write_all_nb(&bytes).is_err() {
                 cleanup_link(&state, &peer_id, link_id);
                 return Ok(());
             }
+            last_activity = Instant::now();
         }
 
         // If OpenSSL already has decrypted bytes buffered, drain them before polling
@@ -2026,7 +2229,12 @@ fn finish_tls_link(
             match tls.read_nb(&mut read_buf) {
                 Ok(0) => break,
                 Ok(n) => {
+                    last_activity = Instant::now();
                     leftover.extend_from_slice(&read_buf[..n]);
+                    if leftover.len() > MAX_LINE_BYTES {
+                        cleanup_link(&state, &peer_id, link_id);
+                        return Ok(());
+                    }
                     drain_framed_lines(&state, &peer_id, link_id, &peer_addr, &peer_der, &mut leftover);
                     continue;
                 }
@@ -2076,6 +2284,7 @@ fn finish_tls_link(
                         return Ok(());
                     }
                     Ok(n) => {
+                        last_activity = Instant::now();
                         leftover.extend_from_slice(&read_buf[..n]);
                         if leftover.len() > MAX_LINE_BYTES {
                             cleanup_link(&state, &peer_id, link_id);
@@ -2432,9 +2641,18 @@ fn handle_live_packet(
                 .get("payloadTransferInfo")
                 .and_then(|p| p.get("port"))
                 .and_then(Value::as_u64)
-                .map(|p| p as u16);
+                .and_then(|p| u16::try_from(p).ok());
             let payload_size = v.get("payloadSize").and_then(Value::as_u64);
             if let (Some(port), Some(size)) = (payload_port, payload_size) {
+                if !(PAYLOAD_MIN_PORT..=PAYLOAD_MAX_PORT).contains(&port)
+                    || size > MAX_PAYLOAD_DOWNLOAD_BYTES
+                    || peer_der.is_empty()
+                {
+                    return;
+                }
+                let Some(slot_guard) = TransferSlotGuard::try_acquire() else {
+                    return;
+                };
                 let filename = body
                     .and_then(|b| b.get("filename"))
                     .and_then(Value::as_str)
@@ -2470,6 +2688,7 @@ fn handle_live_packet(
                         let addr_c = peer_addr.to_string();
                         let der_c = peer_der.to_vec();
                         std::thread::spawn(move || {
+                            let _slot = slot_guard;
                             run_payload_download(
                                 st_c,
                                 DownloadJob {
@@ -3257,10 +3476,11 @@ pub fn run_daemon() -> i32 {
         if let Some(ref l) = listener {
             while let Ok((stream, peer_sa)) = l.accept() {
                 let peer_ip = peer_sa.ip().to_string();
-                if !peer_on_private_network(&peer_ip, in_test) {
+                let local_ip = stream.local_addr().ok().map(|a| a.ip());
+                if !local_and_peer_on_private_network(local_ip, &peer_ip, in_test) {
                     continue;
                 }
-                let Some(guard) = TcpConnGuard::try_acquire() else {
+                let Some(guard) = TcpConnGuard::try_acquire(&peer_ip) else {
                     continue;
                 };
                 let st_c = Arc::clone(&state);
@@ -3452,6 +3672,7 @@ mod tests {
                     peer_der: vec![0x30, 0x82, 0x01, 0x00],
                     peer_spki: vec![0x30, 0x59],
                     address: "127.0.0.1".into(),
+                    local_ip: Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
                     link_id: 99,
                 },
             );
@@ -3732,6 +3953,7 @@ mod tests {
                     peer_der: der1.clone(),
                     peer_spki: vec![1, 2, 3],
                     address: "192.168.1.10".into(),
+                    local_ip: Some(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 2))),
                     link_id: 101,
                 },
             );
@@ -3780,6 +4002,7 @@ mod tests {
                     peer_der: der1.clone(),
                     peer_spki: vec![1, 2, 3],
                     address: "192.168.1.10".into(),
+                    local_ip: Some(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 2))),
                     link_id: 101,
                 },
             );
@@ -3860,5 +4083,58 @@ mod tests {
             "255.255.255.0".parse().unwrap()
         ));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_per_ip_conn_cap_dual_homed_overlap_and_transfer_slots() {
+        // 1. Per-IP connection limiter caps a single peer while allowing other peers.
+        let mut lim = ConnLimiter::new();
+        for _ in 0..MAX_TCP_CONNS_PER_IP {
+            assert!(lim.try_acquire("192.168.1.50", MAX_TCP_CONNS, MAX_TCP_CONNS_PER_IP));
+        }
+        assert!(!lim.try_acquire("192.168.1.50", MAX_TCP_CONNS, MAX_TCP_CONNS_PER_IP));
+        assert!(lim.try_acquire("192.168.1.51", MAX_TCP_CONNS, MAX_TCP_CONNS_PER_IP));
+        lim.release("192.168.1.50");
+        assert!(lim.try_acquire("192.168.1.50", MAX_TCP_CONNS, MAX_TCP_CONNS_PER_IP));
+
+        // 2. Dual-homed subnet overlap: Private eth0 (192.168.1.10/24) + Public wlan0 (192.168.1.55/24).
+        let ifaces = vec![
+            (
+                "eth0".to_string(),
+                "192.168.1.10".parse().unwrap(),
+                "255.255.255.0".parse().unwrap(),
+            ),
+            (
+                "wlan0".to_string(),
+                "192.168.1.55".parse().unwrap(),
+                "255.255.255.0".parse().unwrap(),
+            ),
+        ];
+        let mut privs = HashSet::new();
+        privs.insert("eth0".to_string());
+        let peer: IpAddr = "192.168.1.99".parse().unwrap();
+        // Arriving on Private eth0's IP -> allowed.
+        assert!(match_private_interface_entry(
+            &ifaces,
+            &privs,
+            Some("192.168.1.10".parse().unwrap()),
+            peer,
+        ));
+        // Arriving on Public wlan0's IP with overlapping 192.168.1.0/24 -> DENIED!
+        assert!(!match_private_interface_entry(
+            &ifaces,
+            &privs,
+            Some("192.168.1.55".parse().unwrap()),
+            peer,
+        ));
+
+        // 3. Transfer slot concurrency cap.
+        let mut guards = Vec::new();
+        for _ in 0..MAX_CONCURRENT_TRANSFERS {
+            guards.push(TransferSlotGuard::try_acquire().expect("slot available"));
+        }
+        assert!(TransferSlotGuard::try_acquire().is_none());
+        guards.pop();
+        assert!(TransferSlotGuard::try_acquire().is_some());
     }
 }

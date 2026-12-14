@@ -2,12 +2,13 @@
 
 use std::borrow::Cow;
 
+use nfua_common_rs::glass::{self, PopupGlassCache};
 use nfua_common_rs::i18n::{self, MsgKey};
 use nfua_common_rs::modern_ui::{mix_rgb, ModernTokens};
 use nfua_common_rs::scrollbar::VScrollbar;
 use nfua_common_rs::shm_surface::ShmSurface;
 use nfua_common_rs::text::{FontRole, TextEngine};
-use nfua_common_rs::theme::{self, ThemeMode};
+use nfua_common_rs::theme::{self, ThemeMode, UiStyle};
 
 use crate::catalog::{
     app_has_sub, ordered_all_categories, ordered_folder_apps, DesktopApp, IconCache, NfuaOsLink,
@@ -16,8 +17,9 @@ use crate::catalog::{
 use crate::flyout::FlyoutKind;
 use crate::gfx::{
     blend_rgb, draw_app_icon, draw_category_icon, draw_classic_magnifier, draw_link_icon,
-    draw_rgb_stops_vgradient, draw_rounded_rect, draw_search_input_text, draw_stops_vgradient,
-    draw_text_centered_v, draw_triangle, draw_vertical_gradient, SearchTextMetrics,
+    draw_rgb_stops_vgradient, draw_rounded_border_only, draw_rounded_rect, draw_search_input_text,
+    draw_stops_vgradient, draw_text_centered_hv, draw_text_centered_v, draw_triangle,
+    draw_vertical_gradient, SearchTextMetrics,
 };
 use crate::settings::{display_user_raw, MenuSettings};
 
@@ -578,6 +580,50 @@ pub fn build_classic_palette_with_tokens(
     pal
 }
 
+#[allow(clippy::too_many_arguments)]
+fn draw_left_row_state(
+    surface: &mut ShmSurface,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    pal: &ClassicPalette,
+    scale: f32,
+    pressed: bool,
+    modern_soft: bool,
+    use_glass: bool,
+) {
+    if !modern_soft {
+        if pressed {
+            draw_left_pressed(surface, x, y, w, h, pal, scale);
+        } else {
+            draw_left_highlight(surface, x, y, w, h, pal, scale);
+        }
+        return;
+    }
+    let p = |v: i32| (v as f32 * scale).round() as i32;
+    let hx = x + p(5);
+    let hw = (w - p(10)).max(4);
+    let hy = y + p(1);
+    let hh = (h - p(2)).max(4);
+    let r = ModernTokens::radius_px(7, hw, hh, scale);
+    if use_glass {
+        let col = if pressed {
+            glass::glass_pressed_pill_rgba(pal.is_light_left, pal.accent)
+        } else {
+            glass::glass_hover_pill_rgba(pal.is_light_left, pal.accent)
+        };
+        glass::blend_rounded_rect_rgba(surface, hx, hy, hw, hh, r, col);
+    } else {
+        let fill = if pressed {
+            blend_rgb(pal.left_sel, pal.left_sel_border, 0.30)
+        } else {
+            pal.left_sel
+        };
+        draw_rounded_rect(surface, hx, hy, hw, hh, r as f32, fill, None);
+    }
+}
+
 fn draw_left_highlight(surface: &mut ShmSurface, x: i32, y: i32, w: i32, h: i32, pal: &ClassicPalette, scale: f32) {
     if pal.is_light_left {
         draw_vertical_gradient(surface, x + 1, y + 1, (w - 2).max(1), (h - 2).max(1), pal.hl_top, pal.hl_bottom);
@@ -698,6 +744,7 @@ pub fn paint_classic(
     );
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub fn paint_classic_with_tokens(
     surface: &mut ShmSurface,
@@ -729,6 +776,75 @@ pub fn paint_classic_with_tokens(
     search_metrics: &mut SearchTextMetrics,
     out_scrollbar: &mut Option<VScrollbar>,
 ) {
+    paint_classic_with_glass(
+        surface,
+        engine,
+        icons,
+        cfg,
+        theme_mode,
+        UiStyle::Classic,
+        accent,
+        tokens,
+        scale,
+        page,
+        search_query,
+        search_cursor,
+        search_sel,
+        search_hits,
+        pinned_apps,
+        recent_apps,
+        all_apps,
+        expanded_category,
+        scroll_offset,
+        selected_idx,
+        hover_idx,
+        pressed_idx,
+        drag_vis,
+        active_flyout,
+        dragging_scrollbar,
+        power_confirm_armed,
+        hit_boxes,
+        search_metrics,
+        out_scrollbar,
+        None,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn paint_classic_with_glass(
+    surface: &mut ShmSurface,
+    engine: &mut Option<TextEngine>,
+    icons: &mut IconCache,
+    cfg: &MenuSettings,
+    theme_mode: ThemeMode,
+    ui_style: UiStyle,
+    accent: Rgb,
+    tokens: Option<&ModernTokens>,
+    scale: f32,
+    page: PageMode,
+    search_query: &str,
+    search_cursor: usize,
+    search_sel: Option<(usize, usize)>,
+    search_hits: &[SearchHit],
+    pinned_apps: &[DesktopApp],
+    recent_apps: &[DesktopApp],
+    all_apps: &[DesktopApp],
+    expanded_category: Option<&str>,
+    scroll_offset: usize,
+    selected_idx: Option<usize>,
+    hover_idx: Option<usize>,
+    pressed_idx: Option<usize>,
+    drag_vis: &ClassicDragVisual,
+    active_flyout: Option<&FlyoutKind>,
+    dragging_scrollbar: bool,
+    power_confirm_armed: bool,
+    hit_boxes: &mut Vec<HitBox>,
+    search_metrics: &mut SearchTextMetrics,
+    out_scrollbar: &mut Option<VScrollbar>,
+    glass_bg: Option<&PopupGlassCache>,
+) {
+    let modern_soft = ui_style.is_modern();
+    let is_light_shell = theme_mode == ThemeMode::Light;
     let pal = build_classic_palette_with_tokens(theme_mode, &cfg.left_theme, accent, tokens);
     let w = surface.width() as i32;
     let h = surface.height() as i32;
@@ -758,30 +874,120 @@ pub fn paint_classic_with_tokens(
     let bottom_y_log = 405 + dh_log;
     let bottom_y = p(bottom_y_log);
 
-    // 1. Right pane & outer frame (exact 1-device-px cosmetic borders)
-    surface.clear(pal.right_bg);
-    surface.stroke_rect(0, 0, w, h, 1, pal.frame_out);
-    surface.stroke_rect(1, 1, w - 2, h - 2, 1, pal.frame_in);
-
-    // 2. Left pane background + exact 1-device-px double border (`pane_rim` outside + `left_border` inside)
-    surface.fill_rect(lp_x, lp_y, lp_w, lp_h, pal.left_bg);
-    surface.stroke_rect(lp_x - 1, lp_y - 1, lp_w + 2, lp_h + 2, 1, pal.pane_rim);
-    surface.stroke_rect(lp_x, lp_y, lp_w, lp_h, 1, pal.left_border);
-
-    // 3. Light theme bottom strip behind search box (5 device px fade + band), or 1px separator line in dark/black
-    if let Some((b_top, b_col)) = pal.band {
-        let fade_h = (2.5 * scale).round().max(3.0) as i32;
-        draw_vertical_gradient(surface, lp_x + 1, band_y, lp_w - 2, fade_h, b_top, b_col);
-        let rem_h = (lp_y + lp_h - 1 - (band_y + fade_h)).max(0);
-        if rem_h > 0 {
-            surface.fill_rect(lp_x + 1, band_y + fade_h, lp_w - 2, rem_h, b_col);
-        }
+    let col_div_x = p(rx_log - 1);
+    let soft_sep_left = if pal.is_light_left {
+        (20, 28, 40, 30)
     } else {
-        surface.fill_rect(list_x + p(4), band_y, list_w - p(9), 1, pal.left_line);
+        (255, 255, 255, 30)
+    };
+    let soft_sep_right = if is_light_shell {
+        (20, 28, 40, 30)
+    } else {
+        (255, 255, 255, 30)
+    };
+    let soft_col_div = if is_light_shell {
+        (20, 28, 40, 28)
+    } else {
+        (255, 255, 255, 28)
+    };
+
+    // 1. Right pane & outer frame (Tier 1 blurred glass when enabled, else classic/modern solid)
+    let use_glass = glass_bg.is_some_and(|g| g.blit_into(surface));
+    if use_glass {
+        if modern_soft {
+            // Modern (Soft) Glass: ZERO second inset box! Subtle full-bleed left-pane veil
+            // (clipped cleanly by PopupGlassCache's exact G2 outer mask) + softly inset vertical
+            // column divider so nothing ever crashes into the outer glass rim.
+            let lp_tint = if pal.is_light_left {
+                (255, 255, 255, 112)
+            } else {
+                (8, 12, 20, 48)
+            };
+            glass::blend_rect_rgba(surface, 0, 0, col_div_x, h, lp_tint);
+            let div_ins = p(12);
+            glass::blend_rect_rgba(
+                surface,
+                col_div_x,
+                div_ins,
+                1,
+                (h - div_ins * 2).max(8),
+                soft_col_div,
+            );
+        } else {
+            // Classic 90° Glass: sharp classic left-pane sheet & 1px hairline border
+            let lp_tint = if pal.is_light_left {
+                (255, 255, 255, 138)
+            } else {
+                (10, 14, 22, 86)
+            };
+            let lp_bdr = if pal.is_light_left {
+                (30, 38, 52, 52)
+            } else {
+                (255, 255, 255, 34)
+            };
+            glass::blend_rect_rgba(surface, lp_x, lp_y, lp_w, lp_h, lp_tint);
+            glass::blend_rect_rgba(surface, lp_x, lp_y, lp_w, 1, lp_bdr);
+            glass::blend_rect_rgba(surface, lp_x, lp_y + lp_h - 1, lp_w, 1, lp_bdr);
+            glass::blend_rect_rgba(surface, lp_x, lp_y, 1, lp_h, lp_bdr);
+            glass::blend_rect_rgba(surface, lp_x + lp_w - 1, lp_y, 1, lp_h, lp_bdr);
+        }
+    } else if modern_soft {
+        // Modern (Soft) Solid: clean edge-to-edge two-column canvas (no double-walled inset box)
+        surface.clear(pal.right_bg);
+        surface.fill_rect(0, 0, col_div_x, h, pal.left_bg);
+        let div_ins = p(12);
+        surface.fill_rect(col_div_x, div_ins, 1, (h - div_ins * 2).max(8), pal.right_sep);
+    } else {
+        surface.clear(pal.right_bg);
+        surface.stroke_rect(0, 0, w, h, 1, pal.frame_out);
+        surface.stroke_rect(1, 1, w - 2, h - 2, 1, pal.frame_in);
+
+        // 2. Left pane background + exact 1-device-px double border (`pane_rim` outside + `left_border` inside)
+        surface.fill_rect(lp_x, lp_y, lp_w, lp_h, pal.left_bg);
+        surface.stroke_rect(lp_x - 1, lp_y - 1, lp_w + 2, lp_h + 2, 1, pal.pane_rim);
+        surface.stroke_rect(lp_x, lp_y, lp_w, lp_h, 1, pal.left_border);
     }
 
-    // Horizontal 1-device-px line above All Programs
-    surface.fill_rect(list_x + p(4), allp_y - 1, list_w - p(9), 1, pal.left_line);
+    // 3. Light theme bottom strip behind search box (5 device px fade + band), or inset hairline separator
+    if modern_soft {
+        let sep_x = p(12);
+        let sep_w = (col_div_x - p(24)).max(8);
+        if use_glass {
+            glass::blend_rect_rgba(surface, sep_x, band_y, sep_w, 1, soft_sep_left);
+            glass::blend_rect_rgba(surface, sep_x, allp_y - 1, sep_w, 1, soft_sep_left);
+        } else {
+            surface.fill_rect(sep_x, band_y, sep_w, 1, pal.left_line);
+            surface.fill_rect(sep_x, allp_y - 1, sep_w, 1, pal.left_line);
+        }
+    } else {
+        if use_glass {
+            let sep_col = glass::glass_separator_rgba(pal.is_light_left);
+            glass::blend_rect_rgba(surface, list_x + p(4), band_y, list_w - p(9), 1, sep_col);
+        } else if let Some((b_top, b_col)) = pal.band {
+            let fade_h = (2.5 * scale).round().max(3.0) as i32;
+            draw_vertical_gradient(surface, lp_x + 1, band_y, lp_w - 2, fade_h, b_top, b_col);
+            let rem_h = (lp_y + lp_h - 1 - (band_y + fade_h)).max(0);
+            if rem_h > 0 {
+                surface.fill_rect(lp_x + 1, band_y + fade_h, lp_w - 2, rem_h, b_col);
+            }
+        } else {
+            surface.fill_rect(list_x + p(4), band_y, list_w - p(9), 1, pal.left_line);
+        }
+
+        // Horizontal 1-device-px line above All Programs
+        if use_glass {
+            glass::blend_rect_rgba(
+                surface,
+                list_x + p(4),
+                allp_y - 1,
+                list_w - p(9),
+                1,
+                glass::glass_separator_rgba(pal.is_light_left),
+            );
+        } else {
+            surface.fill_rect(list_x + p(4), allp_y - 1, list_w - p(9), 1, pal.left_line);
+        }
+    }
 
     let f_lpx = cfg.font_px as f32;
     let sm_lpx = (cfg.font_px - 2).max(10) as f32;
@@ -809,9 +1015,9 @@ pub fn paint_classic_with_tokens(
                 if is_drag_src {
                     draw_left_drag_source(surface, list_x + 1, cy, list_w - 2, row_h, &pal, scale);
                 } else if is_pressed {
-                    draw_left_pressed(surface, list_x + 1, cy, list_w - 2, row_h, &pal, scale);
+                    draw_left_row_state(surface, list_x + 1, cy, list_w - 2, row_h, &pal, scale, true, modern_soft, use_glass);
                 } else if hot {
-                    draw_left_highlight(surface, list_x + 1, cy, list_w - 2, row_h, &pal, scale);
+                    draw_left_row_state(surface, list_x + 1, cy, list_w - 2, row_h, &pal, scale, false, modern_soft, use_glass);
                 }
                 let ix = list_x + p(4);
                 let iy = cy + (row_h - ico) / 2;
@@ -857,7 +1063,17 @@ pub fn paint_classic_with_tokens(
             }
 
             if !pinned_apps.is_empty() && !recent_apps.is_empty() && cy + p(3) < list_bottom {
-                surface.fill_rect(list_x + p(4), cy + p(1), list_w - p(9), 1, pal.left_line);
+                if modern_soft {
+                    let sx = p(12);
+                    let sw = (col_div_x - p(24)).max(8);
+                    if use_glass {
+                        glass::blend_rect_rgba(surface, sx, cy + p(1), sw, 1, soft_sep_left);
+                    } else {
+                        surface.fill_rect(sx, cy + p(1), sw, 1, pal.left_line);
+                    }
+                } else {
+                    surface.fill_rect(list_x + p(4), cy + p(1), list_w - p(9), 1, pal.left_line);
+                }
                 cy += p(3);
             }
 
@@ -873,9 +1089,9 @@ pub fn paint_classic_with_tokens(
                 if is_drag_src {
                     draw_left_drag_source(surface, list_x + 1, cy, list_w - 2, row_h, &pal, scale);
                 } else if is_pressed {
-                    draw_left_pressed(surface, list_x + 1, cy, list_w - 2, row_h, &pal, scale);
+                    draw_left_row_state(surface, list_x + 1, cy, list_w - 2, row_h, &pal, scale, true, modern_soft, use_glass);
                 } else if hot {
-                    draw_left_highlight(surface, list_x + 1, cy, list_w - 2, row_h, &pal, scale);
+                    draw_left_row_state(surface, list_x + 1, cy, list_w - 2, row_h, &pal, scale, false, modern_soft, use_glass);
                 }
                 let ix = list_x + p(4);
                 let iy = cy + (row_h - ico) / 2;
@@ -997,9 +1213,9 @@ pub fn paint_classic_with_tokens(
                 if is_drag_src {
                     draw_left_drag_source(surface, list_x + 1, cy, eff_w - 2, row_h, &pal, scale);
                 } else if is_pressed {
-                    draw_left_pressed(surface, list_x + 1, cy, eff_w - 2, row_h, &pal, scale);
+                    draw_left_row_state(surface, list_x + 1, cy, eff_w - 2, row_h, &pal, scale, true, modern_soft, use_glass);
                 } else if hot {
-                    draw_left_highlight(surface, list_x + 1, cy, eff_w - 2, row_h, &pal, scale);
+                    draw_left_row_state(surface, list_x + 1, cy, eff_w - 2, row_h, &pal, scale, false, modern_soft, use_glass);
                 }
                 match row {
                     AllRow::Cat(cat_abs_idx, cat) => {
@@ -1287,7 +1503,7 @@ pub fn paint_classic_with_tokens(
                             let is_pressed = !is_dragging && pressed_idx == Some(idx) && hover_idx == Some(idx);
                             let hot = !is_dragging && (hover_idx == Some(idx) || selected_idx == Some(idx));
                             if is_pressed {
-                                draw_left_pressed(
+                                draw_left_row_state(
                                     surface,
                                     list_x + 1,
                                     cy,
@@ -1295,9 +1511,12 @@ pub fn paint_classic_with_tokens(
                                     row_h,
                                     &pal,
                                     scale,
+                                    true,
+                                    modern_soft,
+                                    use_glass,
                                 );
                             } else if hot {
-                                draw_left_highlight(
+                                draw_left_row_state(
                                     surface,
                                     list_x + 1,
                                     cy,
@@ -1305,6 +1524,9 @@ pub fn paint_classic_with_tokens(
                                     row_h,
                                     &pal,
                                     scale,
+                                    false,
+                                    modern_soft,
+                                    use_glass,
                                 );
                             }
                             let ix = list_x + p(6);
@@ -1400,9 +1622,9 @@ pub fn paint_classic_with_tokens(
     let all_pressed = !is_dragging && pressed_idx == Some(all_idx) && hover_idx == Some(all_idx);
     let all_hot = !is_dragging && (hover_idx == Some(all_idx) || selected_idx == Some(all_idx));
     if all_pressed {
-        draw_left_pressed(surface, list_x + 1, allp_y, list_w - 2, allp_h, &pal, scale);
+        draw_left_row_state(surface, list_x + 1, allp_y, list_w - 2, allp_h, &pal, scale, true, modern_soft, use_glass);
     } else if all_hot {
-        draw_left_highlight(surface, list_x + 1, allp_y, list_w - 2, allp_h, &pal, scale);
+        draw_left_row_state(surface, list_x + 1, allp_y, list_w - 2, allp_h, &pal, scale, false, modern_soft, use_glass);
     }
     let is_home = page == PageMode::Home;
     draw_triangle(
@@ -1440,27 +1662,58 @@ pub fn paint_classic_with_tokens(
         HitCursor::Arrow,
     ));
 
-    // 6. Classic Search Box inside LP (`SEARCH_BOX = (10.75, BOTTOM_Y + 0.75, LEFT_W - 1.75, BOTTOM_Y + 28.25)`)
-    let sb_x0 = p(10) + 1;
-    let sb_y0 = bottom_y + 1;
-    let sb_x1 = p(left_w_log - 2) + 1;
-    let sb_y1 = bottom_y + p(28);
-    let sb_w = (sb_x1 - sb_x0).max(40);
-    let sb_h = (sb_y1 - sb_y0).max(20);
-
-    surface.fill_rect(sb_x0 + 1, sb_y0 + 1, sb_w - 2, sb_h - 2, pal.field_bg);
-    let (dk, lt) = match (pal.field_focus, search_query.is_empty()) {
-        (Some(fc), false) => (fc, fc),
-        _ => (pal.field_dk, pal.field_lt),
+    // 6. Search Box inside left pane: sleek rounded translucent glass pill in Modern (Soft),
+    //    exact 90° bevel box in Classic mode.
+    let (sb_x0, sb_y0, sb_w, sb_h, stx, st_max_x, mag_x) = if modern_soft {
+        let x0 = p(12);
+        let x1 = col_div_x - p(12);
+        let y0 = bottom_y + p(1);
+        let bw = (x1 - x0).max(40);
+        let bh = p(28).max(20);
+        let r = ModernTokens::radius_px(9, bw, bh, scale);
+        if use_glass {
+            let fill = if pal.is_light_left {
+                (255, 255, 255, 168)
+            } else {
+                (6, 9, 15, 88)
+            };
+            let bdr = if !search_query.is_empty() {
+                (pal.accent.0, pal.accent.1, pal.accent.2, 200)
+            } else if pal.is_light_left {
+                (20, 28, 40, 48)
+            } else {
+                (255, 255, 255, 44)
+            };
+            glass::blend_rounded_rect_rgba(surface, x0, y0, bw, bh, r, fill);
+            glass::stroke_rounded_rect_rgba(surface, x0, y0, bw, bh, r, 1.0, bdr);
+        } else {
+            let bdr = match (pal.field_focus, search_query.is_empty()) {
+                (Some(fc), false) => fc,
+                _ => pal.field_dk,
+            };
+            draw_rounded_rect(surface, x0, y0, bw, bh, r as f32, pal.field_bg, Some((bdr, 1.0)));
+        }
+        (x0, y0, bw, bh, x0 + p(10), x0 + bw - p(24), x0 + bw - p(13))
+    } else {
+        let x0 = p(10) + 1;
+        let y0 = bottom_y + 1;
+        let x1 = p(left_w_log - 2) + 1;
+        let y1 = bottom_y + p(28);
+        let bw = (x1 - x0).max(40);
+        let bh = (y1 - y0).max(20);
+        surface.fill_rect(x0 + 1, y0 + 1, bw - 2, bh - 2, pal.field_bg);
+        let (dk, lt) = match (pal.field_focus, search_query.is_empty()) {
+            (Some(fc), false) => (fc, fc),
+            _ => (pal.field_dk, pal.field_lt),
+        };
+        // Exact 1-device-px bevel border: dark top/left, lighter bottom/right
+        surface.fill_rect(x0, y0, bw, 1, dk);
+        surface.fill_rect(x0, y0, 1, bh, dk);
+        surface.fill_rect(x0, y0 + bh - 1, bw, 1, lt);
+        surface.fill_rect(x0 + bw - 1, y0, 1, bh, lt);
+        (x0, y0, bw, bh, x0 + p(6), x0 + bw - p(22), x0 + bw - p(12))
     };
-    // Exact 1-device-px bevel border: dark top/left, lighter bottom/right
-    surface.fill_rect(sb_x0, sb_y0, sb_w, 1, dk);
-    surface.fill_rect(sb_x0, sb_y0, 1, sb_h, dk);
-    surface.fill_rect(sb_x0, sb_y0 + sb_h - 1, sb_w, 1, lt);
-    surface.fill_rect(sb_x0 + sb_w - 1, sb_y0, 1, sb_h, lt);
 
-    let stx = sb_x0 + p(6);
-    let st_max_x = sb_x0 + sb_w - p(22);
     let search_ph = i18n::tr("Search programs and files");
     let scroll_x = draw_search_input_text(
         surface,
@@ -1488,7 +1741,7 @@ pub fn paint_classic_with_tokens(
     };
     draw_classic_magnifier(
         surface,
-        sb_x0 + sb_w - p(12),
+        mag_x,
         sb_y0 + sb_h / 2,
         scale,
         pal.ring,
@@ -1535,7 +1788,17 @@ pub fn paint_classic_with_tokens(
         match entry {
             None => {
                 let sy = p(ry_log + 1);
-                surface.fill_rect(rx, sy, rw, 1, pal.right_sep);
+                if modern_soft {
+                    let ins = p(12);
+                    let sw = (rw - ins * 2).max(8);
+                    if use_glass {
+                        glass::blend_rect_rgba(surface, rx + ins, sy, sw, 1, soft_sep_right);
+                    } else {
+                        surface.fill_rect(rx + ins, sy, sw, 1, pal.right_sep);
+                    }
+                } else {
+                    surface.fill_rect(rx, sy, rw, 1, pal.right_sep);
+                }
                 ry_log += 4;
             }
             Some((label, has_sub, act)) => {
@@ -1547,7 +1810,30 @@ pub fn paint_classic_with_tokens(
                     .map(|fk| fk.matches_hit_action(&act, page))
                     .unwrap_or(false);
                 let hot = !is_dragging && (hover_idx == Some(idx) || selected_idx == Some(idx) || is_fly_owner);
-                if is_pressed {
+                if modern_soft {
+                    if is_pressed || hot {
+                        let hx = rx + p(6);
+                        let hw = (rw - p(12)).max(4);
+                        let hy = ry + p(1);
+                        let hh = (rh - p(2)).max(4);
+                        let hr = ModernTokens::radius_px(7, hw, hh, scale);
+                        if use_glass {
+                            let col = if is_pressed {
+                                glass::glass_pressed_pill_rgba(is_light_shell, pal.accent)
+                            } else {
+                                glass::glass_hover_pill_rgba(is_light_shell, pal.accent)
+                            };
+                            glass::blend_rounded_rect_rgba(surface, hx, hy, hw, hh, hr, col);
+                        } else {
+                            let fill = if is_pressed {
+                                blend_rgb(pal.right_hot, pal.right_hot_border, 0.30)
+                            } else {
+                                pal.right_hot
+                            };
+                            draw_rounded_rect(surface, hx, hy, hw, hh, hr as f32, fill, None);
+                        }
+                    }
+                } else if is_pressed {
                     let p_fill = blend_rgb(pal.right_hot, pal.right_hot_border, 0.30);
                     surface.fill_rect(rx, ry, rw - 1, rh - 1, p_fill);
                     surface.stroke_rect(rx, ry, rw - 1, rh - 1, 1, pal.right_hot_border);
@@ -1584,7 +1870,8 @@ pub fn paint_classic_with_tokens(
         }
     }
 
-    // 8. Exact Framed Split Power Button (`Shut down | ▸`)
+    // 8. Split Power Button (`Shut down | ▸`): sleek rounded translucent glass split-pill in
+    //    Modern (Soft), exact framed classic beveled rectangle in Classic mode.
     let p_base_label = match cfg.power_button.as_str() {
         "restart" => i18n::t(MsgKey::Restart),
         "sleep" => i18n::t(MsgKey::Sleep),
@@ -1609,85 +1896,230 @@ pub fn paint_classic_with_tokens(
         })
         .unwrap_or(base_shut_w_log);
     let shut_w_log = needed_shut_w_log.clamp(base_shut_w_log, max_shut_w_log);
-    let p_x = p(rx_log + 1);
-    let p_y = p(bottom_y_log + 1);
-    let main_w = p(shut_w_log);
-    let arr_x = p(rx_log + shut_w_log);
-    let arr_w = p(21);
-    let p_h = p(29);
-
-    let main_idx = hit_boxes.len();
-    let main_pressed = !is_dragging && pressed_idx == Some(main_idx) && hover_idx == Some(main_idx);
-    let main_hot = !is_dragging && (hover_idx == Some(main_idx) || selected_idx == Some(main_idx));
-    if power_confirm_armed {
-        let fill = if main_pressed {
-            (0x9b, 0x1d, 0x12)
-        } else if main_hot {
-            (0xd4, 0x35, 0x26)
-        } else {
-            (0xbd, 0x28, 0x1a)
-        };
-        let x0 = p_x + 1;
-        let y0 = p_y + 1;
-        let bw = (main_w - 2).max(4);
-        let bh = (p_h - 2).max(4);
-        surface.fill_rect(x0, y0, bw, bh, fill);
-        surface.stroke_rect(x0, y0, bw, bh, 1, (0x7f, 0x15, 0x0d));
-    } else {
-        draw_glass_button(surface, p_x, p_y, main_w, p_h, main_hot, main_pressed, &pal);
-    }
     let p_text_col = if power_confirm_armed {
         (0xff, 0xff, 0xff)
     } else {
         pal.right_text
     };
-    draw_text_centered_v(
-        surface,
-        engine,
-        p_x + p(11),
-        p_y,
-        p_h,
-        p_x + main_w - p(4),
-        p_label,
-        f_lpx,
-        scale,
-        if power_confirm_armed {
-            FontRole::UiBold
-        } else {
-            FontRole::UiRegular
-        },
-        p_text_col,
-    );
-    hit_boxes.push(HitBox::new(
-        p_x,
-        p_y,
-        main_w,
-        p_h,
-        HitAction::PowerMain,
-        HitCursor::Arrow,
-    ));
+    let p_role = if power_confirm_armed {
+        FontRole::UiBold
+    } else {
+        FontRole::UiRegular
+    };
 
-    let arr_idx = hit_boxes.len();
-    let arr_pressed = !is_dragging && pressed_idx == Some(arr_idx) && hover_idx == Some(arr_idx);
-    let arr_fly_owner = matches!(active_flyout, Some(FlyoutKind::Power { .. }));
-    let arr_hot = !is_dragging && (hover_idx == Some(arr_idx) || selected_idx == Some(arr_idx) || arr_fly_owner);
-    draw_glass_button(surface, arr_x, p_y, arr_w, p_h, arr_hot, arr_pressed, &pal);
-    draw_triangle(
-        surface,
-        (arr_x + p(9)) as f32,
-        p_y as f32 + p_h as f32 * 0.5,
-        true,
-        2.25 * scale,
-        pal.small_arrow,
-    );
-    hit_boxes.push(HitBox::new(
-        arr_x,
-        p_y,
-        arr_w,
-        p_h,
-        HitAction::PowerMenu,
-        HitCursor::Arrow,
-    ));
+    if modern_soft {
+        let p_x = rx + p(10);
+        let p_y = bottom_y + p(1);
+        let p_h = p(28).max(20);
+        let arr_w = p(24);
+        let max_total = (rw - p(20)).max(arr_w + p(56));
+        let main_w = (p(shut_w_log)).min(max_total - arr_w).max(p(56));
+        let total_w = main_w + arr_w;
+        let arr_x = p_x + main_w;
+        let pill_r = ModernTokens::radius_px(8, total_w, p_h, scale);
+
+        let main_idx = hit_boxes.len();
+        let main_pressed = !is_dragging && pressed_idx == Some(main_idx) && hover_idx == Some(main_idx);
+        let main_hot = !is_dragging && (hover_idx == Some(main_idx) || selected_idx == Some(main_idx));
+
+        let arr_idx = main_idx + 1;
+        let arr_pressed = !is_dragging && pressed_idx == Some(arr_idx) && hover_idx == Some(arr_idx);
+        let arr_fly_owner = matches!(active_flyout, Some(FlyoutKind::Power { .. }));
+        let arr_hot = !is_dragging && (hover_idx == Some(arr_idx) || selected_idx == Some(arr_idx) || arr_fly_owner);
+
+        if use_glass {
+            let base_fill = if is_light_shell {
+                (255, 255, 255, 148)
+            } else {
+                (255, 255, 255, 22)
+            };
+            let main_fill = if power_confirm_armed {
+                if main_pressed {
+                    (0x9b, 0x1d, 0x12, 240)
+                } else if main_hot {
+                    (0xd4, 0x35, 0x26, 240)
+                } else {
+                    (0xbd, 0x28, 0x1a, 232)
+                }
+            } else if main_pressed {
+                glass::glass_pressed_pill_rgba(is_light_shell, pal.accent)
+            } else if main_hot {
+                glass::glass_hover_pill_rgba(is_light_shell, pal.accent)
+            } else {
+                base_fill
+            };
+            let arr_fill = if arr_pressed {
+                glass::glass_pressed_pill_rgba(is_light_shell, pal.accent)
+            } else if arr_hot {
+                glass::glass_hover_pill_rgba(is_light_shell, pal.accent)
+            } else {
+                base_fill
+            };
+            let bdr = if is_light_shell {
+                (20, 28, 40, 48)
+            } else {
+                (255, 255, 255, 46)
+            };
+            let div = if is_light_shell {
+                (20, 28, 40, 40)
+            } else {
+                (255, 255, 255, 42)
+            };
+            glass::blend_rounded_rect_corners_rgba(surface, p_x, p_y, main_w, p_h, pill_r, true, false, main_fill);
+            glass::blend_rounded_rect_corners_rgba(surface, arr_x, p_y, arr_w, p_h, pill_r, false, true, arr_fill);
+            glass::blend_rect_rgba(surface, arr_x, p_y + p(5), 1, (p_h - p(10)).max(6), div);
+            glass::stroke_rounded_rect_rgba(surface, p_x, p_y, total_w, p_h, pill_r, 1.0, bdr);
+        } else {
+            let base_rgb = if is_light_shell {
+                blend_rgb((0xff, 0xff, 0xff), pal.right_bg, 0.72)
+            } else {
+                blend_rgb((0xff, 0xff, 0xff), pal.right_bg, 0.08)
+            };
+            let main_rgb = if power_confirm_armed {
+                if main_pressed {
+                    (0x9b, 0x1d, 0x12)
+                } else if main_hot {
+                    (0xd4, 0x35, 0x26)
+                } else {
+                    (0xbd, 0x28, 0x1a)
+                }
+            } else if main_pressed {
+                blend_rgb(pal.right_hot, pal.right_hot_border, 0.30)
+            } else if main_hot {
+                pal.right_hot
+            } else {
+                base_rgb
+            };
+            let arr_rgb = if arr_pressed {
+                blend_rgb(pal.right_hot, pal.right_hot_border, 0.30)
+            } else if arr_hot {
+                pal.right_hot
+            } else {
+                base_rgb
+            };
+            draw_rounded_rect(surface, p_x, p_y, total_w, p_h, pill_r as f32, base_rgb, None);
+            glass::blend_rounded_rect_corners_rgba(surface, p_x, p_y, main_w, p_h, pill_r, true, false, (main_rgb.0, main_rgb.1, main_rgb.2, 255));
+            glass::blend_rounded_rect_corners_rgba(surface, arr_x, p_y, arr_w, p_h, pill_r, false, true, (arr_rgb.0, arr_rgb.1, arr_rgb.2, 255));
+            surface.fill_rect(arr_x, p_y + p(5), 1, (p_h - p(10)).max(6), pal.right_sep);
+            draw_rounded_border_only(surface, p_x, p_y, total_w, p_h, pill_r as f32, pal.btn_side, 1.0);
+        }
+
+        draw_text_centered_hv(
+            surface,
+            engine,
+            p_x + p(4),
+            p_y,
+            (main_w - p(8)).max(16),
+            p_h,
+            p_label,
+            f_lpx,
+            scale,
+            p_role,
+            p_text_col,
+        );
+        hit_boxes.push(HitBox::new(
+            p_x,
+            p_y,
+            main_w,
+            p_h,
+            HitAction::PowerMain,
+            HitCursor::Arrow,
+        ));
+
+        draw_triangle(
+            surface,
+            (arr_x + arr_w / 2 - p(1)) as f32,
+            p_y as f32 + p_h as f32 * 0.5,
+            true,
+            2.5 * scale,
+            pal.small_arrow,
+        );
+        hit_boxes.push(HitBox::new(
+            arr_x,
+            p_y,
+            arr_w,
+            p_h,
+            HitAction::PowerMenu,
+            HitCursor::Arrow,
+        ));
+
+        // In Modern (Soft) solid mode, stroke a single clean rounded outer border matching SHAPE.
+        if !use_glass {
+            let win_r = glass::popup_corner_radius(true, w, h, scale) as f32;
+            draw_rounded_border_only(surface, 0, 0, w, h, win_r, pal.frame_out, 1.0);
+        }
+    } else {
+        let p_x = p(rx_log + 1);
+        let p_y = p(bottom_y_log + 1);
+        let main_w = p(shut_w_log);
+        let arr_x = p(rx_log + shut_w_log);
+        let arr_w = p(21);
+        let p_h = p(29);
+
+        let main_idx = hit_boxes.len();
+        let main_pressed = !is_dragging && pressed_idx == Some(main_idx) && hover_idx == Some(main_idx);
+        let main_hot = !is_dragging && (hover_idx == Some(main_idx) || selected_idx == Some(main_idx));
+        if power_confirm_armed {
+            let fill = if main_pressed {
+                (0x9b, 0x1d, 0x12)
+            } else if main_hot {
+                (0xd4, 0x35, 0x26)
+            } else {
+                (0xbd, 0x28, 0x1a)
+            };
+            let x0 = p_x + 1;
+            let y0 = p_y + 1;
+            let bw = (main_w - 2).max(4);
+            let bh = (p_h - 2).max(4);
+            surface.fill_rect(x0, y0, bw, bh, fill);
+            surface.stroke_rect(x0, y0, bw, bh, 1, (0x7f, 0x15, 0x0d));
+        } else {
+            draw_glass_button(surface, p_x, p_y, main_w, p_h, main_hot, main_pressed, &pal);
+        }
+        draw_text_centered_v(
+            surface,
+            engine,
+            p_x + p(11),
+            p_y,
+            p_h,
+            p_x + main_w - p(4),
+            p_label,
+            f_lpx,
+            scale,
+            p_role,
+            p_text_col,
+        );
+        hit_boxes.push(HitBox::new(
+            p_x,
+            p_y,
+            main_w,
+            p_h,
+            HitAction::PowerMain,
+            HitCursor::Arrow,
+        ));
+
+        let arr_idx = hit_boxes.len();
+        let arr_pressed = !is_dragging && pressed_idx == Some(arr_idx) && hover_idx == Some(arr_idx);
+        let arr_fly_owner = matches!(active_flyout, Some(FlyoutKind::Power { .. }));
+        let arr_hot = !is_dragging && (hover_idx == Some(arr_idx) || selected_idx == Some(arr_idx) || arr_fly_owner);
+        draw_glass_button(surface, arr_x, p_y, arr_w, p_h, arr_hot, arr_pressed, &pal);
+        draw_triangle(
+            surface,
+            (arr_x + p(9)) as f32,
+            p_y as f32 + p_h as f32 * 0.5,
+            true,
+            2.25 * scale,
+            pal.small_arrow,
+        );
+        hit_boxes.push(HitBox::new(
+            arr_x,
+            p_y,
+            arr_w,
+            p_h,
+            HitAction::PowerMenu,
+            HitCursor::Arrow,
+        ));
+    }
 }
 
 /// Localized display label for a Classic Start Menu right-column item key.

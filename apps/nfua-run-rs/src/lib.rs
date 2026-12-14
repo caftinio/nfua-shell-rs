@@ -36,9 +36,10 @@ use nfua_common_rs::icon_loader::IconPixmap;
 use nfua_common_rs::ipc::{self, AskResult, InstanceLock, LineServer};
 use nfua_common_rs::lockwatch;
 use nfua_common_rs::modern_ui::ModernTokens;
+use nfua_common_rs::monitor_scale::WindowScale;
 use nfua_common_rs::paths;
 use nfua_common_rs::shm_surface::{
-    self, detect_scale_strict, PhysicalKeys, ShmSurface, XK_ALT_L, XK_ALT_R, XK_DELETE, XK_DOWN,
+    self, PhysicalKeys, ShmSurface, XK_ALT_L, XK_ALT_R, XK_DELETE, XK_DOWN,
     XK_END, XK_ESCAPE, XK_HOME, XK_LEFT, XK_RETURN, XK_RIGHT, XK_SPACE, XK_TAB, XK_UP,
 };
 use nfua_common_rs::text::{TextEngine, TextMode};
@@ -316,7 +317,10 @@ fn run_dialog(opts: LaunchOptions) -> i32 {
         }
     };
 
-    let scale = detect_scale_strict(Some(&conn), screen_num);
+    let saved_pos = config_store::load_saved_position();
+    let place_hint = saved_pos.map(|p| (p.x + 120, p.y + 60));
+    let mut scale = WindowScale::guess(&conn, screen_num, place_hint);
+    let scale_cell = std::cell::Cell::new(scale);
     let mut active_locale = i18n::reload_active_locale();
     let mut theme_cache = ThemeCache::new();
     let mut pal = Palette::from_snapshot(theme_cache.snapshot(), theme::ui_style());
@@ -329,8 +333,9 @@ fn run_dialog(opts: LaunchOptions) -> i32 {
     };
     text_engine.set_mode(TextMode::from(theme_cache.snapshot().font_smoothing));
 
-    let pw = px(ui::LOGICAL_W, scale).max(1) as u32;
-    let ph = px(ui::LOGICAL_H, scale).max(1) as u32;
+    let mut pw = px(ui::LOGICAL_W, scale).max(1) as u32;
+    let mut ph = px(ui::LOGICAL_H, scale).max(1) as u32;
+    let size_cell = std::cell::Cell::new((pw, ph));
 
     // Determine exact initial outer window position (saved dragged pos or taskbar corner)
     let fallback_rect = Rect {
@@ -344,7 +349,7 @@ fn run_dialog(opts: LaunchOptions) -> i32 {
     let frame_w = pw as i32 + frame_ext.left + frame_ext.right;
     let frame_h = ph as i32 + frame_ext.top + frame_ext.bottom;
     let tb_geo = config_store::read_taskbar_geometry();
-    let (target_x, target_y) = if let Some(saved) = config_store::load_saved_position() {
+    let (target_x, target_y) = if let Some(saved) = saved_pos {
         config_store::clamp_position(saved, workarea, frame_w, frame_h)
     } else {
         config_store::box_corner(tb_geo.as_ref(), workarea, frame_w, frame_h, px(12, scale))
@@ -387,12 +392,13 @@ fn run_dialog(opts: LaunchOptions) -> i32 {
         return 1;
     }
     let _ = conn.create_gc(gc, win, &CreateGCAux::new().graphics_exposures(0));
+    let mut win_scale = WindowScale::attach(&conn, root, win, scale);
     x11_util::set_window_title(&conn, win, &atoms, i18n::tr("Run"));
     x11_util::set_wm_class(&conn, win, APP, APP);
     x11_util::set_dialog_type(&conn, win, &atoms);
     x11_util::set_wm_normal_hints_fixed(&conn, win, &atoms, target_x, target_y, pw, ph);
 
-    let run_icon_main = theme_pal::load_run_icon(px(32, scale).max(16) as u32);
+    let mut run_icon_main = theme_pal::load_run_icon(px(32, scale).max(16) as u32);
 
     // State needed for first paint
     let mut settings: RunSettings = config_store::load_settings();
@@ -598,6 +604,7 @@ fn run_dialog(opts: LaunchOptions) -> i32 {
             return;
         }
         let Some(ref mut d) = dd else { return };
+        let scale = scale_cell.get();
         let (dw, dh) = ui::dropdown_size_for_width(layout.combo.w, history.len(), scale, pal.ui_style);
         let dd_gap = if pal.is_modern() { px(4, scale) } else { 0 };
         let (cx, cy) = x11_util::client_screen_pos(&conn, root, win).unwrap_or((target_x, target_y));
@@ -668,6 +675,7 @@ fn run_dialog(opts: LaunchOptions) -> i32 {
         *sug_hover = None;
         *sug_navigated = false;
         if let Some(ref mut s) = sp {
+            let scale = scale_cell.get();
             let (sw, sh) =
                 ui::suggest_size_for_width(layout.combo.w, suggestions.len(), scale, pal.ui_style);
             let sug_gap = if pal.is_modern() { px(4, scale) } else { px(2, scale) };
@@ -696,6 +704,8 @@ fn run_dialog(opts: LaunchOptions) -> i32 {
         if let Some(mut old) = error_box.take() {
             old.destroy(&conn);
         }
+        let scale = scale_cell.get();
+        let (pw, ph) = size_cell.get();
         let error_icon = error_icon_slot.get_or_insert_with(|| {
             theme_pal::load_error_icon(px(32, scale).max(16) as u32, pal.error_badge_color())
         });
@@ -1250,6 +1260,68 @@ fn run_dialog(opts: LaunchOptions) -> i32 {
         let mut pending_search_query: Option<String> = None;
 
         while let Ok(Some(ev)) = conn.poll_for_event() {
+            if let Some(ch) = win_scale.on_event(&conn, &ev) {
+                scale = ch.new;
+                scale_cell.set(scale);
+                pw = px(ui::LOGICAL_W, scale).max(1) as u32;
+                ph = px(ui::LOGICAL_H, scale).max(1) as u32;
+                size_cell.set((pw, ph));
+                frame_ext = config_store::load_frame_extents(scale);
+                x11_util::set_wm_normal_hints_fixed(
+                    &conn,
+                    win,
+                    &atoms,
+                    current_outer.0,
+                    current_outer.1,
+                    pw,
+                    ph,
+                );
+                let _ = conn.configure_window(
+                    win,
+                    &ConfigureWindowAux::new().width(pw).height(ph),
+                );
+                surf.ensure_size(&conn, pw, ph);
+                run_icon_main = theme_pal::load_run_icon(px(32, scale).max(16) as u32);
+                error_icon = None;
+                cursors.release(&conn);
+                cursors = ThemedCursors::new(&conn, root, scale);
+                layout = MainLayout::compute_for_engine(&mut text_engine, scale, pal.ui_style);
+                hover = None;
+                pressed = None;
+                dd_dragging_sb = None;
+                dd_pressed = None;
+                sug_pressed = None;
+                hide_dropdown_fn(&mut dropdown);
+                hide_suggest_fn(
+                    &mut suggest_pop,
+                    &mut suggestions,
+                    &mut sug_selected,
+                    &mut sug_hover,
+                    &mut sug_navigated,
+                );
+                if let Some(ref mut eb) = error_box {
+                    let show_search = !eb.query.is_empty() && ctx.app("search").is_some();
+                    eb.layout = ErrorLayout::compute(
+                        &mut text_engine,
+                        &eb.message,
+                        &eb.sugs,
+                        show_search,
+                        scale,
+                        pal.ui_style,
+                    );
+                    eb.hover = None;
+                    eb.pressed = None;
+                    eb.surf.ensure_size(&conn, eb.layout.width, eb.layout.height);
+                    let _ = conn.configure_window(
+                        eb.win,
+                        &ConfigureWindowAux::new()
+                            .width(eb.layout.width)
+                            .height(eb.layout.height),
+                    );
+                    need_err = true;
+                }
+                need_main = true;
+            }
             match ev {
                 Event::Expose(ex) => {
                     if ex.window == win {
@@ -2902,5 +2974,30 @@ mod lib_tests {
         assert_eq!(sanitize_show_prefill("echo\x07\x1b[31mhi"), "echo[31mhi");
         let long = "a".repeat(800);
         assert_eq!(sanitize_show_prefill(&long).len(), 512);
+    }
+
+    #[test]
+    fn scale_change_recomputes_layout_and_preserves_edit_state() {
+        use super::*;
+        use nfua_common_rs::monitor_scale::WindowScaleValue;
+        let mut ws = WindowScale::detached(1, 2.0);
+        let mut te = TextEngine::new(None).expect("TextEngine");
+        let mut edit = TextEdit::new();
+        edit.set_text_selected("nfua-explorer /tmp");
+        for &(pct, want) in &[(100u16, 1.0f32), (150, 1.5), (200, 2.0)] {
+            let ch = ws.apply(WindowScaleValue { pct, gen: 1, monitor: 1 }).expect("scale change");
+            assert!((ch.new - want).abs() < 1e-4);
+            let pw = px(ui::LOGICAL_W, ch.new).max(1) as u32;
+            let ph = px(ui::LOGICAL_H, ch.new).max(1) as u32;
+            let lay = MainLayout::compute_for_engine(&mut te, ch.new, UiStyle::Classic);
+            assert_eq!(pw, (ui::LOGICAL_W as f32 * ch.new).round() as u32);
+            assert_eq!(ph, (ui::LOGICAL_H as f32 * ch.new).round() as u32);
+            assert!(lay.combo.w > 0 && lay.combo.h > 0);
+            assert_eq!(edit.text, "nfua-explorer /tmp");
+        }
+        let src = include_str!("lib.rs");
+        let code = src.split("#[cfg(test)]").next().unwrap();
+        assert!(code.contains("WindowScale::attach(&conn, root, win, scale)"));
+        assert!(code.contains("win_scale.on_event(&conn, &ev)"));
     }
 }

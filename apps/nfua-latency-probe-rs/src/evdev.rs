@@ -55,7 +55,7 @@ impl InputEvent {
         let b: &[u8; EVENT_SIZE] = b.get(..EVENT_SIZE)?.try_into().ok()?;
         let sec = i64::from_ne_bytes(b[0..8].try_into().ok()?);
         let usec = i64::from_ne_bytes(b[8..16].try_into().ok()?);
-        let t_ns = (sec.max(0) as u64).saturating_mul(1_000_000_000).saturating_add(usec.max(0) as u64 * 1000);
+        let t_ns = (sec.max(0) as u64).saturating_mul(1_000_000_000).saturating_add((usec.max(0) as u64).saturating_mul(1000));
         Some(Self {
             t_ns,
             kind: u16::from_ne_bytes([b[16], b[17]]),
@@ -492,6 +492,12 @@ impl EvdevNode {
         self.fd.as_raw_fd()
     }
 
+    #[cfg(test)]
+    pub(crate) fn from_raw_for_test(raw_fd: i32, path: PathBuf) -> Self {
+        // SAFETY: caller transfers ownership of a valid open fd.
+        Self { fd: unsafe { OwnedFd::from_raw_fd(raw_fd) }, path }
+    }
+
     /// Read whatever is queued into `buf`; `Ok(0)` when nothing is.
     pub fn read_into(&self, buf: &mut [u8]) -> io::Result<usize> {
         // SAFETY: `buf` is valid for its length.
@@ -704,6 +710,19 @@ mod tests {
         assert!(!key_caps_type("10000000000000 0"));
         assert!(!key_caps_type("1f0000 0 0 0 0"));
         assert!(!key_caps_type(""));
+    }
+
+    #[test]
+    fn malformed_usec_saturates_without_overflow_panic() {
+        // B17: corrupt .evbin with usec = i64::MAX must saturate cleanly instead of panicking.
+        let mut raw = [0u8; EVENT_SIZE];
+        raw[0..8].copy_from_slice(&0i64.to_ne_bytes());
+        raw[8..16].copy_from_slice(&i64::MAX.to_ne_bytes());
+        raw[16..18].copy_from_slice(&EV_REL.to_ne_bytes());
+        raw[18..20].copy_from_slice(&REL_X.to_ne_bytes());
+        raw[20..24].copy_from_slice(&1i32.to_ne_bytes());
+        let ev = InputEvent::parse(&raw).expect("parses malformed usec");
+        assert_eq!(ev.t_ns, u64::MAX);
     }
 }
 

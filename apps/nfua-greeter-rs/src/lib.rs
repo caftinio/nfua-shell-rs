@@ -2117,16 +2117,26 @@ fn run_with_backend<B: GreeterBackend>(
                             need_redraw = true;
                         } else {
                             ctl.touch();
-                            let h = ctl.model.hit(bp.event_x as i32, bp.event_y as i32);
-                            if ctl.model.pressed != h {
-                                ctl.model.pressed = h;
+                            let (bx, by) = (bp.event_x as i32, bp.event_y as i32);
+                            if ctl.model.open_menu == OpenMenu::Language && ctl.model.lang_sb_press(bx, by) {
+                                ctl.model.pressed = None;
                                 need_redraw = true;
+                            } else {
+                                let h = ctl.model.hit(bx, by);
+                                if ctl.model.pressed != h {
+                                    ctl.model.pressed = h;
+                                    need_redraw = true;
+                                }
                             }
                         }
                     }
                 }
                 Event::ButtonRelease(br) => {
                     if br.event == win && br.detail == 1 && ctl.model.state != ViewState::Lock {
+                        if ctl.model.lang_sb_release() {
+                            need_redraw = true;
+                            continue;
+                        }
                         let h = ctl.model.hit(br.event_x as i32, br.event_y as i32);
                         let pressed = ctl.model.pressed.take();
                         if let (Some(p), Some(hit_name)) = (pressed, h.as_deref()) {
@@ -2352,24 +2362,31 @@ fn run_with_backend<B: GreeterBackend>(
         // Process coalesced pointer motion + HiDPI CursorManager
         if let Some((mx, my)) = last_motion {
             if ctl.model.slide > 0.0 {
-                let h = ctl.model.hit(mx, my);
-                if h != ctl.model.hover {
-                    ctl.model.hover = h.clone();
-                    need_redraw = true;
-                }
-                let kind = if ctl.model.in_text_field(mx, my) {
-                    CursorKind::Text
-                } else if h.is_some()
-                    && !matches!(
-                        h.as_deref(),
-                        Some("menu" | "lmenu" | "langmenu" | "smenu" | "amenu")
-                    )
-                {
-                    CursorKind::Pointer
+                if ctl.model.lang_sb_drag.is_some() {
+                    if ctl.model.lang_sb_drag(my) {
+                        need_redraw = true;
+                    }
+                    cursors.set(&conn, win, CursorKind::Pointer);
                 } else {
-                    CursorKind::Arrow
-                };
-                cursors.set(&conn, win, kind);
+                    let h = ctl.model.hit(mx, my);
+                    if h != ctl.model.hover {
+                        ctl.model.hover = h.clone();
+                        need_redraw = true;
+                    }
+                    let kind = if ctl.model.in_text_field(mx, my) {
+                        CursorKind::Text
+                    } else if h.is_some()
+                        && !matches!(
+                            h.as_deref(),
+                            Some("menu" | "lmenu" | "langmenu" | "smenu" | "amenu")
+                        )
+                    {
+                        CursorKind::Pointer
+                    } else {
+                        CursorKind::Arrow
+                    };
+                    cursors.set(&conn, win, kind);
+                }
             } else {
                 cursors.set(&conn, win, CursorKind::Arrow);
             }

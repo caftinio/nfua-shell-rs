@@ -416,9 +416,10 @@ pub fn spawn_save_steps(steps: Vec<SaveStep>) -> Receiver<SaveOutcome> {
                             shares::unique_name(&pub_dir, &conf, &existing)
                         };
                         let guest = !conf.password_protected();
+                        // Default Public folder to read-only for Everyone; write access requires explicit opt-in.
                         let acl = vec![
                             (shares::sid_of_me(), 'F'),
-                            (shares::EVERYONE.to_string(), 'F'),
+                            (shares::EVERYONE.to_string(), 'R'),
                         ];
                         shares::add_share(
                             &name,

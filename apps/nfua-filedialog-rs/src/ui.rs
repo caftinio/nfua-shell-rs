@@ -20,6 +20,7 @@ use nfua_common_rs::i18n::{self, MsgKey};
 use nfua_common_rs::inotify::FileWatcher;
 use nfua_common_rs::ipc::LineServer;
 use nfua_common_rs::modern_ui::{self, mix_rgb as modern_mix, ModernPaletteId, ModernTokens};
+use nfua_common_rs::monitor_scale::WindowScale;
 use nfua_common_rs::paths;
 
 use crate::wake::Wake;
@@ -3341,7 +3342,7 @@ pub fn run_chooser_ui_with_cache(
         };
     };
 
-    let scale = detect_scale_strict(Some(&conn), screen_num);
+    let fallback_scale = detect_scale_strict(Some(&conn), screen_num);
     let _ = i18n::reload_active_locale();
     // XKB-aware connection: core key states then carry the active layout group, so typed text
     // follows the US / Ukrainian switch (AltGr, Caps Lock) via the shared `xkb` decoder.
@@ -3378,6 +3379,19 @@ pub fn run_chooser_ui_with_cache(
 
     // Geometry: WindowGeomStore + saved size fallback + transient centering
     let geom_store = WindowGeomStore::for_app(APP_NAME).ok();
+    let root_win = conn.setup().roots[screen_num].root;
+    let parent_xid = crate::placement::parse_parent_xid(&st.req.parent_window);
+    let parent_rect =
+        parent_xid.and_then(|xid| crate::placement::live_parent_rect(&conn, root_win, xid));
+    let place_hint = parent_rect
+        .map(|p| (p.x + p.w / 2, p.y + p.h / 2))
+        .or_else(|| {
+            geom_store
+                .as_ref()
+                .and_then(|s| s.load("main", fallback_scale))
+                .map(|g| (g.x + g.w as i32 / 2, g.y + g.h as i32 / 2))
+        });
+    let mut scale = WindowScale::guess(&conn, screen_num, place_hint);
     let (def_w_log, def_h_log) = settings.saved_size();
     let def_w = ((def_w_log as f32) * scale).round() as u32;
     let def_h = ((def_h_log as f32) * scale).round() as u32;
@@ -3387,10 +3401,6 @@ pub fn run_chooser_ui_with_cache(
     // Placement: centred over a live caller window, else the saved spot when it is still on a
     // monitor, else centred on the primary monitor. Never off-screen, never 0x0 (monitor layout
     // and HiDPI scale may have changed since the size was saved).
-    let root_win = conn.setup().roots[screen_num].root;
-    let parent_xid = crate::placement::parse_parent_xid(&st.req.parent_window);
-    let parent_rect =
-        parent_xid.and_then(|xid| crate::placement::live_parent_rect(&conn, root_win, xid));
     let saved = geom_store.as_ref().and_then(|s| s.load("main", scale));
     let (want_w, want_h, saved_pos) = match saved {
         Some(g) if g.w > 0 && g.h > 0 => (g.w, g.h, Some((g.x, g.y))),
@@ -3458,6 +3468,7 @@ pub fn run_chooser_ui_with_cache(
     let gc = win_obj.gc;
     let depth = win_obj.depth;
     let root = win_obj.root;
+    let mut win_scale = WindowScale::attach(&conn, root, win, scale);
 
     let win_title = effective_window_title(&st.req);
     window_geom::set_window_title(&conn, win, &win_title);
@@ -3673,6 +3684,41 @@ pub fn run_chooser_ui_with_cache(
                 None
             }
         }) {
+            if let Some(ch) = win_scale.on_event(&conn, &ev) {
+                let old_scale = scale.max(0.5);
+                scale = ch.new;
+                st.expanded_h_px = ((st.expanded_h_px as f32) * (scale / old_scale))
+                    .round()
+                    .max(((MIN_H as f32) * scale).round()) as u32;
+                let new_min_w = ((MIN_W as f32) * scale).round() as u32;
+                let new_min_h = if st.collapsed {
+                    (((CHROME_H + st.bottom_panel_height_log()) as f32) * scale).round() as u32
+                } else {
+                    ((MIN_H as f32) * scale).round() as u32
+                };
+                let mut hints = [0u32; 18];
+                hints[0] = 1 << 4; // PMinSize
+                hints[5] = new_min_w;
+                hints[6] = new_min_h;
+                let _ = conn.change_property32(
+                    PropMode::REPLACE,
+                    win,
+                    AtomEnum::WM_NORMAL_HINTS,
+                    AtomEnum::WM_SIZE_HINTS,
+                    &hints,
+                );
+                cursors.release(&conn);
+                cursors = CursorManager::new(&conn, screen_num, scale);
+                st.hover = None;
+                st.dragging_splitter = false;
+                st.dragging_sb = None;
+                st.dragging_text = None;
+                st.addr_input.mouse_release();
+                st.search_input.mouse_release();
+                st.name_input.mouse_release();
+                pressed_btn = None;
+                need_redraw = true;
+            }
             match ev {
                 Event::Expose(ex) => {
                     if surf.uses_shm() {
@@ -6936,5 +6982,39 @@ mod render_tests {
         // Triple-click selects all
         inp.mouse_press_x(x2, &mut eng, scale, false, t1 + Duration::from_millis(200));
         assert_eq!(inp.selected_text().as_deref(), Some("звіт_2026 report.txt"));
+    }
+
+    #[test]
+    fn test_scale_change_rerenders_cleanly_and_preserves_directory_state() {
+        use nfua_common_rs::monitor_scale::WindowScaleValue;
+        let dir = std::env::temp_dir().join(format!("nfua-fd-scale-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("alpha.txt"), b"a").unwrap();
+
+        let mut req = DialogRequest::new(DialogMode::Open);
+        req.current_folder = Some(dir.clone());
+        let mut st = ChooserState::new(req, DialogSettings::open(), false, (0, 120, 215));
+        st.name_input.set_text("alpha.txt");
+        let mut text = TextEngine::new(None).expect("UI font");
+        let mut icons = AssetIcons::new();
+        let mut ws = WindowScale::detached(7, 2.0);
+
+        for &(pct, want) in &[(100u16, 1.0f32), (150, 1.5), (200, 2.0)] {
+            let ch = ws.apply(WindowScaleValue { pct, gen: 1, monitor: 1 }).expect("scale change");
+            assert!((ch.new - want).abs() < 1e-4);
+            let w = (860.0 * ch.new).round() as u32;
+            let h = (560.0 * ch.new).round() as u32;
+            let mut surf = ShmSurface::new_offscreen(w, h);
+            let out = render_dialog(&mut surf, &mut text, &mut icons, &st, ch.new);
+            assert!(out.list_rect.w > 0 && out.list_rect.h > 0);
+            assert_eq!(st.loc.current_dir(), Some(dir.as_path()));
+            assert_eq!(st.name_input.text, "alpha.txt");
+        }
+        let src = include_str!("ui.rs");
+        let code = src.split("\n#[cfg(test)]\nmod tests").next().unwrap();
+        assert!(code.contains("WindowScale::attach(&conn, root, win, scale)"));
+        assert!(code.contains("win_scale.on_event(&conn, &ev)"));
+        let _ = fs::remove_dir_all(&dir);
     }
 }

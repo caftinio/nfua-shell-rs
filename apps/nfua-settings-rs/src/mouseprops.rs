@@ -39,7 +39,8 @@ use nfua_common_rs::inotify::FileWatcher;
 use nfua_common_rs::ipc::{self, AskResult, InstanceLock, LineServer};
 use nfua_common_rs::paths::{self, XdgKind};
 use nfua_common_rs::scrollbar::VScrollbar;
-use nfua_common_rs::shm_surface::{self, detect_scale_strict, PhysicalKeys, ShmSurface, XK_ESCAPE};
+use nfua_common_rs::monitor_scale::WindowScale;
+use nfua_common_rs::shm_surface::{self, PhysicalKeys, ShmSurface, XK_ESCAPE};
 use nfua_common_rs::text::{FontRole, TextEngine, TextMode};
 use nfua_common_rs::theme::{self, FontSmoothing, ThemeMode};
 use nfua_common_rs::wheel::WheelCoalescer;
@@ -4858,15 +4859,23 @@ pub fn run_mouseprops_gui(
             return 1;
         }
     };
-    let scale = detect_scale_strict(Some(&conn), screen_num);
+    let geom_store = WindowGeomStore::for_app("settings").ok();
+    let saved_centre = if shot_path.is_some() {
+        None
+    } else {
+        geom_store
+            .as_ref()
+            .and_then(|gs| gs.load("mouse-properties", 1.0))
+            .map(|g| (g.x + g.w as i32 / 2, g.y + g.h as i32 / 2))
+    };
+    let mut scale = WindowScale::guess(&conn, screen_num, saved_centre);
     let pkeys = PhysicalKeys::from_connection(&conn);
 
     let def_pw = sc(MP_WIN_W, scale).max(400) as u32;
     let def_ph = sc(MP_WIN_H, scale).max(440) as u32;
-    let min_pw = sc(420, scale).max(380) as u32;
-    let min_ph = sc(MP_WIN_H, scale).max(420) as u32;
+    let mut min_pw = sc(420, scale).max(380) as u32;
+    let mut min_ph = sc(MP_WIN_H, scale).max(420) as u32;
 
-    let geom_store = WindowGeomStore::for_app("settings").ok();
     let saved = if shot_path.is_some() {
         SavedGeom::new(120, 90, def_pw, def_ph, false, scale)
     } else {
@@ -4891,6 +4900,7 @@ pub fn run_mouseprops_gui(
         None,
         EventMask::EXPOSURE
             | EventMask::STRUCTURE_NOTIFY
+            | EventMask::PROPERTY_CHANGE
             | EventMask::KEY_PRESS
             | EventMask::BUTTON_PRESS
             | EventMask::BUTTON_RELEASE
@@ -4905,6 +4915,7 @@ pub fn run_mouseprops_gui(
     let gc = win_ctx.gc;
     let depth = win_ctx.depth;
     let wm_delete = win_ctx.wm_delete_window;
+    let mut win_scale = WindowScale::attach(&conn, root, win, scale);
 
     let model = MousePropsModel::load_live();
     let mut state = MpUiState::new(initial_tab, model);
@@ -5043,7 +5054,21 @@ pub fn run_mouseprops_gui(
 
         // 2. Drain X11 events
         let mut last_motion: Option<(i32, i32)> = None;
-        while let Some(ev) = conn.poll_for_event().ok().flatten() {
+        let mut carry_ev: Option<Event> = None;
+        while let Some(ev) = carry_ev.take().or_else(|| conn.poll_for_event().ok().flatten()) {
+            if let Some(ch) = win_scale.on_event(&conn, &ev) {
+                scale = ch.new;
+                min_pw = sc(420, scale).max(380) as u32;
+                min_ph = sc(MP_WIN_H, scale).max(420) as u32;
+                window_geom::apply_min_size_hints(&conn, win, min_pw, min_ph);
+                cursors.release(&conn);
+                cursors = CursorManager::new(&conn, screen_num, scale);
+                need_repaint = true;
+                if matches!(ev, Event::ConfigureNotify(_)) {
+                    carry_ev = Some(ev);
+                }
+                continue;
+            }
             match ev {
                 Event::Expose(_) => need_repaint = true,
                 Event::ConfigureNotify(e) if e.window == win => {

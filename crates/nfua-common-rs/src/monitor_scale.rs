@@ -801,6 +801,41 @@ pub fn popup_scale(owner: Option<&WindowScale>, map: Option<&ScaleMap>, anchor: 
         .unwrap_or_else(|| forced_env_scale().unwrap_or(1.0))
 }
 
+/// Pure multi-monitor scale resolution for a shell surface or popup anchored at `anchor`:
+/// when `_NFUA_MONITOR_SCALES` (`map`) is present, delegates to [`popup_scale`] (`ScaleMap::at_point`);
+/// otherwise returns `fallback` (the session / strict-detected scale).
+pub fn resolve_surface_scale_with(map: Option<&ScaleMap>, anchor: (i32, i32), fallback: f32) -> f32 {
+    match map {
+        Some(m) => popup_scale(None, Some(m), anchor),
+        None => fallback,
+    }
+}
+
+/// Resolve the live per-monitor scale for a shell surface or popup opening at screen point `anchor`
+/// by reading root `_NFUA_MONITOR_SCALES`. Falls back cleanly to `fallback` when no WM table exists.
+pub fn resolve_surface_scale(
+    conn: &RustConnection,
+    screen: usize,
+    anchor: (i32, i32),
+    fallback: f32,
+) -> f32 {
+    let Some(root) = conn.setup().roots.get(screen).map(|s| s.root) else {
+        return fallback;
+    };
+    let map = ScaleMap::read(conn, root);
+    resolve_surface_scale_with(map.as_ref(), anchor, fallback)
+}
+
+/// Query the current X11 pointer coordinates on `screen`, returning `None` on error.
+pub fn query_pointer_root(conn: &RustConnection, screen: usize) -> Option<(i32, i32)> {
+    let root = conn.setup().roots.get(screen)?.root;
+    conn.query_pointer(root)
+        .ok()?
+        .reply()
+        .ok()
+        .map(|p| (i32::from(p.root_x), i32::from(p.root_y)))
+}
+
 /// Rescale a length stored at `from` to `to` without drift: the logical value is the source of truth.
 pub fn convert_len(px: i32, from: f32, to: f32) -> i32 {
     rescale_len(f64::from(px) / f64::from(from), f64::from(to))
@@ -933,7 +968,7 @@ mod tests {
             json!({
                 "version": 1, "mode": "native",
                 "monitors": {
-                    "edid:AOC-b483-00012345": {"scale": 2.0, "last_output": "DP-1"},
+                    "edid:AOC-b483-000f69b5": {"scale": 2.0, "last_output": "DP-1"},
                     "output:HDMI-0": {"scale": 1.5},
                     "output:None-1": {"scale": 1.0},
                     "name:RIGHT": {"scale": 1.25},
@@ -945,7 +980,7 @@ mod tests {
         );
         assert!(!file.scales.contains_key("name:BAD"), "not an offered scale");
         let mons = [
-            live("HDMI-0", MonRect::new(0, 0, 3840, 2160), true, Some("HDMI-0"), Some("edid:AOC-b483-00012345")),
+            live("HDMI-0", MonRect::new(0, 0, 3840, 2160), true, Some("HDMI-0"), Some("edid:AOC-b483-000f69b5")),
             live("RIGHT", MonRect::new(3840, 0, 2560, 1440), false, None, None),
             live("DP-3", MonRect::new(6400, 0, 1920, 1080), false, Some("DP-3"), None),
         ];
@@ -1146,5 +1181,27 @@ mod tests {
         assert_eq!(popup_scale(None, Some(&t), (3900, 600)), 1.0);
         let owner = WindowScale::detached(1, 1.25);
         assert_eq!(popup_scale(Some(&owner), Some(&t), (10, 10)), 1.25);
+    }
+
+    #[test]
+    fn shell_popup_multi_monitor_scale_selection() {
+        let map = ScaleMap {
+            gen: 4,
+            mode: ScaleMode::Native,
+            legacy_pct: 200,
+            monitors: vec![
+                MonitorScale { name: "DP-1".into(), rect: MonRect::new(0, 0, 3840, 2160), pct: 200, primary: true },
+                MonitorScale { name: "HDMI-1".into(), rect: MonRect::new(3840, 0, 1920, 1080), pct: 100, primary: false },
+                MonitorScale { name: "DP-2".into(), rect: MonRect::new(5760, 0, 2560, 1440), pct: 125, primary: false },
+            ],
+        };
+        // Monitor 1 (4K 200%)
+        assert_eq!(resolve_surface_scale_with(Some(&map), (120, 2120), 2.0), 2.0);
+        // Monitor 2 (1080p 100%): Start Menu / Search / Action Center / OSD / Context Menu opening here
+        assert_eq!(resolve_surface_scale_with(Some(&map), (4200, 1040), 2.0), 1.0);
+        // Monitor 3 (1440p 125%)
+        assert_eq!(resolve_surface_scale_with(Some(&map), (6000, 720), 2.0), 1.25);
+        // Without WM table, preserves fallback session scale cleanly
+        assert_eq!(resolve_surface_scale_with(None, (4200, 1040), 1.5), 1.5);
     }
 }

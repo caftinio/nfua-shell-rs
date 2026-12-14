@@ -8,6 +8,7 @@
 
 use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::mpsc;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 
@@ -26,6 +27,10 @@ pub struct Shared {
     pub posted: AtomicBool,
     /// The window repaints on its timer anyway: no wakeups needed.
     pub ui_ticking: AtomicBool,
+    /// True only while the UI displays live mouse stats (`Tab::Input`) or a benchmark runs.
+    pub ui_wants_mouse: AtomicBool,
+    /// Set by `Drop` so `WM_INPUT` self-destroys the message window even if the queue is full.
+    stopping: AtomicBool,
     /// The message-only window, to close it.
     input_hwnd: AtomicUsize,
 }
@@ -40,7 +45,11 @@ impl Shared {
         if ui == 0 {
             return;
         }
-        if what == 0 && (self.ui_ticking.load(Ordering::Acquire) || self.posted.swap(true, Ordering::AcqRel)) {
+        if what == 0
+            && (!self.ui_wants_mouse.load(Ordering::Acquire)
+                || self.ui_ticking.load(Ordering::Acquire)
+                || self.posted.swap(true, Ordering::AcqRel))
+        {
             return;
         }
         // SAFETY: posting to a window handle; a stale handle only makes the call fail.
@@ -62,8 +71,13 @@ unsafe extern "system" fn input_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM)
         WM_INPUT => {
             // The receipt stamp: before anything is read.
             let t = qpc_ns();
+            let mut stop_now = false;
             CTX.with(|c| {
                 if let Some((shared, buf)) = c.borrow_mut().as_mut() {
+                    if shared.stopping.load(Ordering::Acquire) {
+                        stop_now = true;
+                        return;
+                    }
                     let read = devices::read_wakeup(l, buf);
                     let measured = {
                         let mut st = shared.lock();
@@ -78,7 +92,11 @@ unsafe extern "system" fn input_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM)
                 }
             });
             // WM_INPUT must reach DefWindowProc so the system frees the input.
-            DefWindowProcW(hwnd, msg, w, l)
+            let r = DefWindowProcW(hwnd, msg, w, l);
+            if stop_now {
+                DestroyWindow(hwnd);
+            }
+            r
         }
         WM_INPUT_DEVICE_CHANGE => {
             CTX.with(|c| {
@@ -106,18 +124,23 @@ unsafe extern "system" fn input_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM)
 }
 
 impl InputThread {
-    /// Start reading for the probe window `ui`. Registration failures are not fatal: they land
-    /// in `InputState::error` for the window to show.
+    /// Start reading for the probe window `ui`. Waits until the message-only window is created
+    /// (or init fails) so `Drop` never races `input_hwnd == 0`. Registration failures are not
+    /// fatal: they land in `InputState::error` for the window to show.
     pub fn start(ui: HWND) -> std::io::Result<Self> {
         let shared = Arc::new(Shared {
             state: Mutex::new(InputState::new()),
             ui: AtomicUsize::new(ui as usize),
             posted: AtomicBool::new(false),
             ui_ticking: AtomicBool::new(false),
+            ui_wants_mouse: AtomicBool::new(true),
+            stopping: AtomicBool::new(false),
             input_hwnd: AtomicUsize::new(0),
         });
+        let (ready_tx, ready_rx) = mpsc::sync_channel::<()>(1);
         let s2 = Arc::clone(&shared);
-        let handle = std::thread::Builder::new().name("raw-input".into()).spawn(move || run(s2))?;
+        let handle = std::thread::Builder::new().name("raw-input".into()).spawn(move || run(s2, ready_tx))?;
+        let _ = ready_rx.recv();
         Ok(Self { shared, handle: Some(handle) })
     }
 }
@@ -125,13 +148,26 @@ impl InputThread {
 impl Drop for InputThread {
     fn drop(&mut self) {
         self.shared.ui.store(0, Ordering::Release);
+        self.shared.stopping.store(true, Ordering::Release);
         let h = self.shared.input_hwnd.load(Ordering::Acquire);
         if h != 0 {
-            // SAFETY: the thread's own window; WM_CLOSE ends its message loop.
-            unsafe { PostMessageW(h as HWND, WM_CLOSE, 0, 0) };
-            if let Some(t) = self.handle.take() {
-                let _ = t.join();
+            // SAFETY: the thread's own window; WM_CLOSE ends its message loop. Under an 8 kHz
+            // mouse flood `PostMessageW` can fail if the posted queue is full; fall back to
+            // `SendNotifyMessageW` (which bypasses the posted queue) and brief retries.
+            unsafe {
+                let hwnd = h as HWND;
+                if PostMessageW(hwnd, WM_CLOSE, 0, 0) == 0 {
+                    for _ in 0..5 {
+                        if SendNotifyMessageW(hwnd, WM_CLOSE, 0, 0) != 0 || PostMessageW(hwnd, WM_CLOSE, 0, 0) != 0 {
+                            break;
+                        }
+                        Sleep(1);
+                    }
+                }
             }
+        }
+        if let Some(t) = self.handle.take() {
+            let _ = t.join();
         }
     }
 }
@@ -141,7 +177,7 @@ fn fail(shared: &Shared, what: String) {
     shared.wake_ui(1);
 }
 
-fn run(shared: Arc<Shared>) {
+fn run(shared: Arc<Shared>, ready: mpsc::SyncSender<()>) {
     // SAFETY: Win32 window and message loop owned by this thread.
     unsafe {
         // Highest priority the normal priority class allows; HIGHEST if that is refused.
@@ -176,6 +212,8 @@ fn run(shared: Arc<Shared>) {
         }
         CTX.with(|c| *c.borrow_mut() = Some((Arc::clone(&shared), vec![0u64; 512])));
         shared.input_hwnd.store(hwnd as usize, Ordering::Release);
+        let _ = ready.send(());
+        drop(ready);
         if let Err(code) = devices::register(hwnd) {
             fail(&shared, format!("RegisterRawInputDevices failed ({code}): no mouse input can be read"));
         }

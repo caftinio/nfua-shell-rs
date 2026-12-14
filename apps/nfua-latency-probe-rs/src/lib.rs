@@ -172,10 +172,22 @@ pub fn resolve_backend(choice: BackendChoice) -> BackendKind {
     }
 }
 
-/// Run the proof on `conn`, feeding the HUD heartbeat if asked.
-pub fn run_proof(conn: &RustConnection, screen: usize, cfg: &ProofConfig, input: Option<&InputThread>) -> Result<ProofOutcome, String> {
+/// Whether a Present proof outcome should automatically fall back to GLX in `Auto` mode (B06).
+fn should_fallback_to_glx(choice: BackendChoice, out: &ProofOutcome) -> bool {
+    choice == BackendChoice::Auto
+        && out.backend == BackendKind::Present
+        && out.stats.flips == 0
+        && out.stats.last_ust == 0
+        && out.stats.frames > 0
+        && !matches!(out.ended, proof::EndReason::Escape | proof::EndReason::Closed | proof::EndReason::Aborted(_))
+}
+
+/// Run the proof on its own dedicated X11 connection, feeding the HUD heartbeat if asked.
+pub fn run_proof(_conn: &RustConnection, _screen: usize, cfg: &ProofConfig, input: Option<&InputThread>) -> Result<ProofOutcome, String> {
+    // B06: Dedicated connection so proof-window events never pollute the main UI queue.
+    let (proof_conn, proof_screen) = RustConnection::connect(None).map_err(|e| format!("X11 connection failed: {e}"))?;
     let mut feed = cfg.hud.then(|| hud_feed::feed_dir().and_then(|d| hud_feed::HudFeed::open_in(&d))).flatten();
-    let progress = |s: &vblank::VblankStats| {
+    let mut progress = |s: &vblank::VblankStats| {
         if let Some(f) = feed.as_mut() {
             let (poll_hz, p99, miss) = input.map_or((0, 0, 0), |t| {
                 let g = t.shared.lock();
@@ -186,12 +198,12 @@ pub fn run_proof(conn: &RustConnection, screen: usize, cfg: &ProofConfig, input:
         }
     };
     let mut out = match resolve_backend(cfg.backend) {
-        BackendKind::Present => present_be::run(conn, screen, cfg, progress)?,
-        BackendKind::Glx => glx_be::run(conn, screen, cfg, progress)?,
+        BackendKind::Present => present_be::run(&proof_conn, proof_screen, cfg, &mut progress)?,
+        BackendKind::Glx => glx_be::run(&proof_conn, proof_screen, cfg, &mut progress)?,
     };
-    if out.backend == BackendKind::Present && out.stats.flips == 0 && out.stats.last_ust == 0 && out.stats.frames > 0 && cfg.backend == BackendChoice::Auto {
+    if should_fallback_to_glx(cfg.backend, &out) {
         // Present gave no timestamps (`ust == 0`): the GLX path is the one that can time this driver.
-        out = glx_be::run(conn, screen, cfg, |_| {})?;
+        out = glx_be::run(&proof_conn, proof_screen, cfg, &mut progress)?;
     }
     Ok(out)
 }
@@ -446,6 +458,7 @@ fn headless_state(tab: Tab, sample_system_tab: bool, replay: Option<input_thread
     let conn = RustConnection::connect(None).ok();
     let scale = detect_scale_strict(conn.as_ref().map(|c| &c.0), conn.as_ref().map_or(0, |c| c.1));
     let mut st = UiState::new(scale);
+    st.palette = ui::Palette::from_theme();
     st.tab = tab;
     fill_static(&mut st);
     if let Some(r) = replay {
@@ -711,6 +724,39 @@ fn export_card(st: &UiState, validated: Option<&nfua_probe_core::summary::ProbeS
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let path = dir.join(format!("nfua-latency-probe-{stamp}.png"));
     save_card(&path, text, &sum, st.scale)?;
+    Ok(path)
+}
+
+/// Scrubbed JSON snapshot exported from Tab 4 (`Export JSON`), carrying zero private paths or hostnames.
+pub fn export_json_value(st: &UiState) -> serde_json::Value {
+    let card = card_state(st);
+    let now = st.now_ns.max(card.input.last_ns);
+    json!({
+        "input": card.input.to_json(now),
+        "frame_verdict": ui::frame_verdict(&card).map(|v| v.badge("en")),
+        "proof": card.frames.last.as_ref().map(ProofOutcome::to_json),
+        "monitors": card.frames.crtcs.len(),
+        "display_stack": card.display.map(display_stack::DisplayStack::key),
+        "mouse_accel": card.accel.as_ref().map(|a| json!({ "state": a.key(), "detail": a.detail() })),
+        "system": {
+            "os": card.system.os,
+            "kernel": card.system.kernel,
+            "cpu": card.system.cpu,
+            "gpu": card.system.gpu,
+            "scheduler": card.system.sched,
+            "timer_slack_ns": card.system.slack_ns,
+        },
+        "backend": card.frames.backend,
+    })
+}
+
+fn export_json(st: &UiState) -> Result<PathBuf, String> {
+    let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    let dir = pictures_dir();
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let path = dir.join(format!("nfua-latency-probe-{stamp}.json"));
+    let body = serde_json::to_string_pretty(&export_json_value(st)).map_err(|e| e.to_string())?;
+    std::fs::write(&path, body).map_err(|e| e.to_string())?;
     Ok(path)
 }
 
@@ -991,7 +1037,9 @@ fn run_gui(tab: Option<Tab>, standalone: bool, sock: &Path, handle: &str, api_ba
     };
     let keys = PhysicalKeys::from_connection(&conn);
     let display = env::var("DISPLAY").unwrap_or_default();
+    let mut theme_cache = nfua_common_rs::theme::ThemeCache::new();
     let mut st = UiState::new(scale);
+    st.palette = ui::Palette::for_mode(theme_cache.snapshot().apps_mode);
     st.api_base = api_base.to_string();
     st.tab = tab.unwrap_or(st.layout.first_tab());
     fill_static(&mut st);
@@ -1015,7 +1063,10 @@ fn run_gui(tab: Option<Tab>, standalone: bool, sock: &Path, handle: &str, api_ba
     let mut validated_summary: Option<nfua_probe_core::summary::ProbeSummary> = None;
     let mut surf = ShmSurface::new(&conn);
     surf.ensure_size(&conn, ww, wh);
-    let paint = |st: &mut UiState, surf: &mut ShmSurface, text: &mut TextEngine| {
+    let mut paint = |st: &mut UiState, surf: &mut ShmSurface, text: &mut TextEngine| {
+        if theme_cache.refresh() {
+            st.palette = ui::Palette::for_mode(theme_cache.snapshot().apps_mode);
+        }
         st.input = input.shared.lock().clone();
         st.now_ns = mono_ns();
         ui::render(surf, text, st);
@@ -1175,7 +1226,7 @@ fn run_gui(tab: Option<Tab>, standalone: bool, sock: &Path, handle: &str, api_ba
                     repaint = true;
                 }
                 Event::UnmapNotify(u) if u.window == win.window => mapped = false,
-                Event::VisibilityNotify(v) => {
+                Event::VisibilityNotify(v) if v.window == win.window => {
                     visible = v.state != Visibility::FULLY_OBSCURED;
                     repaint |= visible;
                 }
@@ -1269,7 +1320,7 @@ fn run_gui(tab: Option<Tab>, standalone: bool, sock: &Path, handle: &str, api_ba
                         m.handle_selection_clear(&c);
                     }
                 }
-                Event::ClientMessage(c) if c.data.as_data32()[0] == win.wm_delete_window => quit = true,
+                Event::ClientMessage(c) if c.window == win.window && c.data.as_data32()[0] == win.wm_delete_window => quit = true,
                 Event::DestroyNotify(d) if d.window == win.window => quit = true,
                 _ => {}
             }
@@ -1320,6 +1371,9 @@ fn run_gui(tab: Option<Tab>, standalone: bool, sock: &Path, handle: &str, api_ba
             repaint = true;
             match a {
                 Action::Tab(t) => {
+                    if t != st.tab && !st.validating {
+                        st.message = None;
+                    }
                     st.tab = t;
                     arm(&st, focused);
                     // A compositor may have started or stopped since the last look.
@@ -1336,13 +1390,32 @@ fn run_gui(tab: Option<Tab>, standalone: bool, sock: &Path, handle: &str, api_ba
                     // New numbers: the old permalink no longer describes them.
                     st.validated = None;
                     validated_summary = None;
+                    if !st.validating {
+                        st.message = None;
+                    }
                     input.shared.control.reset.store(true, std::sync::atomic::Ordering::SeqCst);
                     input.shared.wake();
                 }
                 Action::Export => {
                     st.input = input.shared.lock().clone();
                     st.display = Some(display_stack::detect(&conn, screen));
+                    // BUG-01: Populate system rows before exporting even if Tab 4 was never opened.
+                    if st.system.rows.is_empty() || st.system.slack_ns == 0 {
+                        sample_system(&mut st, &mut sampler, &display);
+                    }
                     st.message = Some(match export_card(&st, validated_summary.as_ref().filter(|s| s.validated_id.is_some()), &mut text) {
+                        Ok(p) => (format!("{} {}", strings::tr("Saved"), scrub(&p.to_string_lossy())), false),
+                        Err(e) => (format!("{}: {}", strings::tr("Could not save"), nfua_probe_core::strings::error_summary(card_lang(), &e.to_string())), true),
+                    });
+                }
+                Action::ExportJson => {
+                    st.input = input.shared.lock().clone();
+                    st.now_ns = mono_ns();
+                    st.display = Some(display_stack::detect(&conn, screen));
+                    if st.system.rows.is_empty() || st.system.slack_ns == 0 {
+                        sample_system(&mut st, &mut sampler, &display);
+                    }
+                    st.message = Some(match export_json(&st) {
                         Ok(p) => (format!("{} {}", strings::tr("Saved"), scrub(&p.to_string_lossy())), false),
                         Err(e) => (format!("{}: {}", strings::tr("Could not save"), nfua_probe_core::strings::error_summary(card_lang(), &e.to_string())), true),
                     });
@@ -1582,5 +1655,34 @@ mod tests {
         for leak in ["/dev/input", "event7", "Permission denied", "private-name", "Saved"] {
             assert!(!dump.contains(leak), "{leak} reached the card");
         }
+        // BUG-05: Export JSON uses card_state and leaks zero device nodes or private fields.
+        let j = export_json_value(&st).to_string();
+        for leak in ["/dev/input", "event7", "Permission denied", "private-name", "secret-game", "4242"] {
+            assert!(!j.contains(leak), "{leak} leaked into exported JSON");
+        }
+    }
+
+    #[test]
+    fn glx_auto_fallback_skips_escape_closed_and_aborted() {
+        // B06: pressing Esc / closing / aborting Present must never auto-relaunch GLX.
+        let crtc = nfua_common_rs::display_hz::CrtcRate { x: 0, y: 0, w: 1920, h: 1080, period_ns: 6_944_444 };
+        let mut stats = vblank::VblankStats::new(crtc.period_ns);
+        stats.frames = 30;
+        let mk = |ended| ProofOutcome {
+            backend: BackendKind::Present,
+            stats: stats.clone(),
+            randr_period_ns: Some(crtc.period_ns),
+            measured_period_ns: None,
+            crtc,
+            ended,
+            warnings: vec![],
+            wall_ns: 500_000_000,
+            display_stack: None,
+        };
+        assert!(should_fallback_to_glx(BackendChoice::Auto, &mk(proof::EndReason::Done)));
+        assert!(!should_fallback_to_glx(BackendChoice::Auto, &mk(proof::EndReason::Escape)));
+        assert!(!should_fallback_to_glx(BackendChoice::Auto, &mk(proof::EndReason::Closed)));
+        assert!(!should_fallback_to_glx(BackendChoice::Auto, &mk(proof::EndReason::Aborted(proof::Abort::Resized))));
+        assert!(!should_fallback_to_glx(BackendChoice::Present, &mk(proof::EndReason::Done)));
     }
 }

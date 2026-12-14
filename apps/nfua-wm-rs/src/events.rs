@@ -53,6 +53,8 @@ pub struct Pointer {
     /// Right button went down on this window's title bar.
     menu_press: Option<Window>,
     keymap_changed: bool,
+    /// One or more non-grab FocusIn/FocusOut events arrived; coalesce into one `sync_focus()`.
+    focus_dirty: bool,
 }
 
 /// Whether `ev` may be handled before a motion still waiting during a drag. Only what the moving
@@ -109,6 +111,7 @@ impl Wm {
                 None if ptr.motion.is_some() => self.flush_motion(ptr),
                 // These ask the server questions, which can bring in further events.
                 None if std::mem::take(&mut ptr.keymap_changed) => self.keymap_changed(),
+                None if std::mem::take(&mut ptr.focus_dirty) => self.sync_focus(),
                 None if !self.recheck.is_empty() => self.settle_redirects(),
                 None => break,
             }
@@ -253,7 +256,7 @@ impl Wm {
                 if self.alpha_damaged(e.damage, e.drawable, e.area) {
                     return Flow::Continue;
                 }
-                if self.client_painted(e.drawable, e.damage) {
+                if self.desktop_damaged(e.drawable, e.damage) || self.client_painted(e.drawable, e.damage) {
                     return Flow::Continue;
                 }
                 if let Some(r) = self.clients.get_mut(&e.drawable).and_then(|c| c.redirect.as_mut()) {
@@ -325,7 +328,7 @@ impl Wm {
                 let grab = e.mode == NotifyMode::GRAB || e.mode == NotifyMode::UNGRAB;
                 let noise = e.detail == NotifyDetail::INFERIOR || e.detail == NotifyDetail::POINTER;
                 if !grab && !noise {
-                    self.sync_focus();
+                    ptr.focus_dirty = true;
                 }
             }
             Event::Error(e) => debug(&format!("X error: {e:?}")),

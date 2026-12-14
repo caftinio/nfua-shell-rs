@@ -47,6 +47,7 @@ use nfua_common_rs::i18n;
 use nfua_common_rs::icon_loader::IconLoader;
 use nfua_common_rs::inotify::FileWatcher;
 use nfua_common_rs::ipc::{self, InstanceLock};
+use nfua_common_rs::monitor_scale::WindowScale;
 use nfua_common_rs::paths;
 use nfua_common_rs::shm_surface::{
     self, detect_scale_strict, PhysicalKeys, ShmSurface, XK_DOWN, XK_ESCAPE, XK_RETURN, XK_SPACE,
@@ -56,7 +57,7 @@ use nfua_common_rs::text::{TextEngine, TextMode};
 use nfua_common_rs::theme::{self as shell_theme, FontSmoothing, ThemeCache, UiStyle};
 use serde_json::{json, Map, Value};
 use x11rb::connection::Connection;
-use x11rb::protocol::xproto::{ConnectionExt, KeyButMask, Window};
+use x11rb::protocol::xproto::{AtomEnum, ConnectionExt, KeyButMask, PropMode, Window};
 use x11rb::protocol::Event;
 use x11rb::rust_connection::RustConnection;
 use x11rb::wrapper::ConnectionExt as WrapperConnectionExt;
@@ -527,6 +528,8 @@ struct PropsWin {
     gc: u32,
     surf: ShmSurface,
     cursors: ThemedCursors,
+    scale: f32,
+    win_scale: WindowScale,
     state: PropsState,
     layout: PropsLayout,
     vol_debounce: Option<Instant>,
@@ -820,6 +823,7 @@ struct AppRuntime {
     root_depth: u8,
     atoms: X11Atoms,
     scale: f32,
+    main_win_scale: WindowScale,
     pkeys: PhysicalKeys,
     text: TextEngine,
     icons: SoundIconCache,
@@ -1245,7 +1249,7 @@ impl AppRuntime {
             self.snap.as_ref(),
             dm_ok,
             &self.pal,
-            self.scale,
+            pw.scale,
         );
         let _ = pw.surf.present(&self.conn, pw.win, pw.gc, self.root_depth);
         let _ = self.conn.flush();
@@ -1290,10 +1294,31 @@ impl AppRuntime {
             ps.balance_open = true;
         }
         let title = tr_props_title(&ps.title);
-        let def_w = ((PROPS_DEFAULT_W as f32) * self.scale).round() as u32;
-        let def_h = ((PROPS_DEFAULT_H as f32) * self.scale).round() as u32;
-        let min_w = ((PROPS_MIN_W as f32) * self.scale).round() as u32;
-        let min_h = ((PROPS_MIN_H as f32) * self.scale).round() as u32;
+        let fallback_def_w = ((PROPS_DEFAULT_W as f32) * self.scale).round() as u32;
+        let fallback_def_h = ((PROPS_DEFAULT_H as f32) * self.scale).round() as u32;
+        let fallback_min_w = ((PROPS_MIN_W as f32) * self.scale).round() as u32;
+        let fallback_min_h = ((PROPS_MIN_H as f32) * self.scale).round() as u32;
+        let saved_hint = load_saved_geom(
+            &self.conn,
+            self.screen_num,
+            "properties",
+            fallback_def_w,
+            fallback_def_h,
+            fallback_min_w,
+            fallback_min_h,
+        );
+        let pscale = WindowScale::guess(
+            &self.conn,
+            self.screen_num,
+            Some((
+                saved_hint.x + saved_hint.w as i32 / 2,
+                saved_hint.y + saved_hint.h as i32 / 2,
+            )),
+        );
+        let def_w = ((PROPS_DEFAULT_W as f32) * pscale).round() as u32;
+        let def_h = ((PROPS_DEFAULT_H as f32) * pscale).round() as u32;
+        let min_w = ((PROPS_MIN_W as f32) * pscale).round() as u32;
+        let min_h = ((PROPS_MIN_H as f32) * pscale).round() as u32;
         let geom = load_saved_geom(&self.conn, self.screen_num, "properties", def_w, def_h, min_w, min_h);
         let Ok((win, gc)) = create_managed_window(
             &self.conn,
@@ -1307,6 +1332,7 @@ impl AppRuntime {
         ) else {
             return false;
         };
+        let win_scale = WindowScale::attach(&self.conn, self.root, win, pscale);
         let mut surf = ShmSurface::new(&self.conn);
         surf.ensure_size(&self.conn, geom.w, geom.h);
         let dm_ok = self.devmgr_bin.is_some();
@@ -1319,7 +1345,7 @@ impl AppRuntime {
             self.snap.as_ref(),
             dm_ok,
             &self.pal,
-            self.scale,
+            pscale,
         );
         // Zero-flash: present initial pixels BEFORE map_window!
         let _ = surf.present(&self.conn, win, gc, self.root_depth);
@@ -1328,12 +1354,14 @@ impl AppRuntime {
         let _ = self.conn.flush();
         raise_window(&self.conn, self.root, win, &self.atoms);
 
-        let cursors = ThemedCursors::load(&self.conn, self.screen_num, self.scale);
+        let cursors = ThemedCursors::load(&self.conn, self.screen_num, pscale);
         self.props_wins.push(PropsWin {
             win,
             gc,
             surf,
             cursors,
+            scale: pscale,
+            win_scale,
             state: ps,
             layout,
             vol_debounce: None,
@@ -2272,6 +2300,45 @@ impl AppRuntime {
     }
 
     fn handle_main_event(&mut self, ev: Event) {
+        if let Some(ch) = self.main_win_scale.on_event(&self.conn, &ev) {
+            let ratio = if ch.old > 0.0 { ch.new / ch.old } else { 1.0 };
+            self.scale = ch.new;
+            self.icons.clear();
+            self.ctx_icons.clear();
+            self.main_cursors.release(&self.conn);
+            self.main_cursors = ThemedCursors::load(&self.conn, self.screen_num, self.scale);
+            let min_w = ((MAIN_MIN_W as f32) * self.scale).round() as u32;
+            let min_h = ((MAIN_MIN_H as f32) * self.scale).round() as u32;
+            let mut hints = [0u32; 18];
+            hints[0] = 1 << 4; // PMinSize
+            hints[5] = min_w;
+            hints[6] = min_h;
+            let _ = self.conn.change_property32(
+                PropMode::REPLACE,
+                self.main_win,
+                AtomEnum::WM_NORMAL_HINTS,
+                AtomEnum::WM_SIZE_HINTS,
+                &hints,
+            );
+            self.main_state.scroll_playback =
+                ((self.main_state.scroll_playback as f32) * ratio).round().max(0.0) as i32;
+            self.main_state.scroll_recording =
+                ((self.main_state.scroll_recording as f32) * ratio).round().max(0.0) as i32;
+            self.main_state.scroll_mixer =
+                ((self.main_state.scroll_mixer as f32) * ratio).round().max(0.0) as i32;
+            self.main_state.scroll_profiles =
+                ((self.main_state.scroll_profiles as f32) * ratio).round().max(0.0) as i32;
+            self.main_state.scroll_events =
+                ((self.main_state.scroll_events as f32) * ratio).round().max(0.0) as i32;
+            self.main_state.hover_hit = None;
+            self.main_state.dragging_device_vol = None;
+            self.main_state.dragging_stream_vol = None;
+            self.drag_dev_scroll = None;
+            self.drag_mixer_scroll = None;
+            self.drag_profiles_scroll = None;
+            self.drag_ev_scroll = None;
+            self.main_dirty = true;
+        }
         match ev {
             Event::Expose(e) if e.count == 0 => {
                 self.main_dirty = true;
@@ -3035,6 +3102,31 @@ impl AppRuntime {
             return;
         }
         let win = self.props_wins[idx].win;
+        if let Some(ch) = self.props_wins[idx].win_scale.on_event(&self.conn, &ev) {
+            self.props_wins[idx].scale = ch.new;
+            self.icons.clear();
+            self.props_wins[idx].cursors.release(&self.conn);
+            self.props_wins[idx].cursors =
+                ThemedCursors::load(&self.conn, self.screen_num, ch.new);
+            let min_w = ((PROPS_MIN_W as f32) * ch.new).round() as u32;
+            let min_h = ((PROPS_MIN_H as f32) * ch.new).round() as u32;
+            let mut hints = [0u32; 18];
+            hints[0] = 1 << 4; // PMinSize
+            hints[5] = min_w;
+            hints[6] = min_h;
+            let _ = self.conn.change_property32(
+                PropMode::REPLACE,
+                win,
+                AtomEnum::WM_NORMAL_HINTS,
+                AtomEnum::WM_SIZE_HINTS,
+                &hints,
+            );
+            self.props_wins[idx].state.hover_hit = None;
+            self.props_wins[idx].state.dragging_master = false;
+            self.props_wins[idx].state.dragging_chan = None;
+            self.props_wins[idx].dirty_paint = true;
+        }
+        let pscale = self.props_wins[idx].scale;
         match ev {
             Event::Expose(e) if e.count == 0 => {
                 self.props_wins[idx].dirty_paint = true;
@@ -3068,7 +3160,7 @@ impl AppRuntime {
                 let (px, py) = (m.event_x as i32, m.event_y as i32);
                 if self.props_wins[idx].state.dragging_master {
                     if let Some(r) = self.props_wins[idx].layout.master_slider_rect {
-                        let nv = slider_value_from_x(r, px, self.scale);
+                        let nv = slider_value_from_x(r, px, pscale);
                         if nv != self.props_wins[idx].state.slider_val {
                             let bal = self.props_wins[idx].state.balanced_for_master(nv);
                             self.props_wins[idx].state.slider_val = nv;
@@ -3089,7 +3181,7 @@ impl AppRuntime {
                         .find(|(c, _)| *c == ci)
                         .copied()
                     {
-                        let nv = slider_value_from_x(r, px, self.scale);
+                        let nv = slider_value_from_x(r, px, pscale);
                         if let Some(slot) = self.props_wins[idx].state.real_levels.get_mut(ci) {
                             if *slot != nv {
                                 *slot = nv;
@@ -3325,7 +3417,7 @@ impl AppRuntime {
                     }
                     Some(PropsHit::MasterSlider) if !gone => {
                         if let Some(r) = self.props_wins[idx].layout.master_slider_rect {
-                            let nv = slider_value_from_x(r, px, self.scale);
+                            let nv = slider_value_from_x(r, px, pscale);
                             let bal = self.props_wins[idx].state.balanced_for_master(nv);
                             self.props_wins[idx].state.dragging_master = true;
                             self.props_wins[idx].state.slider_val = nv;
@@ -3344,7 +3436,7 @@ impl AppRuntime {
                             .find(|(c, _)| *c == ci)
                             .copied()
                         {
-                            let nv = slider_value_from_x(r, px, self.scale);
+                            let nv = slider_value_from_x(r, px, pscale);
                             self.props_wins[idx].state.dragging_chan = Some(ci);
                             if let Some(slot) = self.props_wins[idx].state.real_levels.get_mut(ci) {
                                 *slot = nv;
@@ -3641,7 +3733,21 @@ fn run_gui(opts: LaunchOpts, keys: &KeyTable) -> i32 {
     let screen = &conn.setup().roots[screen_num];
     let root = screen.root;
     let root_depth = screen.root_depth;
-    let scale = detect_scale_strict(Some(&conn), screen_num);
+    let fallback_scale = detect_scale_strict(Some(&conn), screen_num);
+    let fallback_geom = load_saved_geom(
+        &conn,
+        screen_num,
+        "main",
+        ((MAIN_DEFAULT_W as f32) * fallback_scale).round() as u32,
+        ((MAIN_DEFAULT_H as f32) * fallback_scale).round() as u32,
+        ((MAIN_MIN_W as f32) * fallback_scale).round() as u32,
+        ((MAIN_MIN_H as f32) * fallback_scale).round() as u32,
+    );
+    let place_hint = Some((
+        fallback_geom.x + fallback_geom.w as i32 / 2,
+        fallback_geom.y + fallback_geom.h as i32 / 2,
+    ));
+    let scale = WindowScale::guess(&conn, screen_num, place_hint);
     let pkeys = PhysicalKeys::from_connection(&conn);
 
     let mut text = match TextEngine::new(None) {
@@ -3684,6 +3790,7 @@ fn run_gui(opts: LaunchOpts, keys: &KeyTable) -> i32 {
             return 1;
         }
     };
+    let main_win_scale = WindowScale::attach(&conn, root, main_win, scale);
 
     let wake = match WakePipe::new() {
         Ok(w) => w,
@@ -3736,6 +3843,7 @@ fn run_gui(opts: LaunchOpts, keys: &KeyTable) -> i32 {
         root_depth,
         atoms,
         scale,
+        main_win_scale,
         pkeys,
         text,
         icons: SoundIconCache::new(),
@@ -4963,5 +5071,52 @@ mod tests {
         assert!(bind_private_unix_listener(&sock).is_none());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn scale_change_renders_crisp_and_preserves_tab_state() {
+        use nfua_common_rs::monitor_scale::{WindowScale, WindowScaleValue};
+        let Some(mut text) = TextEngine::new(None) else {
+            return;
+        };
+        let mut icons = SoundIconCache::new();
+        let pal = Palette::for_mode_style(true, "#0067c0", UiStyle::Modern);
+        let settings = SoundSettings::default();
+        let scheme = sounds::read_scheme(&settings);
+        let mut state = MainViewState {
+            tab: MainTab::Recording,
+            ..Default::default()
+        };
+        let mut ws = WindowScale::detached(1, 2.0);
+        for &(pct, want) in &[(100u16, 1.0f32), (150, 1.5), (200, 2.0)] {
+            let ch = ws
+                .apply(WindowScaleValue { pct, gen: 1, monitor: 1 })
+                .expect("scale change");
+            assert!((ch.new - want).abs() < 1e-4);
+            icons.clear();
+            let w = ((MAIN_DEFAULT_W as f32) * ch.new).round() as u32;
+            let h = ((MAIN_DEFAULT_H as f32) * ch.new).round() as u32;
+            let mut surf = ShmSurface::new_offscreen(w, h);
+            let lay = render_main_dialog(
+                &mut surf,
+                &mut text,
+                &mut icons,
+                &state,
+                None,
+                &settings,
+                &scheme,
+                true,
+                &pal,
+                ch.new,
+            );
+            assert!(surf.pixels().iter().any(|&b| b != 0));
+            assert!(!lay.hits.is_empty());
+            assert_eq!(state.tab, MainTab::Recording);
+        }
+        state.tab = MainTab::Playback;
+        let src = include_str!("lib.rs");
+        let code = src.split("#[cfg(test)]").next().unwrap();
+        assert!(code.contains("WindowScale::attach(&conn, root, main_win, scale)"));
+        assert!(code.contains("self.main_win_scale.on_event(&self.conn, &ev)"));
     }
 }

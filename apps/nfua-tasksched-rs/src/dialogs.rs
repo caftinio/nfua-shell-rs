@@ -1504,9 +1504,10 @@ pub struct TaskDialogHits {
     rnd_combo: Rect,
     to_chk: Rect,
     to_combo: Rect,
-    /// History tab: the table rect and how many rows fit in it.
+    /// History tab: the table rect, visible rows, and interactive scrollbar geometry.
     history_list: Rect,
     history_page: usize,
+    history_sb: Option<nfua_common_rs::scrollbar::VScrollbar>,
     // Single-page Create mode hits
     cmd_rect: Rect,
     args_rect: Rect,
@@ -2487,22 +2488,15 @@ fn render_properties_tabbed(
                 hits.history_list = lr;
                 hits.history_page = page;
                 let first = clamp_history_scroll(st.history_scroll, rows.len(), page);
-                if rows.len() > page {
-                    // Slim scroll thumb so the user sees there is more history below.
-                    let track_h = lr.y + lr.h - body_top - theme_ts::px(4, scale);
-                    let thumb_h = ((track_h as i64 * page as i64) / rows.len() as i64)
-                        .max(theme_ts::px(18, scale) as i64) as i32;
-                    let max_first = rows.len() - page;
-                    let thumb_y = body_top
-                        + ((track_h - thumb_h) as i64 * first as i64 / max_first.max(1) as i64) as i32;
-                    let tw = theme_ts::px(4, scale).max(2);
+                hits.history_sb = history_scrollbar_geom(lr, body_top, page, rows.len(), first, scale);
+                if let Some(sb) = hits.history_sb {
                     theme_ts::fill_rounded_rect(
                         surf,
-                        lr.x + lr.w - tw - theme_ts::px(3, scale),
-                        thumb_y,
-                        tw,
-                        thumb_h,
-                        pal.radius(999, tw, thumb_h, scale),
+                        sb.track_x,
+                        sb.thumb_y,
+                        sb.track_w,
+                        sb.thumb_h,
+                        pal.radius(999, sb.track_w, sb.thumb_h, scale),
                         pal.scroll_thumb,
                     );
                 }
@@ -2643,6 +2637,7 @@ pub fn show_task_dialog(
     let _ = conn.flush();
 
     let mut outcome = TaskDialogOutcome::Cancelled;
+    let mut history_sb_drag: Option<(nfua_common_rs::scrollbar::VScrollbar, i32)> = None;
 
     loop {
         let Some(ev) = wait_dialog_event(conn) else {
@@ -2666,25 +2661,38 @@ pub fn show_task_dialog(
                 Event::MotionNotify(m) if m.event == mwin.window => {
                     let pt = (m.event_x as i32, m.event_y as i32);
                     hover_pt = Some(pt);
-                    let on_text = if st.is_create && !st.advanced_mode {
-                        hits.name_rect.contains(pt.0, pt.1)
-                            || hits.cmd_rect.contains(pt.0, pt.1)
-                            || hits.args_rect.contains(pt.0, pt.1)
-                            || hits.time_rect.contains(pt.0, pt.1)
-                            || hits.date_or_mday_rect.contains(pt.0, pt.1)
+                    if let Some((sb, grab)) = history_sb_drag {
+                        let ns = sb.drag_scroll(pt.1, grab) as usize;
+                        if ns != st.history_scroll {
+                            st.history_scroll = ns;
+                            dirty = true;
+                        }
                     } else {
-                        st.active_tab == 0
-                            && st.editable
-                            && (hits.name_rect.contains(pt.0, pt.1)
-                                || hits.desc_rect.contains(pt.0, pt.1))
-                    };
-                    let ckind = if on_text {
-                        CursorKind::Text
-                    } else {
-                        CursorKind::Arrow
-                    };
-                    cursors.set(conn, mwin.window, ckind);
-                    dirty = true;
+                        let on_text = if st.is_create && !st.advanced_mode {
+                            hits.name_rect.contains(pt.0, pt.1)
+                                || hits.cmd_rect.contains(pt.0, pt.1)
+                                || hits.args_rect.contains(pt.0, pt.1)
+                                || hits.time_rect.contains(pt.0, pt.1)
+                                || hits.date_or_mday_rect.contains(pt.0, pt.1)
+                        } else {
+                            st.active_tab == 0
+                                && st.editable
+                                && (hits.name_rect.contains(pt.0, pt.1)
+                                    || hits.desc_rect.contains(pt.0, pt.1))
+                        };
+                        let ckind = if on_text {
+                            CursorKind::Text
+                        } else {
+                            CursorKind::Arrow
+                        };
+                        cursors.set(conn, mwin.window, ckind);
+                        dirty = true;
+                    }
+                }
+                Event::ButtonRelease(b) if b.event == mwin.window && b.detail == 1 => {
+                    if history_sb_drag.take().is_some() {
+                        dirty = true;
+                    }
                 }
                 Event::ButtonPress(b)
                     if b.event == mwin.window
@@ -2706,7 +2714,21 @@ pub fn show_task_dialog(
                 Event::ButtonPress(b) if b.event == mwin.window && b.detail == 1 => {
                     let (mx, my) = (b.event_x as i32, b.event_y as i32);
 
-                    if st.is_create && hits.mode_toggle_btn.contains(mx, my) {
+                    if st.active_tab == 5 {
+                        if let Some((sb, (grab, jumped))) =
+                            hits.history_sb.and_then(|sb| sb.on_press(mx, my).map(|r| (sb, r)))
+                        {
+                            history_sb_drag = Some((sb, grab));
+                            if let Some(ns) = jumped {
+                                st.history_scroll = ns as usize;
+                            }
+                            dirty = true;
+                        }
+                    }
+
+                    if history_sb_drag.is_some() {
+                        // Consumed by History tab scrollbar press/jump.
+                    } else if st.is_create && hits.mode_toggle_btn.contains(mx, my) {
                         if !st.advanced_mode {
                             st.sync_quick_into_advanced();
                         }
@@ -5305,6 +5327,35 @@ pub fn pick_program_file(
     )
 }
 
+fn history_scrollbar_geom(
+    lr: Rect,
+    body_top: i32,
+    page: usize,
+    total: usize,
+    first: usize,
+    scale: f32,
+) -> Option<nfua_common_rs::scrollbar::VScrollbar> {
+    if total <= page || page == 0 {
+        return None;
+    }
+    let track_h = (lr.y + lr.h - body_top - theme_ts::px(4, scale)).max(1);
+    let tw = theme_ts::px(4, scale).max(2);
+    let track_x = lr.x + lr.w - tw - theme_ts::px(3, scale);
+    let min_thumb = theme_ts::px(18, scale).max(8);
+    let min_hit = theme_ts::px(14, scale).max(tw);
+    nfua_common_rs::scrollbar::VScrollbar::from_counts(
+        track_x,
+        body_top,
+        tw,
+        track_h,
+        page as i32,
+        total as i32,
+        first as i32,
+        min_thumb,
+        min_hit,
+    )
+}
+
 #[cfg(test)]
 mod picker_tests {
     use super::*;
@@ -5379,5 +5430,22 @@ mod picker_tests {
         let new = concat!("let Some(ev) = ", "wait_dialog_event(conn) else {");
         assert_eq!(src.matches(new).count(), 9);
         assert!(!src.contains(concat!("libc::poll(&mut pfd, 1, ", "50)")));
+    }
+
+    #[test]
+    fn history_tab_scrollbar_supports_thumb_drag_and_track_jump() {
+        for scale in [1.0f32, 1.5, 2.0] {
+            let lr = Rect::new(20, 80, 500, 260);
+            let body_top = 104;
+            assert!(history_scrollbar_geom(lr, body_top, 10, 10, 0, scale).is_none());
+            let sb = history_scrollbar_geom(lr, body_top, 10, 40, 0, scale).expect("history scrollbar");
+            assert_eq!(sb.max_scroll, 30);
+            let (grab, jumped) = sb.on_press(sb.track_x + 1, sb.thumb_y + 2).expect("thumb press");
+            assert_eq!(jumped, None);
+            assert_eq!(sb.drag_scroll(sb.track_y + sb.track_h + 40, grab), 30);
+            assert_eq!(sb.drag_scroll(sb.track_y - 40, grab), 0);
+            let (_, jumped2) = sb.on_press(sb.hit_x + 1, sb.track_y + sb.track_h - 4).expect("track press");
+            assert!(jumped2.unwrap() >= 15);
+        }
     }
 }

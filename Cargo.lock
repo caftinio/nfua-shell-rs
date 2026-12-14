@@ -953,6 +953,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "nfua-cap"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "nfua-capture-d"
 version = "0.1.0"
 dependencies = [
@@ -1026,6 +1035,7 @@ dependencies = [
  "nfua-probe-core",
  "png 0.17.16",
  "resvg",
+ "serde",
  "serde_json",
  "tiny-skia",
  "x11rb",
@@ -1871,6 +1881,7 @@ name = "nfua-syscheck-rs"
 version = "0.1.0"
 dependencies = [
  "libc",
+ "nfua-cap",
  "nfua-common-rs",
  "serde",
  "serde_json",
@@ -1993,6 +2004,7 @@ dependencies = [
  "image",
  "libc",
  "nfua-common-rs",
+ "nfua-ui",
  "serde",
  "serde_json",
  "x11rb",
@@ -2014,6 +2026,7 @@ version = "0.1.0"
 dependencies = [
  "libc",
  "nfua-common-rs",
+ "nfua-ui",
  "serde_json",
  "x11rb",
 ]

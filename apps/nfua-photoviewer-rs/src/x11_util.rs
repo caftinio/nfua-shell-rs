@@ -314,6 +314,7 @@ pub enum CursorKind {
     OpenHand,
     ClosedHand,
     Pointer,
+    Crosshair,
     Blank,
 }
 
@@ -321,6 +322,7 @@ pub struct ThemedCursors {
     open_hand: u32,
     closed_hand: u32,
     pointer: u32,
+    crosshair: u32,
     blank: u32,
     current: CursorKind,
 }
@@ -341,10 +343,16 @@ impl ThemedCursors {
         let pointer = argb_fmt
             .and_then(|fmt| load_themed_cursor(conn, root, fmt, &["pointer", "hand2"], target_px))
             .unwrap_or(x11rb::NONE);
+        let crosshair = argb_fmt
+            .and_then(|fmt| {
+                load_themed_cursor(conn, root, fmt, &["crosshair", "tcross", "cross"], target_px)
+            })
+            .unwrap_or(x11rb::NONE);
         Self {
             open_hand,
             closed_hand,
             pointer,
+            crosshair,
             blank,
             current: CursorKind::Default,
         }
@@ -360,13 +368,20 @@ impl ThemedCursors {
             CursorKind::OpenHand => self.open_hand,
             CursorKind::ClosedHand => self.closed_hand,
             CursorKind::Pointer => self.pointer,
+            CursorKind::Crosshair => self.crosshair,
             CursorKind::Blank => self.blank,
         };
         let _ = conn.change_window_attributes(win, &ChangeWindowAttributesAux::new().cursor(cid));
     }
 
     pub fn release(&self, conn: &RustConnection) {
-        for cid in [self.open_hand, self.closed_hand, self.pointer, self.blank] {
+        for cid in [
+            self.open_hand,
+            self.closed_hand,
+            self.pointer,
+            self.crosshair,
+            self.blank,
+        ] {
             if cid != x11rb::NONE {
                 let _ = conn.free_cursor(cid);
             }

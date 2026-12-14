@@ -1418,4 +1418,58 @@ mod tests {
         assert!(row.copy_btn.right() <= row.adv_btn.x);
         assert!(row.adv_btn.right() <= row.stop_btn.x);
     }
+
+    #[test]
+    fn scale_change_renders_crisp_and_preserves_cpl_state() {
+        use nfua_common_rs::icon_loader::IconLoader;
+        use nfua_common_rs::monitor_scale::{WindowScale, WindowScaleValue};
+        use nfua_common_rs::shm_surface::ShmSurface;
+        use nfua_common_rs::text::TextEngine;
+        let Some(mut text) = TextEngine::new(None) else {
+            return;
+        };
+        let mut icons = IconLoader::new();
+        let pal = theme_pal::Palette::for_mode(true, "#0067c0");
+        let st = cpl::CplState {
+            wanted: Some(SwitchState {
+                discovery: true,
+                filesharing: true,
+                protected: true,
+                public: false,
+            }),
+            ..Default::default()
+        };
+        let mut scroll_y = 0i32;
+        let mut ws = WindowScale::detached(1, 2.0);
+        for &(pct, want) in &[(100u16, 1.0f32), (150, 1.5), (200, 2.0)] {
+            let ch = ws
+                .apply(WindowScaleValue { pct, gen: 1, monitor: 1 })
+                .expect("scale change");
+            assert!((ch.new - want).abs() < 1e-4);
+            icons.clear();
+            let w = (820.0 * ch.new).round() as i32;
+            let h = (660.0 * ch.new).round() as i32;
+            let mut surf = ShmSurface::new_offscreen(w as u32, h as u32);
+            let hit = cpl::render_cpl_frame(
+                &mut surf,
+                &mut text,
+                &mut icons,
+                &st,
+                w,
+                h,
+                &mut scroll_y,
+                -1,
+                -1,
+                ch.new,
+                &pal,
+            );
+            assert!(surf.pixels().iter().any(|&b| b != 0));
+            assert!(hit.add_share_btn.w > 0);
+            let w_st = st.wanted.as_ref().unwrap();
+            assert!(w_st.discovery && w_st.filesharing);
+        }
+        let csrc = include_str!("cpl.rs");
+        assert!(csrc.contains("WindowScale::attach(conn, win.root, win.window, scale)"));
+        assert!(csrc.contains("win_scale.on_event(conn, &ev)"));
+    }
 }

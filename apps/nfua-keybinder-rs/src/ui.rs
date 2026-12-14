@@ -28,6 +28,7 @@ use nfua_common_rs::wheel::WheelCoalescer;
 use nfua_common_rs::window_geom::{self, SavedGeom, WindowGeomStore};
 use nfua_common_rs::xcursor::{CursorKind, CursorManager};
 use nfua_common_rs::inotify::FileWatcher;
+use nfua_common_rs::monitor_scale::WindowScale;
 use nfua_common_rs::xkb::{self as common_xkb, CoreKeymap};
 use serde_json::Value;
 use std::collections::HashSet;
@@ -37,9 +38,12 @@ use std::path::PathBuf;
 use std::process::Command;
 use std::time::{Duration, Instant};
 use x11rb::connection::Connection;
-use x11rb::protocol::xproto::{ConnectionExt, EventMask, KeyButMask, KeyPressEvent};
+use x11rb::protocol::xproto::{
+    AtomEnum, ConnectionExt, EventMask, KeyButMask, KeyPressEvent, PropMode,
+};
 use x11rb::protocol::Event;
 use x11rb::rust_connection::RustConnection;
+use x11rb::wrapper::ConnectionExt as WrapperConnectionExt;
 
 /// Fallback re-read of the shell theme when no inotify watch could be set up.
 const THEME_POLL_FALLBACK: Duration = Duration::from_secs(5);
@@ -609,8 +613,11 @@ fn paint_window(
             );
             let drawn = surf.draw_text(text, sr.x as i32 + pad, ty, right_lim, &el, 12.5, scale, FontRole::UiRegular, pal.text);
             if st.search_focused {
-                let cx = (sr.x as i32 + pad + drawn + 1).min(right_lim);
-                surf.fill_rect(cx, (sr.y + 5.0 * scale) as i32, scale.max(1.0) as i32, (sr.h - 10.0 * scale) as i32, pal.select);
+                let cx = (sr.x.round() as i32 + pad + drawn + 1).min(right_lim);
+                let cy0 = (sr.y + 5.0 * scale).round() as i32;
+                let cy1 = (sr.bottom() - 5.0 * scale).round() as i32;
+                let cw = scale.round().max(1.0) as i32;
+                surf.fill_rect(cx, cy0, cw, (cy1 - cy0).max(1), pal.select);
             }
             // Clear '×' button
             let cr = st.rects.search_clear;
@@ -825,7 +832,11 @@ fn paint_window(
         let tr = st.rects.table_rect;
         let th = st.rects.table_header;
         let tb = st.rects.table_body;
-        surf.fill_rect(tr.x as i32, tr.y as i32, tr.w as i32, tr.h as i32, pal.board);
+        let (tr_x, tr_y, tr_w, tr_h) = tr.snap_edges();
+        let (th_x, th_y, th_w, th_h) = th.snap_edges();
+        let (tb_x, tb_y, tb_w, tb_h) = tb.snap_edges();
+        let bdr = scale.round().max(1.0) as i32;
+        surf.fill_rect(tr_x, tr_y, tr_w, tr_h, pal.board);
 
         let cols = [
             ("Keys", 0.14f32),
@@ -834,19 +845,22 @@ fn paint_window(
             ("Comes from", 0.25),
             ("State", 0.14),
         ];
-        surf.fill_rect(th.x as i32, th.y as i32, th.w as i32, th.h as i32, pal.key_bottom);
+        surf.fill_rect(th_x, th_y, th_w, th_h, pal.key_bottom);
         let (h_asc, h_desc, _) = text.line_metrics(12.0, scale, FontRole::UiRegular);
-        let hty = th.y as i32 + (th.h as i32 + h_asc - h_desc.abs()) / 2;
+        let hty = th_y + (th_h + h_asc - h_desc.abs()) / 2;
         let mut col_xs = [0i32; 6];
         let mut acc = th.x;
+        let pad6 = (6.0 * scale).round() as i32;
+        let pad4 = (4.0 * scale).round() as i32;
         for (i, &(hdr, frac)) in cols.iter().enumerate() {
-            col_xs[i] = acc as i32;
-            let cw = if i == 4 { th.right() - acc } else { (th.w * frac).round() };
+            col_xs[i] = acc.round() as i32;
+            let next_acc = if i == 4 { th.right() } else { acc + (th.w * frac).round() };
+            let next_x = next_acc.round() as i32;
             surf.draw_text(
                 text,
-                col_xs[i] + (6.0 * scale) as i32,
+                col_xs[i] + pad6,
                 hty,
-                (acc + cw - 4.0 * scale) as i32,
+                next_x - pad4,
                 hdr,
                 12.0,
                 scale,
@@ -854,19 +868,19 @@ fn paint_window(
                 pal.text_dim,
             );
             if i < 4 {
-                surf.fill_rect((acc + cw) as i32, th.y as i32, scale.round().max(1.0) as i32, th.h as i32, pal.board_line);
+                surf.fill_rect(next_x, th_y, bdr, th_h, pal.board_line);
             }
-            acc += cw;
+            acc = next_acc;
         }
-        col_xs[5] = th.right() as i32;
+        col_xs[5] = th.right().round() as i32;
 
         let rows = st.panel_bindings();
         let row_h = (22.0 * scale).round() as i32;
-        let vis_rows = ((tb.h as i32) / row_h).max(1) as usize;
+        let vis_rows = (tb_h / row_h).max(1) as usize;
         let (r_asc, r_desc, _) = text.line_metrics(12.5, scale, FontRole::UiRegular);
 
         for (vi, b) in rows.iter().enumerate().skip(st.table_scroll).take(vis_rows) {
-            let ry = tb.y as i32 + ((vi - st.table_scroll) as i32) * row_h;
+            let ry = tb_y + ((vi - st.table_scroll) as i32) * row_h;
             let bg = if vi == st.selected_row {
                 pal.sel_row
             } else if vi % 2 == 1 {
@@ -874,7 +888,7 @@ fn paint_window(
             } else {
                 pal.board
             };
-            surf.fill_rect(tb.x as i32 + 1, ry, tb.w as i32 - 2, row_h, bg);
+            surf.fill_rect(tb_x + bdr, ry, (tb_w - 2 * bdr).max(0), row_h, bg);
             let fg = if b.state == "active" { pal.text } else { pal.text_dim };
             let mut st_str = match b.state.as_str() {
                 "active" => "in use",
@@ -896,20 +910,20 @@ fn paint_window(
             ];
             let rty = ry + (row_h + r_asc - r_desc.abs()) / 2;
             for (ci, (val, col)) in cells.iter().enumerate() {
-                let x0 = col_xs[ci] + (6.0 * scale) as i32;
-                let x1 = col_xs[ci + 1] - (4.0 * scale) as i32;
+                let x0 = col_xs[ci] + pad6;
+                let x1 = col_xs[ci + 1] - pad4;
                 let el = text.elide_right(val, (x1 - x0).max(8), 12.5, scale, FontRole::UiRegular);
                 surf.draw_text(text, x0, rty, x1, &el, 12.5, scale, FontRole::UiRegular, *col);
             }
         }
-        surf.stroke_rect(tr.x as i32, tr.y as i32, tr.w as i32, tr.h as i32, scale.round().max(1.0) as i32, pal.board_line);
+        surf.stroke_rect(tr_x, tr_y, tr_w, tr_h, bdr, pal.board_line);
     }
 
     // Splitter grip dots
     {
         let sp_r = st.rects.splitter;
-        let cx = (sp_r.x + sp_r.w * 0.5) as i32;
-        let cy = (sp_r.y + sp_r.h * 0.5) as i32;
+        let cx = (sp_r.x + sp_r.w * 0.5).round() as i32;
+        let cy = (sp_r.y + sp_r.h * 0.5).round() as i32;
         let dot = (2.0 * scale).round().max(1.0) as i32;
         for dy in -3..=3 {
             surf.fill_rect(cx - dot / 2, cy + dy * (dot + 2), dot, dot, pal.text_dim);
@@ -919,8 +933,10 @@ fn paint_window(
     // Details pane (right)
     {
         let dr = st.rects.details_rect;
-        surf.fill_rect(dr.x as i32, dr.y as i32, dr.w as i32, dr.h as i32, pal.board);
-        surf.stroke_rect(dr.x as i32, dr.y as i32, dr.w as i32, dr.h as i32, scale.round().max(1.0) as i32, pal.board_line);
+        let (dr_x, dr_y, dr_w, dr_h) = dr.snap_edges();
+        let bdr = scale.round().max(1.0) as i32;
+        surf.fill_rect(dr_x, dr_y, dr_w, dr_h, pal.board);
+        surf.stroke_rect(dr_x, dr_y, dr_w, dr_h, bdr, pal.board_line);
 
         let pad = (12.0 * scale) as i32;
         let x0 = dr.x as i32 + pad;
@@ -1538,7 +1554,17 @@ pub fn run_window(opts: LaunchOpts) -> i32 {
         eprintln!("{APP}: cannot connect to X display");
         return 1;
     };
-    let scale = shm_surface::detect_scale_strict(Some(&conn), screen_num);
+    let geom_store = WindowGeomStore::for_app("keybinder").ok();
+    let fallback_scale = shm_surface::detect_scale_strict(Some(&conn), screen_num);
+    let place_hint = if opts.shot_path.is_none() && !opts.standalone {
+        geom_store
+            .as_ref()
+            .and_then(|s| s.load("main", fallback_scale))
+            .map(|g| (g.x + g.w as i32 / 2, g.y + g.h as i32 / 2))
+    } else {
+        None
+    };
+    let mut scale = WindowScale::guess(&conn, screen_num, place_hint);
     let depth = conn.setup().roots[screen_num].root_depth;
 
     let result = readers::collect();
@@ -1550,7 +1576,6 @@ pub fn run_window(opts: LaunchOpts) -> i32 {
         }
     }
 
-    let geom_store = WindowGeomStore::for_app("keybinder").ok();
     let def_w = (DEFAULT_W_LOGICAL * scale).round() as u32;
     let def_h = (DEFAULT_H_LOGICAL * scale).round() as u32;
     let min_w = (MIN_W_LOGICAL * scale).round() as u32;
@@ -1583,6 +1608,7 @@ pub fn run_window(opts: LaunchOpts) -> i32 {
     };
     window_geom::set_window_title(&conn, win.window, NAME);
     window_geom::set_wm_class(&conn, win.window, APP, APP);
+    let mut win_scale = WindowScale::attach(&conn, win.root, win.window, scale);
 
     let mut surf = ShmSurface::new(&conn);
     surf.ensure_size(&conn, ww, wh);
@@ -1639,6 +1665,29 @@ pub fn run_window(opts: LaunchOpts) -> i32 {
                 // X server gone (logout, crash): leave instead of spinning on a dead socket.
                 Err(_) => break 'main,
             };
+            if let Some(ch) = win_scale.on_event(&conn, &ev) {
+                scale = ch.new;
+                icons.clear();
+                cursors.release(&conn);
+                cursors = CursorManager::new(&conn, screen_num, scale);
+                let min_w = (MIN_W_LOGICAL * scale).round() as u32;
+                let min_h = (MIN_H_LOGICAL * scale).round() as u32;
+                let mut hints = [0u32; 18];
+                hints[0] = 1 << 4; // PMinSize
+                hints[5] = min_w;
+                hints[6] = min_h;
+                let _ = conn.change_property32(
+                    PropMode::REPLACE,
+                    win.window,
+                    AtomEnum::WM_NORMAL_HINTS,
+                    AtomEnum::WM_SIZE_HINTS,
+                    &hints,
+                );
+                st.dragging_split = false;
+                st.hover_pos = (-1.0, -1.0);
+                st.canvas.hover_key = None;
+                dirty = true;
+            }
             match ev {
                 Event::Expose(e) if e.window == win.window && e.count == 0 => {
                     let _ = surf.present(&conn, win.window, win.gc, depth);

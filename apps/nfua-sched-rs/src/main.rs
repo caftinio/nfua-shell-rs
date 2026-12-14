@@ -8,15 +8,18 @@ mod fence;
 mod gpu_prio;
 mod irq_pin;
 mod safe_write;
+mod silicon_link;
 #[cfg(test)]
 mod testfs;
 mod topo;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::env;
+use std::ffi::CString;
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
-use std::os::raw::{c_char, c_int, c_uint, c_void};
+use std::os::raw::{c_char, c_int, c_long, c_uint, c_void};
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::io::AsRawFd;
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -41,6 +44,7 @@ const IPC_IO_TIMEOUT_MS: u64 = 100;
 const MAX_ACCEPTS_PER_WAKE: usize = 32;
 const PRUNE_INTERVAL_SECS: u64 = 5;
 const GAMEMODE_POLL_SECS: u64 = 1;
+const GAMEMODE_POLL_IDLE_SECS: u64 = 2;
 const IRQ_REFRESH_SECS: u64 = 30;
 const CPUFREQ_SAVED_STATE_PATH: &str = "/run/nfua-sched/cpufreq-saved.tsv";
 const FENCE_SAVED_STATE_PATH: &str = "/run/nfua-sched/fence-saved.tsv";
@@ -49,6 +53,7 @@ const FENCE_SYNC_SECS: u64 = 1;
 const MAX_GAMEMODE_SCHED_BYTES: u64 = 4_096;
 const MAX_GAMEMODE_STATE_BYTES: u64 = 65_536;
 const MAX_GPU_CLOCKS_CONFIG_BYTES: u64 = 16_384;
+const MAX_WM_FULLSCREEN_BYTES: u64 = 512;
 
 const O_NOFOLLOW_FLAG: c_int = 0x20000;
 const O_CLOEXEC_FLAG: c_int = 0x80000;
@@ -57,6 +62,19 @@ const O_NONBLOCK_FLAG: c_int = 0x00800;
 const SOL_SOCKET: c_int = 1;
 const SO_PEERCRED: c_int = 17;
 const POLLIN: i16 = 0x0001;
+const SYS_PIDFD_OPEN: c_long = 434;
+const RTLD_LAZY: c_int = 0x0001;
+const RTLD_LOCAL: c_int = 0x0000;
+const IN_NONBLOCK: c_int = 0x0000_0800;
+const IN_CLOEXEC: c_int = 0x0008_0000;
+const IN_CLOSE_WRITE: u32 = 0x0000_0008;
+const IN_MOVED_TO: u32 = 0x0000_0080;
+const IN_CREATE: u32 = 0x0000_0100;
+const IN_DELETE: u32 = 0x0000_0200;
+const IN_DELETE_SELF: u32 = 0x0000_0400;
+const IN_MOVE_SELF: u32 = 0x0000_0800;
+const IN_IGNORED: u32 = 0x0000_8000;
+const IN_WATCH_MASK: u32 = IN_CLOSE_WRITE | IN_MOVED_TO | IN_CREATE | IN_DELETE | IN_DELETE_SELF | IN_MOVE_SELF;
 
 const CLASS_AUDIO_RT: u8 = 1;
 const CLASS_SHELL_WM: u8 = 2;
@@ -113,6 +131,7 @@ struct SchedCfgVal {
     nr_online_cpus: u32,
     gpu_irq_mask: u64,
     prefcore_top_mask: u64,
+    rs_hot_kaddr: u64,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -125,6 +144,7 @@ struct TuneOverrides {
     game_demote_ms: Option<u32>,
     gpu_irq_mask: u64,
     prefcore_top_mask: u64,
+    rs_hot_kaddr: u64,
 }
 
 #[repr(C)]
@@ -143,10 +163,19 @@ struct PollFd {
     revents: i16,
 }
 
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct InotifyEventHdr {
+    wd: c_int,
+    mask: u32,
+    cookie: u32,
+    len: u32,
+}
+
 extern "C" {
     fn geteuid() -> u32;
     fn getpid() -> c_int;
-    fn sysconf(name: c_int) -> std::os::raw::c_long;
+    fn sysconf(name: c_int) -> c_long;
     fn signal(sig: c_int, handler: extern "C" fn(c_int)) -> usize;
     fn siginterrupt(sig: c_int, flag: c_int) -> c_int;
     fn umask(mask: c_uint) -> c_uint;
@@ -158,6 +187,15 @@ extern "C" {
         optlen: *mut c_uint,
     ) -> c_int;
     fn poll(fds: *mut PollFd, nfds: usize, timeout: c_int) -> c_int;
+    fn read(fd: c_int, buf: *mut c_void, count: usize) -> isize;
+    fn close(fd: c_int) -> c_int;
+    fn syscall(number: c_long, ...) -> c_long;
+    fn inotify_init1(flags: c_int) -> c_int;
+    fn inotify_add_watch(fd: c_int, pathname: *const c_char, mask: u32) -> c_int;
+    fn inotify_rm_watch(fd: c_int, wd: c_int) -> c_int;
+    fn dlopen(filename: *const c_char, flags: c_int) -> *mut c_void;
+    fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
+    fn dlclose(handle: *mut c_void) -> c_int;
 }
 
 extern "C" fn on_signal(_sig: c_int) {
@@ -282,6 +320,7 @@ fn build_cfg_tuned(topo: &topo::SystemTopo, mode: u32, tune: TuneOverrides) -> S
         nr_online_cpus: topo.nr_online_cpus.max(1),
         gpu_irq_mask: tune.gpu_irq_mask,
         prefcore_top_mask: tune.prefcore_top_mask,
+        rs_hot_kaddr: tune.rs_hot_kaddr,
     }
 }
 
@@ -766,7 +805,9 @@ fn desktop_mem_floor(max_mem: u32, user_floor: Option<u32>) -> u32 {
 }
 
 /// How often the anti-jelly watchdog reads the live memory clock while a floor is locked.
-const GPU_DRIFT_CHECK_EVERY: Duration = Duration::from_secs(15);
+const GPU_DRIFT_CHECK_EVERY: Duration = Duration::from_secs(60);
+/// Base wait between two re-lock attempts when the driver keeps refusing the floor.
+const GPU_RELOCK_BACKOFF_BASE: Duration = Duration::from_secs(15);
 /// Longest wait between two re-lock attempts when the driver keeps refusing the floor.
 const GPU_RELOCK_BACKOFF_MAX: Duration = Duration::from_secs(300);
 
@@ -813,7 +854,7 @@ fn gpu_drift_action(
 /// Wait before the next re-lock after `failed_streak` re-locks that did not hold: 15 s, 30 s, 60 s,
 /// ... up to 5 min, so a driver that refuses the floor is never hammered.
 fn gpu_relock_backoff(failed_streak: u32) -> Duration {
-    GPU_DRIFT_CHECK_EVERY
+    GPU_RELOCK_BACKOFF_BASE
         .saturating_mul(1u32 << failed_streak.min(8))
         .min(GPU_RELOCK_BACKOFF_MAX)
 }
@@ -914,6 +955,7 @@ const GPU_RETRY_AFTER: Duration = Duration::from_secs(15);
 const GPU_SAVED_STATE_PATH: &str = "/run/nfua-sched/gpu-locked";
 
 /// Run a command with a deadline; `Some(stdout)` only when it exited 0 in time.
+/// Uses `pidfd_open` + `poll(2)` so waiting generates 0 polling wakeups.
 fn run_bounded(bin: &str, args: &[&str], timeout: Duration, capture: bool) -> Option<Vec<u8>> {
     let mut child = process::Command::new(bin)
         .args(args)
@@ -923,15 +965,55 @@ fn run_bounded(bin: &str, args: &[&str], timeout: Duration, capture: bool) -> Op
         .spawn()
         .ok()?;
     let deadline = Instant::now() + timeout;
+    let pid = child.id() as c_int;
+    let pidfd = if pid > 0 {
+        unsafe { syscall(SYS_PIDFD_OPEN, pid, 0 as c_uint) as c_int }
+    } else {
+        -1
+    };
+    let collect = |child: &mut process::Child, status: process::ExitStatus| -> Option<Vec<u8>> {
+        let mut out = Vec::new();
+        if let Some(mut so) = child.stdout.take() {
+            let _ = so.read_to_end(&mut out);
+        }
+        status.success().then_some(out)
+    };
+    if pidfd >= 0 {
+        let mut exited = false;
+        loop {
+            let rem = deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                break;
+            }
+            let wait_ms = rem.as_micros().div_ceil(1000).min(i32::MAX as u128) as c_int;
+            let mut pfd = PollFd { fd: pidfd, events: POLLIN, revents: 0 };
+            let rc = unsafe { poll(&mut pfd, 1, wait_ms) };
+            if rc > 0 {
+                exited = true;
+                break;
+            }
+            if rc == 0 {
+                break;
+            }
+            // Interrupted by signal (EINTR): re-check deadline.
+        }
+        unsafe { close(pidfd) };
+        if exited {
+            if let Ok(status) = child.wait() {
+                return collect(&mut child, status);
+            }
+        } else if let Ok(Some(status)) = child.try_wait() {
+            return collect(&mut child, status);
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+        eprintln!("nfua-sched: warning: {bin} {} timed out after {}s", args.join(" "), timeout.as_secs());
+        return None;
+    }
+    // Fallback if pidfd_open returned ESRCH (already exited) or ENOSYS (sandboxed kernel).
     loop {
         match child.try_wait() {
-            Ok(Some(status)) => {
-                let mut out = Vec::new();
-                if let Some(mut so) = child.stdout.take() {
-                    let _ = so.read_to_end(&mut out);
-                }
-                return status.success().then_some(out);
-            }
+            Ok(Some(status)) => return collect(&mut child, status),
             Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(10)),
             _ => {
                 let _ = child.kill();
@@ -941,6 +1023,115 @@ fn run_bounded(bin: &str, args: &[&str], timeout: Duration, capture: bool) -> Op
             }
         }
     }
+}
+
+/// Zero-fork NVML live clock reader loaded lazily via `dlopen("libnvidia-ml.so.1")`.
+/// Falls back cleanly to `nvidia-smi` if the library is absent or rejects the query.
+const NVML_SUCCESS: c_int = 0;
+const NVML_CLOCK_MEM: c_uint = 2;
+
+type NvmlInitFn = unsafe extern "C" fn() -> c_int;
+type NvmlShutdownFn = unsafe extern "C" fn() -> c_int;
+type NvmlHandleByIndexFn = unsafe extern "C" fn(c_uint, *mut *mut c_void) -> c_int;
+type NvmlHandleByPciFn = unsafe extern "C" fn(*const c_char, *mut *mut c_void) -> c_int;
+type NvmlGetClockFn = unsafe extern "C" fn(*mut c_void, c_uint, *mut c_uint) -> c_int;
+type NvmlGetPstateFn = unsafe extern "C" fn(*mut c_void, *mut c_uint) -> c_int;
+
+struct NvmlProbe {
+    lib: *mut c_void,
+    shutdown: NvmlShutdownFn,
+    by_index: NvmlHandleByIndexFn,
+    by_pci: NvmlHandleByPciFn,
+    get_clock: NvmlGetClockFn,
+    get_pstate: NvmlGetPstateFn,
+}
+
+impl NvmlProbe {
+    fn open() -> Option<Self> {
+        Self::open_lib(b"libnvidia-ml.so.1\0")
+    }
+
+    fn open_lib(soname_nul: &[u8]) -> Option<Self> {
+        if soname_nul.last() != Some(&0) {
+            return None;
+        }
+        unsafe {
+            let lib = dlopen(soname_nul.as_ptr().cast(), RTLD_LAZY | RTLD_LOCAL);
+            if lib.is_null() {
+                return None;
+            }
+            let sym = |name: &[u8]| -> *mut c_void { dlsym(lib, name.as_ptr().cast()) };
+            let p_init = sym(b"nvmlInit_v2\0");
+            let p_shut = sym(b"nvmlShutdown\0");
+            let p_idx = sym(b"nvmlDeviceGetHandleByIndex_v2\0");
+            let p_pci = sym(b"nvmlDeviceGetHandleByPciBusId_v2\0");
+            let p_clk = sym(b"nvmlDeviceGetClockInfo\0");
+            let p_ps = sym(b"nvmlDeviceGetPerformanceState\0");
+            if p_init.is_null()
+                || p_shut.is_null()
+                || p_idx.is_null()
+                || p_pci.is_null()
+                || p_clk.is_null()
+                || p_ps.is_null()
+            {
+                dlclose(lib);
+                return None;
+            }
+            let init = std::mem::transmute::<*mut c_void, NvmlInitFn>(p_init);
+            if init() != NVML_SUCCESS {
+                dlclose(lib);
+                return None;
+            }
+            Some(Self {
+                lib,
+                shutdown: std::mem::transmute::<*mut c_void, NvmlShutdownFn>(p_shut),
+                by_index: std::mem::transmute::<*mut c_void, NvmlHandleByIndexFn>(p_idx),
+                by_pci: std::mem::transmute::<*mut c_void, NvmlHandleByPciFn>(p_pci),
+                get_clock: std::mem::transmute::<*mut c_void, NvmlGetClockFn>(p_clk),
+                get_pstate: std::mem::transmute::<*mut c_void, NvmlGetPstateFn>(p_ps),
+            })
+        }
+    }
+
+    fn query_mem_clock(&self, card: &str) -> Option<(u32, Option<String>)> {
+        let mut dev: *mut c_void = std::ptr::null_mut();
+        let rc = if let Ok(idx) = card.parse::<u32>() {
+            unsafe { (self.by_index)(idx as c_uint, &mut dev) }
+        } else {
+            let c_bus = CString::new(card).ok()?;
+            unsafe { (self.by_pci)(c_bus.as_ptr(), &mut dev) }
+        };
+        if rc != NVML_SUCCESS || dev.is_null() {
+            return None;
+        }
+        let mut mem_mhz: c_uint = 0;
+        if unsafe { (self.get_clock)(dev, NVML_CLOCK_MEM, &mut mem_mhz) } != NVML_SUCCESS {
+            return None;
+        }
+        if !(1..=100_000).contains(&mem_mhz) {
+            return None;
+        }
+        let mut pstate: c_uint = 32;
+        let ps_str = if unsafe { (self.get_pstate)(dev, &mut pstate) } == NVML_SUCCESS {
+            format_nvml_pstate(pstate)
+        } else {
+            None
+        };
+        Some((mem_mhz, ps_str))
+    }
+}
+
+impl Drop for NvmlProbe {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = (self.shutdown)();
+            let _ = dlclose(self.lib);
+        }
+    }
+}
+
+fn format_nvml_pstate(pstate: u32) -> Option<String> {
+    (pstate <= 15).then(|| format!("P{pstate}"))
 }
 
 /// Manages NVIDIA GPU & memory clock floors in sync with `nfua-sched` mode on ONE serialized
@@ -963,9 +1154,11 @@ struct EsportsGpuClockGuard {
     applied_card: String,
     ever_locked: bool,
     nvidia_smi: Option<&'static str>,
+    cached_cfg: GpuClocksConfig,
     max_clocks: Option<(u32, u32)>,
     last_probe: Option<Instant>,
     probe_attempts: u8,
+    shared_link: silicon_link::SharedLinkPage,
     worker_state: Option<Arc<(Mutex<GpuWorkerState>, Condvar)>>,
     worker_handle: Option<std::thread::JoinHandle<()>>,
 }
@@ -982,9 +1175,43 @@ impl EsportsGpuClockGuard {
         }
     }
 
-    /// The card's live memory clock and performance state (one bounded `nvidia-smi` query). The
-    /// caller has already made sure the card is awake.
-    fn live_mem_clock(bin: &str, card: &str) -> Option<(u32, Option<String>)> {
+    /// Refresh the cached `/etc/nfua/gpu-clocks.json` configuration (called on inotify change
+    /// or periodic fallback, avoiding per-second file reads on idle).
+    fn reload_config(&mut self) {
+        self.cached_cfg = Self::read_gpu_config();
+    }
+
+    /// Zero-syscall Cache Line 1 live clock read when Silicon Link v1 is active.
+    /// Returns:
+    /// - `Some(Err(()))`: GPU is D3 runtime-suspended (never wake!)
+    /// - `Some(Ok((mem_mhz, pstate)))`: live reading straight from shared RAM (~10 ns, 0 syscalls)
+    /// - `None`: Silicon Link absent/unloaded or clock unknown -> fall back to `NvmlProbe`/`nvidia-smi`.
+    fn live_mem_clock_from_link(
+        link: &silicon_link::SharedLinkPage,
+    ) -> Option<Result<(u32, Option<String>), ()>> {
+        let tel = link.read_gpu_telemetry()?;
+        if tel.d3_suspended {
+            return Some(Err(()));
+        }
+        if (1..=100_000).contains(&tel.mem_clk_mhz) {
+            return Some(Ok((tel.mem_clk_mhz, format_nvml_pstate(u32::from(tel.pstate)))));
+        }
+        None
+    }
+
+    /// The card's live memory clock and performance state: uses in-process NVML
+    /// (`libnvidia-ml.so.1`, ~50 us, zero fork/exec) when available, falling back to `nvidia-smi`.
+    /// The caller has already made sure the card is awake.
+    fn live_mem_clock(bin: &str, card: &str, nvml: &mut Option<NvmlProbe>, nvml_tried: &mut bool) -> Option<(u32, Option<String>)> {
+        if !*nvml_tried {
+            *nvml_tried = true;
+            *nvml = NvmlProbe::open();
+        }
+        if let Some(ref probe) = nvml {
+            if let Some(reading) = probe.query_mem_clock(card) {
+                return Some(reading);
+            }
+        }
         let out = run_bounded(
             bin,
             &["-i", card, "--query-gpu=clocks.mem,pstate", "--format=csv,noheader,nounits"],
@@ -997,13 +1224,30 @@ impl EsportsGpuClockGuard {
     /// One anti-jelly drift check of the confirmed job, run on the worker thread. Re-locks the
     /// floor when it was lost (another tool reset the clocks, a driver reload, a power plan) and
     /// logs the recovery. `failed_streak` counts re-locks in a row that did not hold.
-    fn drift_check(bin: &str, job: &GpuJob, journal: &Path, failed_streak: &mut u32, last_relock: &mut Option<Instant>) {
-        // Never wake a sleeping (D3) hybrid dGPU: no nvidia-smi at all while it sleeps.
-        if is_nvidia_gpu_runtime_suspended(&job.card) {
-            return;
-        }
+    #[allow(clippy::too_many_arguments)]
+    fn drift_check(
+        bin: &str,
+        job: &GpuJob,
+        journal: &Path,
+        link: &silicon_link::SharedLinkPage,
+        nvml: &mut Option<NvmlProbe>,
+        nvml_tried: &mut bool,
+        failed_streak: &mut u32,
+        last_relock: &mut Option<Instant>,
+    ) {
+        // Priority 1: Silicon Link Cache Line 1 (zero syscalls, zero NVML dlopen, checks D3 flag).
+        let live = match Self::live_mem_clock_from_link(link) {
+            Some(Err(())) => return,
+            Some(Ok(reading)) => Some(reading),
+            None => {
+                // Never wake a sleeping (D3) hybrid dGPU: no NVML / nvidia-smi at all while it sleeps.
+                if is_nvidia_gpu_runtime_suspended(&job.card) {
+                    return;
+                }
+                Self::live_mem_clock(bin, &job.card, nvml, nvml_tried)
+            }
+        };
         let floor = job.locked_mem_floor();
-        let live = Self::live_mem_clock(bin, &job.card);
         let (mem, pstate) = match &live {
             Some((m, p)) => (Some(*m), p.as_deref()),
             None => (None, None),
@@ -1036,6 +1280,24 @@ impl EsportsGpuClockGuard {
                 }
             }
         }
+    }
+
+    fn probe_clocks_with_link(
+        bin: &str,
+        card: &str,
+        link: &silicon_link::SharedLinkPage,
+    ) -> Option<(u32, u32)> {
+        if let Some(tel) = link.read_gpu_telemetry() {
+            if tel.d3_suspended {
+                return None;
+            }
+            if (500..=6000).contains(&tel.max_gr_clk_mhz)
+                && (500..=30000).contains(&tel.max_mem_clk_mhz)
+            {
+                return Some((tel.max_gr_clk_mhz, tel.max_mem_clk_mhz));
+            }
+        }
+        Self::probe_clocks(bin, card)
     }
 
     fn probe_clocks(bin: &str, card: &str) -> Option<(u32, u32)> {
@@ -1117,14 +1379,14 @@ impl EsportsGpuClockGuard {
         .then(|| card.to_string())
     }
 
-    fn new() -> Self {
+    fn new(shared_link: silicon_link::SharedLinkPage) -> Self {
         let cfg = Self::read_gpu_config();
         let smi = ["/usr/bin/nvidia-smi", "/usr/local/bin/nvidia-smi"]
             .into_iter()
             .find(|p| Path::new(p).is_file());
         // On battery or D3-suspended hybrid dGPU, defer probing so we never wake a sleeping dGPU.
         let max_clocks = if is_on_ac_power() {
-            smi.and_then(|bin| Self::probe_clocks(bin, &cfg.card))
+            smi.and_then(|bin| Self::probe_clocks_with_link(bin, &cfg.card, &shared_link))
         } else {
             None
         };
@@ -1154,6 +1416,7 @@ impl EsportsGpuClockGuard {
             ));
             let pair_bg = Arc::clone(&pair);
             let journal_bg = journal.clone();
+            let link_bg = shared_link.clone();
             let handle = std::thread::Builder::new()
                 .name("gpu-clock-guard".into())
                 .spawn(move || {
@@ -1161,6 +1424,8 @@ impl EsportsGpuClockGuard {
                     let mut last_check = Instant::now();
                     let mut failed_streak = 0u32;
                     let mut last_relock: Option<Instant> = None;
+                    let mut nvml: Option<NvmlProbe> = None;
+                    let mut nvml_tried = false;
                     loop {
                         let job = {
                             let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -1183,7 +1448,16 @@ impl EsportsGpuClockGuard {
                                     let watched = st.acked_job.clone().filter(|_| st.watch && st.last_fail.is_none());
                                     drop(st);
                                     if let Some(job) = watched {
-                                        Self::drift_check(bin, &job, &journal_bg, &mut failed_streak, &mut last_relock);
+                                        Self::drift_check(
+                                            bin,
+                                            &job,
+                                            &journal_bg,
+                                            &link_bg,
+                                            &mut nvml,
+                                            &mut nvml_tried,
+                                            &mut failed_streak,
+                                            &mut last_relock,
+                                        );
                                     }
                                     continue;
                                 }
@@ -1220,19 +1494,21 @@ impl EsportsGpuClockGuard {
         };
         Self {
             profile: GpuClockProfile::Unset,
-            applied_card: leftover.unwrap_or(cfg.card),
+            applied_card: leftover.unwrap_or_else(|| cfg.card.clone()),
             ever_locked: false,
             nvidia_smi: smi,
+            cached_cfg: cfg,
             max_clocks,
             last_probe: Some(Instant::now()),
             probe_attempts: u8::from(smi.is_some() && max_clocks.is_some()),
+            shared_link,
             worker_state,
             worker_handle,
         }
     }
 
     fn sync_mode(&mut self, mode: u32, on_ac: bool) {
-        let cfg = Self::read_gpu_config();
+        let cfg = self.cached_cfg.clone();
         let target = if !on_ac || mode == MODE_BATTERY {
             GpuClockProfile::Adaptive
         } else if mode == MODE_ESPORTS {
@@ -1271,7 +1547,7 @@ impl EsportsGpuClockGuard {
             if self.probe_attempts < 12 && due {
                 self.last_probe = Some(Instant::now());
                 self.probe_attempts += 1;
-                self.max_clocks = Self::probe_clocks(bin, &cfg.card);
+                self.max_clocks = Self::probe_clocks_with_link(bin, &cfg.card, &self.shared_link);
             }
             if self.max_clocks.is_none() {
                 return;
@@ -2032,7 +2308,11 @@ fn parse_gamemode_state_json(text: &str) -> Option<(bool, Vec<u32>)> {
 
 /// Verify `/proc/<pid>/status` real UID matches `expected_uid` so a user can only tag own processes.
 fn proc_owned_by_uid(pid: u32, expected_uid: u32) -> bool {
-    let Ok(status) = fs::read_to_string(format!("/proc/{pid}/status")) else {
+    proc_owned_by_uid_at(Path::new("/proc"), pid, expected_uid)
+}
+
+fn proc_owned_by_uid_at(proc_root: &Path, pid: u32, expected_uid: u32) -> bool {
+    let Ok(status) = fs::read_to_string(proc_root.join(format!("{pid}/status"))) else {
         return false;
     };
     for line in status.lines() {
@@ -2044,6 +2324,130 @@ fn proc_owned_by_uid(pid: u32, expected_uid: u32) -> bool {
         }
     }
     false
+}
+
+/// Read PPid from `<proc_root>/<pid>/stat` safely (handling spaces/parens inside `comm`).
+fn proc_ppid_at(proc_root: &Path, pid: u32) -> Option<u32> {
+    let text = fs::read_to_string(proc_root.join(format!("{pid}/stat"))).ok()?;
+    let after = text.rsplit_once(')')?.1;
+    let ppid = after.split_whitespace().nth(1)?.parse::<u32>().ok()?;
+    (ppid > 1 && ppid != pid).then_some(ppid)
+}
+
+/// Parse `{"active":true|false,"pid":<u32>,"seq":<u64>}` from `$XDG_RUNTIME_DIR/nfua/wm-fullscreen.json`.
+fn parse_wm_fullscreen_json(text: &str) -> Option<(bool, u32, u64)> {
+    let active_val = find_top_level_json_field(text, "active")?;
+    let literal = |s: &str, word: &str| {
+        s.strip_prefix(word).is_some_and(|rest| {
+            rest.as_bytes()
+                .first()
+                .map(|c| matches!(c, b',' | b'}' | b' ' | b'\t' | b'\r' | b'\n'))
+                .unwrap_or(true)
+        })
+    };
+    let active = if literal(active_val, "true") {
+        true
+    } else if literal(active_val, "false") {
+        false
+    } else {
+        return None;
+    };
+    let parse_u64 = |field: &str| -> Option<u64> {
+        let raw = find_top_level_json_field(text, field)?;
+        let end = raw
+            .bytes()
+            .position(|c| !c.is_ascii_digit())
+            .unwrap_or(raw.len());
+        (end > 0).then(|| raw[..end].parse::<u64>().ok()).flatten()
+    };
+    let pid = parse_u64("pid").and_then(|v| u32::try_from(v).ok()).unwrap_or(0);
+    let seq = parse_u64("seq").unwrap_or(0);
+    Some((active, pid, seq))
+}
+
+/// Read active fullscreen `(pid, uid)` hints from `<run_user_dir>/<uid>/nfua/wm-fullscreen.json`.
+/// Enforces `O_NOFOLLOW`, regular file, `<= 512 B`, file owner == `<uid>`, and `/proc/<pid>/status`
+/// real UID == `<uid>` (zero privilege escalation / spoof rejection).
+fn read_wm_fullscreen_pids_at(run_user_dir: &Path, proc_root: &Path) -> Vec<(u32, u32)> {
+    let mut out = Vec::new();
+    let Ok(entries) = fs::read_dir(run_user_dir) else {
+        return out;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(uid_str) = name.to_str() else {
+            continue;
+        };
+        let Ok(uid) = uid_str.parse::<u32>() else {
+            continue;
+        };
+        let path = entry.path().join("nfua/wm-fullscreen.json");
+        let Ok(Some(text)) = read_bounded_regular_file(&path, Some(uid), MAX_WM_FULLSCREEN_BYTES) else {
+            continue;
+        };
+        if let Some((true, pid, _seq)) = parse_wm_fullscreen_json(&text) {
+            if pid > 1 && proc_owned_by_uid_at(proc_root, pid, uid) {
+                out.push((pid, uid));
+            }
+        }
+    }
+    out
+}
+
+/// Cross-check UID-verified fullscreen PIDs against `nvidia_rs` Silicon Link 3D PIDs (`tsgs_gr > 0`)
+/// directly or within an ancestor/descendant chain of depth <= 4 (owned by the same UID).
+/// Non-3D fullscreen windows (terminals, browsers) return empty (zero false positives).
+fn corroborate_wm_fullscreen_3d_pids(
+    wm_pids: &[(u32, u32)],
+    active_3d_pids: &HashSet<u32>,
+    proc_root: &Path,
+) -> BTreeSet<u32> {
+    let mut confirmed = BTreeSet::new();
+    if wm_pids.is_empty() || active_3d_pids.is_empty() {
+        return confirmed;
+    }
+    const MAX_TREE_DEPTH: usize = 4;
+    for &(wm_pid, uid) in wm_pids {
+        if active_3d_pids.contains(&wm_pid) {
+            confirmed.insert(wm_pid);
+            continue;
+        }
+        // Walk ancestors of wm_pid (depth <= 4).
+        let mut cur = wm_pid;
+        let mut matched = false;
+        for _ in 0..MAX_TREE_DEPTH {
+            let Some(ppid) = proc_ppid_at(proc_root, cur) else {
+                break;
+            };
+            if active_3d_pids.contains(&ppid) && proc_owned_by_uid_at(proc_root, ppid, uid) {
+                confirmed.insert(ppid);
+                matched = true;
+                break;
+            }
+            cur = ppid;
+        }
+        if matched {
+            continue;
+        }
+        // Walk ancestors of each active 3D PID (depth <= 4) to match Steam/Proton child processes.
+        for &p3d in active_3d_pids {
+            if !proc_owned_by_uid_at(proc_root, p3d, uid) {
+                continue;
+            }
+            let mut c = p3d;
+            for _ in 0..MAX_TREE_DEPTH {
+                let Some(ppid) = proc_ppid_at(proc_root, c) else {
+                    break;
+                };
+                if ppid == wm_pid {
+                    confirmed.insert(p3d);
+                    break;
+                }
+                c = ppid;
+            }
+        }
+    }
+    confirmed
 }
 
 /// One user's Game Mode session as read from disk.
@@ -2176,26 +2580,28 @@ fn gamemode_visibility_warning(run_user: &Path, host_run_user: &Path) -> Option<
     ))
 }
 
-/// Move NIC / audio IRQs to the non-game CCD, each class on its own core away from the USB
-/// controller (multi-LLC only; GPU IRQs stay on the game CCD). `pin_usb` also moves the xHCI
-/// vectors onto the lowest core of that CCD.
+/// Move NIC / audio IRQs to the non-game CCD (each class on its own core away from USB) and
+/// co-locate GPU MSI/MSI-X IRQs onto non-prefcore core(s) inside CCD0 for L3 locality with render
+/// threads while leaving >= 4 golden CCD0 cores untouched. Returns the bitmask of pinned GPU IRQ
+/// CPUs (0 if none pinned).
 fn sync_irq_pins(
     pinner: &mut irq_pin::IrqPinner,
     topo: &topo::SystemTopo,
     pin_usb: bool,
+    silicon_gpu: Option<(&str, &[u32])>,
     verbose: bool,
     why: &str,
-) {
-    let Some((_, other)) = affinity::ccd_split(topo) else {
+) -> u64 {
+    let Some((ccd0, other)) = affinity::ccd_split(topo) else {
         if pinner.owned() > 0 {
             let st = pinner.restore();
             println!(
-                "nfua-sched: single LLC now, nic/audio irqs restored={} retrying={}",
+                "nfua-sched: single LLC now, irqs restored={} retrying={}",
                 st.moved,
                 pinner.owned()
             );
         }
-        return;
+        return 0;
     };
     let sys = Path::new("/sys");
     let mut lines = irq_pin::find_lines(sys);
@@ -2212,7 +2618,26 @@ fn sync_irq_pins(
     if pin_usb {
         lines.extend(usb);
     }
-    let plan = irq_pin::plan_targets(&lines, &other, &avoid);
+    let mut plan = irq_pin::plan_targets(&lines, &other, &avoid);
+
+    let raw_pref_mask = detect_prefcore_top_mask(topo, 0);
+    let prefcore_top: BTreeSet<u32> = ccd0
+        .iter()
+        .copied()
+        .filter(|&c| c < 64 && (raw_pref_mask & (1u64 << c)) != 0)
+        .collect();
+    let gpu_lines = irq_pin::find_gpu_lines(sys, silicon_gpu);
+    let gpu_plan = irq_pin::plan_gpu_targets(&gpu_lines, &ccd0, &prefcore_top);
+    let mut pinned_gpu_mask = 0u64;
+    for (_, cpus) in &gpu_plan {
+        for &c in cpus {
+            if c < 64 {
+                pinned_gpu_mask |= 1u64 << c;
+            }
+        }
+    }
+    plan.extend(gpu_plan);
+
     let st = pinner.apply_plan(&plan);
     if st.moved > 0 || st.unverified > 0 || verbose {
         let list: Vec<String> = plan
@@ -2220,8 +2645,9 @@ fn sync_irq_pins(
             .map(|(l, c)| format!("{}:{}->{}", l.irq, l.kind.as_str(), affinity::format_cpulist(c)))
             .collect();
         println!(
-            "nfua-sched: irqs on cpus {} avoiding {} ({why}) moved={} kept={} refused={} unverified={} [{}]",
+            "nfua-sched: irqs on other={} ccd0={} avoiding {} ({why}) moved={} kept={} refused={} unverified={} [{}]",
             affinity::format_cpulist(&other),
+            affinity::format_cpulist(&ccd0),
             if avoid.is_empty() { "none".into() } else { affinity::format_cpulist(&avoid) },
             st.moved,
             st.kept,
@@ -2230,6 +2656,23 @@ fn sync_irq_pins(
             list.join(" ")
         );
     }
+    if pinned_gpu_mask != 0 && topo.has_smt {
+        let ccd0_mask: u64 = ccd0.iter().filter(|&&c| c < 64).fold(0u64, |a, &c| a | (1u64 << c));
+        let mut sibs = 0u64;
+        for c in &topo.cpus {
+            if c.cpu < 64
+                && (pinned_gpu_mask & (1u64 << c.cpu)) != 0
+                && c.sibling_cpu >= 0
+                && c.sibling_cpu < 64
+            {
+                sibs |= 1u64 << (c.sibling_cpu as u32);
+            }
+        }
+        if sibs != 0 && (ccd0_mask & !(pinned_gpu_mask | sibs)).count_ones() >= 2 {
+            pinned_gpu_mask |= sibs;
+        }
+    }
+    pinned_gpu_mask
 }
 
 /// With `panic = "abort"` no destructor runs on a panic, so the hook undoes the CCD fence and the
@@ -2700,6 +3143,11 @@ impl GameGate {
         }
     }
 
+    /// True while esports is active, holding exit, or confirming a candidate game.
+    fn is_busy(&self) -> bool {
+        self.active || self.pending_exit.is_some() || !self.streak.is_empty()
+    }
+
     /// Filter raw detections (`pid -> (name, starttime)`) down to confirmed games.
     fn confirm(
         &mut self,
@@ -3094,6 +3542,9 @@ fn handle_ipc_line(
     mode_source: &mut &'static str,
     active_games: &BTreeMap<u32, String>,
     manual_tgids: &mut HashSet<u32>,
+    manual_tids: &mut HashSet<u32>,
+    gpu_prio_status: &str,
+    silicon_link_status: &str,
 ) -> String {
     let parts: Vec<&str> = line.split_whitespace().collect();
     if parts.is_empty() {
@@ -3144,7 +3595,7 @@ fn handle_ipc_line(
             let s = read_stats(sched.stats_map);
             let cfg = build_cfg_tuned(topo, *current_mode, tune);
             format!(
-                "OK mode={} source={} state={} topo={} ccd_iso={} games={} local={} audio={} wm={} game={} inter={} batch={} spill={} preempt={}\n",
+                "OK mode={} source={} state={} topo={} ccd_iso={} games={} local={} audio={} wm={} game={} inter={} batch={} spill={} preempt={} rescue={} budget={} gpu_prio={} silicon_link={}\n",
                 mode_name(*current_mode),
                 *mode_source,
                 sched_ext_state(),
@@ -3158,7 +3609,11 @@ fn handle_ipc_line(
                 s[4],
                 s[5],
                 s[6],
-                s[7]
+                s[7],
+                s[8],
+                s[9],
+                gpu_prio_status,
+                silicon_link_status
             )
         }
         "GAME_PID" | "WM_PID" | "AUDIO_PID" | "BG_PID" | "INTER_PID" if parts.len() >= 2 => {
@@ -3190,7 +3645,10 @@ fn handle_ipc_line(
             };
             match parts[1].parse::<u32>() {
                 Ok(tid) => match update_map(sched.tid_map, &tid, &cls) {
-                    Ok(()) => format!("OK tid={tid} class={cls}\n"),
+                    Ok(()) => {
+                        manual_tids.insert(tid);
+                        format!("OK tid={tid} class={cls}\n")
+                    }
                     Err(e) => format!("ERR {e}\n"),
                 },
                 Err(_) => "ERR invalid tid\n".into(),
@@ -3207,17 +3665,20 @@ fn handle_ipc_line(
             Err(_) => "ERR invalid pid\n".into(),
         },
         "CLEAR_TID" if parts.len() >= 2 => match parts[1].parse::<u32>() {
-            Ok(tid) => match delete_map(sched.tid_map, &tid) {
-                Ok(()) => format!("OK cleared_tid={tid}\n"),
-                Err(e) => format!("ERR {e}\n"),
-            },
+            Ok(tid) => {
+                manual_tids.remove(&tid);
+                match delete_map(sched.tid_map, &tid) {
+                    Ok(()) => format!("OK cleared_tid={tid}\n"),
+                    Err(e) => format!("ERR {e}\n"),
+                }
+            }
             Err(_) => "ERR invalid tid\n".into(),
         },
         "STATS" => {
             let s = read_stats(sched.stats_map);
             format!(
-                "OK local={} audio={} wm={} game={} inter={} batch={} spill={} preempt={}\n",
-                s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7]
+                "OK local={} audio={} wm={} game={} inter={} batch={} spill={} preempt={} rescue={} budget={}\n",
+                s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7], s[8], s[9]
             )
         }
         "QUIT" => {
@@ -3234,19 +3695,277 @@ fn sched_ext_state() -> String {
         .unwrap_or_else(|_| "unknown".into())
 }
 
-/// Sleep until the control socket or the ejection ring buffer is readable, or `timeout_ms`.
-fn wait_for_events(listener: Option<&UnixListener>, exit_fd: Option<c_int>, timeout_ms: i32) {
+/// Non-creating `inotify` watcher for `/etc/nfua/gpu-clocks.json` and `/run/user/*/nfua/gamemode`.
+/// Wakes `poll(2)` immediately on GameMode toggles (`Win+G`) or GPU config edits with 0 idle polling.
+struct SchedWatch {
+    fd: c_int,
+    gpu_dir: PathBuf,
+    run_user_dir: PathBuf,
+    gpu_wd: Option<c_int>,
+    run_user_wd: Option<c_int>,
+    gm_wds: HashMap<c_int, PathBuf>,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct WatchHits {
+    gpu_cfg: bool,
+    gamemode: bool,
+    wm_fullscreen: bool,
+}
+
+impl SchedWatch {
+    fn new(gpu_cfg_path: &Path, run_user_dir: &Path) -> Option<Self> {
+        let fd = unsafe { inotify_init1(IN_NONBLOCK | IN_CLOEXEC) };
+        if fd < 0 {
+            return None;
+        }
+        let gpu_dir = gpu_cfg_path.parent().unwrap_or_else(|| Path::new("/etc/nfua")).to_path_buf();
+        let mut w = Self {
+            fd,
+            gpu_dir,
+            run_user_dir: run_user_dir.to_path_buf(),
+            gpu_wd: None,
+            run_user_wd: None,
+            gm_wds: HashMap::new(),
+        };
+        w.arm();
+        Some(w)
+    }
+
+    fn fd(&self) -> c_int {
+        self.fd
+    }
+
+    fn add_dir_watch(&self, dir: &Path) -> Option<c_int> {
+        let meta = fs::symlink_metadata(dir).ok()?;
+        if !meta.file_type().is_dir() {
+            return None;
+        }
+        let c_dir = CString::new(dir.as_os_str().as_bytes()).ok()?;
+        let wd = unsafe { inotify_add_watch(self.fd, c_dir.as_ptr(), IN_WATCH_MASK) };
+        (wd >= 0).then_some(wd)
+    }
+
+    /// Arm watches on existing directories only (never creates directories).
+    fn arm(&mut self) {
+        if self.gpu_wd.is_none() {
+            self.gpu_wd = self.add_dir_watch(&self.gpu_dir);
+        }
+        if self.run_user_wd.is_none() {
+            self.run_user_wd = self.add_dir_watch(&self.run_user_dir);
+        }
+        let mut wanted_dirs: Vec<PathBuf> = Vec::new();
+        if let Ok(rd) = fs::read_dir(&self.run_user_dir) {
+            for ent in rd.flatten() {
+                let p = ent.path();
+                if !p.file_name().and_then(|n| n.to_str()).is_some_and(|s| s.bytes().all(|b| b.is_ascii_digit())) {
+                    continue;
+                }
+                let nfua = p.join("nfua");
+                let gm = nfua.join("gamemode");
+                if gm.is_dir() {
+                    wanted_dirs.push(gm);
+                }
+                if nfua.is_dir() {
+                    wanted_dirs.push(nfua);
+                } else if p.is_dir() {
+                    wanted_dirs.push(p);
+                }
+            }
+        }
+        let mut next_wds: HashMap<c_int, PathBuf> = HashMap::new();
+        for dir in wanted_dirs {
+            if let Some(wd) = self.add_dir_watch(&dir) {
+                next_wds.insert(wd, dir);
+            }
+        }
+        for &old_wd in self.gm_wds.keys() {
+            if !next_wds.contains_key(&old_wd) {
+                unsafe { inotify_rm_watch(self.fd, old_wd) };
+            }
+        }
+        self.gm_wds = next_wds;
+    }
+
+    fn drain(&mut self) -> WatchHits {
+        let mut hits = WatchHits::default();
+        let mut need_rearm = false;
+        let mut buf = [0u8; 4096];
+        let hdr_size = std::mem::size_of::<InotifyEventHdr>();
+        loop {
+            let n = unsafe { read(self.fd, buf.as_mut_ptr().cast(), buf.len()) };
+            if n <= 0 {
+                break;
+            }
+            let total = n as usize;
+            let mut off = 0usize;
+            while off + hdr_size <= total {
+                let ev: InotifyEventHdr = unsafe { std::ptr::read_unaligned(buf.as_ptr().add(off).cast()) };
+                let name_start = off + hdr_size;
+                let name_end = (name_start + ev.len as usize).min(total);
+                off = name_end;
+
+                let name = buf[name_start..name_end]
+                    .split(|&b| b == 0)
+                    .next()
+                    .and_then(|b| std::str::from_utf8(b).ok())
+                    .unwrap_or("");
+                let self_gone = ev.mask & (IN_DELETE_SELF | IN_MOVE_SELF | IN_IGNORED) != 0;
+
+                if Some(ev.wd) == self.gpu_wd {
+                    if self_gone {
+                        self.gpu_wd = None;
+                        need_rearm = true;
+                        hits.gpu_cfg = true;
+                    } else if name == "gpu-clocks.json" {
+                        hits.gpu_cfg = true;
+                    }
+                } else if Some(ev.wd) == self.run_user_wd {
+                    if self_gone {
+                        self.run_user_wd = None;
+                    }
+                    need_rearm = true;
+                    hits.gamemode = true;
+                } else if self.gm_wds.contains_key(&ev.wd) {
+                    if self_gone || name == "nfua" || name == "gamemode" {
+                        need_rearm = true;
+                    }
+                    if name == "wm-fullscreen.json" {
+                        hits.wm_fullscreen = true;
+                    }
+                    if self_gone
+                        || name == "nfua"
+                        || name == "gamemode"
+                        || name == "sched.json"
+                        || name == "state.json"
+                    {
+                        hits.gamemode = true;
+                    }
+                }
+            }
+        }
+        if need_rearm {
+            self.arm();
+        }
+        hits
+    }
+}
+
+impl Drop for SchedWatch {
+    fn drop(&mut self) {
+        if self.fd >= 0 {
+            unsafe { close(self.fd) };
+        }
+    }
+}
+
+/// Phase-aligned monotonic timer wheel for the daemon main loop.
+/// Aligns prune and IRQ-refresh deadlines onto the base scan grid so periodic jobs coalesce
+/// into one wakeup with zero 2–3 ms phase-drift double-wakes.
+struct SchedTimers {
+    next_scan: Instant,
+    next_prune: Instant,
+    next_irq_refresh: Instant,
+    next_fence: Instant,
+    next_print: Instant,
+}
+
+impl SchedTimers {
+    fn new(now: Instant) -> Self {
+        Self {
+            next_scan: now,
+            next_prune: now + Duration::from_secs(PRUNE_INTERVAL_SECS),
+            next_irq_refresh: now + Duration::from_secs(IRQ_REFRESH_SECS),
+            next_fence: now + Duration::from_secs(FENCE_SYNC_SECS),
+            next_print: now + Duration::from_secs(1),
+        }
+    }
+
+    /// Advance `next_scan` by `step` from `now` (never drifting backward or bunching).
+    fn bump_scan(&mut self, now: Instant, step: Duration) {
+        self.next_scan = now + step;
+    }
+
+    /// Advance a slower periodic timer to the first multiple of `scan_step` >= `now + interval`
+    /// anchored to `self.next_scan`, so it fires on the exact same wakeup as a scan tick.
+    fn bump_aligned(next_scan: Instant, now: Instant, interval: Duration, scan_step: Duration) -> Instant {
+        let target = now + interval;
+        if target <= next_scan || scan_step.is_zero() {
+            return next_scan;
+        }
+        let diff_ns = target.saturating_duration_since(next_scan).as_nanos();
+        let step_ns = scan_step.as_nanos();
+        let steps = diff_ns.div_ceil(step_ns);
+        next_scan + Duration::from_nanos((steps.saturating_mul(step_ns)).min(u64::MAX as u128) as u64)
+    }
+
+    fn next_due(&self, watch_gamemode: bool, fence_needed: bool, verbose: bool) -> Instant {
+        let mut due = self.next_prune.min(self.next_irq_refresh);
+        if watch_gamemode {
+            due = due.min(self.next_scan);
+        }
+        if fence_needed {
+            due = due.min(self.next_fence);
+        }
+        if verbose {
+            due = due.min(self.next_print);
+        }
+        due
+    }
+}
+
+/// Round remaining sleep duration UP to whole milliseconds so sub-ms remainders never spin.
+fn compute_poll_timeout_ms(due: Instant, now: Instant, max_wait: Duration) -> i32 {
+    let rem = due.saturating_duration_since(now).min(max_wait);
+    rem.as_micros().div_ceil(1000).clamp(1, max_wait.as_millis().max(1)) as i32
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+struct WaitEvents {
+    watch_ready: bool,
+    rs_link_revents: i16,
+}
+
+/// Sleep until the control socket, ejection ring buffer, inotify watcher, or Silicon Link FD is
+/// readable (or `POLLHUP`/`POLLERR` on unload), or `timeout_ms`.
+fn wait_for_events(
+    listener: Option<&UnixListener>,
+    exit_fd: Option<c_int>,
+    watch_fd: Option<c_int>,
+    rs_link_fd: Option<c_int>,
+    timeout_ms: i32,
+) -> WaitEvents {
     let mut pfds = [
+        PollFd { fd: -1, events: POLLIN, revents: 0 },
+        PollFd { fd: -1, events: POLLIN, revents: 0 },
         PollFd { fd: -1, events: POLLIN, revents: 0 },
         PollFd { fd: -1, events: POLLIN, revents: 0 },
     ];
     let mut n = 0;
-    for fd in [listener.map(|l| l.as_raw_fd()), exit_fd.filter(|fd| *fd >= 0)].into_iter().flatten() {
-        pfds[n].fd = fd;
-        n += 1;
+    let mut watch_idx = None;
+    let mut rs_idx = None;
+    for (slot, fd) in [
+        (0u8, listener.map(|l| l.as_raw_fd())),
+        (1u8, exit_fd.filter(|fd| *fd >= 0)),
+        (2u8, watch_fd.filter(|fd| *fd >= 0)),
+        (3u8, rs_link_fd.filter(|fd| *fd >= 0)),
+    ] {
+        if let Some(fd) = fd {
+            if slot == 2 {
+                watch_idx = Some(n);
+            } else if slot == 3 {
+                rs_idx = Some(n);
+            }
+            pfds[n].fd = fd;
+            n += 1;
+        }
     }
     unsafe {
         let _ = poll(pfds.as_mut_ptr(), n, timeout_ms);
+    }
+    WaitEvents {
+        watch_ready: watch_idx.is_some_and(|i| pfds[i].revents != 0),
+        rs_link_revents: rs_idx.map_or(0, |i| pfds[i].revents),
     }
 }
 
@@ -3602,6 +4321,12 @@ fn main() {
         eprintln!("nfua-sched: took back {adopted} nic/audio irq line(s) moved by an interrupted session");
     }
 
+    let mut silicon_link = silicon_link::SiliconLink::new();
+    let mut link_active_3d_pids: HashSet<u32> = HashSet::new();
+    if silicon_link.try_open() {
+        tune.rs_hot_kaddr = silicon_link.hot_kaddr();
+    }
+
     let sched = match load_and_attach(&topo, current_mode, tune, verbose) {
         Ok(s) => s,
         Err(e) => {
@@ -3644,7 +4369,27 @@ fn main() {
     let mut self_cpus = place_daemon_off_game_ccd(&topo, &mut affinity::SyscallAffinity);
     ccd_fence.restore_on_drop(Box::new(affinity::SyscallAffinity));
     install_panic_restore();
-    sync_irq_pins(&mut irq_pinner, &topo, pin_usb_irq, verbose, "start");
+    let init_gpu_tel = silicon_link.gpu_telemetry();
+    let init_gpu_hint = init_gpu_tel
+        .as_ref()
+        .filter(|t| !t.pci_bdf.is_empty() && !t.irq_vecs.is_empty())
+        .map(|t| (t.pci_bdf.as_str(), t.irq_vecs.as_slice()));
+    let pinned_gpu_mask = sync_irq_pins(
+        &mut irq_pinner,
+        &topo,
+        pin_usb_irq,
+        init_gpu_hint,
+        verbose,
+        "start",
+    );
+    let refreshed_irq = detect_gpu_irq_mask(&topo) | pinned_gpu_mask;
+    let refreshed_pref = detect_prefcore_top_mask(&topo, refreshed_irq);
+    if refreshed_irq != tune.gpu_irq_mask || refreshed_pref != tune.prefcore_top_mask {
+        tune.gpu_irq_mask = refreshed_irq;
+        tune.prefcore_top_mask = refreshed_pref;
+        let cfg = build_cfg_tuned(&topo, current_mode, tune);
+        let _ = update_map(sched.cfg_map, &0u32, &cfg);
+    }
     if let Some(warn) = gamemode_visibility_warning(
         Path::new("/run/user"),
         Path::new("/proc/1/root/run/user"),
@@ -3662,7 +4407,7 @@ fn main() {
     }
 
     println!(
-        "nfua-sched: active mode={} topo={} nr_cpus={} phys={} llc={} smt={} fast=0x{:x} slow=0x{:x} gpu_irq=0x{:x} prefcore=0x{:x} self_cpus={} sock={} state={}",
+        "nfua-sched: active mode={} topo={} nr_cpus={} phys={} llc={} smt={} fast=0x{:x} slow=0x{:x} gpu_irq=0x{:x} prefcore=0x{:x} silicon_link={} self_cpus={} sock={} state={}",
         mode_str,
         topo.kind.as_str(),
         topo.nr_cpus,
@@ -3673,6 +4418,7 @@ fn main() {
         topo.slow_mask,
         tune.gpu_irq_mask,
         tune.prefcore_top_mask,
+        silicon_link.status(),
         self_cpus
             .as_ref()
             .map(affinity::format_cpulist)
@@ -3695,33 +4441,44 @@ fn main() {
         .chain(bg_pids.iter())
         .copied()
         .collect();
+    let mut manual_tids: HashSet<u32> = HashSet::new();
     if self_tagged {
         manual_tgids.insert(self_pid);
+    }
+    if let Some(mem) = silicon_link.snapshot_membership(CLASS_GAME_FG, CLASS_SHELL_WM) {
+        let (upsert, del) = silicon_link.diff_stamped_tids(&mem.strict_vip_tids, &manual_tids);
+        for tid in del {
+            let _ = delete_map(sched.tid_map, &tid);
+        }
+        for (tid, val) in upsert {
+            let _ = update_map(sched.tid_map, &tid, &val);
+        }
+        link_active_3d_pids = mem.active_3d_pids;
     }
     let mut game_scanner = AutoGameScanner::new("/proc", 1000);
     let mut service_hints: HashMap<u32, u64> = HashMap::new();
     let mut game_gate = GameGate::new();
     let mut gm_demand = GamemodeDemand::new();
-    let mut last_fence_sync = Instant::now();
     let clk_tck = clock_ticks_per_sec();
     let mut public_state = PublicStateTracker::new(PUBLIC_STATE_PATH);
     public_state.sync(current_mode, &auto_games);
     let started = Instant::now();
-    let mut last_print = Instant::now();
-    let mut last_prune = Instant::now();
-    let mut last_irq_refresh = Instant::now();
-    let mut last_gm_poll = Instant::now() - Duration::from_secs(GAMEMODE_POLL_SECS);
+    let mut timers = SchedTimers::new(started);
+    let mut sched_watch = SchedWatch::new(Path::new(GPU_CLOCKS_CONFIG_PATH), Path::new("/run/user"));
+    let mut wait_ev = WaitEvents::default();
     let mut exit_code: i32 = 0;
-    let mut gpufreq_guard = EsportsGpuClockGuard::new();
+    let mut gpufreq_guard = EsportsGpuClockGuard::new(silicon_link.shared_handle());
     let mut on_ac = is_on_ac_power();
     let mut battery_esports_noted = false;
     let mut adaptive_ccd = AdaptiveCcdIsolator::new(&topo, tune);
     let mut gpu_prio = gpu_prio::GpuPrioBooster::new(gpu_prio_enabled);
     sync_power_guards(current_mode, on_ac, &mut cpufreq_guard, &mut gpufreq_guard, &mut battery_esports_noted);
+    gpu_prio.set_perf_boost(current_mode == MODE_ESPORTS && on_ac);
 
     while !STOP_REQUESTED.load(Ordering::SeqCst) {
+        let loop_now = Instant::now();
         if let Some(max_s) = duration_secs {
-            if started.elapsed() >= Duration::from_secs(max_s) {
+            if loop_now.saturating_duration_since(started) >= Duration::from_secs(max_s) {
                 break;
             }
         }
@@ -3743,6 +4500,63 @@ fn main() {
             break;
         }
 
+        let watch_hits = if std::mem::take(&mut wait_ev.watch_ready) {
+            sched_watch.as_mut().map(SchedWatch::drain).unwrap_or_default()
+        } else {
+            WatchHits::default()
+        };
+        let rs_revents = std::mem::take(&mut wait_ev.rs_link_revents);
+        let mut link_membership_changed = false;
+        if rs_revents != 0 {
+            match silicon_link.handle_poll_event(rs_revents) {
+                silicon_link::LinkPollAction::Unloaded => {
+                    for tid in silicon_link.clear_stamped_tids(&manual_tids) {
+                        let _ = delete_map(sched.tid_map, &tid);
+                    }
+                    link_active_3d_pids.clear();
+                    if tune.rs_hot_kaddr != 0 {
+                        tune.rs_hot_kaddr = 0;
+                        let cfg = build_cfg_tuned(
+                            &topo,
+                            current_mode,
+                            adaptive_ccd.effective_tune(tune),
+                        );
+                        let _ = update_map(sched.cfg_map, &0u32, &cfg);
+                    }
+                    println!("nfua-sched: silicon-link detached (driver unloaded); fallback active");
+                }
+                silicon_link::LinkPollAction::Updated => {
+                    if let Some(mem) = silicon_link.snapshot_membership(CLASS_GAME_FG, CLASS_SHELL_WM) {
+                        let (upsert, del) =
+                            silicon_link.diff_stamped_tids(&mem.strict_vip_tids, &manual_tids);
+                        for tid in del {
+                            let _ = delete_map(sched.tid_map, &tid);
+                        }
+                        for (tid, val) in upsert {
+                            let _ = update_map(sched.tid_map, &tid, &val);
+                        }
+                        if mem.active_3d_pids != link_active_3d_pids {
+                            link_active_3d_pids = mem.active_3d_pids;
+                            link_membership_changed = true;
+                        }
+                    }
+                }
+                silicon_link::LinkPollAction::NoChange => {}
+            }
+        }
+        if watch_hits.gpu_cfg {
+            gpufreq_guard.reload_config();
+            on_ac = is_on_ac_power();
+            sync_power_guards(
+                current_mode,
+                on_ac,
+                &mut cpufreq_guard,
+                &mut gpufreq_guard,
+                &mut battery_esports_noted,
+            );
+            gpu_prio.set_perf_boost(current_mode == MODE_ESPORTS && on_ac);
+        }
+
         // Live CPU hotplug refresh: if /sys/devices/system/cpu/online changed, reload topology & masks.
         let online_now = fs::read_to_string("/sys/devices/system/cpu/online").unwrap_or_default();
         if !online_now.is_empty() && online_now != last_online {
@@ -3756,8 +4570,20 @@ fn main() {
                 );
             }
             self_cpus = placed;
-            sync_irq_pins(&mut irq_pinner, &topo, pin_usb_irq, verbose, "hotplug");
-            tune.gpu_irq_mask = detect_gpu_irq_mask(&topo);
+            let hp_gpu_tel = silicon_link.gpu_telemetry();
+            let hp_gpu_hint = hp_gpu_tel
+                .as_ref()
+                .filter(|t| !t.pci_bdf.is_empty() && !t.irq_vecs.is_empty())
+                .map(|t| (t.pci_bdf.as_str(), t.irq_vecs.as_slice()));
+            let pinned_gpu = sync_irq_pins(
+                &mut irq_pinner,
+                &topo,
+                pin_usb_irq,
+                hp_gpu_hint,
+                verbose,
+                "hotplug",
+            );
+            tune.gpu_irq_mask = detect_gpu_irq_mask(&topo) | pinned_gpu;
             tune.prefcore_top_mask = detect_prefcore_top_mask(&topo, tune.gpu_irq_mask);
             adaptive_ccd = AdaptiveCcdIsolator::new(&topo, tune);
             let desired_iso = adaptive_ccd.desired_for(current_mode == MODE_ESPORTS, &auto_games);
@@ -3772,7 +4598,17 @@ fn main() {
                 eprintln!("nfua-sched: hotplug topology update failed: {e}");
             } else {
                 adaptive_ccd.commit(desired_iso);
-                last_irq_refresh = Instant::now();
+                let step = Duration::from_secs(if current_mode == MODE_ESPORTS {
+                    GAMEMODE_POLL_SECS
+                } else {
+                    GAMEMODE_POLL_IDLE_SECS
+                });
+                timers.next_irq_refresh = SchedTimers::bump_aligned(
+                    timers.next_scan,
+                    loop_now,
+                    Duration::from_secs(IRQ_REFRESH_SECS),
+                    step,
+                );
                 if verbose {
                     println!(
                         "hotplug topo={} nr_cpus={} online={} fast=0x{:x} slow=0x{:x}",
@@ -3786,11 +4622,69 @@ fn main() {
             }
         }
 
-        // Periodic GPU IRQ & AMD prefcore refresh (catches late DRM/Xorg IRQ registration and irqbalance moves)
-        if last_irq_refresh.elapsed() >= Duration::from_secs(IRQ_REFRESH_SECS) {
-            last_irq_refresh = Instant::now();
-            sync_irq_pins(&mut irq_pinner, &topo, pin_usb_irq, verbose, "refresh");
-            let new_irq = detect_gpu_irq_mask(&topo);
+        // Periodic GPU IRQ & AMD prefcore refresh (also re-arms inotify, reloads gpu-clocks fallback,
+        // and opportunistically attaches Silicon Link if nvidia_rs was loaded after boot).
+        let irq_due = loop_now >= timers.next_irq_refresh;
+        if irq_due {
+            if let Some(ref mut w) = sched_watch {
+                w.arm();
+            }
+            if !silicon_link.is_live() {
+                if silicon_link.try_open() {
+                    let kaddr = silicon_link.hot_kaddr();
+                    if kaddr != tune.rs_hot_kaddr {
+                        tune.rs_hot_kaddr = kaddr;
+                        let cfg = build_cfg_tuned(
+                            &topo,
+                            current_mode,
+                            adaptive_ccd.effective_tune(tune),
+                        );
+                        let _ = update_map(sched.cfg_map, &0u32, &cfg);
+                    }
+                    if let Some(mem) =
+                        silicon_link.snapshot_membership(CLASS_GAME_FG, CLASS_SHELL_WM)
+                    {
+                        let (upsert, del) =
+                            silicon_link.diff_stamped_tids(&mem.strict_vip_tids, &manual_tids);
+                        for tid in del {
+                            let _ = delete_map(sched.tid_map, &tid);
+                        }
+                        for (tid, val) in upsert {
+                            let _ = update_map(sched.tid_map, &tid, &val);
+                        }
+                        link_active_3d_pids = mem.active_3d_pids;
+                    }
+                    println!("nfua-sched: silicon-link attached (kaddr=0x{:x})", tune.rs_hot_kaddr);
+                } else if tune.rs_hot_kaddr != 0 {
+                    // Clean up if page magic went 0 before POLLHUP was observed.
+                    for tid in silicon_link.clear_stamped_tids(&manual_tids) {
+                        let _ = delete_map(sched.tid_map, &tid);
+                    }
+                    link_active_3d_pids.clear();
+                    tune.rs_hot_kaddr = 0;
+                    let cfg = build_cfg_tuned(
+                        &topo,
+                        current_mode,
+                        adaptive_ccd.effective_tune(tune),
+                    );
+                    let _ = update_map(sched.cfg_map, &0u32, &cfg);
+                }
+            }
+            gpufreq_guard.reload_config();
+            let ref_gpu_tel = silicon_link.gpu_telemetry();
+            let ref_gpu_hint = ref_gpu_tel
+                .as_ref()
+                .filter(|t| !t.pci_bdf.is_empty() && !t.irq_vecs.is_empty())
+                .map(|t| (t.pci_bdf.as_str(), t.irq_vecs.as_slice()));
+            let pinned_gpu = sync_irq_pins(
+                &mut irq_pinner,
+                &topo,
+                pin_usb_irq,
+                ref_gpu_hint,
+                verbose,
+                "refresh",
+            );
+            let new_irq = detect_gpu_irq_mask(&topo) | pinned_gpu;
             let new_pref = detect_prefcore_top_mask(&topo, new_irq);
             if new_irq != tune.gpu_irq_mask || new_pref != tune.prefcore_top_mask {
                 let mut next_tune = tune;
@@ -3835,6 +4729,9 @@ fn main() {
                                     &mut mode_source,
                                     &auto_games,
                                     &mut manual_tgids,
+                                    &mut manual_tids,
+                                    gpu_prio.status(),
+                                    silicon_link.status(),
                                 );
                                 // Sync adaptive CCD override immediately after IPC MODE changes
                                 let desired_iso = adaptive_ccd
@@ -3857,6 +4754,7 @@ fn main() {
                                     &mut gpufreq_guard,
                                     &mut battery_esports_noted,
                                 );
+                                gpu_prio.set_perf_boost(current_mode == MODE_ESPORTS && on_ac);
                                 let _ = stream.write_all(resp.as_bytes());
                             }
                             Err(e) => {
@@ -3871,12 +4769,15 @@ fn main() {
         }
 
         let mut snapshot_fresh = false;
-        if watch_gamemode
-            && last_gm_poll.elapsed() >= Duration::from_secs(GAMEMODE_POLL_SECS)
-        {
+        let scan_due = watch_gamemode
+            && (loop_now >= timers.next_scan
+                || watch_hits.gamemode
+                || watch_hits.wm_fullscreen
+                || link_membership_changed);
+        if scan_due {
             snapshot_fresh = true;
             let gm_poll = poll_gamemode_sessions();
-            let gm_on = gm_demand.update(Instant::now(), &gm_poll);
+            let gm_on = gm_demand.update(loop_now, &gm_poll);
             let gm_pids = gm_poll.pids;
             let candidates = game_scanner.scan();
             let (hint_add, hint_remove) = service_hint_changes(&game_scanner.live, &service_hints, &manual_tgids);
@@ -3898,6 +4799,28 @@ fn main() {
                 merged_games
                     .entry(pid)
                     .or_insert_with(|| read_proc_comm(pid));
+            }
+            // <1 ms Fullscreen Bridge: UID-verified wm-fullscreen.json corroborated by nvidia_rs
+            // active 3D PIDs (tsgs_gr > 0) promotes immediately without waiting for GameGate ticks;
+            // non-3D fullscreen windows (browsers/terminals) never false-trigger Esports.
+            if silicon_link.is_live() {
+                if let Some(mem) = silicon_link.snapshot_membership(CLASS_GAME_FG, CLASS_SHELL_WM) {
+                    link_active_3d_pids = mem.active_3d_pids;
+                }
+            }
+            if !link_active_3d_pids.is_empty() {
+                let wm_fs_pids =
+                    read_wm_fullscreen_pids_at(Path::new("/run/user"), Path::new("/proc"));
+                let corroborated = corroborate_wm_fullscreen_3d_pids(
+                    &wm_fs_pids,
+                    &link_active_3d_pids,
+                    Path::new("/proc"),
+                );
+                for pid in corroborated {
+                    merged_games
+                        .entry(pid)
+                        .or_insert_with(|| read_proc_comm(pid));
+                }
             }
 
             let games_changed = merged_games.len() != auto_games.len()
@@ -3983,12 +4906,11 @@ fn main() {
             public_state.sync(current_mode, &auto_games);
             on_ac = is_on_ac_power();
             sync_power_guards(current_mode, on_ac, &mut cpufreq_guard, &mut gpufreq_guard, &mut battery_esports_noted);
-            last_gm_poll = Instant::now();
         }
 
-        // Hardware GPU priority for the games (NFUA NVIDIA driver only). In-memory compare on an
-        // unchanged set; writes happen only when the boosted PIDs or the esports state change.
+        // Hardware GPU priority & GSP-RM PERF_BOOST for games (NFUA NVIDIA driver only).
         let gp = gpu_prio.sync(current_mode == MODE_ESPORTS, &auto_games);
+        gpu_prio.set_perf_boost(current_mode == MODE_ESPORTS && on_ac);
         if !gp.is_empty() {
             println!(
                 "nfua-sched: gpu-prio high={} reset={} failed={}",
@@ -4002,10 +4924,8 @@ fn main() {
         // is active (new threads/processes on every tick), restore them when it ends.
         let fence_split = affinity::ccd_split(&topo);
         let want_fence = current_mode == MODE_ESPORTS && fence_split.is_some();
-        if (want_fence || ccd_fence.is_active() || ccd_fence.has_owed())
-            && (want_fence != ccd_fence.is_active()
-                || last_fence_sync.elapsed() >= Duration::from_secs(FENCE_SYNC_SECS))
-        {
+        let fence_active = want_fence || ccd_fence.is_active() || ccd_fence.has_owed();
+        if fence_active && (want_fence != ccd_fence.is_active() || loop_now >= timers.next_fence) {
             if !snapshot_fresh {
                 game_scanner.refresh_snapshot();
             }
@@ -4049,69 +4969,94 @@ fn main() {
                     }
                 }
             }
-            last_fence_sync = Instant::now();
+            timers.next_fence = loop_now + Duration::from_secs(FENCE_SYNC_SECS);
         }
 
-        if last_prune.elapsed() >= Duration::from_secs(PRUNE_INTERVAL_SECS) {
+        let prune_due = loop_now >= timers.next_prune;
+        if prune_due {
             let pruned_tgid = prune_dead_map_entries(sched.tgid_map);
             let pruned_tid = prune_dead_map_entries(sched.tid_map);
             if verbose && (pruned_tgid > 0 || pruned_tid > 0) {
                 println!("prune removed tgid={pruned_tgid} tid={pruned_tid}");
             }
-            last_prune = Instant::now();
         }
 
-        if verbose && last_print.elapsed() >= Duration::from_secs(1) {
+        if verbose && loop_now >= timers.next_print {
             let s = read_stats(sched.stats_map);
             println!(
                 "stats local={} audio={} wm={} game={} inter={} batch={} spill={} preempt={} rescue={} budget={}",
                 s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7], s[8], s[9]
             );
-            last_print = Instant::now();
+            timers.next_print = loop_now + Duration::from_secs(1);
         }
 
         if STOP_REQUESTED.load(Ordering::SeqCst) {
             break;
         }
 
-        // Deadline-driven sleep: wake for the next periodic job, at most once a second. IPC and
-        // the ejection ring buffer wake the poll at once; nothing else needs a faster tick.
+        // Phase-aligned deadlines: idle desktop scans at 2 s (0.5 Hz; inotify wakes immediately on
+        // Win+G or gpu-clocks.json edits), active/esports scans at 1 s; prune & IRQ refresh snap
+        // onto the scan grid so zero extra phase-drift wakeups occur.
+        let idle_desktop = auto_games.is_empty()
+            && !game_gate.is_busy()
+            && current_mode != MODE_ESPORTS
+            && !ccd_fence.is_active()
+            && !ccd_fence.has_owed()
+            && !verbose;
+        let scan_step = Duration::from_secs(if idle_desktop {
+            GAMEMODE_POLL_IDLE_SECS
+        } else {
+            GAMEMODE_POLL_SECS
+        });
+        if scan_due {
+            timers.bump_scan(loop_now, scan_step);
+        }
+        if prune_due {
+            timers.next_prune = SchedTimers::bump_aligned(
+                timers.next_scan,
+                loop_now,
+                Duration::from_secs(PRUNE_INTERVAL_SECS),
+                scan_step,
+            );
+        }
+        if irq_due {
+            timers.next_irq_refresh = SchedTimers::bump_aligned(
+                timers.next_scan,
+                loop_now,
+                Duration::from_secs(IRQ_REFRESH_SECS),
+                scan_step,
+            );
+        }
+
         let now_i = Instant::now();
-        let mut next = Duration::from_millis(1000);
-        let mut due = |last: Instant, every: Duration| {
-            next = next.min(every.saturating_sub(now_i.saturating_duration_since(last)));
-        };
-        if watch_gamemode {
-            due(last_gm_poll, Duration::from_secs(GAMEMODE_POLL_SECS));
-        }
-        if ccd_fence.is_active()
+        let fence_needed = ccd_fence.is_active()
             || ccd_fence.has_owed()
-            || (current_mode == MODE_ESPORTS && affinity::ccd_split(&topo).is_some())
-        {
-            due(last_fence_sync, Duration::from_secs(FENCE_SYNC_SECS));
-        }
-        due(last_prune, Duration::from_secs(PRUNE_INTERVAL_SECS));
-        due(last_irq_refresh, Duration::from_secs(IRQ_REFRESH_SECS));
-        if verbose {
-            due(last_print, Duration::from_secs(1));
-        }
-        let base_timeout_ms: i32 = (next.as_millis() as i32).clamp(10, 1000);
+            || (current_mode == MODE_ESPORTS && affinity::ccd_split(&topo).is_some());
+        let due = timers.next_due(watch_gamemode, fence_needed, verbose);
+        let base_timeout_ms = compute_poll_timeout_ms(due, now_i, Duration::from_secs(GAMEMODE_POLL_IDLE_SECS));
         let timeout_ms = if let Some(max_s) = duration_secs {
             let max_dur = Duration::from_secs(max_s);
-            let rem = max_dur.saturating_sub(started.elapsed());
+            let rem = max_dur.saturating_sub(now_i.saturating_duration_since(started));
             if rem.is_zero() {
                 break;
             }
-            (rem.as_millis() as i32).clamp(1, base_timeout_ms)
+            (rem.as_micros().div_ceil(1000) as i32).clamp(1, base_timeout_ms)
         } else {
             base_timeout_ms
         };
 
-        wait_for_events(listener.as_ref(), exit_watch.as_ref().map(|w| w.fd()), timeout_ms);
+        wait_ev = wait_for_events(
+            listener.as_ref(),
+            exit_watch.as_ref().map(|w| w.fd()),
+            sched_watch.as_ref().map(SchedWatch::fd),
+            silicon_link.poll_fd(),
+            timeout_ms,
+        );
     }
 
     // Readers see the scheduler gone at once, before any slow restore below.
     public_state.publish_detached(&auto_games);
+    silicon_link.detach();
     let gp = gpu_prio.clear_all();
     if !gp.is_empty() {
         println!(
@@ -4277,7 +5222,7 @@ mod tests {
     #[test]
     fn bpf_struct_abi_sizes() {
         assert_eq!(std::mem::size_of::<CpuInfoVal>(), 32);
-        assert_eq!(std::mem::size_of::<SchedCfgVal>(), 128);
+        assert_eq!(std::mem::size_of::<SchedCfgVal>(), 136);
     }
 
     #[test]
@@ -5172,5 +6117,192 @@ mod tests {
 ";
         let irqs = parse_gpu_irq_numbers(sample);
         assert_eq!(irqs, vec![71, 72, 70]);
+    }
+
+    #[test]
+    fn sched_timers_align_and_round_up_timeout_without_drift() {
+        let t0 = Instant::now();
+        let mut timers = SchedTimers::new(t0);
+        let idle_step = Duration::from_secs(GAMEMODE_POLL_IDLE_SECS);
+        timers.bump_scan(t0, idle_step);
+        // Prune (5 s) snaps to the 6 s scan grid (3 * 2 s) so it shares the scan wakeup.
+        timers.next_prune = SchedTimers::bump_aligned(
+            timers.next_scan,
+            t0,
+            Duration::from_secs(PRUNE_INTERVAL_SECS),
+            idle_step,
+        );
+        assert_eq!(timers.next_prune.duration_since(t0), Duration::from_secs(6));
+        // IRQ refresh (30 s) snaps to 30 s (15 * 2 s).
+        timers.next_irq_refresh = SchedTimers::bump_aligned(
+            timers.next_scan,
+            t0,
+            Duration::from_secs(IRQ_REFRESH_SECS),
+            idle_step,
+        );
+        assert_eq!(timers.next_irq_refresh.duration_since(t0), Duration::from_secs(30));
+        // Sub-millisecond remainder rounds UP to 1 ms instead of truncating to 0.
+        assert_eq!(
+            compute_poll_timeout_ms(t0 + Duration::from_micros(250), t0, idle_step),
+            1
+        );
+        assert_eq!(
+            compute_poll_timeout_ms(t0 + Duration::from_millis(1999) + Duration::from_micros(1), t0, idle_step),
+            2000
+        );
+    }
+
+    #[test]
+    fn sched_watch_detects_gpu_config_and_gamemode_without_creating_dirs() {
+        let root = crate::testfs::FakeRoot::new("sched-watch");
+        let missing_cfg = root.path("missing/gpu-clocks.json");
+        let missing_run = root.path("missing-run");
+        let w_missing = SchedWatch::new(&missing_cfg, &missing_run).unwrap();
+        assert!(!root.exists("missing"), "never creates missing config dirs");
+        assert!(!root.exists("missing-run"), "never creates missing run dirs");
+        drop(w_missing);
+
+        let mk = |p: &Path| {
+            let mut cur = root.base.clone();
+            for comp in p.strip_prefix(&root.base).unwrap().components() {
+                cur.push(comp);
+                let _ = fs::create_dir(&cur);
+                let _ = fs::set_permissions(&cur, fs::Permissions::from_mode(0o755));
+            }
+        };
+        let etc_dir = root.path("etc/nfua");
+        let gm_dir = root.path("run/user/1000/nfua/gamemode");
+        mk(&etc_dir);
+        mk(&gm_dir);
+        let cfg_path = etc_dir.join("gpu-clocks.json");
+        let mut w = SchedWatch::new(&cfg_path, &root.path("run/user")).unwrap();
+
+        // Unrelated file in /etc/nfua does not trigger gpu_cfg.
+        fs::write(etc_dir.join("other.conf"), "x").unwrap();
+        assert_eq!(w.drain(), WatchHits::default());
+
+        // Atomic rename to gpu-clocks.json triggers gpu_cfg.
+        let tmp = etc_dir.join(".gpu.tmp");
+        fs::write(&tmp, r#"{"core_cap_mhz": 2600}"#).unwrap();
+        fs::rename(&tmp, &cfg_path).unwrap();
+        let h1 = w.drain();
+        assert!(h1.gpu_cfg && !h1.gamemode);
+
+        // Writing sched.json under /run/user/1000/nfua/gamemode triggers gamemode.
+        fs::write(gm_dir.join("sched.json"), r#"{"active":true,"pids":[]}"#).unwrap();
+        let h2 = w.drain();
+        assert!(!h2.gpu_cfg && h2.gamemode && !h2.wm_fullscreen);
+
+        // Atomic write to /run/user/1000/nfua/wm-fullscreen.json triggers wm_fullscreen.
+        let nfua_dir = root.path("run/user/1000/nfua");
+        let fs_tmp = nfua_dir.join(".wm-fs.tmp");
+        fs::write(&fs_tmp, r#"{"active":true,"pid":4242,"seq":1}"#).unwrap();
+        fs::rename(&fs_tmp, nfua_dir.join("wm-fullscreen.json")).unwrap();
+        let h3 = w.drain();
+        assert!(h3.wm_fullscreen);
+    }
+
+    #[test]
+    fn wm_fullscreen_rejects_symlink_oversize_and_uid_spoof_and_corroborates_3d_pids() {
+        let root = testfs::FakeRoot::new("wm-fs-sec");
+        let my_uid = unsafe { geteuid() };
+        let run_user = root.path("run/user");
+        let proc_root = root.path("proc");
+        root.write(&format!("run/user/{my_uid}/nfua/.keep"), "");
+        let user_nfua = run_user.join(format!("{my_uid}/nfua"));
+        let fs_file = user_nfua.join("wm-fullscreen.json");
+
+        // 1. Symlink must be rejected (O_NOFOLLOW).
+        root.write("evil.json", r#"{"active":true,"pid":4242,"seq":1}"#);
+        symlink(root.path("evil.json"), &fs_file).unwrap();
+        root.write("proc/4242/status", &format!("Uid:\t{my_uid}\t{my_uid}\t{my_uid}\t{my_uid}\n"));
+        assert!(read_wm_fullscreen_pids_at(&run_user, &proc_root).is_empty());
+        fs::remove_file(&fs_file).unwrap();
+
+        // 2. Oversize (> 512 B) must be rejected.
+        let big = format!(r#"{{"active":true,"pid":4242,"pad":"{}"}}"#, "x".repeat(600));
+        fs::write(&fs_file, big).unwrap();
+        assert!(read_wm_fullscreen_pids_at(&run_user, &proc_root).is_empty());
+
+        // 3. UID spoof (process owned by root/other UID) must be rejected.
+        let other_uid = my_uid.wrapping_add(1);
+        root.write("proc/7777/status", &format!("Uid:\t{other_uid}\t{other_uid}\t{other_uid}\t{other_uid}\n"));
+        fs::write(&fs_file, r#"{"active":true,"pid":7777,"seq":2}"#).unwrap();
+        assert!(read_wm_fullscreen_pids_at(&run_user, &proc_root).is_empty());
+
+        // 4. Valid own-UID fullscreen PID passes read, then corroborates against 3D PIDs.
+        root.write("proc/5000/status", &format!("Uid:\t{my_uid}\t{my_uid}\t{my_uid}\t{my_uid}\n"));
+        root.write("proc/5000/stat", "5000 (steam) S 1 5000 5000 0 -1 0\n");
+        root.write("proc/5001/status", &format!("Uid:\t{my_uid}\t{my_uid}\t{my_uid}\t{my_uid}\n"));
+        root.write("proc/5001/stat", "5001 (dota2) S 5000 5001 5000 0 -1 0\n");
+        fs::write(&fs_file, r#"{"active":true,"pid":5000,"seq":3}"#).unwrap();
+        let wm_pids = read_wm_fullscreen_pids_at(&run_user, &proc_root);
+        assert_eq!(wm_pids, vec![(5000, my_uid)]);
+
+        // Non-3D fullscreen (empty active_3d_pids) -> zero false positive!
+        assert!(corroborate_wm_fullscreen_3d_pids(&wm_pids, &HashSet::new(), &proc_root).is_empty());
+
+        // Child process 5001 is active 3D -> corroborated immediately!
+        let active_3d = HashSet::from([5001u32]);
+        let corr = corroborate_wm_fullscreen_3d_pids(&wm_pids, &active_3d, &proc_root);
+        assert_eq!(corr, BTreeSet::from([5001u32]));
+    }
+
+    #[test]
+    fn gpu_clock_guard_reads_silicon_link_cache_line_1_and_respects_d3_suspend() {
+        let root = testfs::FakeRoot::new("slink-clk");
+        let path = root.path("proc/driver/nvidia/rs_sched_link");
+        let mut page: Box<silicon_link::NvRsSchedLinkPage> = unsafe { Box::new(std::mem::zeroed()) };
+        page.hot.magic = silicon_link::NV_RS_SCHED_LINK_MAGIC;
+        page.hot.abi_version = silicon_link::NV_RS_SCHED_LINK_ABI_VER;
+        page.gpu.mem_clk_mhz = 10501;
+        page.gpu.gr_clk_mhz = 2600;
+        page.gpu.max_mem_clk_mhz = 10501;
+        page.gpu.max_gr_clk_mhz = 2820;
+        page.gpu.pstate = 0;
+        page.gpu.d3_suspended = 0;
+        let bytes = unsafe {
+            std::slice::from_raw_parts(
+                (&*page as *const silicon_link::NvRsSchedLinkPage).cast::<u8>(),
+                silicon_link::NV_RS_SCHED_LINK_PAGE_SIZE,
+            )
+        };
+        root.write("proc/driver/nvidia/.keep", "");
+        fs::write(&path, bytes).unwrap();
+
+        let mut link = silicon_link::SiliconLink::with_path(&path, false);
+        assert!(link.try_open());
+        let shared = link.shared_handle();
+        assert_eq!(
+            EsportsGpuClockGuard::live_mem_clock_from_link(&shared),
+            Some(Ok((10501, Some("P0".into()))))
+        );
+
+        // Mark GPU D3-suspended: returns Some(Err(())) so drift check never wakes the GPU.
+        page.gpu.d3_suspended = 1;
+        let bytes2 = unsafe {
+            std::slice::from_raw_parts(
+                (&*page as *const silicon_link::NvRsSchedLinkPage).cast::<u8>(),
+                silicon_link::NV_RS_SCHED_LINK_PAGE_SIZE,
+            )
+        };
+        fs::write(&path, bytes2).unwrap();
+        assert_eq!(
+            EsportsGpuClockGuard::live_mem_clock_from_link(&shared),
+            Some(Err(()))
+        );
+
+        // Detach -> falls back cleanly to None (triggers NvmlProbe/nvidia-smi fallback).
+        link.detach();
+        assert_eq!(EsportsGpuClockGuard::live_mem_clock_from_link(&shared), None);
+    }
+
+    #[test]
+    fn nvml_probe_handles_missing_library_and_formats_pstates() {
+        assert!(NvmlProbe::open_lib(b"libnfua-nonexistent-nvml.so.99\0").is_none());
+        assert_eq!(format_nvml_pstate(0), Some("P0".into()));
+        assert_eq!(format_nvml_pstate(8), Some("P8".into()));
+        assert_eq!(format_nvml_pstate(15), Some("P15".into()));
+        assert_eq!(format_nvml_pstate(32), None);
     }
 }

@@ -26,6 +26,7 @@ mod layout;
 mod names;
 mod pixels;
 mod raw;
+mod scene;
 mod scroll;
 mod strings;
 mod url;
@@ -127,8 +128,9 @@ fn card_demo(a: DemoArgs) -> Result<(), String> {
 /// The application icon at `cx × cy` from the `.exe` resources (`None` without them).
 #[cfg(windows)]
 fn app_icon(inst: ffi::HINSTANCE, cx: i32, cy: i32) -> ffi::HANDLE {
-    // SAFETY: resource id 1 of our own module; the icon lives as long as the process.
-    unsafe { ffi::LoadImageW(inst, ffi::IDI_APPICON, ffi::IMAGE_ICON, cx, cy, ffi::LR_DEFAULTCOLOR) }
+    // SAFETY: resource id 1 of our own module; `LR_SHARED` reuses the system-owned handle without
+    // leaking USER objects across DPI changes or repeated window creation.
+    unsafe { ffi::LoadImageW(inst, ffi::IDI_APPICON, ffi::IMAGE_ICON, cx, cy, ffi::LR_DEFAULTCOLOR | ffi::LR_SHARED) }
 }
 
 /// Big and small icons of `hwnd` at its DPI, and a dark title bar to match the window.

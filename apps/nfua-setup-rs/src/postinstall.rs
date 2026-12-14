@@ -1052,17 +1052,19 @@ fn atomic_tmp_seq() -> u64 {
 
 /// Atomically write `leaf` inside open directory fd `dir_fd` without following symlinks at `leaf`:
 /// checks `fstatat(AT_SYMLINK_NOFOLLOW)`, creates temp file at `0600` (`O_EXCL | O_NOFOLLOW`),
-/// sets `mode` via `fchmod`, fsyncs, and `renameat`s into place.
+/// sets `mode` via `fchmod`, optionally fsyncs (`sync_each`: `false` for fresh-install batch writes
+/// that finish with a target filesystem sync, `true` for runtime updates), and `renameat`s into place.
 fn write_leaf_in_dirfd(
     dir_fd: std::os::fd::RawFd,
     leaf: &std::ffi::OsStr,
     display_path: &Path,
     data: &[u8],
     mode: u32,
+    sync_each: bool,
 ) -> Result<(), String> {
     use std::ffi::CString;
     use std::io::Write as _;
-    use std::os::fd::{AsRawFd as _, FromRawFd as _};
+    use std::os::fd::FromRawFd as _;
     use std::os::unix::ffi::OsStrExt as _;
     use std::os::unix::fs::PermissionsExt as _;
 
@@ -1103,13 +1105,16 @@ fn write_leaf_in_dirfd(
         f.write_all(data).map_err(|e| format!("write {}: {e}", display_path.display()))?;
         f.set_permissions(std::fs::Permissions::from_mode(mode))
             .map_err(|e| format!("chmod {}: {e}", display_path.display()))?;
-        f.sync_all().map_err(|e| format!("sync {}: {e}", display_path.display()))?;
-        let _ = f.as_raw_fd();
+        if sync_each {
+            f.sync_all().map_err(|e| format!("sync {}: {e}", display_path.display()))?;
+        }
         drop(f);
         if unsafe { libc::renameat(dir_fd, c_tmp.as_ptr(), dir_fd, c_leaf.as_ptr()) } != 0 {
             return Err(format!("rename {}: {}", display_path.display(), std::io::Error::last_os_error()));
         }
-        let _ = unsafe { libc::fsync(dir_fd) };
+        if sync_each {
+            let _ = unsafe { libc::fsync(dir_fd) };
+        }
         Ok(())
     })();
     if res.is_err() {
@@ -1176,6 +1181,18 @@ fn open_or_create_parent_dirfd(
 /// parent component below `root`, creating missing directories at `0755` (regardless of umask),
 /// and refusing symlinks or directories at the leaf.
 pub(crate) fn write_atomic_secure_under(root: &Path, rel: &str, data: &[u8], mode: u32) -> Result<(), String> {
+    write_atomic_secure_under_sync(root, rel, data, mode, true)
+}
+
+/// Same as [`write_atomic_secure_under`], with explicit control over per-file/dir `fsync`
+/// (`sync_each = false` for fresh-install batch writes that finish with target `btrfs sync`/`syncfs`).
+pub(crate) fn write_atomic_secure_under_sync(
+    root: &Path,
+    rel: &str,
+    data: &[u8],
+    mode: u32,
+    sync_each: bool,
+) -> Result<(), String> {
     use std::ffi::CString;
     use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
     use std::os::unix::ffi::OsStrExt as _;
@@ -1198,7 +1215,7 @@ pub(crate) fn write_atomic_secure_under(root: &Path, rel: &str, data: &[u8], mod
     // SAFETY: `root_raw` was just returned by `open`.
     let root_fd = unsafe { OwnedFd::from_raw_fd(root_raw) };
     let parent_fd = open_or_create_parent_dirfd(root_fd, parents, &full)?;
-    write_leaf_in_dirfd(parent_fd.as_raw_fd(), leaf, &full, data, mode)
+    write_leaf_in_dirfd(parent_fd.as_raw_fd(), leaf, &full, data, mode, sync_each)
 }
 
 /// Atomically create/replace `p` without following symlinks at `p` or its parent directory:
@@ -1247,13 +1264,21 @@ pub(crate) fn write_atomic_secure(p: &Path, data: &[u8], mode: u32) -> Result<()
     // SAFETY: `base_raw` was just returned by `open`.
     let base_fd = unsafe { OwnedFd::from_raw_fd(base_raw) };
     let parent_fd = open_or_create_parent_dirfd(base_fd, &missing, p)?;
-    write_leaf_in_dirfd(parent_fd.as_raw_fd(), leaf, p, data, mode)
+    write_leaf_in_dirfd(parent_fd.as_raw_fd(), leaf, p, data, mode, true)
 }
 
 fn write(root: &Path, rel: &str, data: &[u8], mode: u32, written: &mut Vec<String>) -> Result<(), String> {
-    write_atomic_secure_under(root, rel, data, mode)?;
+    write_atomic_secure_under_sync(root, rel, data, mode, false)?;
     written.push(format!("/{}", rel.trim_start_matches('/')));
     Ok(())
+}
+
+/// Write `/etc/nfua-restore/restore.json` for Btrfs subvolume installs.
+/// Called AFTER Stage 9-10 package purges (right next to `nfua-snapshot boot-entries --init`)
+/// so `80-nfua-btrfs-snapshot` never creates bogus snapshots of the half-installed live tree.
+pub fn write_restore_config(root: &Path) -> Result<String, String> {
+    write_atomic_secure_under_sync(root, RESTORE_CONF, restore_settings().as_bytes(), 0o644, false)?;
+    Ok(format!("/{RESTORE_CONF}"))
 }
 
 fn read(root: &Path, rel: &str) -> Option<String> {
@@ -1281,10 +1306,6 @@ pub fn write_config_tree(root: &Path, inp: &ConfigInputs) -> Result<Vec<String>,
         } else {
             let _ = std::fs::remove_file(root.join("etc/default/grub.d/60-nfua-luks.cfg"));
         }
-    }
-    // Btrfs installs are protected from the first start; ext4 installs keep today's behaviour.
-    if inp.fstab.root_fstype == "btrfs" && inp.fstab.btrfs_subvols {
-        write(root, RESTORE_CONF, restore_settings().as_bytes(), 0o644, &mut w)?;
     }
     write(root, "etc/hostname", hostname_file(&a.hostname).as_bytes(), 0o644, &mut w)?;
     write(root, "etc/hosts", hosts_file(&a.hostname).as_bytes(), 0o644, &mut w)?;
@@ -1536,6 +1557,10 @@ mod tests {
         let mut p = plan(TargetMode::EraseDisk { disk: "/dev/sda".into() });
         p.region.kb_extra = Some("ua(winkeys)".into());
         let files = user_home_files(&p);
+        // Live TextEngine and new accounts inherit the same AA default. Leave
+        // both preference files alone so a kept home retains its own choice.
+        assert!(nfua_common_rs::theme::DEFAULT_FONT_SMOOTHING.is_smooth());
+        assert!(!files.iter().any(|(path, _)| path.ends_with("fonts.json") || path.ends_with("fonts.conf")));
         assert_eq!(files.len(), 2, "keyboard + locale.json");
         let (rel, kb) = &files[0];
         assert_eq!(rel, ".config/nfua/session/keyboard.json");
@@ -1759,11 +1784,15 @@ mod tests {
         write_config_tree(root, &inp).unwrap();
         assert_eq!(rd("etc/default/grub"), g);
         assert!(!root.join("etc/crypttab").exists());
-        // Btrfs: protected from the first start (F8).
+        // restore.json is intentionally deferred until after Stage 9-10 package purges (O2)
+        // so 80-nfua-btrfs-snapshot never snapshots the half-installed live tree during install.
+        assert!(!root.join("etc/nfua-restore/restore.json").exists());
+        assert!(!written.contains(&"/etc/nfua-restore/restore.json".to_string()));
+        let restore_path = write_restore_config(root).unwrap();
+        assert_eq!(restore_path, "/etc/nfua-restore/restore.json");
         let rj: serde_json::Value = serde_json::from_str(&rd("etc/nfua-restore/restore.json")).unwrap();
         assert_eq!((&rj["enabled"], &rj["keep_identity"]), (&serde_json::json!(true), &serde_json::json!(true)));
         assert_eq!(std::fs::metadata(root.join("etc/nfua-restore/restore.json")).unwrap().permissions().mode() & 0o777, 0o644);
-        assert!(written.contains(&"/etc/nfua-restore/restore.json".to_string()));
     }
 
     #[test]

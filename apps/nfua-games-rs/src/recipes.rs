@@ -1287,7 +1287,7 @@ mod tests {
     #[test]
     fn secondary_library_prefix_is_resolved_and_prebaked_with_empty_prefix() {
         let root = fake_steam("seclib", &["GE-Proton10-34"], Some(&config_with_global_ge()));
-        let lib = tmp("seclib-lib").join("Storage2/SteamLibrary");
+        let lib = tmp("seclib-lib").join("Dawn7/SteamLibrary");
         fs::create_dir_all(lib.join("steamapps/common/Overwatch")).unwrap();
         fs::write(lib.join("steamapps/appmanifest_2357570.acf"), "\"AppState\"\n{\n}\n").unwrap();
         fs::create_dir_all(root.join("steamapps")).unwrap();

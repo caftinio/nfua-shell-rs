@@ -174,6 +174,7 @@ fn screenshot_steps_render_every_page_offscreen() {
     let o = bin()
         .env_remove("DISPLAY")
         .env_remove("WAYLAND_DISPLAY")
+        .env_remove("GPUI_X11_SCALE_FACTOR")
         .env("NFUA_SCALE_FACTOR", "1")
         .args(["--demo-probe", &fx("probe-live-uefi.json"), "--dry-run", "--screenshot-steps", dir.to_str().unwrap()])
         .output()

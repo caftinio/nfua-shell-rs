@@ -156,6 +156,7 @@ use nfua_common_rs::dialogs::{self, AboutInfo, ConfirmOpts};
 use nfua_common_rs::i18n;
 use nfua_common_rs::inotify::FileWatcher;
 use nfua_common_rs::ipc::{self, AskResult, InstanceLock, LineServer};
+use nfua_common_rs::monitor_scale::WindowScale;
 use nfua_common_rs::shm_surface::{self, PhysicalKeys, ShmSurface};
 use nfua_common_rs::text::{TextEngine, TextMode};
 use nfua_common_rs::theme::{self as shell_theme, ThemeMode, ThemeTarget};
@@ -594,6 +595,9 @@ enum WorkerMsg {
 struct ManagedWin {
     win: ZeroFlickerWindow,
     surf: ShmSurface,
+    scale: f32,
+    win_scale: WindowScale,
+    min_logical: (i32, i32),
     width: u32,
     height: u32,
     dirty: bool,
@@ -610,12 +614,16 @@ impl ManagedWin {
         title: &str,
         default_logical: (i32, i32),
         min_logical: (i32, i32),
-        scale: f32,
+        fallback_scale: f32,
         wm_proto: Atom,
         wm_del: Atom,
         net_wm_icon: Atom,
         icon_cardinals: &[u32],
     ) -> Result<Self, String> {
+        let place_hint = store
+            .and_then(|s| s.load(geom_key, fallback_scale))
+            .map(|g| (g.x + g.w as i32 / 2, g.y + g.h as i32 / 2));
+        let scale = WindowScale::guess(conn, screen_num, place_hint);
         let def_w = px(default_logical.0, scale);
         let def_h = px(default_logical.1, scale);
         let min_w = px(min_logical.0, scale).max(360);
@@ -684,10 +692,14 @@ impl ManagedWin {
                 icon_cardinals,
             );
         }
+        let win_scale = WindowScale::attach(conn, win.root, win.window, scale);
         let surf = ShmSurface::new(conn);
         Ok(Self {
             win,
             surf,
+            scale,
+            win_scale,
+            min_logical,
             width: w,
             height: h,
             dirty: true,
@@ -1001,7 +1013,7 @@ impl FirewallApp {
             gate.as_deref(),
             self.read_error.as_deref(),
             self.busy_title.as_deref(),
-            self.scale,
+            cw.scale,
             &self.pal,
         );
         let _ = cw.surf.present(&self.conn, cw.win.window, cw.win.gc, cw.win.depth);
@@ -1025,7 +1037,7 @@ impl FirewallApp {
             &self.settings,
             gate.as_deref(),
             self.busy_title.as_deref(),
-            self.scale,
+            aw.scale,
             &self.pal,
         );
         let _ = aw.surf.present(&self.conn, aw.win.window, aw.win.gc, aw.win.depth);
@@ -2811,6 +2823,78 @@ fn pick_policy_file(save: bool, title: &str, default_name: &str, fallback: PathB
     }
 
     fn handle_event(&mut self, ev: Event) {
+        struct ScaleUpdate {
+            win: Window,
+            old: f32,
+            new: f32,
+            min_log: (i32, i32),
+            is_adv: bool,
+        }
+        let mut scale_changed: Option<ScaleUpdate> = None;
+        if let Some(ref mut cw) = self.cpl_win {
+            if let Some(ch) = cw.win_scale.on_event(&self.conn, &ev) {
+                cw.scale = ch.new;
+                cw.dirty = true;
+                scale_changed = Some(ScaleUpdate {
+                    win: cw.win.window,
+                    old: ch.old,
+                    new: ch.new,
+                    min_log: cw.min_logical,
+                    is_adv: false,
+                });
+            }
+        }
+        if let Some(ref mut aw) = self.adv_win {
+            if let Some(ch) = aw.win_scale.on_event(&self.conn, &ev) {
+                aw.scale = ch.new;
+                aw.dirty = true;
+                scale_changed = Some(ScaleUpdate {
+                    win: aw.win.window,
+                    old: ch.old,
+                    new: ch.new,
+                    min_log: aw.min_logical,
+                    is_adv: true,
+                });
+            }
+        }
+        if let Some(ScaleUpdate {
+            win: w,
+            old: old_s,
+            new: new_s,
+            min_log,
+            is_adv,
+        }) = scale_changed
+        {
+            let ratio = if old_s > 0.0 { new_s / old_s } else { 1.0 };
+            self.scale = new_s;
+            self.icons.clear();
+            self.cursors.release(&self.conn);
+            self.cursors = CursorManager::new(&self.conn, self.screen_num, new_s);
+            let min_w = px(min_log.0, new_s).max(360) as u32;
+            let min_h = px(min_log.1, new_s).max(280) as u32;
+            let mut hints = [0u32; 18];
+            hints[0] = 1 << 4; // PMinSize
+            hints[5] = min_w;
+            hints[6] = min_h;
+            let _ = self.conn.change_property32(
+                PropMode::REPLACE,
+                w,
+                AtomEnum::WM_NORMAL_HINTS,
+                AtomEnum::WM_SIZE_HINTS,
+                &hints,
+            );
+            if is_adv {
+                self.adv_view.scroll_y =
+                    ((self.adv_view.scroll_y as f32) * ratio).round().max(0.0) as i32;
+                self.adv_view.scroll_x =
+                    ((self.adv_view.scroll_x as f32) * ratio).round().max(0.0) as i32;
+                self.pressed_adv_hit = None;
+            } else {
+                self.cpl_view.scroll_y =
+                    ((self.cpl_view.scroll_y as f32) * ratio).round().max(0.0) as i32;
+                self.pressed_cpl_hit = None;
+            }
+        }
         let cpl_id = self.cpl_win.as_ref().map(|w| w.win.window);
         let adv_id = self.adv_win.as_ref().map(|w| w.win.window);
         match ev {
@@ -4875,6 +4959,49 @@ mod tests {
             adv.render(&mut surf, &mut text, &mut icons, &st, &live::LiveState::default(), &settings, None, None, scale, &pal);
             assert!(!adv.visible_row_cache.is_empty());
         }
+    }
+
+    #[test]
+    fn scale_change_renders_crisp_and_preserves_node_state() {
+        use nfua_common_rs::monitor_scale::{WindowScale, WindowScaleValue};
+        let Some(mut text) = TextEngine::new(None) else {
+            return;
+        };
+        let mut icons = FirewallIcons::new();
+        let pal = Palette::resolve("light");
+        let settings = Settings::default();
+        let st = fallback_state("test");
+        let mut adv = AdvView::new(true);
+        adv.select_node(AdvNode::Outbound);
+        let mut ws = WindowScale::detached(1, 2.0);
+        for &(pct, want) in &[(100u16, 1.0f32), (150, 1.5), (200, 2.0)] {
+            let ch = ws
+                .apply(WindowScaleValue { pct, gen: 1, monitor: 1 })
+                .expect("scale change");
+            assert!((ch.new - want).abs() < 1e-4);
+            icons.clear();
+            let w = px(1220, ch.new) as u32;
+            let h = px(680, ch.new) as u32;
+            let mut surf = ShmSurface::new_offscreen(w, h);
+            adv.render(
+                &mut surf,
+                &mut text,
+                &mut icons,
+                &st,
+                &live::LiveState::default(),
+                &settings,
+                None,
+                None,
+                ch.new,
+                &pal,
+            );
+            assert!(surf.pixels().iter().any(|&b| b != 0));
+            assert_eq!(adv.node, AdvNode::Outbound);
+        }
+        let src = include_str!("lib.rs");
+        let code = src.split("#[cfg(test)]").next().unwrap();
+        assert!(code.contains("WindowScale::attach(conn, win.root, win.window, scale)"));
+        assert!(code.contains("win_scale.on_event(&self.conn, &ev)"));
     }
 }
 

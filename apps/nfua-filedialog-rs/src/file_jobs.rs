@@ -113,7 +113,9 @@ pub fn paste_into(sources: &[PathBuf], dest_dir: &Path, cut: bool) {
         if !cut {
             let _ = copy_recursive(src, &dst);
         } else if fs::rename(src, &dst).is_err() && copy_recursive(src, &dst).is_ok() {
-            if src.is_dir() {
+            // Use `symlink_metadata` so a symlink pointing at a directory removes ONLY the link,
+            // never calling `remove_dir_all` on the symlink target.
+            if fs::symlink_metadata(src).is_ok_and(|m| m.file_type().is_dir()) {
                 let _ = fs::remove_dir_all(src);
             } else {
                 let _ = fs::remove_file(src);
@@ -174,6 +176,17 @@ mod tests {
         paste_into(std::slice::from_ref(&dest), &dest, false);
         assert_eq!(fs::read_dir(dest.join("child")).unwrap().count(), 0);
         assert!(!dest.join("dest").exists());
+
+        // Symlink to a directory copied/cut never wipes the target directory.
+        let target_dir = root.join("victim");
+        fs::create_dir_all(&target_dir).unwrap();
+        fs::write(target_dir.join("keep.txt"), b"important").unwrap();
+        let link = root.join("link_to_victim");
+        std::os::unix::fs::symlink(&target_dir, &link).unwrap();
+        paste_into(std::slice::from_ref(&link), &dest, false);
+        assert!(fs::symlink_metadata(dest.join("link_to_victim")).unwrap().file_type().is_symlink());
+        assert!(target_dir.join("keep.txt").is_file());
+
         let _ = fs::remove_dir_all(&root);
     }
 }

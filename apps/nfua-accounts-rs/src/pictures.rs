@@ -209,6 +209,13 @@ pub fn remember_in(path: &Path, recent_dir: &Path, keep: usize) {
     }
 }
 
+/// Maximum input file size accepted for avatar decode (25 MiB) to stop memory-bomb payloads.
+pub const AVATAR_MAX_INPUT_BYTES: u64 = 25 * 1024 * 1024;
+/// Maximum input pixel width/height accepted for avatar decode.
+pub const AVATAR_MAX_INPUT_DIM: u32 = 8192;
+/// Maximum decoded memory budget passed to `image::Limits` (128 MiB).
+const AVATAR_DECODE_MAX_ALLOC: u64 = 128 * 1024 * 1024;
+
 /// Center-crop `src` to a square, scale to 448×448 PNG (falling back to 256×256 if over 1 MB),
 /// save into `cache_dir`, and record in `recent_dir`.
 pub fn prepare_into(
@@ -217,10 +224,45 @@ pub fn prepare_into(
     out_cache_dir: &Path,
     out_recent_dir: &Path,
 ) -> Result<PathBuf, String> {
-    let reader = image::ImageReader::open(src)
+    let meta = fs::metadata(src).map_err(|e| format!("Could not inspect picture ({e})."))?;
+    if !meta.is_file() {
+        return Err("This path is not a regular picture file.".into());
+    }
+    if meta.len() > AVATAR_MAX_INPUT_BYTES {
+        return Err(format!(
+            "This picture is too large to open ({} MB max).",
+            AVATAR_MAX_INPUT_BYTES / (1024 * 1024)
+        ));
+    }
+    let mut reader = image::ImageReader::open(src)
         .map_err(|e| format!("Could not open picture ({e})."))?
         .with_guessed_format()
         .map_err(|e| format!("Could not inspect picture format ({e})."))?;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(AVATAR_MAX_INPUT_DIM);
+    limits.max_image_height = Some(AVATAR_MAX_INPUT_DIM);
+    limits.max_alloc = Some(AVATAR_DECODE_MAX_ALLOC);
+    reader.limits(limits);
+    let (hdr_w, hdr_h) = reader
+        .into_dimensions()
+        .map_err(|e| format!("This file isn't a picture that can be used ({e})."))?;
+    if hdr_w == 0 || hdr_h == 0 {
+        return Err(i18n::tr("This picture has zero dimensions.").to_string());
+    }
+    if hdr_w > AVATAR_MAX_INPUT_DIM || hdr_h > AVATAR_MAX_INPUT_DIM {
+        return Err(format!(
+            "This picture is too large ({hdr_w}x{hdr_h}; max {AVATAR_MAX_INPUT_DIM}x{AVATAR_MAX_INPUT_DIM})."
+        ));
+    }
+    let mut reader = image::ImageReader::open(src)
+        .map_err(|e| format!("Could not open picture ({e})."))?
+        .with_guessed_format()
+        .map_err(|e| format!("Could not inspect picture format ({e})."))?;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(AVATAR_MAX_INPUT_DIM);
+    limits.max_image_height = Some(AVATAR_MAX_INPUT_DIM);
+    limits.max_alloc = Some(AVATAR_DECODE_MAX_ALLOC);
+    reader.limits(limits);
     let img = reader
         .decode()
         .map_err(|e| format!("This file isn't a picture that can be used ({e})."))?;
@@ -1086,6 +1128,26 @@ mod tests {
         let bad = tmp.join("not-an-image.png");
         fs::write(&bad, b"hello world").unwrap();
         assert!(prepare_into(&bad, "alice", &cache, &recent).is_err());
+
+        // Oversized input file is rejected BEFORE decoding (memory-bomb guard).
+        let big = tmp.join("too-big.png");
+        let f = fs::File::create(&big).unwrap();
+        f.set_len(AVATAR_MAX_INPUT_BYTES + 1).unwrap();
+        let err = prepare_into(&big, "alice", &cache, &recent).unwrap_err();
+        assert!(err.contains("too large"), "{err}");
+
+        // Crafted PNG header claiming 20000x20000 pixels is rejected before full decode.
+        let mut bomb = vec![
+            0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a, // PNG signature
+            0x00, 0x00, 0x00, 0x0d, // IHDR length = 13
+            b'I', b'H', b'D', b'R',
+        ];
+        bomb.extend_from_slice(&20_000u32.to_be_bytes());
+        bomb.extend_from_slice(&20_000u32.to_be_bytes());
+        bomb.extend_from_slice(&[8, 6, 0, 0, 0, 0, 0, 0, 0]);
+        let bomb_path = tmp.join("bomb.png");
+        fs::write(&bomb_path, &bomb).unwrap();
+        assert!(prepare_into(&bomb_path, "alice", &cache, &recent).is_err());
 
         let _ = fs::remove_dir_all(&tmp);
     }

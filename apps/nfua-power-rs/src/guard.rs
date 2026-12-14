@@ -228,7 +228,7 @@ pub fn guard_check() -> i32 {
         .args([
             "--user",
             "--collect",
-            "--description=Xfce power manager (started by the Power Options guard)",
+            "--description=Fallback power manager (started by the Power Options guard)",
             XFPM,
         ])
         .stdin(Stdio::null())
@@ -239,9 +239,9 @@ pub fn guard_check() -> i32 {
             notify(
                 "system-shutdown",
                 crate::tr_tpl(
-                "The power button handler stopped. Xfce Power Manager handles the power button again.",
-                "Обробник кнопки живлення зупинився. Кнопку живлення знову обробляє Xfce Power Manager.",
-            ),
+                    "The power button handler stopped. The fallback power manager handles the power button again.",
+                    "Обробник кнопки живлення зупинився. Кнопку живлення знову обробляє резервний менеджер живлення.",
+                ),
                 false,
             );
             0
@@ -260,9 +260,9 @@ pub fn guard_check() -> i32 {
             notify(
                 "dialog-warning",
                 crate::tr_tpl(
-                "The power button handler stopped and Xfce Power Manager could not be started: the power button now powers off at once. Run: nfua-power --start",
-                "Обробник кнопки живлення зупинився, а Xfce Power Manager не вдалося запустити: тепер кнопка живлення одразу вимикає ПК. Виконайте: nfua-power --start",
-            ),
+                    "The power button handler stopped and the fallback power manager could not be started: the power button now powers off at once. Run: nfua-power --start",
+                    "Обробник кнопки живлення зупинився, а резервний менеджер живлення не вдалося запустити: тепер кнопка живлення одразу вимикає ПК. Виконайте: nfua-power --start",
+                ),
                 true,
             );
             1

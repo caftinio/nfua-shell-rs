@@ -53,6 +53,9 @@ impl Runner for FakeNft {
                     {"ifname": "wan0", "addr_info": [{"local": "203.0.113.5", "prefixlen": 24}]}]"#,
             );
         }
+        if tool == Tool::Conntrack {
+            return Err("conntrack unavailable in test runner".into());
+        }
         assert_eq!(tool, Tool::Nft);
         match args {
             ["list", "table", "inet", "nfua_firewall"] => {
@@ -509,6 +512,7 @@ fn kill_switch_blocks_everything_but_the_tunnel_and_goes_away_cleanly() {
     assert_eq!((&k["active"], &k["was_enabled"], &k["endpoints"][1]), (&json!(true), &json!(false), &json!("[2001:db8::1]:443/tcp")));
     assert_eq!(k["conntrack_flushed"], json!(false));
     assert!(k["conntrack_warning"].as_str().is_some_and(|w| w.contains("conntrack")));
+    assert!(g.run.lines().iter().any(|l| l == "Conntrack -F"), "conntrack must route through Runner");
     assert_eq!(g.state()["enabled"], true);
 
     // If someone externally flushes the kernel table, GetVpnKillSwitch reports degraded!

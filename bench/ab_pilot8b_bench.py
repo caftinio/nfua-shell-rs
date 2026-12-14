@@ -29,7 +29,7 @@ LAB_ROOT = Path(__file__).resolve().parent.parent
 OUT_DIR = LAB_ROOT / "bench" / "out" / "pilot8b"
 REL = LAB_ROOT / "target" / "release"
 REAL_ICONS = Path.home() / ".local" / "share" / "icons"
-REF_EXPLORER = Path.home() / "src" / "nfua-explorer" / "nfua-explorer.py"
+REF_EXPLORER = Path.home() / "Claude" / "nfua-explorer" / "nfua-explorer.py"
 
 
 def pick_free_display(lo: int = 120, hi: int = 199) -> str:

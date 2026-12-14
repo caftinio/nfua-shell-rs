@@ -19,8 +19,10 @@ use x11rb::protocol::Event;
 use x11rb::rust_connection::RustConnection;
 use x11rb::wrapper::ConnectionExt as WrapperConnectionExt;
 
+use crate::glass::{self, GlassConfig};
 use crate::icon_loader::{blit_rgba_to_bgra, IconLoader};
 use crate::modern_ui::{self, ModernTokens};
+use crate::monitor_scale;
 use crate::shm_surface::{
     self, create_popup_window, PhysicalKeys, ShmSurface, XK_DOWN, XK_ESCAPE, XK_LEFT, XK_RETURN,
     XK_RIGHT, XK_UP,
@@ -209,6 +211,61 @@ pub fn render_menu_into(
     render_menu_into_themed(surf, text, icons, items, geom, hovered, scale, None);
 }
 
+/// Pre-rendered uncomposited glass card backdrop for a popup menu (including optional outer
+/// Gaussian shadow pad). Cached once before `map_window` so hover repaints are `<0.05 ms`.
+#[derive(Debug, Clone)]
+pub struct MenuGlassBackdrop {
+    pub width: u32,
+    pub height: u32,
+    pub card_ox: i32,
+    pub card_oy: i32,
+    pub bgra: Vec<u8>,
+}
+
+/// Build a cached [`MenuGlassBackdrop`] from a pre-captured root backdrop.
+#[allow(clippy::too_many_arguments)]
+pub fn build_menu_glass_backdrop(
+    cap: &glass::BackdropCapture,
+    card_ox: i32,
+    card_oy: i32,
+    geom: &MenuGeometry,
+    scale: f32,
+    light_override: Option<bool>,
+    glass_cfg: GlassConfig,
+) -> Option<MenuGlassBackdrop> {
+    if !glass_cfg.glass_enabled || cap.width == 0 || cap.height == 0 {
+        return None;
+    }
+    let th = theme::current_theme();
+    let light = light_override.unwrap_or(th.shell_mode == ThemeMode::Light);
+    let modern = theme::ui_style().is_modern();
+    let corner_r = glass::popup_corner_radius(modern, geom.width as i32, geom.height as i32, scale);
+    let mut tmp = ShmSurface::new_offscreen(cap.width, cap.height);
+    if !glass::render_glass_backdrop_into(
+        &mut tmp,
+        &cap.bgra,
+        cap.width,
+        cap.height,
+        card_ox,
+        card_oy,
+        geom.width as i32,
+        geom.height as i32,
+        corner_r,
+        scale,
+        light,
+        glass_cfg.glass_strength,
+    ) {
+        return None;
+    }
+    Some(MenuGlassBackdrop {
+        width: cap.width,
+        height: cap.height,
+        card_ox,
+        card_oy,
+        bgra: tmp.pixels().to_vec(),
+    })
+}
+
 /// Render a menu with explicit Light/Dark override (`Some(true)` = Light, `Some(false)` = Dark).
 #[allow(clippy::too_many_arguments)]
 pub fn render_menu_into_themed(
@@ -221,13 +278,41 @@ pub fn render_menu_into_themed(
     scale: f32,
     light_override: Option<bool>,
 ) {
+    render_menu_into_glass(surf, text, icons, items, geom, hovered, scale, light_override, None);
+}
+
+/// Render a menu into `surf`, optionally compositing over a pre-rendered [`MenuGlassBackdrop`].
+#[allow(clippy::too_many_arguments)]
+pub fn render_menu_into_glass(
+    surf: &mut ShmSurface,
+    text: &mut TextEngine,
+    icons: &mut IconLoader,
+    items: &[MenuItem],
+    geom: &MenuGeometry,
+    hovered: Option<usize>,
+    scale: f32,
+    light_override: Option<bool>,
+    glass_bg: Option<&MenuGlassBackdrop>,
+) {
     let s = |v: i32| ((v as f32) * scale).round() as i32;
-    let pw = surf.width() as i32;
-    let ph = surf.height() as i32;
     let th = theme::current_theme();
     let light = light_override.unwrap_or(th.shell_mode == ThemeMode::Light);
     let modern = theme::ui_style().is_modern();
     let tok = ModernTokens::from_mode_accent(light, &th.accent);
+
+    let (ox, oy, pw, ph, use_glass) = match glass_bg {
+        Some(gb) if gb.width == surf.width() && gb.height == surf.height() => {
+            let need = (gb.width as usize) * (gb.height as usize) * 4;
+            if gb.bgra.len() >= need {
+                surf.pixels_mut()[..need].copy_from_slice(&gb.bgra[..need]);
+                (gb.card_ox, gb.card_oy, geom.width as i32, geom.height as i32, true)
+            } else {
+                (0, 0, surf.width() as i32, surf.height() as i32, false)
+            }
+        }
+        _ => (0, 0, surf.width() as i32, surf.height() as i32, false),
+    };
+
     let bg = if modern {
         tok.card
     } else if light {
@@ -256,29 +341,41 @@ pub fn render_menu_into_themed(
     } else {
         (65, 65, 65)
     };
-    let fg = if modern {
+    let fg = if use_glass {
+        if light { (14, 16, 20) } else { (255, 255, 255) }
+    } else if modern {
         tok.text
     } else if light {
         (0, 0, 0)
     } else {
         (255, 255, 255)
     };
-    let dim = if modern {
+    let dim = if use_glass {
+        if light { (72, 78, 90) } else { (194, 202, 216) }
+    } else if modern {
         tok.muted
     } else if light {
         (110, 110, 110)
     } else {
         (152, 152, 152)
     };
-    let danger_col = if modern { tok.danger } else { (232, 72, 72) };
-
-    surf.clear(bg);
-    if modern {
-        let r = ModernTokens::radius_px(tok.r_window, pw, ph, scale);
-        modern_ui::fill_rounded_rect(surf, 0, 0, pw, ph, r, bg);
-        modern_ui::stroke_rounded_rect(surf, 0, 0, pw, ph, r, s(1).max(1), border);
+    let danger_col = if use_glass {
+        if light { (196, 36, 44) } else { (255, 110, 110) }
+    } else if modern {
+        tok.danger
     } else {
-        surf.stroke_rect(0, 0, pw, ph, s(1).max(1), border);
+        (232, 72, 72)
+    };
+
+    if !use_glass {
+        surf.clear(bg);
+        if modern {
+            let r = ModernTokens::radius_px(tok.r_window, pw, ph, scale);
+            modern_ui::fill_rounded_rect(surf, 0, 0, pw, ph, r, bg);
+            modern_ui::stroke_rounded_rect(surf, 0, 0, pw, ph, r, s(1).max(1), border);
+        } else {
+            surf.stroke_rect(0, 0, pw, ph, s(1).max(1), border);
+        }
     }
     let _ = ThemeTarget::Shell;
 
@@ -286,11 +383,17 @@ pub fn render_menu_into_themed(
     let sw_u = surf.width();
     let sh_u = surf.height();
 
-    for (idx, (it, &(ry, rh))) in items.iter().zip(geom.row_rects.iter()).enumerate() {
+    for (idx, (it, &(ry0, rh))) in items.iter().zip(geom.row_rects.iter()).enumerate() {
+        let ry = oy + ry0;
         match it {
             MenuItem::Separator => {
-                let inset = if modern { s(10) } else { s(2) };
-                surf.fill_rect(inset, ry + rh / 2, pw - inset * 2, s(1).max(1), sep);
+                let inset = if modern || use_glass { s(10) } else { s(2) };
+                if use_glass {
+                    let scol = if light { (20, 26, 36, 34) } else { (255, 255, 255, 42) };
+                    glass::blend_rect_rgba(surf, ox + inset, ry + rh / 2, pw - inset * 2, s(1).max(1), scol);
+                } else {
+                    surf.fill_rect(ox + inset, ry + rh / 2, pw - inset * 2, s(1).max(1), sep);
+                }
             }
             MenuItem::Action {
                 label,
@@ -303,13 +406,24 @@ pub fn render_menu_into_themed(
             } => {
                 let is_hov = hovered == Some(idx) && *enabled;
                 if is_hov {
-                    if modern {
-                        let hx = s(5);
+                    if use_glass {
+                        let hx = ox + if modern { s(5) } else { s(3) };
+                        let hw = (pw - if modern { s(10) } else { s(6) }).max(1);
+                        let hh = (rh - s(2)).max(1);
+                        let hcol = glass::glass_hover_pill_rgba(light, tok.accent);
+                        let hr = if modern {
+                            ModernTokens::radius_px(8, hw, hh, scale)
+                        } else {
+                            0
+                        };
+                        glass::blend_rounded_rect_rgba(surf, hx, ry + s(1), hw, hh, hr, hcol);
+                    } else if modern {
+                        let hx = ox + s(5);
                         let hw = (pw - s(10)).max(1);
                         let hr = ModernTokens::radius_px(8, hw, rh - s(2), scale);
                         modern_ui::fill_rounded_rect(surf, hx, ry + s(1), hw, rh - s(2), hr, hover_bg);
                     } else {
-                        surf.fill_rect(s(2), ry + s(1), pw - s(4), rh - s(2), hover_bg);
+                        surf.fill_rect(ox + s(2), ry + s(1), pw - s(4), rh - s(2), hover_bg);
                     }
                 }
                 let col = if !*enabled {
@@ -322,11 +436,11 @@ pub fn render_menu_into_themed(
 
                 match mark {
                     MenuMark::Check => {
-                        draw_checkmark(surf, s(14), ry + rh / 2, scale, col);
+                        draw_checkmark(surf, ox + s(14), ry + rh / 2, scale, col);
                     }
                     MenuMark::Radio => {
                         let r = s(3).max(2);
-                        surf.fill_rect(s(14) - r / 2, ry + rh / 2 - r / 2, r + 1, r + 1, col);
+                        surf.fill_rect(ox + s(14) - r / 2, ry + rh / 2 - r / 2, r + 1, r + 1, col);
                     }
                     MenuMark::None => {
                         if let Some(ic) = icon.as_deref() {
@@ -335,7 +449,7 @@ pub fn render_menu_into_themed(
                                     surf.pixels_mut(),
                                     sw_u,
                                     sh_u,
-                                    s(10),
+                                    ox + s(10),
                                     ry + (rh - ico_sz) / 2,
                                     pix,
                                 );
@@ -350,14 +464,14 @@ pub fn render_menu_into_themed(
                     .map(|sc| text.measure_width(sc, 11.0, scale, FontRole::UiRegular))
                     .unwrap_or(0);
                 let max_x = if sc_w > 0 {
-                    pw - s(14) - sc_w - s(16)
+                    ox + pw - s(14) - sc_w - s(16)
                 } else {
-                    pw - s(14)
+                    ox + pw - s(14)
                 };
-                let el = text.elide_right(label, (max_x - s(32)).max(24), 12.0, scale, FontRole::UiRegular);
+                let el = text.elide_right(label, (max_x - (ox + s(32))).max(24), 12.0, scale, FontRole::UiRegular);
                 surf.draw_text(
                     text,
-                    s(32),
+                    ox + s(32),
                     ry + (rh - lh) / 2 + a,
                     max_x,
                     &el,
@@ -371,9 +485,9 @@ pub fn render_menu_into_themed(
                     let (sa, _, slh) = text.line_metrics(11.0, scale, FontRole::UiRegular);
                     surf.draw_text(
                         text,
-                        pw - s(14) - sc_w,
+                        ox + pw - s(14) - sc_w,
                         ry + (rh - slh) / 2 + sa,
-                        pw - s(8),
+                        ox + pw - s(8),
                         sc,
                         11.0,
                         scale,
@@ -385,13 +499,24 @@ pub fn render_menu_into_themed(
             MenuItem::Submenu { label, icon, .. } => {
                 let is_hov = hovered == Some(idx);
                 if is_hov {
-                    if modern {
-                        let hx = s(5);
+                    if use_glass {
+                        let hx = ox + if modern { s(5) } else { s(3) };
+                        let hw = (pw - if modern { s(10) } else { s(6) }).max(1);
+                        let hh = (rh - s(2)).max(1);
+                        let hcol = glass::glass_hover_pill_rgba(light, tok.accent);
+                        let hr = if modern {
+                            ModernTokens::radius_px(8, hw, hh, scale)
+                        } else {
+                            0
+                        };
+                        glass::blend_rounded_rect_rgba(surf, hx, ry + s(1), hw, hh, hr, hcol);
+                    } else if modern {
+                        let hx = ox + s(5);
                         let hw = (pw - s(10)).max(1);
                         let hr = ModernTokens::radius_px(8, hw, rh - s(2), scale);
                         modern_ui::fill_rounded_rect(surf, hx, ry + s(1), hw, rh - s(2), hr, hover_bg);
                     } else {
-                        surf.fill_rect(s(2), ry + s(1), pw - s(4), rh - s(2), hover_bg);
+                        surf.fill_rect(ox + s(2), ry + s(1), pw - s(4), rh - s(2), hover_bg);
                     }
                 }
                 if let Some(ic) = icon.as_deref() {
@@ -400,7 +525,7 @@ pub fn render_menu_into_themed(
                             surf.pixels_mut(),
                             sw_u,
                             sh_u,
-                            s(10),
+                            ox + s(10),
                             ry + (rh - ico_sz) / 2,
                             pix,
                         );
@@ -410,16 +535,16 @@ pub fn render_menu_into_themed(
                 let el = text.elide_right(label, (pw - s(60)).max(24), 12.0, scale, FontRole::UiRegular);
                 surf.draw_text(
                     text,
-                    s(32),
+                    ox + s(32),
                     ry + (rh - lh) / 2 + a,
-                    pw - s(24),
+                    ox + pw - s(24),
                     &el,
                     12.0,
                     scale,
                     FontRole::UiRegular,
                     fg,
                 );
-                draw_right_tri(surf, pw - s(14), ry + rh / 2, scale, fg);
+                draw_right_tri(surf, ox + pw - s(14), ry + rh / 2, scale, fg);
             }
         }
     }
@@ -476,6 +601,7 @@ struct PopupMenuGuard<'a> {
     win: Window,
     gc: u32,
     surf: ShmSurface,
+    glass_bg: Option<MenuGlassBackdrop>,
 }
 
 impl Drop for PopupMenuGuard<'_> {
@@ -1111,17 +1237,49 @@ fn menubar_menu_loop<'a>(
     let scr_h = screen.height_in_pixels as i32;
     let pkeys = PhysicalKeys::from_connection(conn);
 
+    // Per-monitor DPI: honor `_NFUA_MONITOR_SCALES` at the anchor monitor when published.
+    let scale = monitor_scale::resolve_surface_scale(conn, screen_num, (root_x, root_y), scale);
     let geom = measure_menu(items, text, scale);
     let mx = root_x.min(scr_w - geom.width as i32 - 4).max(2);
     let my = root_y.min(scr_h - geom.height as i32 - 4).max(2);
 
+    let glass_cfg = glass::current_config();
+    let glass_allowed = glass::should_refresh_glass(
+        glass_cfg.glass_enabled,
+        glass::is_fullscreen_active(conn, screen.root),
+    );
+    let modern_style = theme::ui_style().is_modern();
+    let shadow_pad = glass::shadow_pad_px(scale, modern_style, glass_allowed);
+    let (wx, wy, win_w, win_h, glass_bg) = if glass_allowed {
+        let pr = glass::compute_padded_window_rect(
+            mx,
+            my,
+            geom.width,
+            geom.height,
+            scr_w,
+            scr_h,
+            shadow_pad,
+        );
+        if let Some(cap) = glass::capture_backdrop_before_map(conn, screen_num, pr.win_x, pr.win_y, pr.win_w, pr.win_h) {
+            if let Some(gb) = build_menu_glass_backdrop(&cap, pr.card_ox, pr.card_oy, &geom, scale, light_override, glass_cfg) {
+                (pr.win_x, pr.win_y, pr.win_w, pr.win_h, Some(gb))
+            } else {
+                (mx, my, geom.width, geom.height, None)
+            }
+        } else {
+            (mx, my, geom.width, geom.height, None)
+        }
+    } else {
+        (mx, my, geom.width, geom.height, None)
+    };
+
     let Ok((win, gc)) = create_popup_window(
         conn,
         screen_num,
-        mx as i16,
-        my as i16,
-        geom.width as u16,
-        geom.height as u16,
+        wx as i16,
+        wy as i16,
+        win_w as u16,
+        win_h as u16,
         EventMask::EXPOSURE
             | EventMask::KEY_PRESS
             | EventMask::BUTTON_PRESS
@@ -1132,30 +1290,41 @@ fn menubar_menu_loop<'a>(
     };
     let _ = conn.change_window_attributes(win, &x11rb::protocol::xproto::ChangeWindowAttributesAux::new().save_under(1));
     let mut surf = ShmSurface::new(conn);
-    surf.ensure_size(conn, geom.width, geom.height);
+    surf.ensure_size(conn, win_w, win_h);
     let mut popup = PopupMenuGuard {
         conn,
         win,
         gc,
         surf,
+        glass_bg,
     };
 
     let mut hovered: Option<usize> = None;
-    render_menu_into_themed(&mut popup.surf, text, icons, items, &geom, hovered, scale, light_override);
-    let shape_r = if theme::ui_style().is_modern() {
+    render_menu_into_glass(
+        &mut popup.surf,
+        text,
+        icons,
+        items,
+        &geom,
+        hovered,
+        scale,
+        light_override,
+        popup.glass_bg.as_ref(),
+    );
+    let shape_r = if popup.glass_bg.is_none() && theme::ui_style().is_modern() {
         let tok = ModernTokens::current(ThemeTarget::Shell);
         ModernTokens::radius_px(tok.r_window, geom.width as i32, geom.height as i32, scale)
     } else {
         0
     };
-    window_geom::apply_rounded_window_shape(conn, popup.win, geom.width, geom.height, shape_r);
+    window_geom::apply_rounded_window_shape(conn, popup.win, win_w, win_h, shape_r);
     let _ = conn.configure_window(
         popup.win,
         &ConfigureWindowAux::new()
-            .x(mx)
-            .y(my)
-            .width(geom.width)
-            .height(geom.height)
+            .x(wx)
+            .y(wy)
+            .width(win_w)
+            .height(win_h)
             .stack_mode(StackMode::ABOVE),
     );
     let _ = conn.map_window(popup.win);
@@ -1263,13 +1432,35 @@ fn menubar_menu_loop<'a>(
         let sy = (my + geom.row_rects[parent_idx].0)
             .min(scr_h - sg.height as i32 - 4)
             .max(2);
+        let (swx, swy, sww, swh, sub_glass_bg) = if glass_allowed {
+            let pr = glass::compute_padded_window_rect(
+                sx,
+                sy,
+                sg.width,
+                sg.height,
+                scr_w,
+                scr_h,
+                shadow_pad,
+            );
+            if let Some(cap) = glass::capture_backdrop_before_map(conn, screen_num, pr.win_x, pr.win_y, pr.win_w, pr.win_h) {
+                if let Some(gb) = build_menu_glass_backdrop(&cap, pr.card_ox, pr.card_oy, &sg, scale, light_override, glass_cfg) {
+                    (pr.win_x, pr.win_y, pr.win_w, pr.win_h, Some(gb))
+                } else {
+                    (sx, sy, sg.width, sg.height, None)
+                }
+            } else {
+                (sx, sy, sg.width, sg.height, None)
+            }
+        } else {
+            (sx, sy, sg.width, sg.height, None)
+        };
         if let Ok((swin, sgc)) = create_popup_window(
             conn,
             screen_num,
-            sx as i16,
-            sy as i16,
-            sg.width as u16,
-            sg.height as u16,
+            swx as i16,
+            swy as i16,
+            sww as u16,
+            swh as u16,
             EventMask::EXPOSURE,
         ) {
             let _ = conn.change_window_attributes(
@@ -1281,21 +1472,32 @@ fn menubar_menu_loop<'a>(
                 &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE),
             );
             let mut ssurf = ShmSurface::new(conn);
-            ssurf.ensure_size(conn, sg.width, sg.height);
+            ssurf.ensure_size(conn, sww, swh);
             let mut sp = PopupMenuGuard {
                 conn,
                 win: swin,
                 gc: sgc,
                 surf: ssurf,
+                glass_bg: sub_glass_bg,
             };
-            render_menu_into_themed(&mut sp.surf, text, icons, sub_items, &sg, init_hov, scale, light_override);
-            let sub_shape_r = if theme::ui_style().is_modern() {
+            render_menu_into_glass(
+                &mut sp.surf,
+                text,
+                icons,
+                sub_items,
+                &sg,
+                init_hov,
+                scale,
+                light_override,
+                sp.glass_bg.as_ref(),
+            );
+            let sub_shape_r = if sp.glass_bg.is_none() && theme::ui_style().is_modern() {
                 let tok = ModernTokens::current(ThemeTarget::Shell);
                 ModernTokens::radius_px(tok.r_window, sg.width as i32, sg.height as i32, scale)
             } else {
                 0
             };
-            window_geom::apply_rounded_window_shape(conn, sp.win, sg.width, sg.height, sub_shape_r);
+            window_geom::apply_rounded_window_shape(conn, sp.win, sww, swh, sub_shape_r);
             let _ = conn.map_window(sp.win);
             let _ = sp.surf.present(conn, sp.win, sp.gc, depth);
             let _ = conn.sync();
@@ -1397,7 +1599,17 @@ fn menubar_menu_loop<'a>(
                             let nh = hit_row(ry - sy, sgeom).filter(|&i| sitems[i].is_selectable());
                             if nh != *shov {
                                 *shov = nh;
-                                render_menu_into_themed(&mut sp.surf, text, icons, sitems, sgeom, *shov, scale, light_override);
+                                render_menu_into_glass(
+                                    &mut sp.surf,
+                                    text,
+                                    icons,
+                                    sitems,
+                                    sgeom,
+                                    *shov,
+                                    scale,
+                                    light_override,
+                                    sp.glass_bg.as_ref(),
+                                );
                                 let _ = sp.surf.present(conn, sp.win, sp.gc, depth);
                                 let _ = conn.flush();
                             }
@@ -1422,7 +1634,17 @@ fn menubar_menu_loop<'a>(
                         } else if let Some((ref mut sp, _, ref sitems, ref sgeom, _, _, ref mut shov)) = sub_popup {
                             if shov.is_some() {
                                 *shov = None;
-                                render_menu_into_themed(&mut sp.surf, text, icons, sitems, sgeom, None, scale, light_override);
+                                render_menu_into_glass(
+                                    &mut sp.surf,
+                                    text,
+                                    icons,
+                                    sitems,
+                                    sgeom,
+                                    None,
+                                    scale,
+                                    light_override,
+                                    sp.glass_bg.as_ref(),
+                                );
                                 let _ = sp.surf.present(conn, sp.win, sp.gc, depth);
                                 let _ = conn.flush();
                             }
@@ -1492,7 +1714,17 @@ fn menubar_menu_loop<'a>(
                                 let idx = (start + step) % sitems.len();
                                 if sitems[idx].is_selectable() {
                                     *shov = Some(idx);
-                                    render_menu_into_themed(&mut sp.surf, text, icons, sitems, sgeom, *shov, scale, light_override);
+                                    render_menu_into_glass(
+                                    &mut sp.surf,
+                                    text,
+                                    icons,
+                                    sitems,
+                                    sgeom,
+                                    *shov,
+                                    scale,
+                                    light_override,
+                                    sp.glass_bg.as_ref(),
+                                );
                                     let _ = sp.surf.present(conn, sp.win, sp.gc, depth);
                                     let _ = conn.flush();
                                     break;
@@ -1516,7 +1748,17 @@ fn menubar_menu_loop<'a>(
                                 let idx = (start + sitems.len() - step) % sitems.len();
                                 if sitems[idx].is_selectable() {
                                     *shov = Some(idx);
-                                    render_menu_into_themed(&mut sp.surf, text, icons, sitems, sgeom, *shov, scale, light_override);
+                                    render_menu_into_glass(
+                                    &mut sp.surf,
+                                    text,
+                                    icons,
+                                    sitems,
+                                    sgeom,
+                                    *shov,
+                                    scale,
+                                    light_override,
+                                    sp.glass_bg.as_ref(),
+                                );
                                     let _ = sp.surf.present(conn, sp.win, sp.gc, depth);
                                     let _ = conn.flush();
                                     break;
@@ -1587,13 +1829,33 @@ fn menubar_menu_loop<'a>(
             }
         }
         if need_repaint {
-            render_menu_into_themed(&mut popup.surf, text, icons, items, &geom, hovered, scale, light_override);
+            render_menu_into_glass(
+                &mut popup.surf,
+                text,
+                icons,
+                items,
+                &geom,
+                hovered,
+                scale,
+                light_override,
+                popup.glass_bg.as_ref(),
+            );
             let _ = popup.surf.present(conn, popup.win, popup.gc, depth);
             let _ = conn.flush();
         }
         if need_sub_repaint {
             if let Some((ref mut sp, _, ref sitems, ref sgeom, _, _, shov)) = sub_popup {
-                render_menu_into_themed(&mut sp.surf, text, icons, sitems, sgeom, shov, scale, light_override);
+                render_menu_into_glass(
+                    &mut sp.surf,
+                    text,
+                    icons,
+                    sitems,
+                    sgeom,
+                    shov,
+                    scale,
+                    light_override,
+                    sp.glass_bg.as_ref(),
+                );
                 let _ = sp.surf.present(conn, sp.win, sp.gc, depth);
                 let _ = conn.flush();
             }

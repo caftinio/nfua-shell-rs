@@ -43,6 +43,7 @@ use nfua_common_rs::ipc::{self, AskResult, InstanceLock, LineServer};
 use nfua_common_rs::lockwatch;
 use nfua_common_rs::xkb;
 use nfua_common_rs::modern_ui::ModernTokens;
+use nfua_common_rs::monitor_scale::WindowScale;
 use nfua_common_rs::paths::{self, XdgKind};
 use nfua_common_rs::shm_surface::{
     self, create_popup_window, PhysicalKeys, ShmSurface, XK_DELETE, XK_DOWN,
@@ -881,6 +882,7 @@ fn run_runtime(
     };
     window_geom::set_window_title(&conn, pop_win, i18n::tr("Clipboard"));
     window_geom::set_wm_class(&conn, pop_win, APP, "Clipboard");
+    let mut win_scale = WindowScale::attach(&conn, root, pop_win, scale_cell.get());
 
     let (owner_win, _) = match create_popup_window(
         &conn,
@@ -1889,6 +1891,28 @@ fn run_runtime(
         }
 
         while let Some(ev) = clip.next_event(&conn) {
+            if let Some(ch) = win_scale.on_event(&conn, &ev) {
+                let old_scale = scale_cell.get().max(0.5);
+                if rescale(&conn, ch.new, &scale_cell, &mut text_engine, &mut cursors, &mut st) {
+                    st.scroll =
+                        ((st.scroll as f32) * (ch.new / old_scale)).round().max(0.0) as i32;
+                    st.hover = None;
+                    st.pressed = None;
+                    st.emoji_pressed = None;
+                    st.sb_hover = false;
+                    st.sb_drag = None;
+                    st.content_press = None;
+                    st.content_drag = false;
+                    st.filter_edit.mouse_release();
+                    emoji_st.hover = None;
+                    emoji_st.sb_drag = None;
+                    emoji_st.filter_edit.mouse_release();
+                    if st.shown {
+                        cursors = Some(CursorManager::new(&conn, screen_num, ch.new));
+                        need_repaint = true;
+                    }
+                }
+            }
             let scale = scale_cell.get();
             match ev {
                 // Only button 2 does anything; other buttons and wheel notches end at the read.
@@ -1992,6 +2016,20 @@ fn run_runtime(
                     let ex = i32::from(e.event_x);
                     let ey = i32::from(e.event_y);
                     if st.emoji_mode {
+                        if let Some((sb, grab)) = emoji_st.sb_drag {
+                            if e.state.contains(KeyButMask::BUTTON1) {
+                                let ly = (ey as f32 / scale).round() as i32;
+                                let ns = sb.drag_scroll(ly, grab);
+                                if ns != emoji_st.scroll {
+                                    emoji_st.scroll = ns;
+                                    need_repaint = true;
+                                }
+                                continue;
+                            } else {
+                                emoji_st.sb_drag = None;
+                                need_repaint = true;
+                            }
+                        }
                         if emoji_st.filter_edit.dragging && e.state.contains(KeyButMask::BUTTON1) {
                             if let Some(ref mut eng) = text_engine {
                                 let sr = emoji_st.search_rect();
@@ -2227,6 +2265,21 @@ fn run_runtime(
                                     emoji_st.sel = i;
                                     st.emoji_pressed = Some(EmojiHit::Cell(i));
                                     need_repaint = true;
+                                }
+                                Some(EmojiHit::Scrollbar) => {
+                                    let lx = (ex as f32 / scale).round() as i32;
+                                    let ly = (ey as f32 / scale).round() as i32;
+                                    if let Some((sb, (grab, jumped))) = emoji_st
+                                        .scrollbar()
+                                        .and_then(|sb| sb.on_press(lx, ly).map(|r| (sb, r)))
+                                    {
+                                        emoji_st.sb_drag = Some((sb, grab));
+                                        if let Some(ns) = jumped {
+                                            emoji_st.scroll = ns;
+                                        }
+                                        st.emoji_pressed = None;
+                                        need_repaint = true;
+                                    }
                                 }
                                 None => {
                                     st.emoji_pressed = None;
@@ -2567,6 +2620,10 @@ fn run_runtime(
                 Event::ButtonRelease(e) if st.shown => {
                     if st.emoji_mode {
                         if e.detail == 1 {
+                            if emoji_st.sb_drag.take().is_some() {
+                                need_repaint = true;
+                                continue;
+                            }
                             if emoji_st.filter_edit.dragging {
                                 emoji_st.filter_edit.mouse_release();
                                 need_repaint = true;
@@ -4591,6 +4648,38 @@ mod tests {
             est.hit_test((sr.x + 20) * 2, (sr.y + 10) * 2, 2.0),
             Some(EmojiHit::SearchBox)
         );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_window_scale_live_switch_preserves_filter_and_recomputes_layout() {
+        use nfua_common_rs::monitor_scale::WindowScaleValue;
+        let dir = env::temp_dir().join(format!("nfua-clip-scale-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let mut store = ClipStore::open(dir.clone(), 50, 50, 32);
+        let _ = store.add_text("hello per-monitor DPI");
+        let mut te = TextEngine::new(None);
+        let mut ws = WindowScale::detached(11, 2.0);
+        let filter = "hello".to_string();
+        for &(pct, want) in &[(100u16, 1.0f32), (150, 1.5), (200, 2.0)] {
+            let ch = ws.apply(WindowScaleValue { pct, gen: 1, monitor: 1 }).expect("scale change");
+            assert!((ch.new - want).abs() < 1e-4);
+            let lay = PopupLayout::build(
+                &store,
+                &filter,
+                FilterTab::All,
+                &mut te,
+                ch.new,
+                1080,
+                true,
+            );
+            assert!(lay.width > 0 && lay.height > 0);
+            assert_eq!(lay.cards.len(), 1);
+        }
+        let src = include_str!("lib.rs");
+        let code = src.split("\n#[cfg(test)]").next().unwrap();
+        assert!(code.contains("WindowScale::attach(&conn, root, pop_win, scale_cell.get())"));
+        assert!(code.contains("win_scale.on_event(&conn, &ev)"));
         let _ = fs::remove_dir_all(&dir);
     }
 }

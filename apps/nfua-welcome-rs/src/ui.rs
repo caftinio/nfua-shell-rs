@@ -53,7 +53,7 @@ use std::time::{Duration, Instant};
 
 use x11rb::connection::Connection;
 use x11rb::protocol::xproto::{
-    AtomEnum, ClientMessageEvent, ConnectionExt, EventMask, PropMode, Window,
+    AtomEnum, ConnectionExt, EventMask, PropMode, Window,
 };
 use x11rb::protocol::Event;
 use x11rb::rust_connection::RustConnection;
@@ -373,6 +373,7 @@ enum ScrollDrag {
     Body(i32),
     Modal(i32),
     LangModal(i32),
+    NetList(i32),
 }
 
 #[derive(Debug, Clone)]
@@ -758,6 +759,7 @@ struct WizardState {
     net_list_scroll: i32,
     net_list_max_scroll: i32,
     net_list_rect: Rect,
+    net_list_scrollbar: Option<VScrollbar>,
     net_note: Option<(String, String)>, // (text, kind: "dim"|"good"|"warn")
     net_last: Option<Value>,
     net_open_last: Option<Value>,
@@ -804,6 +806,8 @@ struct WizardState {
     active_preset_id: Option<String>,
     active_preset: Option<ThemePreset>,
     showcase_note: Option<(String, String)>,
+    offline_backdrop: bool,
+    window_radius: i32,
     backdrop_path: Option<String>,
     backdrop_live_scene: Option<(String, String)>,
     backdrop_solid: Option<Rgb>,
@@ -960,6 +964,7 @@ impl WizardState {
             net_list_scroll: 0,
             net_list_max_scroll: 0,
             net_list_rect: Rect::default(),
+            net_list_scrollbar: None,
             net_note: None,
             net_last: None,
             net_open_last: None,
@@ -1001,6 +1006,8 @@ impl WizardState {
             active_preset_id: initial_preset.map(|p| p.id.to_string()),
             active_preset: initial_preset,
             showcase_note: None,
+            offline_backdrop: opts.shot_path.is_some(),
+            window_radius: 0,
             backdrop_path,
             backdrop_live_scene,
             backdrop_solid,
@@ -1837,7 +1844,13 @@ fn active_monitor(conn: &RustConnection, root: Window, fallback: Rect) -> Rect {
     Rect::new(m.x, m.y, m.width, m.height)
 }
 
-fn set_frameless_fullscreen(conn: &RustConnection, root: Window, win: Window) {
+fn clip_wizard(conn: &RustConnection, win: Window, w: u32, h: u32, radius: i32) {
+    use x11rb::protocol::{shape, xproto::ClipOrdering};
+    let rows = nfua_ui::shape::mask_rects_squircle(w, h, radius, nfua_ui::math_ui::WINDOW_N);
+    let _ = shape::rectangles(conn, shape::SO::SET, shape::SK::BOUNDING, ClipOrdering::YX_BANDED, win, 0, 0, &rows);
+}
+
+fn set_frameless(conn: &RustConnection, win: Window) {
     // _MOTIF_WM_HINTS: flags=2 (decorations), decorations=0
     if let Ok(cookie) = conn.intern_atom(false, b"_MOTIF_WM_HINTS") {
         if let Ok(rep) = cookie.reply() {
@@ -1848,32 +1861,6 @@ fn set_frameless_fullscreen(conn: &RustConnection, root: Window, win: Window) {
                 rep.atom,
                 rep.atom,
                 &hints,
-            );
-        }
-    }
-    if let (Ok(c_state), Ok(c_fs)) = (
-        conn.intern_atom(false, b"_NET_WM_STATE"),
-        conn.intern_atom(false, b"_NET_WM_STATE_FULLSCREEN"),
-    ) {
-        if let (Ok(r_state), Ok(r_fs)) = (c_state.reply(), c_fs.reply()) {
-            let _ = conn.change_property32(
-                PropMode::REPLACE,
-                win,
-                r_state.atom,
-                AtomEnum::ATOM,
-                &[r_fs.atom],
-            );
-            let ev = ClientMessageEvent::new(
-                32,
-                win,
-                r_state.atom,
-                [1, r_fs.atom, 0, 1, 0],
-            );
-            let _ = conn.send_event(
-                false,
-                root,
-                EventMask::SUBSTRUCTURE_REDIRECT | EventMask::SUBSTRUCTURE_NOTIFY,
-                ev,
             );
         }
     }
@@ -1948,6 +1935,7 @@ fn render_wizard(st: &mut WizardState, surf: &mut ShmSurface, text: &mut TextEng
     st.hits.clear();
     st.body_scrollbar = None;
     st.modal_scrollbar = None;
+    st.net_list_scrollbar = None;
     let sw = surf.width() as i32;
     let sh = surf.height() as i32;
     let s = st.scale;
@@ -1955,9 +1943,12 @@ fn render_wizard(st: &mut WizardState, surf: &mut ShmSurface, text: &mut TextEng
     let pxf = |v: f32| v * s;
     let pal = st.palette();
 
-    // 1. Backdrop (live atmospheric preview, solid Cozy Warm paper, dimmed 4K picture, or stage)
+    // Only offline PNGs need a simulated desktop. On X11 the desktop paints
+    // the live scene outside our window, even without a compositor.
     let full_rect = Rect::new(0, 0, sw, sh);
-    if let Some((ref scene, ref color)) = st.backdrop_live_scene {
+    if !st.offline_backdrop {
+        surf.clear(pal.card);
+    } else if let Some((ref scene, ref color)) = st.backdrop_live_scene {
         draw_showcase_backdrop(
             surf,
             Some((scene.as_str(), color.as_str())),
@@ -1979,9 +1970,14 @@ fn render_wizard(st: &mut WizardState, surf: &mut ShmSurface, text: &mut TextEng
     }
 
     // 2. Centered elevated Code C rounded window card (responsive across 1366x768, 1080p@150%, 4K@200%)
-    let card = wizard_card_rect(sw, sh, s);
-    let r_win_px = ModernTokens::radius_px(pal.tok.r_window, card.w, card.h, s);
+    let card = if st.offline_backdrop { wizard_card_rect(sw, sh, s) } else { full_rect };
     let bw_1 = px(1.0).max(1);
+    let r_win_px = if st.offline_backdrop {
+        ModernTokens::radius_px(pal.tok.r_window, card.w, card.h, s)
+    } else {
+        // Live corners are clipped by XShape. Paint through the outer edge.
+        0
+    };
     fill_rounded_rect(surf, card.x, card.y, card.w, card.h, r_win_px, pal.card);
     stroke_rounded_rect(surf, card.x, card.y, card.w, card.h, r_win_px, bw_1, pal.panel_line);
 
@@ -2163,15 +2159,10 @@ fn render_wizard(st: &mut WizardState, surf: &mut ShmSurface, text: &mut TextEng
     // 5. Card Footer
     let footer_h = px(56.0);
     let footer = Rect::new(card.x + bw_1, card.bottom() - footer_h - bw_1, card.w - bw_1 * 2, footer_h);
-    // Fill footer background inside rounded bottom corners
-    fill_round_rect(
-        surf,
-        Rect::new(card.x + bw_1, footer.y, card.w - bw_1 * 2, footer_h),
-        (r_win_px - bw_1).max(0) as f32,
-        pal.card_footer,
-        None,
-        Some(footer),
-    );
+    fill_round_rect(surf, footer, (r_win_px - bw_1).max(0) as f32, pal.card_footer, None, Some(footer));
+    if !st.offline_backdrop {
+        nfua_ui::math_ui::paint_csd_corners(surf, st.window_radius, bw_1, pal.panel_line);
+    }
     // Square off top corners of footer
     fill_rect_clipped(
         surf,
@@ -2454,7 +2445,7 @@ fn render_wizard(st: &mut WizardState, surf: &mut ShmSurface, text: &mut TextEng
         .map(|m| m.native_name)
         .unwrap_or("English");
     let lang_pill_lbl = format!("{active_lang_native} \u{b7} {} \u{25be}", lang::all_locales().len());
-    let lang_pill_w = (text.measure_width(&lang_pill_lbl, 11.0, s, FontRole::UiBold) + px(22.0))
+    let lang_pill_w = language_pill_width(text, &lang_pill_lbl, s)
         .min(px(190.0))
         .max(px(90.0));
     let lang_pill_h = px(26.0);
@@ -3189,6 +3180,12 @@ fn draw_button(
     );
 }
 
+fn language_pill_width(text: &mut TextEngine, label: &str, s: f32) -> i32 {
+    let regular = text.measure_width(label, 11.5, s, FontRole::UiRegular);
+    let bold = text.measure_width(label, 11.5, s, FontRole::UiBold);
+    regular.max(bold) + (24.0 * s).round() as i32
+}
+
 #[allow(clippy::too_many_arguments)]
 fn draw_seg_button(
     surf: &mut ShmSurface,
@@ -3758,9 +3755,9 @@ fn render_quick_setup_card(
         .replace("{count}", &lang::all_locales().len().to_string());
     let mut lang_widths: Vec<i32> = quick_langs
         .iter()
-        .map(|m| (text.measure_width(m.native_name, 11.0, s, FontRole::UiBold) + px(18.0)).min(avail))
+        .map(|m| language_pill_width(text, m.native_name, s).min(avail))
         .collect();
-    lang_widths.push((text.measure_width(&all50_label, 11.0, s, FontRole::UiBold) + px(20.0)).min(avail));
+    lang_widths.push(language_pill_width(text, &all50_label, s).min(avail));
     let lang_flow = flow_rows(&lang_widths, avail, seg_gap);
     let lang_rows = lang_flow.iter().map(|(_, r)| *r).max().unwrap_or(0) + 1;
     let lang_block_h = lang_rows * (row_h + seg_gap) - seg_gap;
@@ -3904,7 +3901,7 @@ fn render_page_system(
     // ---- Card 0: Quick Setup (50 Languages, Flagship Themes & Live 4K Wallpapers)
     y = render_quick_setup_card(st, surf, text, pal, x, y, w, clip);
 
-    let Some(sys) = st.sys_state.clone() else {
+    let Some(mut sys) = st.sys_state.clone() else {
         draw_text_clipped(surf, text, i18n::tr_locale(loc, "Reading your display, power, mouse and sound settings..."), x, y, 12.0, s, FontRole::UiRegular, pal.text_dim, cl);
         return y + lh12 + px(10.0);
     };
@@ -3941,6 +3938,11 @@ fn render_page_system(
             push_hit(st, Rect::new(cr.right() - pad - tw, cy - bh / 2, tw, bh), clip, HitAction::SysPickMaxRate, true);
         }
         let mut ly = cr.y + px(10.0) + lh13 + px(4.0);
+        // Use the pending selection for both labels, keeping the probed rate
+        // intact for change detection when the wizard applies the settings.
+        if let (Some(d), Some(rate)) = (&mut sys.display, st.sys_rate) {
+            d.rate = rate;
+        }
         let line = match (&sys.display, &sys.display_error) {
             (Some(d), _) => format!("{} \u{b7} {}% scale", system_setup::display_line(d), sys.scale_percent),
             (None, Some(e)) => format!("Refresh rate cannot be changed here: {e}"),
@@ -3952,7 +3954,7 @@ fn render_page_system(
         // Refresh rate dropdown
         draw_text_clipped(surf, text, i18n::tr_locale(loc, "Refresh rate"), cr.x + pad, ly + (row_h - lh12) / 2, 12.0, s, FontRole::UiRegular, pal.text, cl);
         let dd = Rect::new(cr.x + pad + label_w, ly, px(170.0), row_h);
-        let cur_rate = st.sys_rate.or_else(|| sys.display.as_ref().map(|d| d.rate));
+        let cur_rate = sys.display.as_ref().map(|d| d.rate);
         let rate_lbl = cur_rate.map(system_setup::rate_label).unwrap_or_else(|| "\u{2014}".into());
         let en = sys.display.as_ref().is_some_and(|d| d.rates.len() > 1);
         let open = st.sys_combo == Some(SysCombo::Rate);
@@ -4299,11 +4301,32 @@ fn render_page_network(
             }
         }
         if st.net_list_max_scroll > 0 {
+            let track_y = list_r.y + px(4.0);
             let track_h = (list_r.h - px(8.0)).max(px(24.0));
-            let thumb_h = (track_h * list_r.h / total_net_h.max(1)).clamp(px(20.0), track_h);
-            let thumb_y = list_r.y + px(4.0) + (track_h - thumb_h) * st.net_list_scroll / st.net_list_max_scroll;
-            let thumb_r = Rect::new(list_r.right() - px(6.0), thumb_y, px(4.0).max(2), thumb_h);
-            fill_round_rect(surf, thumb_r, pxf(2.0), pal.field_border, None, Some(lclip));
+            let track_w = px(4.0).max(2);
+            let sb = VScrollbar::compute(
+                list_r.right() - px(6.0),
+                track_y,
+                track_w,
+                track_h,
+                list_r.h,
+                total_net_h,
+                st.net_list_scroll,
+                px(20.0),
+                px(14.0).max(track_w),
+            );
+            st.net_list_scrollbar = sb;
+            if let Some(sb) = sb {
+                let thumb_r = Rect::new(sb.track_x, sb.thumb_y, sb.track_w, sb.thumb_h);
+                let col = if matches!(st.dragging_sb, Some(ScrollDrag::NetList(_))) {
+                    pal.accent
+                } else {
+                    pal.field_border
+                };
+                fill_round_rect(surf, thumb_r, pxf(2.0), col, None, Some(lclip));
+            }
+        } else {
+            st.net_list_scrollbar = None;
         }
     }
     y = list_r.bottom() + px(10.0);
@@ -6513,6 +6536,17 @@ fn try_press_scrollbar(st: &mut WizardState, mx: i32, my: i32) -> bool {
         return false;
     }
     if st.sys_combo.is_none() {
+        if st.step == IDX_NET {
+            if let Some(sb) = st.net_list_scrollbar {
+                if let Some((grab, jumped)) = sb.on_press(mx, my) {
+                    if let Some(ns) = jumped {
+                        st.net_list_scroll = ns.clamp(0, st.net_list_max_scroll);
+                    }
+                    st.dragging_sb = Some(ScrollDrag::NetList(grab));
+                    return true;
+                }
+            }
+        }
         if let Some(sb) = st.body_scrollbar {
             if let Some((grab, jumped)) = sb.on_press(mx, my) {
                 if let Some(ns) = jumped {
@@ -6559,6 +6593,15 @@ fn apply_scrollbar_drag(st: &mut WizardState, my: i32) -> bool {
                         lm.scroll_y = ns;
                         return true;
                     }
+                }
+            }
+        }
+        ScrollDrag::NetList(grab) => {
+            if let Some(sb) = st.net_list_scrollbar {
+                let ns = sb.drag_scroll(my, grab).clamp(0, st.net_list_max_scroll);
+                if ns != st.net_list_scroll {
+                    st.net_list_scroll = ns;
+                    return true;
                 }
             }
         }
@@ -7570,7 +7613,7 @@ pub fn run_gui(opts: UiOptions) -> i32 {
         }
     }
 
-    // Window geometry: the active monitor (full screen by default), or a standalone window
+    // Window geometry: a centered card on the active monitor, or a standalone window
     // (size persisted with window_geom) that always fits that monitor's usable area. The X
     // screen spans every monitor, so it is never used as the window size directly.
     let geom_store = WindowGeomStore::for_app(APP).ok();
@@ -7583,9 +7626,14 @@ pub fn run_gui(opts: UiOptions) -> i32 {
     } else {
         None
     };
-    let (wx, wy, ww, wh, min_w, min_h) = layout::initial_window_rect(monitor, workarea, scale, opts.standalone, saved);
+    let (wx, wy, ww, wh, min_w, min_h) = if opts.shot_path.is_some() && !opts.standalone {
+        (monitor.x, monitor.y, monitor.w as u32, monitor.h as u32, 1, 1)
+    } else {
+        layout::initial_window_rect(monitor, workarea, scale, opts.standalone, saved)
+    };
 
     let event_mask = EventMask::EXPOSURE
+        | EventMask::PROPERTY_CHANGE
         | EventMask::STRUCTURE_NOTIFY
         | EventMask::KEY_PRESS
         | EventMask::BUTTON_PRESS
@@ -7614,7 +7662,7 @@ pub fn run_gui(opts: UiOptions) -> i32 {
     window_geom::set_window_title(&conn, win, DISPLAY_NAME);
     window_geom::set_wm_class(&conn, win, APP, APP);
     if !opts.standalone {
-        set_frameless_fullscreen(&conn, root, win);
+        set_frameless(&conn, win);
     }
 
     let wm_protocols = conn.intern_atom(false, b"WM_PROTOCOLS").ok().and_then(|c| c.reply().ok()).map(|r| r.atom).unwrap_or(0);
@@ -7650,12 +7698,21 @@ pub fn run_gui(opts: UiOptions) -> i32 {
         wake: wake_wr,
     };
     let backdrop_side = (ww.max(wh)).clamp(640, 1920);
-    spawn_initial_loads(&tx, &st.wp_list, st.backdrop_path.as_deref(), backdrop_side);
+    let backdrop = if st.offline_backdrop { st.backdrop_path.as_deref() } else { None };
+    spawn_initial_loads(&tx, &st.wp_list, backdrop, backdrop_side);
 
     // Mark "shown" once window first appears (non-gated & no marker yet)
     if st.gate_text.is_none() && opts.shot_path.is_none() && !marker::exists() {
         let _ = marker::write("shown", None);
         st.show_at_startup = false;
+    }
+
+    let radius_atom = nfua_ui::shape::wm_radius_atom(&conn, root);
+    let local_clip = !opts.standalone && !st.offline_backdrop && radius_atom.is_none()
+        && theme::ui_style() == UiStyle::Modern;
+    if local_clip {
+        st.window_radius = ModernTokens::radius_px(st.palette().tok.r_window, ww as i32, wh as i32, scale);
+        clip_wizard(&conn, win, ww, wh, st.window_radius);
     }
 
     // Paint initial frame into SHM BEFORE mapping (zero flash!)
@@ -7872,11 +7929,20 @@ pub fn run_gui(opts: UiOptions) -> i32 {
                         let _ = conn.flush();
                     }
                 }
+                Event::PropertyNotify(e) if Some(e.atom) == radius_atom && e.window == win => {
+                    if let Some(v) = nfua_common_rs::monitor_scale::read_cardinals(&conn, win, e.atom, 1) {
+                        st.window_radius = v[0].min(surf.width().min(surf.height()) / 2) as i32;
+                        dirty = true;
+                    }
+                }
                 Event::ConfigureNotify(e) => {
                     let nw = (e.width as u32).max(1);
                     let nh = (e.height as u32).max(1);
                     if nw != surf.width() || nh != surf.height() {
                         surf.ensure_size(&conn, nw, nh);
+                        if local_clip {
+                            clip_wizard(&conn, win, nw, nh, st.window_radius);
+                        }
                         dirty = true;
                     }
                 }
@@ -8465,6 +8531,19 @@ mod tests {
         assert!(!src.contains(&format!("{} 5.0", "{OS_NAME}")), "no hard-coded release number");
     }
 
+    #[test]
+    fn english_pills_fit_checked_and_unchecked() {
+        let Some(mut text) = TextEngine::new(None) else { return };
+        for scale in [1.0, 1.25, 1.5, 1.75, 2.0] {
+            for label in ["English", "English · 111 ▾"] {
+                let available = language_pill_width(&mut text, label, scale) - (14.0 * scale) as i32;
+                for role in [FontRole::UiRegular, FontRole::UiBold] {
+                    assert_eq!(text.elide_right(label, available, 11.5, scale, role), label);
+                }
+            }
+        }
+    }
+
     fn dummy_wizard(step: usize) -> WizardState {
         let mut st = WizardState::new(
             &UiOptions {
@@ -8473,7 +8552,7 @@ mod tests {
                 initial_step: Some(step),
                 theme_override: Some(false),
                 scale_override: Some(1.0),
-                shot_path: None,
+                shot_path: Some("offscreen.png".into()),
             },
             1.0,
         );
@@ -9618,6 +9697,20 @@ mod tests {
             st.hits.iter().any(|h| h.action == HitAction::NetTogglePassVis && h.enabled),
             "Show/Hide password toggle must be enabled for secured network"
         );
+        // Interactive Wi-Fi list scrollbar: thumb drag (incl. off-track) + track click jump
+        let net_sb = st.net_list_scrollbar.expect("Wi-Fi list VScrollbar populated");
+        assert!(try_press_scrollbar(&mut st, net_sb.track_x + 1, net_sb.thumb_y + 2));
+        assert!(matches!(st.dragging_sb, Some(ScrollDrag::NetList(_))));
+        assert!(apply_scrollbar_drag(&mut st, net_sb.track_y + net_sb.track_h + 40));
+        assert_eq!(st.net_list_scroll, st.net_list_max_scroll);
+        assert!(apply_scrollbar_drag(&mut st, net_sb.track_y - 40));
+        assert_eq!(st.net_list_scroll, 0);
+        st.dragging_sb = None;
+        // Track click below thumb jumps down directly
+        assert!(try_press_scrollbar(&mut st, net_sb.hit_x + 1, net_sb.track_y + net_sb.track_h - 2));
+        assert!(st.net_list_scroll > 0);
+        st.dragging_sb = None;
+
         // Scrolling down reveals network #7
         st.net_list_scroll = st.net_list_max_scroll;
         render_wizard(&mut st, &mut surf, &mut text);

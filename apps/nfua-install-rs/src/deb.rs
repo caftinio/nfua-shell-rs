@@ -1697,6 +1697,23 @@ pub fn answer_helper_question(token: &str, qid: &str, answers: &str) -> bool {
         .unwrap_or(false)
 }
 
+/// Only mirror a job that this caller can stop. Never submit a second Run to reconnect.
+pub fn active_helper_job() -> Option<Value> {
+    if aptplan::automation_refusal().is_some() || !helper_installed() {
+        return None;
+    }
+    let out = Command::new("gdbus")
+        .args(["call", "--system", "--timeout", "3", "--dest", BUS_NAME,
+               "--object-path", OBJ_PATH, "--method", &format!("{IFACE}.GetJob")])
+        .stdin(Stdio::null())
+        .output().ok()?;
+    let job = parse_gdbus_reply(&String::from_utf8_lossy(&out.stdout));
+    (out.status.success() && job["can_cancel"] == true && job["token"].as_str().is_some_and(|t| !t.is_empty()))
+        .then_some(job)
+}
+
+pub const BUSY_MESSAGE: &str = "Another package job is running. Try again when it has finished.";
+
 /// Request cancellation of an in-flight `io.github.nfuaos.Install1` job by token.
 pub fn cancel_helper_job(token: &str) -> bool {
     if token.is_empty() || aptplan::automation_refusal().is_some() || !helper_installed() {
@@ -1717,10 +1734,8 @@ pub fn cancel_helper_job(token: &str) -> bool {
             token,
         ])
         .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .map(|s| s.success())
+        .output()
+        .map(|o| o.status.success() && String::from_utf8_lossy(&o.stdout).trim() == "(true,)")
         .unwrap_or(false)
 }
 
@@ -1735,7 +1750,7 @@ pub fn translate_dbus_error(raw: &str) -> String {
     } else if low.contains("serviceunknown") || low.contains("not provided by any .service") {
         "The system part of App Installer is not installed yet.".to_string()
     } else if low.contains("busy") {
-        "Another package job is running. Try again when it has finished.".to_string()
+        BUSY_MESSAGE.to_string()
     } else if raw.is_empty() {
         "The system helper reported an unexpected error.".to_string()
     } else {

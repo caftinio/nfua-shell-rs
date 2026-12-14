@@ -915,6 +915,8 @@ pub fn show_menu_arranger_dialog_titled(
     let mut pressed_sw: Option<usize> = None;
     let mut hover_row: Option<usize> = None;
     let mut drag: Option<RowDrag> = None;
+    let mut sb_drag: Option<(nfua_common_rs::scrollbar::VScrollbar, i32)> = None;
+    let mut cur_sb: Option<nfua_common_rs::scrollbar::VScrollbar> = None;
     let mut last_auto_scroll = Instant::now();
     let mut need_draw = true;
     let mut mapped = false;
@@ -1162,22 +1164,10 @@ pub fn show_menu_arranger_dialog_titled(
                 row_rects.push((idx, (rx, ry, inner_w, row_h), sw_hit));
             }
 
-            // Subtle scrollbar thumb when list overflows
-            if has_sb {
-                let sb_x = list_x + list_w - t1 - sb_w + sp(1, scale);
-                let sb_track_h = (list_h - t1 * 2 - sp(4, scale)).max(12);
-                let thumb_h = ((vis_rows as f32 / rows.len() as f32) * sb_track_h as f32)
-                    .round()
-                    .max(sp(18, scale) as f32) as i32;
-                let thumb_y = list_y
-                    + t1
-                    + sp(2, scale)
-                    + if max_scroll > 0 {
-                        ((scroll as f32 / max_scroll as f32) * (sb_track_h - thumb_h) as f32).round() as i32
-                    } else {
-                        0
-                    };
-                surf.fill_rect(sb_x, thumb_y, (sb_w - sp(2, scale)).max(2), thumb_h, border);
+            // Interactive scrollbar thumb when list overflows
+            cur_sb = menu_order_scrollbar(list_x, list_y, list_w, list_h, t1, vis_rows, rows.len(), scroll, scale);
+            if let Some(sb) = cur_sb {
+                surf.fill_rect(sb.track_x, sb.thumb_y, sb.track_w, sb.thumb_h, border);
             }
 
             // Live drag-and-drop insertion indicator + floating elevated preview card
@@ -1316,6 +1306,14 @@ pub fn show_menu_arranger_dialog_titled(
                 }
                 Event::MotionNotify(m) if m.event == win => {
                     let (mx, my) = (m.event_x as i32, m.event_y as i32);
+                    if let Some((sb, grab)) = sb_drag {
+                        let ns = sb.drag_scroll(my, grab) as usize;
+                        if ns != scroll {
+                            scroll = ns;
+                            need_draw = true;
+                        }
+                        continue;
+                    }
                     if let Some(ref mut d) = drag {
                         d.pointer_y = my;
                         if !d.active {
@@ -1348,6 +1346,10 @@ pub fn show_menu_arranger_dialog_titled(
                 }
                 Event::ButtonRelease(br) if br.event == win && br.detail == 1 => {
                     let (mx, my) = (br.event_x as i32, br.event_y as i32);
+                    if sb_drag.take().is_some() {
+                        need_draw = true;
+                        continue;
+                    }
                     if pressed_btn != 0 {
                         let bid = pressed_btn;
                         pressed_btn = 0;
@@ -1377,6 +1379,7 @@ pub fn show_menu_arranger_dialog_titled(
                                     scroll = 0;
                                     is_reset = true;
                                     drag = None;
+                                    sb_drag = None;
                                 }
                                 5 => {
                                     outcome = Some(build_arranger_outcome(&rows, default_keys, is_reset));
@@ -1439,6 +1442,14 @@ pub fn show_menu_arranger_dialog_titled(
                         pressed_btn = bid;
                         hover_id = bid;
                         need_draw = true;
+                    } else if let Some((sb, (grab, jumped))) =
+                        cur_sb.and_then(|sb| sb.on_press(mx, my).map(|res| (sb, res)))
+                    {
+                        sb_drag = Some((sb, grab));
+                        if let Some(ns) = jumped {
+                            scroll = ns as usize;
+                        }
+                        need_draw = true;
                     } else {
                         for &(idx, rrect, sw_rect) in &row_rects {
                             if hit_rect(mx, my, rrect) {
@@ -1467,7 +1478,11 @@ pub fn show_menu_arranger_dialog_titled(
                     let ks = pkeys.group0_keysym(kp.detail);
                     let alt = (u16::from(kp.state) & 8) != 0;
                     if ks == XK_ESCAPE {
-                        if drag.take().is_some() || pressed_btn != 0 || pressed_sw.take().is_some() {
+                        if drag.take().is_some()
+                            || sb_drag.take().is_some()
+                            || pressed_btn != 0
+                            || pressed_sw.take().is_some()
+                        {
                             pressed_btn = 0;
                             need_draw = true;
                         } else {
@@ -1533,6 +1548,40 @@ pub fn show_menu_arranger_dialog_titled(
     shm_surface::trim_heap();
     repaint_parent();
     outcome
+}
+
+#[allow(clippy::too_many_arguments)]
+fn menu_order_scrollbar(
+    list_x: i32,
+    list_y: i32,
+    list_w: i32,
+    list_h: i32,
+    t1: i32,
+    vis_rows: usize,
+    total_rows: usize,
+    scroll: usize,
+    scale: f32,
+) -> Option<nfua_common_rs::scrollbar::VScrollbar> {
+    if total_rows <= vis_rows || vis_rows == 0 {
+        return None;
+    }
+    let sb_w = sp(6, scale);
+    let sb_x = list_x + list_w - t1 - sb_w + sp(1, scale);
+    let track_y = list_y + t1 + sp(2, scale);
+    let track_h = (list_h - t1 * 2 - sp(4, scale)).max(12);
+    let thumb_w = (sb_w - sp(2, scale)).max(2);
+    let min_hit = sp(14, scale).max(sb_w);
+    nfua_common_rs::scrollbar::VScrollbar::from_counts(
+        sb_x,
+        track_y,
+        thumb_w,
+        track_h,
+        vis_rows as i32,
+        total_rows as i32,
+        scroll as i32,
+        sp(18, scale),
+        min_hit,
+    )
 }
 
 #[cfg(test)]
@@ -1838,5 +1887,21 @@ mod tests {
             arranged_uk.iter().filter(|m| matches!(m, MenuItem::Separator)).count() >= 6,
             "separators vanished under Ukrainian locale: {sig_uk:?}"
         );
+    }
+
+    #[test]
+    fn test_menu_order_scrollbar_thumb_drag_and_track_jump() {
+        for scale in [1.0f32, 1.5, 2.0] {
+            let t1 = sp(1, scale).max(1);
+            assert!(menu_order_scrollbar(14, 60, 300, 280, t1, 10, 10, 0, scale).is_none());
+            let sb = menu_order_scrollbar(14, 60, 300, 280, t1, 8, 20, 0, scale).expect("scrollbar");
+            assert_eq!(sb.max_scroll, 12);
+            let (grab, jumped) = sb.on_press(sb.track_x + 1, sb.thumb_y + 2).expect("thumb press");
+            assert_eq!(jumped, None);
+            assert_eq!(sb.drag_scroll(sb.track_y + sb.track_h + 30, grab), 12);
+            assert_eq!(sb.drag_scroll(sb.track_y - 30, grab), 0);
+            let (_, jumped2) = sb.on_press(sb.hit_x + 1, sb.track_y + sb.track_h - 2).expect("track press");
+            assert!(jumped2.unwrap() >= 6);
+        }
     }
 }

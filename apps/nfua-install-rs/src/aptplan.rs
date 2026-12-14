@@ -333,6 +333,11 @@ pub fn build_command(req: &PlanRequest, simulate: bool) -> Result<Vec<String>, S
     } else {
         argv.extend(REAL_OPTIONS.iter().map(|s| (*s).to_string()));
     }
+    if matches!(req.op.as_str(), "install" | "reinstall" | "change" | "update")
+        && req.packages.iter().any(|p| strip_arch(p) == "ttf-mscorefonts-installer")
+    {
+        argv.push("--no-install-recommends".into());
+    }
     if req.op == "refresh" {
         argv.push("update".to_string());
         return Ok(argv);
@@ -1053,4 +1058,16 @@ where
         }
     }
     first
+}
+
+#[test]
+fn classic_fonts_exclude_recommends_in_the_preview_and_install() {
+    let mut req = PlanRequest {
+        op: "install".into(), packages: vec!["ttf-mscorefonts-installer:all".into()], ..Default::default()
+    };
+    for simulate in [true, false] {
+        assert!(build_command(&req, simulate).unwrap().iter().any(|a| a == "--no-install-recommends"));
+    }
+    req.packages = vec!["vlc".into()];
+    assert!(!build_command(&req, true).unwrap().iter().any(|a| a == "--no-install-recommends"));
 }

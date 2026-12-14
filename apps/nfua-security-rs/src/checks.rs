@@ -344,6 +344,36 @@ pub fn check_firewall(p: &Probe) -> Tile {
             }
         }
     }
+    let app_guard_error: Option<String> = d
+        .get("app_guard")
+        .or_else(|| d.get("appguard"))
+        .and_then(Value::as_object)
+        .and_then(|ag| {
+            let err = ag
+                .get("error")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            if let Some(e) = err {
+                return Some(e.to_string());
+            }
+            let ag_enabled = ag.get("enabled").and_then(Value::as_bool).unwrap_or(false);
+            let ag_loaded = ag.get("loaded").and_then(Value::as_bool).unwrap_or(true);
+            let ag_apps = ag.get("apps").and_then(Value::as_u64).unwrap_or(0);
+            let deny_mode = ag
+                .get("mode")
+                .and_then(Value::as_str)
+                .is_some_and(|m| m.eq_ignore_ascii_case("deny"));
+            if ag_enabled && !ag_loaded && (ag_apps > 0 || deny_mode) {
+                Some("App Guard rules are not loaded in the kernel".to_string())
+            } else {
+                None
+            }
+        });
+    if let Some(ref ag_err) = app_guard_error {
+        rows.push(("App Guard".into(), format!("Not enforcing ({ag_err})")));
+    }
+
     let ks_degraded = d.get("kill_switch").and_then(Value::as_object).is_some_and(|ks| {
         let degraded_flag = ks.get("degraded").and_then(Value::as_bool).unwrap_or(false);
         let configured = ks.get("configured").and_then(Value::as_bool).unwrap_or(false);
@@ -446,6 +476,19 @@ pub fn check_firewall(p: &Probe) -> Tile {
                 Some(Action::new("NFUA Firewall", "nfua-firewall", &[])),
                 more,
                 "VPN Kill Switch is configured, but its blocking rule is not active in the firewall.",
+                src,
+                None,
+            );
+        }
+        if let Some(ref ag_err) = app_guard_error {
+            return make_tile(
+                "firewall",
+                WARN,
+                "App Guard is not enforcing",
+                rows,
+                Some(Action::new("NFUA Firewall", "nfua-firewall", &["--page", "apps"])),
+                more,
+                format!("App Guard reported a problem: {ag_err}"),
                 src,
                 None,
             );
@@ -1142,8 +1185,10 @@ pub fn check_encryption(p: &Probe) -> Tile {
             None => "Cannot tell",
         };
         rows.push((label.into(), txt.into()));
-        if enc == Some(false) {
-            plain.push("swap".into());
+        match enc {
+            Some(false) => plain.push("swap".into()),
+            None => unknown.push("swap".into()),
+            Some(true) => {}
         }
     }
 
@@ -1172,6 +1217,20 @@ pub fn check_encryption(p: &Probe) -> Tile {
             "On a personal desktop, disk encryption is optional. Full-disk encryption is chosen when NFUA OS is installed; an installed system is not encrypted in place.",
             "lsblk, /proc/self/mounts, /proc/swaps",
             Some("optional"),
+        );
+    }
+    if plain.iter().any(|x| x == "swap") {
+        let lower_list = plain.join(", ").to_lowercase();
+        return make_tile(
+            "encryption",
+            WARN,
+            format!("System drive is encrypted, but {lower_list} is not"),
+            rows,
+            None,
+            more,
+            "Memory pages swapped to an unencrypted swap device or file can be read without the disk password.",
+            "lsblk, /proc/self/mounts, /proc/swaps",
+            None,
         );
     }
     if !plain.is_empty() {
@@ -1337,6 +1396,17 @@ pub fn check_secureboot(p: &Probe) -> Tile {
         );
     }
     match sb {
+        Some(v) if v != 0 && setup == Some(1) => make_tile(
+            "secureboot",
+            WARN,
+            "Setup mode is active (no platform key)",
+            rows,
+            None,
+            more,
+            "Firmware reports Secure Boot enabled while in Setup Mode; enroll a platform key in UEFI settings to enforce signatures.",
+            source,
+            None,
+        ),
         Some(v) if v != 0 => make_tile(
             "secureboot",
             GOOD,
@@ -1513,6 +1583,19 @@ pub fn check_account(p: &Probe) -> Tile {
             None,
         );
     }
+    if !others.is_empty() {
+        return make_tile(
+            "account",
+            WARN,
+            format!("{} without a password", plural(others.len(), "account", None)),
+            rows,
+            Some(accounts),
+            vec![],
+            "",
+            src,
+            None,
+        );
+    }
     if !auto_user.is_empty() {
         return make_tile(
             "account",
@@ -1526,19 +1609,6 @@ pub fn check_account(p: &Probe) -> Tile {
             ),
             src,
             Some("optional"),
-        );
-    }
-    if !others.is_empty() {
-        return make_tile(
-            "account",
-            WARN,
-            format!("{} without a password", plural(others.len(), "account", None)),
-            rows,
-            Some(accounts),
-            vec![],
-            "",
-            src,
-            None,
         );
     }
     make_tile(
@@ -2499,11 +2569,83 @@ mod tests {
         assert_eq!(t_smb.state, WARN);
         assert!(t_smb.status.contains("smbd"));
 
-        // 5. Healthy active firewall with drop default -> GOOD.
+        // 5. Degraded App Guard error MUST produce WARN.
         mk("systemctl", "echo inactive");
+        mk("nfua-firewall", r#"echo '{"status":"active","enabled":true,"defaults":{"incoming":"drop"},"app_guard":{"enabled":true,"loaded":false,"error":"BPF map load failed"},"networks":[]}'"#);
+        let t_ag = check_firewall(&p);
+        assert_eq!(t_ag.state, WARN);
+        assert!(t_ag.status.contains("App Guard"));
+
+        // 6. Healthy active firewall with drop default -> GOOD.
         mk("nfua-firewall", r#"echo '{"status":"active","enabled":true,"defaults":{"incoming":"drop"},"networks":[{"name":"wlan0","state":"up","category":"public"}],"inbound":[]}'"#);
         assert_eq!(check_firewall(&p).state, GOOD);
 
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_p2_13_secure_boot_setup_mode_and_unencrypted_swap_warn() {
+        let root = std::env::temp_dir().join(format!("nfua-sec-p213-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let efivars = root.join("sys/firmware/efi/efivars");
+        std::fs::create_dir_all(&efivars).unwrap();
+        // SecureBoot=1 AND SetupMode=1 firmware quirk MUST produce WARN, never GOOD.
+        std::fs::write(efivars.join("SecureBoot-8be4df61-93ca-11d2-aa0d-00e098032b8c"), [0, 0, 0, 0, 1]).unwrap();
+        std::fs::write(efivars.join("SetupMode-8be4df61-93ca-11d2-aa0d-00e098032b8c"), [0, 0, 0, 0, 1]).unwrap();
+
+        // Encrypted root + unencrypted swap partition MUST produce WARN.
+        let proc_dir = root.join("proc");
+        let proc_self = proc_dir.join("self");
+        std::fs::create_dir_all(&proc_self).unwrap();
+        std::fs::write(proc_self.join("mounts"), "/dev/mapper/cryptroot / ext4 rw 0 0\n").unwrap();
+        std::fs::write(proc_dir.join("swaps"), "Filename\tType\tSize\tUsed\tPriority\n/dev/nvme0n1p3\tpartition\t8388604\t0\t-2\n").unwrap();
+
+        let bin = root.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let lsblk = bin.join("lsblk");
+        std::fs::write(
+            &lsblk,
+            "#!/bin/sh\nif echo \"$*\" | grep -q cryptroot; then echo '{\"blockdevices\":[{\"name\":\"cryptroot\",\"type\":\"crypt\",\"fstype\":\"ext4\"}]}'; else echo '{\"blockdevices\":[{\"name\":\"nvme0n1p3\",\"type\":\"part\",\"fstype\":\"swap\"}]}'; fi\n",
+        )
+        .unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&lsblk, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut env = HashMap::new();
+        env.insert("PATH".into(), format!("{}:/usr/bin:/bin", bin.display()));
+        env.insert("NFUA_SYSROOT".into(), root.to_string_lossy().into_owned());
+        let p = Probe::from_env(env);
+
+        let sb_tile = check_secureboot(&p);
+        assert_eq!(sb_tile.state, WARN, "SetupMode=1 with SecureBoot=1 must be WARN: {:?}", sb_tile.status);
+
+        let enc_tile = check_encryption(&p);
+        assert_eq!(enc_tile.state, WARN, "Encrypted root with plain swap must be WARN: {:?}", enc_tile.status);
+        assert!(enc_tile.status.contains("swap"));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_check_account_warns_other_passwordless_even_with_autologin() {
+        let root = std::env::temp_dir().join(format!("nfua-sec-acct-p116-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let bin = root.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let fake_cli = bin.join("nfua-accounts");
+        std::fs::write(
+            &fake_cli,
+            "#!/bin/sh\necho '{\"me\":\"me\",\"users\":[{\"name\":\"me\",\"is_current_user\":true,\"password_mode\":0,\"locked\":false,\"autologin\":true},{\"name\":\"guest2\",\"is_current_user\":false,\"password_mode\":2,\"locked\":false,\"autologin\":false}],\"autologin\":{\"effective_user\":\"me\"}}'\n",
+        )
+        .unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&fake_cli, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut env = HashMap::new();
+        env.insert("PATH".into(), format!("{}:/usr/bin:/bin", bin.display()));
+        let p = Probe::from_env(env);
+        let tile = check_account(&p);
+        assert_eq!(tile.state, WARN, "other passwordless account must not be hidden by autologin");
+        assert!(tile.status.contains("without a password"), "{}", tile.status);
         let _ = std::fs::remove_dir_all(&root);
     }
 }

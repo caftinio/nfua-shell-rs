@@ -193,19 +193,33 @@ impl Db {
     }
 }
 
-/// The account the login screen signs in by itself: the drop-in files in name order, then the main
-/// file, which wins.
+/// Disable core dumps and ptrace inspection for sensitive account helper processes.
+pub fn harden_process_memory() {
+    // SAFETY: `PR_SET_DUMPABLE` and `setrlimit(RLIMIT_CORE, 0)` only affect the current process.
+    unsafe {
+        libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0);
+        let lim = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+        libc::setrlimit(libc::RLIMIT_CORE, &lim);
+    }
+}
+
+/// The account the login screen signs in by itself: LightDM files first, then authoritative
+/// `/etc/nfua-dm/nfua-dm.conf` and `/etc/nfua-dm/nfua-dm.conf.d/*.conf` (last wins).
 fn autologin_user(cfg: &Config) -> String {
-    let dir = cfg.path("/etc/lightdm/lightdm.conf.d");
-    let mut files: Vec<PathBuf> = crate::safety::list(&dir);
+    let mut files: Vec<PathBuf> = crate::safety::list(&cfg.path("/etc/lightdm/lightdm.conf.d"));
     files.retain(|f| f.extension().is_some_and(|e| e == "conf"));
     files.push(cfg.path("/etc/lightdm/lightdm.conf"));
+    files.push(cfg.path("/etc/nfua-dm/nfua-dm.conf"));
+    let mut nfua_dropins: Vec<PathBuf> = crate::safety::list(&cfg.path("/etc/nfua-dm/nfua-dm.conf.d"));
+    nfua_dropins.retain(|f| f.extension().is_some_and(|e| e == "conf"));
+    files.extend(nfua_dropins);
+
     let mut user = String::new();
     for text in files.iter().filter_map(|f| fs::read(f).ok()) {
         let mut seat = false;
         for l in String::from_utf8_lossy(&text).lines().map(str::trim) {
             if l.starts_with('[') {
-                seat = matches!(l, "[Seat:*]" | "[SeatDefaults]");
+                seat = matches!(l, "[Seat:*]" | "[SeatDefaults]" | "[Seat:seat0]");
             } else if let Some((k, v)) = l.split_once('=') {
                 if seat && k.trim() == "autologin-user" {
                     user = v.trim().to_string();
@@ -1085,5 +1099,16 @@ mod tests {
         let uid = unsafe { libc::getuid() };
         r.write("/proc/4242/status", &format!("Name:\tsh\nUid:\t{uid}\t{uid}\t{uid}\t{uid}\n"));
         assert_eq!(b.call_as(":1.7", "KeepFiles", &("old", "me")).unwrap_err().name().rsplit('.').next().unwrap(), "Invalid");
+    }
+
+    #[test]
+    fn autologin_user_prefers_nfua_dm_conf_over_lightdm() {
+        let r = root("ac-nfuadm");
+        r.write("/etc/lightdm/lightdm.conf", "[SeatDefaults]\nautologin-user=alice\n");
+        assert_eq!(autologin_user(&r.config()), "alice");
+        r.write("/etc/nfua-dm/nfua-dm.conf", "[Seat:*]\nautologin-user=bob\n");
+        assert_eq!(autologin_user(&r.config()), "bob");
+        r.write("/etc/nfua-dm/nfua-dm.conf.d/90-local.conf", "[Seat:*]\nautologin-user=carol\n");
+        assert_eq!(autologin_user(&r.config()), "carol");
     }
 }

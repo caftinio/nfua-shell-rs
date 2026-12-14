@@ -81,7 +81,10 @@ fn device_name(h: HANDLE) -> String {
     if let Some(key) = names::enum_key(&path) {
         let sub = format!("SYSTEM\\CurrentControlSet\\Enum\\{key}");
         if let Some(n) = crate::sysinfo::reg_sz(&sub, "FriendlyName").or_else(|| crate::sysinfo::reg_sz(&sub, "DeviceDesc")) {
-            return names::clean_desc(&n);
+            let cleaned = names::clean_desc(&n);
+            if !cleaned.is_empty() {
+                return cleaned;
+            }
         }
     }
     "Mouse".into()

@@ -109,6 +109,8 @@ pub struct Watcher {
     keys: PhysicalKeys,
     detector: Detector,
     button_selected: bool,
+    /// Suspended while a fullscreen game runs and `nfua-sessiond` handles raw keys/Super/CAD.
+    suspended: bool,
 }
 
 impl Watcher {
@@ -138,7 +140,36 @@ impl Watcher {
             keys: PhysicalKeys::from_connection(conn),
             detector: Detector::default(),
             button_selected: false,
+            suspended: false,
         })
+    }
+
+    /// Suspend or resume XI2 raw event delivery. When suspended during fullscreen gameplay (with
+    /// `nfua-sessiond` handling lone-Super and Ctrl+Alt+Del), the WM selects an empty XI2 mask so
+    /// gameplay WASD keystrokes cause zero WM wakeups and zero CCD0 preemptions.
+    pub fn set_suspended(&mut self, conn: &RustConnection, root: Window, suspended: bool) {
+        if suspended == self.suspended {
+            return;
+        }
+        let mask = if suspended {
+            self.detector.button();
+            self.button_selected = false;
+            XIEventMask::default()
+        } else {
+            raw_event_mask(false)
+        };
+        let m = xinput::EventMask {
+            deviceid: XI_ALL_MASTER_DEVICES,
+            mask: vec![mask],
+        };
+        if xinput::xi_select_events(conn, root, &[m]).is_ok() {
+            let _ = conn.flush();
+            self.suspended = suspended;
+        }
+    }
+
+    pub fn is_suspended(&self) -> bool {
+        self.suspended
     }
 
     pub fn stop(self, conn: &RustConnection, root: Window) {
@@ -178,6 +209,9 @@ impl Watcher {
     }
 
     fn sync_button_mask(&mut self, conn: &RustConnection, root: Window) {
+        if self.suspended {
+            return;
+        }
         let want = self.detector.is_armed();
         if want == self.button_selected {
             return;

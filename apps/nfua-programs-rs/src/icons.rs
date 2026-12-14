@@ -594,6 +594,14 @@ impl ProgramIcons {
         }
     }
 
+    pub fn clear(&mut self) {
+        self.loader.clear();
+        self.app_cache.clear();
+        self.plain_cache.clear();
+        self.composed_cache.clear();
+        self.glyph_cache.clear();
+    }
+
     pub fn app_icon(&mut self, size: u32) -> &IconPixmap {
         self.app_cache.entry(size).or_insert_with(|| build_app_icon(size))
     }

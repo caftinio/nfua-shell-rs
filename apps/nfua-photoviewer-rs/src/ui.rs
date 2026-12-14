@@ -1,6 +1,7 @@
 //! 1:1 pixel-faithful renderer, hit-testing, in-window overlays/modals, and dropdown menu
 //! builders matching `nfua-photoviewer/ui.py`, `canvas.py`, `panels.py`, and `viewer.py`.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
@@ -9,6 +10,9 @@ use nfua_common_rs::i18n;
 use nfua_common_rs::shm_surface::ShmSurface;
 use nfua_common_rs::text::{FontRole, TextEngine};
 
+use crate::annotate::{
+    render_annotations_overlay, AnnotSettings, AnnotSize, AnnotTool, Stroke, ANNOT_COLORS,
+};
 use crate::icons::{fill_aa_circle, fill_aa_rounded_rect, fill_rect_alpha, GlyphCache, GlyphKind};
 use crate::media::{
     format_duration, is_video_path, mime_for_ext, CameraInfo, DecodedImage, HistogramData,
@@ -21,11 +25,20 @@ use crate::theme::{
 use crate::video::VideoHudState;
 
 pub const TOP_BAR_H: i32 = 32;
+pub const MARKUP_BAR_H: i32 = 38;
 pub const BOTTOM_BAR_H: i32 = 54;
 pub const FILMSTRIP_H: i32 = 86; // BOX_H (64) + 22
 pub const INFO_PANEL_W: i32 = 300;
 pub const NAV_MAX_DP: i32 = 168;
 pub const VIDEO_BAR_H: i32 = 38;
+
+fn tl(en: &'static str, uk: &'static str) -> &'static str {
+    if i18n::current_locale() == "uk" {
+        uk
+    } else {
+        en
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Rect {
@@ -54,8 +67,16 @@ pub enum HitAction {
     Next,
     RotateLeft,
     RotateRight,
+    ToggleAnnotate,
     EditInPaint,
     Delete,
+    AnnotTool(AnnotTool),
+    AnnotColor(usize),
+    AnnotSize(AnnotSize),
+    AnnotUndo,
+    AnnotRedo,
+    AnnotClear,
+    AnnotSave,
     PagePrev,
     PageNext,
     OverlayPrev,
@@ -67,6 +88,8 @@ pub enum HitAction {
     ModalOk,
     ModalCancel,
     ModalDeleteConfirm,
+    ModalSaveAll,
+    ModalDiscard,
     VideoPlayPause,
     VideoMute,
 }
@@ -83,6 +106,7 @@ pub enum ModalState {
     None,
     Properties { scroll_px: i32 },
     DeleteConfirm { filename: String },
+    UnsavedAnnotations { count: usize },
     HelpAbout,
 }
 
@@ -135,6 +159,16 @@ pub struct ViewSnapshot<'a> {
     pub info_scroll_px: i32,
     pub modal: &'a ModalState,
     pub can_paint: bool,
+    pub modern_ui: bool,
+    pub annotate_mode: bool,
+    pub annot_settings: &'a AnnotSettings,
+    pub current_strokes: &'a [Stroke],
+    pub active_stroke: Option<&'a Stroke>,
+    pub current_dirty: bool,
+    pub current_can_undo: bool,
+    pub current_can_redo: bool,
+    pub current_can_save: bool,
+    pub dirty_files: &'a HashSet<PathBuf>,
 }
 
 #[inline]
@@ -154,6 +188,7 @@ pub fn compute_canvas_rect(
     fullscreen: bool,
     info_panel: bool,
     filmstrip: bool,
+    markup_bar: bool,
 ) -> Rect {
     if fullscreen {
         return Rect {
@@ -163,7 +198,7 @@ pub fn compute_canvas_rect(
             h: win_h.max(1),
         };
     }
-    let top_h = dp(TOP_BAR_H, scale);
+    let top_h = dp(TOP_BAR_H, scale) + if markup_bar { dp(MARKUP_BAR_H, scale) } else { 0 };
     let bot_h = dp(BOTTOM_BAR_H, scale);
     let strip_h = if filmstrip { dp(FILMSTRIP_H, scale) } else { 0 };
     let info_w = if info_panel {
@@ -233,6 +268,7 @@ pub fn render_frame(
     let dk = v.dark_pal;
     let mut hits: Vec<HitTarget> = Vec::with_capacity(32);
 
+    let show_markup_bar = v.annotate_mode && v.video_hud.is_none();
     let canvas_rect = compute_canvas_rect(
         w,
         h,
@@ -240,6 +276,7 @@ pub fn render_frame(
         v.fullscreen,
         v.cfg.info_panel,
         v.cfg.filmstrip,
+        show_markup_bar,
     );
 
     let bg_col = if v.fullscreen || v.slideshow {
@@ -272,6 +309,21 @@ pub fn render_frame(
         }
     } else if let Some(img) = v.image {
         blit_image(surf, canvas_rect, img, v);
+        if !v.current_strokes.is_empty() || v.active_stroke.is_some() {
+            let (ox_rel, oy_rel) =
+                image_origin(canvas_rect, img.w, img.h, v.is_fit, v.eff_zoom, v.cx, v.cy);
+            render_annotations_overlay(
+                surf,
+                canvas_rect,
+                img.w,
+                img.h,
+                canvas_rect.x as f32 + ox_rel,
+                canvas_rect.y as f32 + oy_rel,
+                v.eff_zoom,
+                v.current_strokes,
+                v.active_stroke,
+            );
+        }
         if v.show_nav && !v.slideshow && !v.is_fit {
             let disp_w = img.w as f32 * v.eff_zoom;
             let disp_h = img.h as f32 * v.eff_zoom;
@@ -301,9 +353,19 @@ pub fn render_frame(
     // 3. Fullscreen floating OverlayBar (always dark chrome `DK`; omitted when video bar is shown)
     if v.fullscreen && v.show_overlay && v.video_hud.is_none() {
         draw_overlay_bar(surf, glyphs, canvas_rect, v, dk, &mut hits);
+        if v.annotate_mode {
+            let mh = dp(MARKUP_BAR_H, scale);
+            let bar_r = Rect {
+                x: canvas_rect.x,
+                y: canvas_rect.y + dp(12, scale),
+                w: canvas_rect.w,
+                h: mh,
+            };
+            draw_markup_bar(surf, text, glyphs, bar_r, dk, true, v, &mut hits);
+        }
     }
 
-    // 4. Non-fullscreen chrome: TopBar, InfoPanel, Filmstrip, BottomBar
+    // 4. Non-fullscreen chrome: TopBar, optional MarkupBar, InfoPanel, Filmstrip, BottomBar
     let mut info_rect = None;
     let mut strip_rect = None;
     let mut zoom_btn_rect: Option<Rect> = None;
@@ -311,6 +373,16 @@ pub fn render_frame(
 
     if !v.fullscreen {
         draw_top_bar(surf, text, glyphs, w, scale, pal, v.hover_action, v.press_action, &mut hits);
+
+        if show_markup_bar {
+            let bar_r = Rect {
+                x: 0,
+                y: dp(TOP_BAR_H, scale),
+                w,
+                h: dp(MARKUP_BAR_H, scale),
+            };
+            draw_markup_bar(surf, text, glyphs, bar_r, pal, false, v, &mut hits);
+        }
 
         if v.cfg.info_panel {
             let ir = Rect {
@@ -362,6 +434,10 @@ pub fn render_frame(
         ModalState::DeleteConfirm { filename } => {
             hits.clear();
             draw_delete_confirm_modal(surf, text, w, h, scale, pal, filename, v.hover_action, &mut hits);
+        }
+        ModalState::UnsavedAnnotations { count } => {
+            hits.clear();
+            draw_unsaved_annotations_modal(surf, text, w, h, scale, pal, *count, v.hover_action, &mut hits);
         }
         ModalState::HelpAbout => {
             hits.clear();
@@ -456,6 +532,393 @@ fn draw_top_bar(
 }
 
 // ---------------------------------------------------------------------------
+// Toggleable Markup / Highlight Toolbar (`38dp`, docked or fullscreen floating)
+// ---------------------------------------------------------------------------
+
+#[allow(clippy::too_many_arguments)]
+fn draw_markup_bar(
+    surf: &mut ShmSurface,
+    text: &mut TextEngine,
+    glyphs: &mut GlyphCache,
+    bar: Rect,
+    pal: &Palette,
+    floating: bool,
+    v: &ViewSnapshot<'_>,
+    hits: &mut Vec<HitTarget>,
+) {
+    let scale = v.scale;
+    let bdr1 = dp(1, scale).max(1);
+    let bdr2 = dp(2, scale).max(1);
+    let radius = if v.modern_ui { dpf(4.0, scale) } else { 0.0 };
+    let font_px = 8.5 * PT_TO_PX;
+    let (asc, _, lh) = text.line_metrics(font_px, scale, FontRole::UiRegular);
+    let (basc, _, blh) = text.line_metrics(font_px, scale, FontRole::UiBold);
+
+    let tool_w = dp(30, scale);
+    let btn_h = dp(28, scale);
+    let gap = dp(3, scale);
+    let sep_w = dp(11, scale);
+    let sep_h = dp(20, scale);
+    let swatch_cell = dp(24, scale);
+    let swatch_sz = dp(16, scale);
+    let size_w = dp(26, scale);
+    let size_h = dp(26, scale);
+    let act_icon_w = dp(28, scale);
+    let g15 = dp(15, scale).max(10) as u32;
+    let g14 = dp(14, scale).max(10) as u32;
+
+    let clear_lbl = i18n::tr("Clear");
+    let save_lbl = i18n::tr("Save");
+    let clear_tw = text.measure_width(clear_lbl, font_px, scale, FontRole::UiRegular);
+    let save_tw = text.measure_width(save_lbl, font_px, scale, FontRole::UiBold);
+    let clear_w = (clear_tw + dp(16, scale)).max(dp(46, scale));
+    let save_w = (save_tw + g14 as i32 + dp(22, scale)).max(dp(68, scale));
+
+    let tools_w = tool_w * 5 + gap * 4;
+    let colors_w = swatch_cell * (ANNOT_COLORS.len() as i32) + dp(2, scale) * (ANNOT_COLORS.len() as i32 - 1);
+    let sizes_w = size_w * 3 + dp(2, scale) * 2;
+    let acts_w = act_icon_w * 2 + gap * 2 + clear_w + dp(6, scale) + save_w;
+    let total_w = tools_w + sep_w + colors_w + sep_w + sizes_w + sep_w + acts_w + dp(12, scale) * 2;
+
+    let (strip_x, strip_w) = if floating {
+        let fw = total_w.min(bar.w - dp(16, scale)).max(dp(260, scale));
+        let fx = bar.x + (bar.w - fw) / 2;
+        if v.modern_ui {
+            fill_aa_rounded_rect(surf, fx, bar.y, fw, bar.h, dpf(6.0, scale), (28, 28, 28), 232.0 / 255.0);
+        } else {
+            fill_rect_alpha(surf, fx, bar.y, fw, bar.h, (28, 28, 28), 235);
+            surf.stroke_rect(fx, bar.y, fw, bar.h, bdr1, pal.line);
+        }
+        (fx, fw)
+    } else {
+        surf.fill_rect(bar.x, bar.y, bar.w, bar.h, pal.bar);
+        surf.fill_rect(bar.x, bar.y + bar.h - bdr1, bar.w, bdr1, pal.line);
+        (bar.x, bar.w)
+    };
+
+    let cy = bar.y + bar.h / 2;
+    let inner_w = total_w - dp(24, scale);
+    let mut x = if inner_w + dp(16, scale) <= strip_w {
+        strip_x + (strip_w - inner_w) / 2
+    } else {
+        strip_x + dp(8, scale)
+    };
+    let max_x = strip_x + strip_w - dp(6, scale);
+    let have_img = v.image.is_some();
+
+    let draw_pill_bg = |surf: &mut ShmSurface, r: Rect, active: bool, hovered: bool, pressed: bool| {
+        if active {
+            if radius > 0.5 {
+                fill_aa_rounded_rect(surf, r.x, r.y, r.w, r.h, radius, pal.accent, 0.24);
+            } else {
+                fill_rect_alpha(surf, r.x, r.y, r.w, r.h, pal.accent, 58);
+            }
+            surf.stroke_rect(r.x, r.y, r.w, r.h, bdr1, pal.accent);
+        } else if pressed {
+            surf.fill_rect(r.x, r.y, r.w, r.h, pal.press);
+        } else if hovered {
+            surf.fill_rect(r.x, r.y, r.w, r.h, pal.hover);
+        }
+    };
+
+    // 1. Drawing tools: Highlighter, Pen, Arrow, Rect, Eraser
+    let tool_defs = [
+        (AnnotTool::Highlighter, GlyphKind::Highlighter),
+        (AnnotTool::Pen, GlyphKind::Pen),
+        (AnnotTool::Arrow, GlyphKind::Arrow),
+        (AnnotTool::Rect, GlyphKind::RectShape),
+        (AnnotTool::Eraser, GlyphKind::Eraser),
+    ];
+    for (idx, (tool, glyph)) in tool_defs.iter().enumerate() {
+        let r = Rect {
+            x,
+            y: cy - btn_h / 2,
+            w: tool_w,
+            h: btn_h,
+        };
+        if r.x + r.w <= max_x {
+            let act = HitAction::AnnotTool(*tool);
+            let active = v.annot_settings.tool == *tool;
+            let hov = v.hover_action == Some(act);
+            let prs = v.press_action == Some(act);
+            draw_pill_bg(surf, r, active && have_img, hov && have_img, prs && have_img);
+            let fg = if !have_img {
+                pal.off
+            } else if active {
+                pal.accent
+            } else {
+                pal.text
+            };
+            glyphs.draw_centered(
+                surf,
+                *glyph,
+                r.x as f32 + r.w as f32 * 0.5,
+                r.y as f32 + r.h as f32 * 0.5,
+                g15,
+                fg,
+            );
+            hits.push(HitTarget {
+                rect: r,
+                action: act,
+                enabled: have_img,
+            });
+        }
+        x += tool_w + if idx + 1 < tool_defs.len() { gap } else { 0 };
+    }
+
+    // Separator
+    if x + sep_w <= max_x {
+        draw_sep(surf, x, cy - sep_h / 2, sep_h, scale, pal.sep);
+    }
+    x += sep_w;
+
+    // 2. Color swatches
+    let active_col_idx = v.annot_settings.active_color_idx();
+    let colors_enabled = have_img && v.annot_settings.tool != AnnotTool::Eraser;
+    for (ci, &col) in ANNOT_COLORS.iter().enumerate() {
+        let r = Rect {
+            x,
+            y: cy - btn_h / 2,
+            w: swatch_cell,
+            h: btn_h,
+        };
+        if r.x + r.w <= max_x {
+            let act = HitAction::AnnotColor(ci);
+            let is_sel = colors_enabled && active_col_idx == ci;
+            if colors_enabled && v.hover_action == Some(act) && !is_sel {
+                surf.fill_rect(r.x, r.y, r.w, r.h, pal.hover);
+            }
+            let sx = r.x + (r.w - swatch_sz) / 2;
+            let sy = r.y + (r.h - swatch_sz) / 2;
+            let draw_col = if colors_enabled { col } else { pal.off };
+            if is_sel {
+                let outer = dp(3, scale).max(2);
+                surf.stroke_rect(
+                    sx - outer,
+                    sy - outer,
+                    swatch_sz + outer * 2,
+                    swatch_sz + outer * 2,
+                    bdr2,
+                    pal.accent,
+                );
+            }
+            surf.fill_rect(sx, sy, swatch_sz, swatch_sz, draw_col);
+            // Crisp contrast rim so white on light theme and black on dark theme stand out cleanly
+            let rim = if pal.dark { (0x9a, 0x9a, 0x9a) } else { (0x66, 0x66, 0x66) };
+            surf.stroke_rect(sx, sy, swatch_sz, swatch_sz, bdr1, rim);
+            hits.push(HitTarget {
+                rect: r,
+                action: act,
+                enabled: colors_enabled,
+            });
+        }
+        x += swatch_cell + if ci + 1 < ANNOT_COLORS.len() { dp(2, scale) } else { 0 };
+    }
+
+    // Separator
+    if x + sep_w <= max_x {
+        draw_sep(surf, x, cy - sep_h / 2, sep_h, scale, pal.sep);
+    }
+    x += sep_w;
+
+    // 3. Thickness presets: S / M / L
+    let sizes = [AnnotSize::Small, AnnotSize::Medium, AnnotSize::Large];
+    for (si, &sz) in sizes.iter().enumerate() {
+        let r = Rect {
+            x,
+            y: cy - size_h / 2,
+            w: size_w,
+            h: size_h,
+        };
+        if r.x + r.w <= max_x {
+            let act = HitAction::AnnotSize(sz);
+            let active = v.annot_settings.size == sz;
+            let hov = v.hover_action == Some(act);
+            let prs = v.press_action == Some(act);
+            draw_pill_bg(surf, r, active && have_img, hov && have_img, prs && have_img);
+            let lbl = sz.label();
+            let role = if active { FontRole::UiBold } else { FontRole::UiRegular };
+            let tw = text.measure_width(lbl, font_px, scale, role);
+            let (ta, tlh) = if active { (basc, blh) } else { (asc, lh) };
+            let fg = if !have_img {
+                pal.off
+            } else if active {
+                pal.accent
+            } else {
+                pal.text
+            };
+            surf.draw_text(
+                text,
+                r.x + (r.w - tw) / 2,
+                r.y + (r.h - tlh) / 2 + ta,
+                r.x + r.w,
+                lbl,
+                font_px,
+                scale,
+                role,
+                fg,
+            );
+            hits.push(HitTarget {
+                rect: r,
+                action: act,
+                enabled: have_img,
+            });
+        }
+        x += size_w + if si + 1 < sizes.len() { dp(2, scale) } else { 0 };
+    }
+
+    // Separator
+    if x + sep_w <= max_x {
+        draw_sep(surf, x, cy - sep_h / 2, sep_h, scale, pal.sep);
+    }
+    x += sep_w;
+
+    // 4. Undo / Redo / Clear / Save actions
+    let undo_r = Rect {
+        x,
+        y: cy - btn_h / 2,
+        w: act_icon_w,
+        h: btn_h,
+    };
+    if undo_r.x + undo_r.w <= max_x {
+        draw_glyph_btn(
+            surf,
+            glyphs,
+            undo_r,
+            GlyphKind::Undo,
+            g15,
+            HitAction::AnnotUndo,
+            v.current_can_undo,
+            pal.text,
+            v.hover_action,
+            v.press_action,
+            pal,
+            hits,
+        );
+    }
+    x += act_icon_w + gap;
+
+    let redo_r = Rect {
+        x,
+        y: cy - btn_h / 2,
+        w: act_icon_w,
+        h: btn_h,
+    };
+    if redo_r.x + redo_r.w <= max_x {
+        draw_glyph_btn(
+            surf,
+            glyphs,
+            redo_r,
+            GlyphKind::Redo,
+            g15,
+            HitAction::AnnotRedo,
+            v.current_can_redo,
+            pal.text,
+            v.hover_action,
+            v.press_action,
+            pal,
+            hits,
+        );
+    }
+    x += act_icon_w + gap;
+
+    let clear_r = Rect {
+        x,
+        y: cy - btn_h / 2,
+        w: clear_w,
+        h: btn_h,
+    };
+    if clear_r.x + clear_r.w <= max_x {
+        let clear_en = v.current_dirty;
+        draw_flat_bg(
+            surf,
+            clear_r,
+            HitAction::AnnotClear,
+            clear_en,
+            v.hover_action,
+            v.press_action,
+            pal,
+        );
+        surf.draw_text(
+            text,
+            clear_r.x + (clear_r.w - clear_tw) / 2,
+            clear_r.y + (clear_r.h - lh) / 2 + asc,
+            clear_r.x + clear_r.w,
+            clear_lbl,
+            font_px,
+            scale,
+            FontRole::UiRegular,
+            if clear_en { pal.text } else { pal.off },
+        );
+        hits.push(HitTarget {
+            rect: clear_r,
+            action: HitAction::AnnotClear,
+            enabled: clear_en,
+        });
+    }
+    x += clear_w + dp(6, scale);
+
+    let save_r = Rect {
+        x,
+        y: cy - btn_h / 2,
+        w: save_w,
+        h: btn_h,
+    };
+    if save_r.x + save_r.w <= max_x {
+        let save_en = v.current_dirty && v.current_can_save;
+        let hov = v.hover_action == Some(HitAction::AnnotSave);
+        let prs = v.press_action == Some(HitAction::AnnotSave);
+        let bg = if save_en {
+            if prs {
+                pal.accent_lo
+            } else if hov {
+                pal.accent_hi
+            } else {
+                pal.accent
+            }
+        } else {
+            pal.btn
+        };
+        let fg = if save_en { pal.on_accent } else { pal.off };
+        if radius > 0.5 {
+            fill_aa_rounded_rect(surf, save_r.x, save_r.y, save_r.w, save_r.h, radius, bg, 1.0);
+        } else {
+            surf.fill_rect(save_r.x, save_r.y, save_r.w, save_r.h, bg);
+        }
+        if !save_en {
+            surf.stroke_rect(save_r.x, save_r.y, save_r.w, save_r.h, bdr1, pal.line);
+        }
+        let icon_gap = dp(5, scale);
+        let content_w = g14 as i32 + icon_gap + save_tw;
+        let cx0 = save_r.x + (save_r.w - content_w) / 2;
+        glyphs.draw_centered(
+            surf,
+            GlyphKind::Save,
+            cx0 as f32 + g14 as f32 * 0.5,
+            save_r.y as f32 + save_r.h as f32 * 0.5,
+            g14,
+            fg,
+        );
+        surf.draw_text(
+            text,
+            cx0 + g14 as i32 + icon_gap,
+            save_r.y + (save_r.h - blh) / 2 + basc,
+            save_r.x + save_r.w,
+            save_lbl,
+            font_px,
+            scale,
+            FontRole::UiBold,
+            fg,
+        );
+        hits.push(HitTarget {
+            rect: save_r,
+            action: HitAction::AnnotSave,
+            enabled: v.current_dirty,
+        });
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Bottom Bar (`54dp`: centered classic controls + PageBox + right index)
 // ---------------------------------------------------------------------------
 
@@ -494,7 +957,7 @@ fn draw_bottom_bar(
     let g15 = dp(15, scale).max(10) as u32;
     let chev_sz = dp(8, scale).max(6) as u32;
 
-    // Exact 13-widget centered group matching `viewer.py` `BottomBar`
+    // Exact 14-widget centered group (classic controls + Annotate/Highlight toggle)
     let widths = [
         pct_w,   // 0: percent
         btn_sz,  // 1: zoom
@@ -506,9 +969,10 @@ fn draw_bottom_bar(
         sep_w,   // 7: sep
         btn_sz,  // 8: rot_l
         btn_sz,  // 9: rot_r
-        btn_sz,  // 10: edit
-        sep_w,   // 11: sep
-        btn_sz,  // 12: delete
+        btn_sz,  // 10: annotate / highlight
+        btn_sz,  // 11: edit in paint
+        sep_w,   // 12: sep
+        btn_sz,  // 13: delete
     ];
     let group_w: i32 = widths.iter().sum::<i32>() + gap * (widths.len() as i32 - 1);
     let mut x = (w - group_w) / 2;
@@ -673,7 +1137,74 @@ fn draw_bottom_bar(
     draw_glyph_btn(surf, glyphs, rot_r_rect, GlyphKind::RotR, g16, HitAction::RotateRight, ok, pal.text, v.hover_action, v.press_action, pal, hits);
     x += btn_sz + gap;
 
-    // 10: Edit in Paint
+    // 10: Annotate / Highlight toggle
+    let annot_rect = Rect {
+        x,
+        y: cy_bar - btn_sz / 2,
+        w: btn_sz,
+        h: btn_sz,
+    };
+    let annot_en = ok && v.video_hud.is_none();
+    if v.annotate_mode && annot_en {
+        if v.modern_ui {
+            fill_aa_rounded_rect(
+                surf,
+                annot_rect.x,
+                annot_rect.y,
+                annot_rect.w,
+                annot_rect.h,
+                dpf(4.0, scale),
+                pal.accent,
+                0.24,
+            );
+        } else {
+            fill_rect_alpha(
+                surf,
+                annot_rect.x,
+                annot_rect.y,
+                annot_rect.w,
+                annot_rect.h,
+                pal.accent,
+                56,
+            );
+        }
+        surf.stroke_rect(
+            annot_rect.x,
+            annot_rect.y,
+            annot_rect.w,
+            annot_rect.h,
+            dp(1, scale).max(1),
+            pal.accent,
+        );
+    }
+    draw_glyph_btn(
+        surf,
+        glyphs,
+        annot_rect,
+        GlyphKind::Highlighter,
+        g16,
+        HitAction::ToggleAnnotate,
+        annot_en,
+        if v.annotate_mode && annot_en { pal.accent } else { pal.text },
+        v.hover_action,
+        v.press_action,
+        pal,
+        hits,
+    );
+    if v.current_dirty {
+        let dot_r = dpf(3.2, scale).max(2.5);
+        fill_aa_circle(
+            surf,
+            (annot_rect.x + annot_rect.w) as f32 - dpf(6.0, scale),
+            annot_rect.y as f32 + dpf(6.0, scale),
+            dot_r,
+            (0xff, 0xd8, 0x00),
+            1.0,
+        );
+    }
+    x += btn_sz + gap;
+
+    // 11: Edit in Paint
     let edit_rect = Rect {
         x,
         y: cy_bar - btn_sz / 2,
@@ -683,11 +1214,11 @@ fn draw_bottom_bar(
     draw_glyph_btn(surf, glyphs, edit_rect, GlyphKind::Edit, g16, HitAction::EditInPaint, v.can_paint, pal.text, v.hover_action, v.press_action, pal, hits);
     x += btn_sz + gap;
 
-    // 11: Separator
+    // 12: Separator
     draw_sep(surf, x, cy_bar - sep_h / 2, sep_h, scale, pal.sep);
     x += sep_w + gap;
 
-    // 12: Delete (red X)
+    // 13: Delete (red X)
     let del_rect = Rect {
         x,
         y: cy_bar - btn_sz / 2,
@@ -1389,6 +1920,13 @@ fn draw_filmstrip(
             let bcy = (top + box_h) as f32 - badge_r - dpf(4.0, scale);
             fill_aa_circle(surf, bcx, bcy, badge_r, (20, 20, 20), 0.82);
             glyphs.draw_centered(surf, GlyphKind::Play, bcx + dpf(1.0, scale), bcy, g12, (255, 255, 255));
+        }
+        if v.dirty_files.contains(&v.files[i]) {
+            let dot_r = dpf(4.2, scale).max(3.0);
+            let dcx = (bx + box_w) as f32 - dpf(7.0, scale);
+            let dcy = top as f32 + dpf(7.0, scale);
+            fill_aa_circle(surf, dcx, dcy, dot_r + dpf(1.2, scale), (20, 20, 20), 0.85);
+            fill_aa_circle(surf, dcx, dcy, dot_r, (0xff, 0xd8, 0x00), 1.0);
         }
         if is_sel {
             surf.stroke_rect(bx - pad3, top - pad3, box_w + pad3 * 2, box_h + pad3 * 2, bdr2, pal.accent);
@@ -2219,6 +2757,170 @@ fn draw_delete_confirm_modal(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn draw_unsaved_annotations_modal(
+    surf: &mut ShmSurface,
+    text: &mut TextEngine,
+    win_w: i32,
+    win_h: i32,
+    scale: f32,
+    pal: &Palette,
+    count: usize,
+    hover: Option<HitAction>,
+    hits: &mut Vec<HitTarget>,
+) {
+    fill_rect_alpha(surf, 0, 0, win_w, win_h, (0, 0, 0), 135);
+    let f_title = 10.0 * PT_TO_PX;
+    let f_body = 9.0 * PT_TO_PX;
+    let save_lbl = tl("Save All", "Зберегти все");
+    let discard_lbl = tl("Discard", "Не зберігати");
+    let cancel_lbl = i18n::tr("Cancel");
+    let save_tw = text.measure_width(save_lbl, f_body, scale, FontRole::UiRegular);
+    let disc_tw = text.measure_width(discard_lbl, f_body, scale, FontRole::UiRegular);
+    let can_tw = text.measure_width(cancel_lbl, f_body, scale, FontRole::UiRegular);
+    let btn_w_save = dp(86, scale).max(save_tw + dp(24, scale));
+    let btn_w_disc = dp(86, scale).max(disc_tw + dp(24, scale));
+    let btn_w_can = dp(80, scale).max(can_tw + dp(24, scale));
+    let btn_gap = dp(10, scale);
+    let btns_total = btn_w_save + btn_w_disc + btn_w_can + btn_gap * 2;
+    let mw = dp(440, scale)
+        .max(btns_total + dp(40, scale))
+        .min(win_w - dp(40, scale));
+    let (tasc, _, tlh) = text.line_metrics(f_title, scale, FontRole::UiBold);
+    let title = tl("Unsaved annotations", "Незбережені позначки");
+    let msg = if count <= 1 {
+        tl(
+            "You have unsaved annotations on 1 picture. Save changes before closing?",
+            "Є незбережені позначки на 1 зображенні. Зберегти зміни перед закриттям?",
+        )
+        .to_string()
+    } else if i18n::current_locale() == "uk" {
+        format!("Є незбережені позначки на {count} зображеннях. Зберегти зміни перед закриттям?")
+    } else {
+        format!("You have unsaved annotations on {count} pictures. Save changes before closing?")
+    };
+    let no_clip = Rect { x: 0, y: 0, w: 0, h: 0 };
+    let body_h = draw_wrapped_clipped(
+        surf,
+        text,
+        no_clip,
+        0,
+        0,
+        mw - dp(36, scale),
+        &msg,
+        f_body,
+        scale,
+        FontRole::UiRegular,
+        pal.dim,
+    )
+    .min(dp(64, scale));
+    let btn_h = dp(28, scale);
+    let mh = dp(24, scale) + tlh + body_h + dp(18, scale) + btn_h + dp(14, scale);
+    let mx = (win_w - mw) / 2;
+    let my = (win_h - mh) / 2;
+    surf.fill_rect(mx, my, mw, mh, pal.bar);
+    surf.stroke_rect(mx, my, mw, mh, dp(1, scale).max(1), pal.menu_border);
+
+    surf.draw_text(
+        text,
+        mx + dp(18, scale),
+        my + dp(16, scale) + tasc,
+        mx + mw - dp(18, scale),
+        title,
+        f_title,
+        scale,
+        FontRole::UiBold,
+        pal.text,
+    );
+    let clip = Rect {
+        x: mx + dp(18, scale),
+        y: my + dp(24, scale) + tlh,
+        w: mw - dp(36, scale),
+        h: body_h,
+    };
+    let _ = draw_wrapped_clipped(
+        surf,
+        text,
+        clip,
+        clip.x,
+        clip.y,
+        clip.w,
+        &msg,
+        f_body,
+        scale,
+        FontRole::UiRegular,
+        pal.dim,
+    );
+
+    let by = my + mh - btn_h - dp(14, scale);
+    let cancel_r = Rect {
+        x: mx + mw - btn_w_can - dp(16, scale),
+        y: by,
+        w: btn_w_can,
+        h: btn_h,
+    };
+    let disc_r = Rect {
+        x: cancel_r.x - btn_w_disc - btn_gap,
+        y: by,
+        w: btn_w_disc,
+        h: btn_h,
+    };
+    let save_r = Rect {
+        x: disc_r.x - btn_w_save - btn_gap,
+        y: by,
+        w: btn_w_save,
+        h: btn_h,
+    };
+    draw_modal_button(
+        surf,
+        text,
+        save_r,
+        save_lbl,
+        true,
+        false,
+        hover == Some(HitAction::ModalSaveAll),
+        scale,
+        pal,
+    );
+    draw_modal_button(
+        surf,
+        text,
+        disc_r,
+        discard_lbl,
+        false,
+        true,
+        hover == Some(HitAction::ModalDiscard),
+        scale,
+        pal,
+    );
+    draw_modal_button(
+        surf,
+        text,
+        cancel_r,
+        cancel_lbl,
+        false,
+        false,
+        hover == Some(HitAction::ModalCancel),
+        scale,
+        pal,
+    );
+    hits.push(HitTarget {
+        rect: save_r,
+        action: HitAction::ModalSaveAll,
+        enabled: true,
+    });
+    hits.push(HitTarget {
+        rect: disc_r,
+        action: HitAction::ModalDiscard,
+        enabled: true,
+    });
+    hits.push(HitTarget {
+        rect: cancel_r,
+        action: HitAction::ModalCancel,
+        enabled: true,
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
 fn draw_help_about_modal(
     surf: &mut ShmSurface,
     text: &mut TextEngine,
@@ -2253,10 +2955,14 @@ fn draw_help_about_modal(
         ("Del  /  Ctrl+Z", "Delete to Recycle Bin / Undo"),
         ("Alt+Enter  /  F1", "Image properties / Keyboard shortcuts"),
     ];
-    let shortcuts: Vec<(&'static str, &'static str)> = raw_shortcuts
+    let mut shortcuts: Vec<(&'static str, &'static str)> = raw_shortcuts
         .iter()
         .map(|&(k, d)| (i18n::tr(k), i18n::tr(d)))
         .collect();
+    shortcuts.push((
+        "H / M,  Ctrl+S",
+        tl("Highlight & Annotate / Save overwrite", "Виділення та анотації / Зберегти поверх"),
+    ));
     let mut key_col_w = dp(185, scale);
     let mut desc_col_w = dp(260, scale);
     for &(k, d) in &shortcuts {
@@ -2399,12 +3105,24 @@ pub fn build_folder_action_submenu(prefix: &str, folders: &[(String, std::path::
 pub fn build_file_menu(
     have: bool,
     can_paint: bool,
+    can_annotate: bool,
+    annotate_mode: bool,
+    current_dirty: bool,
     undo_label: Option<&str>,
     folders: &[(String, std::path::PathBuf)],
 ) -> Vec<MenuItem> {
     let mut items = vec![
         MenuItem::action("open_dialog", i18n::tr("Open...")).with_shortcut("Ctrl+O"),
-        MenuItem::action("make_copy", i18n::tr("Make a copy...")).with_shortcut("Ctrl+S").with_enabled(have),
+        MenuItem::action("toggle_annotate", tl("Highlight / Annotate", "Виділення / Анотації"))
+            .with_shortcut("H")
+            .with_enabled(can_annotate)
+            .with_mark(if annotate_mode { MenuMark::Check } else { MenuMark::None }),
+        MenuItem::action("save_annotations", i18n::tr("Save"))
+            .with_shortcut("Ctrl+S")
+            .with_enabled(current_dirty),
+        MenuItem::action("make_copy", i18n::tr("Make a copy..."))
+            .with_shortcut(if current_dirty || annotate_mode { "Ctrl+Shift+S" } else { "Ctrl+S" })
+            .with_enabled(have),
         MenuItem::action("copy", i18n::tr("Copy")).with_shortcut("Ctrl+C").with_enabled(have),
         MenuItem::action("copy_path", i18n::tr("Copy as path")).with_shortcut("Ctrl+Shift+C").with_enabled(have),
         MenuItem::action("show_folder", i18n::tr("Show in folder")).with_shortcut("Ctrl+E").with_enabled(have),
@@ -2528,6 +3246,8 @@ pub fn build_canvas_context_menu(
     have: bool,
     ok: bool,
     can_paint: bool,
+    annotate_mode: bool,
+    current_dirty: bool,
     fullscreen: bool,
     has_items: bool,
     animated: bool,
@@ -2553,19 +3273,29 @@ pub fn build_canvas_context_menu(
         MenuItem::action("trans_light", i18n::tr("Light")).with_mark(if cfg.transparency == "light" { MenuMark::Radio } else { MenuMark::None }),
     ];
     let mut items = vec![
+        MenuItem::action("toggle_annotate", tl("Highlight / Annotate", "Виділення / Анотації"))
+            .with_shortcut("H")
+            .with_enabled(ok)
+            .with_mark(if annotate_mode { MenuMark::Check } else { MenuMark::None }),
+        MenuItem::action("save_annotations", i18n::tr("Save"))
+            .with_shortcut("Ctrl+S")
+            .with_enabled(current_dirty),
+        MenuItem::Separator,
         MenuItem::action("show_folder", i18n::tr("Show in folder")).with_shortcut("Ctrl+E").with_enabled(have),
         MenuItem::action("edit_paint", i18n::tr("Edit in Paint")).with_shortcut("E").with_enabled(can_paint),
         MenuItem::submenu(i18n::tr("Open with"), build_open_menu(have, can_paint, open_with_apps)).with_enabled(have),
         MenuItem::Separator,
         MenuItem::action("copy", i18n::tr("Copy")).with_shortcut("Ctrl+C").with_enabled(have),
         MenuItem::action("copy_path", i18n::tr("Copy as path")).with_shortcut("Ctrl+Shift+C").with_enabled(have),
-        MenuItem::action("make_copy", i18n::tr("Make a copy...")).with_shortcut("Ctrl+S").with_enabled(have),
+        MenuItem::action("make_copy", i18n::tr("Make a copy..."))
+            .with_shortcut(if current_dirty || annotate_mode { "Ctrl+Shift+S" } else { "Ctrl+S" })
+            .with_enabled(have),
         MenuItem::submenu(i18n::tr("Move to"), build_folder_action_submenu("move_to", folders)).with_enabled(have),
         MenuItem::submenu(i18n::tr("Copy to"), build_folder_action_submenu("copy_to", folders)).with_enabled(have),
         MenuItem::Separator,
         MenuItem::action("rot_cw", i18n::tr("Rotate clockwise")).with_shortcut("Ctrl+.").with_enabled(ok),
         MenuItem::action("rot_ccw", i18n::tr("Rotate counterclockwise")).with_shortcut("Ctrl+,").with_enabled(ok),
-        MenuItem::action("flip_h", i18n::tr("Flip horizontal")).with_shortcut("H").with_enabled(ok),
+        MenuItem::action("flip_h", i18n::tr("Flip horizontal")).with_shortcut("Shift+H").with_enabled(ok),
         MenuItem::action("flip_v", i18n::tr("Flip vertical")).with_shortcut("V").with_enabled(ok),
         MenuItem::Separator,
         MenuItem::submenu(i18n::tr("Zoom"), zoom_sub),

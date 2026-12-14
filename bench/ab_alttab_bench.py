@@ -36,9 +36,9 @@ from pathlib import Path
 from PIL import Image, ImageDraw
 
 LAB_ROOT = Path(__file__).resolve().parent.parent
-SRC_ROOT = LAB_ROOT.parent
+CLAUDE_ROOT = LAB_ROOT.parent
 RUST_BIN = LAB_ROOT / "target" / "release" / "nfua-alttab-rs"
-PY_ALTTAB = SRC_ROOT / "nfua-alttab" / "nfua_alttab.py"
+PY_ALTTAB = CLAUDE_ROOT / "nfua-alttab" / "nfua_alttab.py"
 OUT_DIR = LAB_ROOT / "bench" / "out" / "alttab"
 OUT_JSON = OUT_DIR / "results.json"
 

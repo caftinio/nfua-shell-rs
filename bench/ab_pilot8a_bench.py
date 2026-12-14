@@ -28,11 +28,11 @@ OUT_DIR = LAB_ROOT / "bench" / "out" / "pilot8a"
 REL = LAB_ROOT / "target" / "release"
 REAL_ICONS = Path.home() / ".local" / "share" / "icons"
 
-REF_PROJECT = Path.home() / "src" / "nfua-settings" / "projectflyout.py"
-REF_SEARCH_UI = Path.home() / "src" / "nfua-search" / "flyout.py"
-REF_POLKIT = Path.home() / "src" / "nfua-polkit-agent" / "run.py"
-REF_NETAGENT = Path.home() / "src" / "nfua-network" / "run.py"
-REF_PHONELINK = Path.home() / "src" / "nfua-phonelink" / "run.py"
+REF_PROJECT = Path.home() / "Claude" / "nfua-settings" / "projectflyout.py"
+REF_SEARCH_UI = Path.home() / "Claude" / "nfua-search" / "flyout.py"
+REF_POLKIT = Path.home() / "Claude" / "nfua-polkit-agent" / "run.py"
+REF_NETAGENT = Path.home() / "Claude" / "nfua-network" / "run.py"
+REF_PHONELINK = Path.home() / "Claude" / "nfua-phonelink" / "run.py"
 
 
 def pick_free_display(lo: int = 120, hi: int = 199) -> str:

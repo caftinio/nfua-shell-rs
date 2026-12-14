@@ -41,12 +41,24 @@ x11rb::atom_manager! {
         _NFUA_APP_STARTING,
         // Root CARDINAL (1/0): whether a non-shell, non-hidden fullscreen client is on the current desktop.
         _NFUA_FULLSCREEN_ACTIVE,
+        // Root CARDINAL: `_NET_WM_PID` of the active fullscreen client (`0` when none or unset).
+        _NFUA_FULLSCREEN_PID,
+        // Root CARDINAL: monotonic counter bumped on behind-window stack/geometry changes when
+        // Glass Transparency is enabled and fullscreen_suspend is false.
+        _NFUA_GLASS_BACKDROP_GEN,
+        // Selection owned by `nfua-sessiond` while its XI2 raw key hooks are active.
+        _NFUA_SESSION_RAW_HOOKS,
+        // Root CARDINAL (1/0): set by `nfua-wm` while its XI2 raw watcher is suspended in fullscreen
+        // and lone-Super tap is delegated to `nfua-sessiond`.
+        _NFUA_WM_RAW_SUPER_DELEGATED,
         // Root ClientMessage from `nfua-wm --reload`: read the frame look and the theme again.
         _NFUA_WM_RELOAD,
         // Root UTF8_STRING: per-monitor scale table (`nfua_common_rs::monitor_scale`).
         _NFUA_MONITOR_SCALES,
         // CARDINAL[2] an app sets before map ([version, created pct]) / CARDINAL[3] the WM pushes.
         _NFUA_DPI_AWARE, _NFUA_WINDOW_SCALE,
+        // Physical radius of the WM-owned floating CSD clip.
+        _NFUA_CSD_RADIUS,
         // RandR output property with the monitor's EDID bytes.
         EDID,
         _NET_SUPPORTED, _NET_SUPPORTING_WM_CHECK,
@@ -81,7 +93,7 @@ impl Atoms {
     /// Everything advertised in `_NET_SUPPORTED`.
     pub fn supported(&self) -> Vec<u32> {
         vec![
-            self._NET_SUPPORTED, self._NET_SUPPORTING_WM_CHECK,
+            self._NET_SUPPORTED, self._NET_SUPPORTING_WM_CHECK, self._NFUA_CSD_RADIUS,
             self._NET_CLIENT_LIST, self._NET_CLIENT_LIST_STACKING, self._NET_ACTIVE_WINDOW,
             self._NET_NUMBER_OF_DESKTOPS, self._NET_CURRENT_DESKTOP, self._NET_DESKTOP_NAMES,
             self._NET_DESKTOP_GEOMETRY, self._NET_DESKTOP_VIEWPORT, self._NET_WORKAREA,

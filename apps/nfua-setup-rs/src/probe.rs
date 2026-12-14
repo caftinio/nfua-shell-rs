@@ -556,7 +556,7 @@ fn is_esp(parttype: &str, fstype: &str, label: &str, partlabel: &str, mounts: &[
         return true;
     }
     let vfat = fstype == "vfat";
-    // `EFI`, `EFI_USB`, `EFI_NVME`, `EFI System Partition` … but never Ventoy's own `VTOYEFI`
+    // `EFI`, `EFI_ARENA`, `EFI_NVME`, `EFI System Partition` … but never Ventoy's own `VTOYEFI`
     // (which doesn't start with "efi" anyway; the explicit check guards future prefix tweaks).
     let efi_named = |s: &str| {
         let l = s.to_ascii_lowercase();
@@ -1380,13 +1380,13 @@ pub(crate) mod tests {
         // Real hardware: Ventoy stick + GPT disk with custom-labelled ESP.
         let j = r#"{"blockdevices":[
           {"name":"sdb","path":"/dev/sdb","size":500107862016,"type":"disk","pttype":"gpt","children":[
-            {"name":"sdb2","path":"/dev/sdb2","size":536870912,"type":"part","fstype":"vfat","label":"EFI_USB","partlabel":"EFI_USB","parttype":"c12a7328-f81f-11d2-ba4b-00a0c93ec93b"},
+            {"name":"sdb2","path":"/dev/sdb2","size":536870912,"type":"part","fstype":"vfat","label":"EFI_ARENA","partlabel":"EFI_ARENA","parttype":"c12a7328-f81f-11d2-ba4b-00a0c93ec93b"},
             {"name":"sdb3","path":"/dev/sdb3","size":161061273600,"type":"part","fstype":"ext4","label":"","partlabel":"NFUA_ARENA","parttype":"0fc63daf-8483-4772-8e79-3d69d8477de4"},
-            {"name":"sdb5","path":"/dev/sdb5","size":536870912,"type":"part","fstype":"vfat","label":"EFI_SSD2","partlabel":"","parttype":"ebd0a0a2-b9e5-4433-87c0-68b6b72699c7"}]},
+            {"name":"sdb5","path":"/dev/sdb5","size":536870912,"type":"part","fstype":"vfat","label":"EFI_QVO","partlabel":"","parttype":"ebd0a0a2-b9e5-4433-87c0-68b6b72699c7"}]},
           {"name":"sdc","path":"/dev/sdc","size":64023257088,"type":"disk","pttype":"gpt","children":[
             {"name":"sdc2","path":"/dev/sdc2","size":33554432,"type":"part","fstype":"vfat","label":"VTOYEFI","partlabel":"VTOYEFI","parttype":"ebd0a0a2-b9e5-4433-87c0-68b6b72699c7"}]}]}"#;
         let (d, _, _) = parse_lsblk_json(j).unwrap();
-        assert!(d[0].partitions[0].is_esp, "EFI_USB with the real ESP GUID");
+        assert!(d[0].partitions[0].is_esp, "EFI_ARENA with the real ESP GUID");
         assert!(!d[0].partitions[1].is_esp);
         assert!(d[0].partitions[2].is_esp, "vfat labelled EFI_* counts as ESP");
         assert!(!d[1].partitions[0].is_esp, "Ventoy's VTOYEFI is not an ESP");
@@ -1395,7 +1395,7 @@ pub(crate) mod tests {
         assert_eq!(LINUX_PARTTYPE, "0fc63daf-8483-4772-8e79-3d69d8477de4");
         assert!(is_esp("", "vfat", "", "EFI System Partition", &[]));
         assert!(!is_esp("", "ext4", "EFI_X", "", &[]), "non-vfat never by name");
-        assert_eq!(d[0].partitions[0].display_name(), "EFI_USB");
+        assert_eq!(d[0].partitions[0].display_name(), "EFI_ARENA");
         assert_eq!(d[0].partitions[1].display_name(), "NFUA_ARENA", "partlabel when the label is empty");
         let generic = PartInfo { partlabel: "Basic data partition".into(), ..Default::default() };
         assert_eq!(generic.display_name(), "");

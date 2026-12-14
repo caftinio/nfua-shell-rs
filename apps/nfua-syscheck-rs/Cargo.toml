@@ -7,6 +7,7 @@ authors.workspace = true
 
 [dependencies]
 nfua-common-rs = { path = "../../crates/nfua-common-rs" }
+nfua-cap = { path = "../../crates/nfua-cap" }
 libc.workspace = true
 serde.workspace = true
 serde_json.workspace = true

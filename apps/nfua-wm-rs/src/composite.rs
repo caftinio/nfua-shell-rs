@@ -309,6 +309,8 @@ pub struct Engine {
     glx: Glx,
     screen: Screen,
     formats: HashMap<u32, u32>,
+    /// Global suspend active while a fullscreen game runs (unredirects selective/glass surfaces).
+    fullscreen_suspend: bool,
 }
 
 impl Engine {
@@ -354,12 +356,28 @@ impl Engine {
                     .collect(),
             },
             formats,
+            fullscreen_suspend: false,
         }
     }
 
     /// For windows redirected from now on.
     pub fn set_choice(&mut self, choice: Choice) {
         self.choice = choice;
+    }
+
+    /// Suspend selective/glass redirection globally while a fullscreen client is active.
+    /// Returns `true` when the suspended state changed.
+    pub fn set_fullscreen_suspend(&mut self, active: bool) -> bool {
+        if self.fullscreen_suspend == active {
+            return false;
+        }
+        self.fullscreen_suspend = active;
+        true
+    }
+
+    /// Whether selective/glass redirection is currently suspended for fullscreen gameplay.
+    pub fn is_fullscreen_suspended(&self) -> bool {
+        self.fullscreen_suspend
     }
 
     fn presenter(&mut self) -> Option<Rc<Presenter>> {
@@ -383,7 +401,7 @@ impl Engine {
         &mut self, x: &Ewmh, win: Window, frame: Window, inner: Rect, counter: Option<(bool, i64)>, now: Instant,
         copy_first: bool,
     ) -> Option<Redirect> {
-        if !self.composite {
+        if !self.composite || self.fullscreen_suspend {
             return None;
         }
         self.manual(x, win, frame, inner, counter, now, copy_first).or_else(|| {
@@ -1366,5 +1384,31 @@ mod tests {
             Some(Rect::new(0, 0, 1000, 700)),
         );
         assert_eq!(clamp_copy_area(Rect::new(1050, 0, 100, 100), (1000, 700)), None);
+    }
+
+    #[test]
+    fn fullscreen_suspend_toggles_cleanly_on_transitions_only() {
+        let mut engine = Engine {
+            composite: true,
+            damage: true,
+            present: true,
+            choice: Choice::Auto,
+            glx: Glx::Missing,
+            screen: Screen {
+                number: 0,
+                depth: 24,
+                root_visual: 0,
+                depths: HashMap::new(),
+            },
+            formats: HashMap::new(),
+            fullscreen_suspend: false,
+        };
+        assert!(!engine.is_fullscreen_suspended());
+        assert!(!engine.set_fullscreen_suspend(false));
+        assert!(engine.set_fullscreen_suspend(true));
+        assert!(engine.is_fullscreen_suspended());
+        assert!(!engine.set_fullscreen_suspend(true));
+        assert!(engine.set_fullscreen_suspend(false));
+        assert!(!engine.is_fullscreen_suspended());
     }
 }

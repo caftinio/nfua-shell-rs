@@ -203,6 +203,7 @@ pub const SW_SHOW: i32 = 5;
 pub const HWND_MESSAGE: HWND = -3isize as HWND;
 pub const IMAGE_ICON: u32 = 1;
 pub const LR_DEFAULTCOLOR: u32 = 0;
+pub const LR_SHARED: u32 = 0x8000;
 pub const ICON_SMALL: usize = 0;
 pub const ICON_BIG: usize = 1;
 pub const WM_SETICON: u32 = 0x0080;
@@ -238,6 +239,7 @@ pub const WM_NCCREATE: u32 = 0x0081;
 pub const WM_QUIT: u32 = 0x0012;
 pub const WM_ERASEBKGND: u32 = 0x0014;
 pub const WM_SETTINGCHANGE: u32 = 0x001A;
+pub const WM_ACTIVATEAPP: u32 = 0x001C;
 pub const WM_GETMINMAXINFO: u32 = 0x0024;
 pub const WM_INPUT_DEVICE_CHANGE: u32 = 0x00FE;
 /// `wParam` of `WM_INPUT_DEVICE_CHANGE`: a device arrived / was removed.
@@ -246,6 +248,8 @@ pub const GIDC_REMOVAL: usize = 2;
 pub const WM_INPUT: u32 = 0x00FF;
 pub const WM_KILLFOCUS: u32 = 0x0008;
 pub const WM_KEYDOWN: u32 = 0x0100;
+pub const WM_SYSKEYDOWN: u32 = 0x0104;
+pub const WM_SYSKEYUP: u32 = 0x0105;
 pub const WM_TIMER: u32 = 0x0113;
 pub const WM_MOUSEMOVE: u32 = 0x0200;
 pub const WM_LBUTTONDOWN: u32 = 0x0201;
@@ -263,6 +267,7 @@ pub const VK_END: usize = 0x23;
 pub const VK_HOME: usize = 0x24;
 pub const VK_UP: usize = 0x26;
 pub const VK_DOWN: usize = 0x28;
+pub const VK_F4: usize = 0x73;
 
 pub const PM_REMOVE: u32 = 1;
 pub const SWP_NOZORDER: u32 = 4;
@@ -319,6 +324,28 @@ pub struct MONITORINFO {
     pub dwFlags: u32,
 }
 
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct MONITORINFOEXW {
+    pub cbSize: u32,
+    pub rcMonitor: RECT,
+    pub rcWork: RECT,
+    pub dwFlags: u32,
+    pub szDevice: [u16; 32],
+}
+
+impl Default for MONITORINFOEXW {
+    fn default() -> Self {
+        Self {
+            cbSize: std::mem::size_of::<Self>() as u32,
+            rcMonitor: RECT::default(),
+            rcWork: RECT::default(),
+            dwFlags: 0,
+            szDevice: [0; 32],
+        }
+    }
+}
+
 #[link(name = "user32")]
 extern "system" {
     pub fn SetProcessDPIAware() -> BOOL;
@@ -351,6 +378,9 @@ extern "system" {
     pub fn DispatchMessageW(msg: *const MSG) -> LRESULT;
     pub fn PostQuitMessage(code: i32);
     pub fn PostMessageW(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> BOOL;
+    pub fn SendNotifyMessageW(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> BOOL;
+    pub fn EnableWindow(hwnd: HWND, enable: BOOL) -> BOOL;
+    pub fn IsWindow(hwnd: HWND) -> BOOL;
     pub fn LoadCursorW(inst: HINSTANCE, name: usize) -> HANDLE;
     pub fn LoadIconW(inst: HINSTANCE, name: usize) -> HANDLE;
     pub fn BeginPaint(hwnd: HWND, ps: *mut PAINTSTRUCT) -> HDC;
@@ -530,8 +560,12 @@ extern "system" {
 pub const DXGI_FORMAT_B8G8R8A8_UNORM: u32 = 87;
 pub const DXGI_FORMAT_R8G8B8A8_UNORM: u32 = 28;
 pub const DXGI_USAGE_RENDER_TARGET_OUTPUT: u32 = 0x20;
+pub const DXGI_SWAP_EFFECT_DISCARD: u32 = 0;
+pub const DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL: u32 = 3;
 pub const DXGI_SWAP_EFFECT_FLIP_DISCARD: u32 = 4;
+pub const DXGI_MWA_NO_ALT_ENTER: u32 = 0x2;
 pub const DXGI_ADAPTER_FLAG_SOFTWARE: u32 = 2;
+pub const DXGI_ERROR_WAS_STILL_DRAWING: HRESULT = 0x887A_000Au32 as i32;
 pub const DXGI_ERROR_FRAME_STATISTICS_DISJOINT: HRESULT = 0x887A_000Bu32 as i32;
 /// `Present` succeeded but the window is not visible (occluded, minimized, another desktop).
 pub const DXGI_STATUS_OCCLUDED: HRESULT = 0x087A_0001;
@@ -542,14 +576,71 @@ pub const DXGI_ERROR_NOT_FOUND: HRESULT = 0x887A_0002u32 as i32;
 pub const D3D_DRIVER_TYPE_HARDWARE: u32 = 1;
 pub const D3D11_CREATE_DEVICE_BGRA_SUPPORT: u32 = 0x20;
 pub const D3D11_SDK_VERSION: u32 = 7;
+pub const D3D11_USAGE_DEFAULT: u32 = 0;
+pub const D3D11_FEATURE_D3D11_OPTIONS: u32 = 5;
 
 pub const IID_IDXGIFACTORY1: GUID = GUID::new(0x770a_ae78, 0xf26f, 0x4dba, [0xa8, 0x29, 0x25, 0x3c, 0x83, 0xd1, 0xb3, 0x87]);
 pub const IID_IDXGIFACTORY2: GUID = GUID::new(0x50c8_3a1c, 0xe072, 0x4c48, [0x87, 0xb0, 0x36, 0x30, 0xfa, 0x36, 0xa6, 0xd0]);
 pub const IID_IDXGIDEVICE: GUID = GUID::new(0x54ec_77fa, 0x1377, 0x44e6, [0x8c, 0x32, 0x88, 0xfd, 0x5f, 0x44, 0xc8, 0x4c]);
 pub const IID_IDXGISWAPCHAINMEDIA: GUID = GUID::new(0xdd95_b90b, 0xf05f, 0x4f6a, [0xbd, 0x65, 0x25, 0xbf, 0xb2, 0x64, 0xbd, 0x84]);
 pub const IID_ID3D11TEXTURE2D: GUID = GUID::new(0x6f15_aaf2, 0xd208, 0x4e89, [0x9a, 0xb4, 0x48, 0x95, 0x35, 0xd3, 0x4f, 0x9c]);
+/// `d3d11_1.h:467`.
+pub const IID_ID3D11DEVICECONTEXT1: GUID = GUID::new(0xbb2c_6faa, 0xb5fb, 0x4082, [0x8e, 0x6b, 0x38, 0x8b, 0x8c, 0xfa, 0x90, 0xe1]);
 pub const FOLDERID_PICTURES: GUID = GUID::new(0x33e2_8130, 0x4e1e, 0x4676, [0x83, 0x5a, 0x98, 0x39, 0x5c, 0x3b, 0xc3, 0xbb]);
 pub const FOLDERID_DESKTOP: GUID = GUID::new(0xb4bf_cc3a, 0xdb2c, 0x424c, [0xb0, 0x29, 0x7f, 0xe9, 0x9a, 0x87, 0xc6, 0x41]);
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct D3D11_BOX {
+    pub left: u32,
+    pub top: u32,
+    pub front: u32,
+    pub right: u32,
+    pub bottom: u32,
+    pub back: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct D3D11_SUBRESOURCE_DATA {
+    pub pSysMem: *const c_void,
+    pub SysMemPitch: u32,
+    pub SysMemSlicePitch: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct D3D11_TEXTURE2D_DESC {
+    pub Width: u32,
+    pub Height: u32,
+    pub MipLevels: u32,
+    pub ArraySize: u32,
+    pub Format: u32,
+    pub SampleDesc: DXGI_SAMPLE_DESC,
+    pub Usage: u32,
+    pub BindFlags: u32,
+    pub CPUAccessFlags: u32,
+    pub MiscFlags: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct D3D11_FEATURE_DATA_D3D11_OPTIONS {
+    pub OutputMergerLogicOp: BOOL,
+    pub UAVOnlyRenderingForcedSampleCount: BOOL,
+    pub DiscardAPIsSeenByDriver: BOOL,
+    pub FlagsForUpdateAndCopySeenByDriver: BOOL,
+    pub ClearView: BOOL,
+    pub CopyWithOverlap: BOOL,
+    pub ConstantBufferPartialUpdate: BOOL,
+    pub ConstantBufferOffsetting: BOOL,
+    pub MapNoOverwriteOnDynamicConstantBuffer: BOOL,
+    pub MapNoOverwriteOnDynamicBufferSRV: BOOL,
+    pub MultisampleRTVWithForcedSampleCountOne: BOOL,
+    pub SAD4ShaderInstructions: BOOL,
+    pub ExtendedDoublesShaderInstructions: BOOL,
+    pub ExtendedResourceSharing: BOOL,
+}
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
@@ -649,36 +740,46 @@ extern "system" {
     ) -> HRESULT;
 }
 
-/// Vtable slots used (from the SDK headers' method order, IUnknown = 0..2).
+/// Vtable slots used (verified against MinGW SDK headers; IUnknown = 0..2).
 pub mod slot {
     pub const QUERY_INTERFACE: usize = 0;
     pub const RELEASE: usize = 2;
-    /// IDXGIObject::GetParent.
+    /// IDXGIObject::GetParent (`dxgi1_2.h:1512`).
     pub const GET_PARENT: usize = 6;
-    /// IDXGIFactory1::EnumAdapters1.
+    /// IDXGIFactory::MakeWindowAssociation (`dxgi1_2.h:1523`).
+    pub const MAKE_WINDOW_ASSOCIATION: usize = 8;
+    /// IDXGIFactory1::EnumAdapters1 (`dxgi1_2.h:1544`).
     pub const ENUM_ADAPTERS1: usize = 12;
-    /// IDXGIFactory2::CreateSwapChainForHwnd.
+    /// IDXGIFactory2::CreateSwapChainForHwnd (`dxgi1_2.h:1556`).
     pub const CREATE_SWAP_CHAIN_FOR_HWND: usize = 15;
-    /// IDXGIAdapter::EnumOutputs.
+    /// IDXGIAdapter::EnumOutputs (`dxgi.h:2229`).
     pub const ENUM_OUTPUTS: usize = 7;
-    /// IDXGIAdapter1::GetDesc1.
+    /// IDXGIAdapter1::GetDesc1 (`dxgi.h:2244`).
     pub const GET_DESC1: usize = 10;
-    /// IDXGIDevice::GetAdapter.
+    /// IDXGIDevice::GetAdapter (`dxgi.h:2051`).
     pub const GET_ADAPTER: usize = 7;
-    /// IDXGISwapChain::Present / GetBuffer / GetFrameStatistics / GetLastPresentCount.
+    /// IDXGISwapChain::Present / GetBuffer / GetContainingOutput / GetFrameStatistics / GetLastPresentCount (`dxgi.h:1648..1693`).
     pub const PRESENT: usize = 8;
     pub const GET_BUFFER: usize = 9;
     pub const GET_CONTAINING_OUTPUT: usize = 15;
     pub const GET_FRAME_STATISTICS: usize = 16;
-    /// IDXGIOutput::GetDisplayModeList.
+    /// IDXGIOutput::GetDisplayModeList (`dxgi.h:1246`).
     pub const GET_DISPLAY_MODE_LIST: usize = 8;
     pub const GET_LAST_PRESENT_COUNT: usize = 17;
-    /// IDXGISwapChainMedia::GetFrameStatisticsMedia.
+    /// IDXGISwapChainMedia::GetFrameStatisticsMedia (`dxgi1_3.h:1603`).
     pub const GET_FRAME_STATISTICS_MEDIA: usize = 3;
-    /// ID3D11Device::CreateRenderTargetView.
+    /// ID3D11Device::CreateTexture2D (`d3d11.h:10603`).
+    pub const CREATE_TEXTURE2D: usize = 5;
+    /// ID3D11Device::CreateRenderTargetView (`d3d11.h:10627`).
     pub const CREATE_RENDER_TARGET_VIEW: usize = 9;
-    /// ID3D11DeviceContext::ClearRenderTargetView.
+    /// ID3D11Device::CheckFeatureSupport (`d3d11.h:10778`).
+    pub const CHECK_FEATURE_SUPPORT: usize = 33;
+    /// ID3D11DeviceContext::CopySubresourceRegion (`d3d11_1.h:864`).
+    pub const COPY_SUBRESOURCE_REGION: usize = 46;
+    /// ID3D11DeviceContext::ClearRenderTargetView (`d3d11_1.h:895`).
     pub const CLEAR_RENDER_TARGET_VIEW: usize = 50;
+    /// ID3D11DeviceContext1::ClearView (`d3d11_1.h:1393`).
+    pub const CLEAR_VIEW: usize = 132;
 }
 
 // SDK sizes of the structures passed by pointer (64-bit).
@@ -696,8 +797,20 @@ const _: () = {
     assert!(std::mem::size_of::<DXGI_FRAME_STATISTICS>() == 32);
     assert!(std::mem::size_of::<DXGI_FRAME_STATISTICS_MEDIA>() == 40);
     assert!(std::mem::size_of::<DXGI_MODE_DESC>() == 28);
+    assert!(std::mem::size_of::<D3D11_BOX>() == 24);
+    assert!(std::mem::size_of::<D3D11_SUBRESOURCE_DATA>() == 16);
+    assert!(std::mem::size_of::<D3D11_TEXTURE2D_DESC>() == 44);
+    assert!(std::mem::size_of::<D3D11_FEATURE_DATA_D3D11_OPTIONS>() == 56);
+    assert!(std::mem::offset_of!(D3D11_FEATURE_DATA_D3D11_OPTIONS, ClearView) == 16);
+    assert!(std::mem::size_of::<RECT>() == std::mem::size_of::<crate::scene::PixelRect>());
+    assert!(std::mem::offset_of!(RECT, left) == std::mem::offset_of!(crate::scene::PixelRect, left));
+    assert!(std::mem::offset_of!(RECT, top) == std::mem::offset_of!(crate::scene::PixelRect, top));
+    assert!(std::mem::offset_of!(RECT, right) == std::mem::offset_of!(crate::scene::PixelRect, right));
+    assert!(std::mem::offset_of!(RECT, bottom) == std::mem::offset_of!(crate::scene::PixelRect, bottom));
     assert!(std::mem::size_of::<DEVMODEW>() == 220);
     assert!(std::mem::align_of::<DEVMODEW>() == 4);
+    assert!(std::mem::size_of::<MONITORINFOEXW>() == 104);
+    assert!(std::mem::offset_of!(MONITORINFOEXW, szDevice) == 40);
 };
 
 /// `DEVMODEW` as bytes (the display fields are read at their SDK offsets), aligned like the SDK

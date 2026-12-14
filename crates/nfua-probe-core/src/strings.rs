@@ -53,7 +53,7 @@ pub const UK: &[(&str, &str)] = &[
     ("Timer resolution", "Роздільність таймера"),
     ("Power plan", "Схема живлення"),
     ("Logical cores", "Логічні ядра"),
-    ("Mouse accel", "Акселерація миші"),
+    ("Mouse accel", "Прискорення миші"),
     ("Hz", "Гц"),
     ("µs", "мкс"),
     ("ms", "мс"),

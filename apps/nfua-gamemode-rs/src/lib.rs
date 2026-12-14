@@ -2041,7 +2041,7 @@ mod tests {
         assert_eq!(ac_log.lock().unwrap().len(), 2, "no FOCUS_ON when auto_focus_dnd=false");
         let _ = focus::disengage();
 
-        // 4. Automation gate (agent marker without TEST_ROOT) blocks all side effects
+        // 4. Automation gate (CLAUDECODE=1 without TEST_ROOT) blocks all side effects
         env::remove_var("NFUA_GAMEMODE_TEST_ROOT");
         env::set_var("CLAUDECODE", "1");
         let gated = focus::sync(&procs, &fs_win, &settings, false, &[], 210.0);

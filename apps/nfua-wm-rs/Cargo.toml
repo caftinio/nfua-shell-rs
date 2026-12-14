@@ -15,6 +15,7 @@ name = "nfua-wm"
 path = "src/main.rs"
 
 [dependencies]
+nfua-ui = { path = "../../crates/nfua-ui" }
 nfua-common-rs = { path = "../../crates/nfua-common-rs" }
 libc.workspace = true
 serde_json.workspace = true

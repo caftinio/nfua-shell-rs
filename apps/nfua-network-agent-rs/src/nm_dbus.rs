@@ -8,8 +8,8 @@ use std::future::Future;
 use std::io::Write;
 use std::path::Path;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{compiler_fence, AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
@@ -193,6 +193,100 @@ pub struct SecretQueue {
     pub wake_fd: i32,
 }
 
+/// Hard cap on simultaneously queued interactive secret prompts (prevents unbounded queue DoS).
+pub const MAX_PENDING_SECRETS: usize = 16;
+/// Maximum time an unanswered interactive secret prompt may stay pending before expiring.
+pub const SECRET_PROMPT_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// Volatile zeroization of a mutable byte slice (prevents compiler dead-store elimination).
+fn wipe_bytes(buf: &mut [u8]) {
+    for b in buf.iter_mut() {
+        unsafe { std::ptr::write_volatile(b, 0) };
+    }
+    compiler_fence(Ordering::SeqCst);
+}
+
+/// Zeroize a `String`'s backing buffer (up to capacity) before dropping it.
+fn wipe_string(s: &mut String) {
+    let cap = s.capacity();
+    if cap > 0 {
+        let ptr = s.as_mut_ptr();
+        unsafe {
+            for i in 0..cap {
+                std::ptr::write_volatile(ptr.add(i), 0);
+            }
+        }
+        compiler_fence(Ordering::SeqCst);
+    }
+    s.clear();
+}
+
+/// Strip ASCII/C1 control characters and Unicode bidi override/isolate characters
+/// from network names (SSIDs, connection IDs) before displaying them in the UI.
+pub fn sanitize_display_name(raw: &str) -> String {
+    raw.chars()
+        .filter(|&c| {
+            let u = c as u32;
+            let is_ctrl = u < 0x20 || u == 0x7f || (0x80..=0x9f).contains(&u);
+            let is_bidi = matches!(
+                u,
+                0x200e | 0x200f | 0x202a..=0x202e | 0x2066..=0x2069 | 0x061c
+            );
+            !is_ctrl && !is_bidi
+        })
+        .take(128)
+        .collect()
+}
+
+struct PromptTimeoutGuard {
+    done: Arc<(Mutex<bool>, Condvar)>,
+}
+
+impl Drop for PromptTimeoutGuard {
+    fn drop(&mut self) {
+        let (lock, cvar) = &*self.done;
+        if let Ok(mut d) = lock.lock() {
+            *d = true;
+            cvar.notify_one();
+        }
+    }
+}
+
+fn spawn_prompt_timeout(
+    q: Arc<Mutex<SecretQueue>>,
+    cp: String,
+    setting_name: String,
+    tx: AsyncSender<SecretReply>,
+    timeout: Duration,
+) -> PromptTimeoutGuard {
+    let done = Arc::new((Mutex::new(false), Condvar::new()));
+    let done_bg = Arc::clone(&done);
+    let _ = std::thread::Builder::new()
+        .name("nfua-netagent-timeout".into())
+        .spawn(move || {
+            let (lock, cvar) = &*done_bg;
+            if let Ok(guard) = lock.lock() {
+                let Ok((finished, _)) = cvar.wait_timeout_while(guard, timeout, |d| !*d) else {
+                    return;
+                };
+                if *finished {
+                    return;
+                }
+            }
+            if let Ok(mut g) = q.lock() {
+                let key = (cp.clone(), setting_name.clone());
+                if g.waiters.remove(&key).is_some() {
+                    g.pending
+                        .retain(|r| !(r.conn_path == cp && r.setting_name == setting_name));
+                    g.cancelled.push(key);
+                    g.wake();
+                }
+            }
+            tx.send(SecretReply::AgentCanceled);
+        });
+    PromptTimeoutGuard { done }
+}
+
 impl SecretQueue {
     pub fn wake(&self) {
         if self.wake_fd >= 0 {
@@ -201,6 +295,24 @@ impl SecretQueue {
                 libc::write(self.wake_fd, b.as_ptr() as *const libc::c_void, 1);
             }
         }
+    }
+
+    /// Enqueue an interactive secret request, enforcing [`MAX_PENDING_SECRETS`].
+    /// Returns `false` if the queue is already full (caller should fail closed).
+    pub fn enqueue_capped(&mut self, req: SecretReq, tx: AsyncSender<SecretReply>) -> bool {
+        let key = (req.conn_path.clone(), req.setting_name.clone());
+        let replacing = self.waiters.contains_key(&key);
+        if !replacing && self.pending.len() >= MAX_PENDING_SECRETS {
+            return false;
+        }
+        if let Some(old_tx) = self.waiters.insert(key, tx) {
+            old_tx.send(SecretReply::AgentCanceled);
+        }
+        self.pending
+            .retain(|r| !(r.conn_path == req.conn_path && r.setting_name == req.setting_name));
+        self.pending.push_back(req);
+        self.wake();
+        true
     }
 
     pub fn respond(&mut self, conn_path: &str, setting_name: &str, reply: SecretReply) {
@@ -258,11 +370,13 @@ fn map_u32(
 fn map_ssid(conn: &HashMap<String, HashMap<String, OwnedValue>>) -> Option<String> {
     let val = conn.get("802-11-wireless")?.get("ssid")?;
     if let Ok(s) = <&str>::try_from(val) {
-        return Some(s.to_string());
+        let clean = sanitize_display_name(s);
+        return (!clean.is_empty()).then_some(clean);
     }
     if let Ok(bytes) = Vec::<u8>::try_from(val.try_clone().ok()?) {
         if !bytes.is_empty() {
-            return Some(String::from_utf8_lossy(&bytes).into_owned());
+            let clean = sanitize_display_name(&String::from_utf8_lossy(&bytes));
+            return (!clean.is_empty()).then_some(clean);
         }
     }
     None
@@ -471,14 +585,24 @@ fn build_secret_reply_map(
         for (k, mut v) in values.drain() {
             secs.insert(k, v.take_into_string());
         }
-        if let Ok(ov) = OwnedValue::try_from(Value::from(secs)) {
+        let borrowed: HashMap<&str, &str> = secs
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect();
+        let ov_res = OwnedValue::try_from(Value::from(borrowed));
+        for (_, mut s) in secs.drain() {
+            wipe_string(&mut s);
+        }
+        if let Ok(ov) = ov_res {
             inner.insert("secrets".to_string(), ov);
         }
         outer.insert("vpn".to_string(), inner);
     } else {
         for (k, mut v) in values.drain() {
-            let plain = v.take_into_string();
-            if let Ok(ov) = OwnedValue::try_from(Value::from(plain)) {
+            let mut plain = v.take_into_string();
+            let ov_res = OwnedValue::try_from(Value::from(plain.as_str()));
+            wipe_string(&mut plain);
+            if let Ok(ov) = ov_res {
                 inner.insert(k, ov);
             }
         }
@@ -498,6 +622,25 @@ const SECRET_IFACE_SERVICE: &str = "org.freedesktop.Secret.Service";
 const SECRET_IFACE_COLLECTION: &str = "org.freedesktop.Secret.Collection";
 const SECRET_IFACE_ITEM: &str = "org.freedesktop.Secret.Item";
 const SECRET_IFACE_PROMPT: &str = "org.freedesktop.Secret.Prompt";
+const SECRET_IFACE_SESSION: &str = "org.freedesktop.Secret.Session";
+
+/// RAII guard that always calls `org.freedesktop.Secret.Session.Close` on drop.
+struct SecretSessionGuard<'a> {
+    conn: &'a BlockingConn,
+    path: OwnedObjectPath,
+}
+
+impl Drop for SecretSessionGuard<'_> {
+    fn drop(&mut self) {
+        let _ = self.conn.call_method(
+            Some(SECRET_BUS),
+            self.path.as_str(),
+            Some(SECRET_IFACE_SESSION),
+            "Close",
+            &(),
+        );
+    }
+}
 
 /// Run a Secret Service `Prompt` object and wait for its `Completed(bool, v)` signal.
 /// Returns `true` if the prompt succeeded (not dismissed), `false` otherwise.
@@ -618,6 +761,10 @@ fn keyring_lookup(uuid: &str, setting: &str, key: &str, fenced: bool) -> Option<
         .body()
         .deserialize()
         .ok()?;
+    let session = SecretSessionGuard {
+        conn: &conn,
+        path: session_path,
+    };
     let mut attrs: HashMap<&str, &str> = HashMap::new();
     attrs.insert("xdg:schema", "org.freedesktop.NetworkManager.Connection");
     attrs.insert("connection-uuid", uuid);
@@ -631,13 +778,20 @@ fn keyring_lookup(uuid: &str, setting: &str, key: &str, fenced: bool) -> Option<
             first.as_str(),
             Some(SECRET_IFACE_ITEM),
             "GetSecret",
-            &(session_path.as_ref(),),
+            &(session.path.as_ref(),),
         )
         .ok()?
         .body()
         .deserialize()
         .ok()?;
-    let s = String::from_utf8(secret_tuple.2).ok()?;
+    let s = match String::from_utf8(secret_tuple.2) {
+        Ok(s) => s,
+        Err(e) => {
+            let mut raw = e.into_bytes();
+            wipe_bytes(&mut raw);
+            return None;
+        }
+    };
     Some(SecretString::from_string(s))
 }
 
@@ -662,6 +816,10 @@ fn keyring_store(uuid: &str, setting: &str, key: &str, value: &str, label: &str,
     else {
         return;
     };
+    let session = SecretSessionGuard {
+        conn: &conn,
+        path: session_path,
+    };
     let mut attrs: HashMap<String, String> = HashMap::new();
     attrs.insert(
         "xdg:schema".into(),
@@ -677,19 +835,22 @@ fn keyring_store(uuid: &str, setting: &str, key: &str, value: &str, label: &str,
         "org.freedesktop.Secret.Item.Attributes",
         Value::from(attrs),
     );
+    let mut secret_bytes = value.as_bytes().to_vec();
     let secret = (
-        session_path.as_ref(),
+        session.path.as_ref(),
         Vec::<u8>::new(),
-        value.as_bytes().to_vec(),
+        secret_bytes.as_slice(),
         "text/plain",
     );
-    if let Ok(crep) = conn.call_method(
+    let crep = conn.call_method(
         Some(SECRET_BUS),
         SECRET_DEFAULT_COLL,
         Some(SECRET_IFACE_COLLECTION),
         "CreateItem",
         &(props, secret, true),
-    ) {
+    );
+    wipe_bytes(&mut secret_bytes);
+    if let Ok(crep) = crep {
         if let Ok((item, prompt)) =
             crep.body().deserialize::<(OwnedObjectPath, OwnedObjectPath)>()
         {
@@ -737,24 +898,121 @@ pub struct NetSecretAgent {
     pub keyring: KeyringWorker,
 }
 
+/// Pure fail-closed check verifying that a `SecretAgent` D-Bus caller is genuinely the
+/// `org.freedesktop.NetworkManager` daemon:
+/// - Production (`allow_fenced_uid = None`): requires `sender == nm_owner` AND `caller_uid == 0`.
+/// - Fenced isolated test session bus (`allow_fenced_uid = Some(own_uid)`): still requires
+///   `caller_uid == own_uid` (or 0) AND, whenever `org.freedesktop.NetworkManager` is owned on
+///   that bus, `sender == nm_owner`.
+pub fn validate_nm_sender_identity(
+    sender: Option<&str>,
+    nm_owner: Option<&str>,
+    caller_uid: Option<u32>,
+    allow_fenced_uid: Option<u32>,
+) -> Result<(), &'static str> {
+    let Some(snd) = sender.filter(|s| !s.is_empty()) else {
+        return Err("missing D-Bus sender");
+    };
+    let owner = nm_owner.filter(|s| !s.is_empty());
+    match allow_fenced_uid {
+        None => {
+            let Some(nm) = owner else {
+                return Err("NetworkManager D-Bus owner unavailable");
+            };
+            if snd != nm {
+                return Err("caller is not org.freedesktop.NetworkManager");
+            }
+            if caller_uid != Some(0) {
+                return Err("caller UID is not root");
+            }
+            Ok(())
+        }
+        Some(own_uid) => {
+            if let Some(nm) = owner {
+                if snd != nm {
+                    return Err("caller is not org.freedesktop.NetworkManager");
+                }
+            }
+            if caller_uid != Some(0) && caller_uid != Some(own_uid) {
+                return Err("caller UID is not authorized on fenced test bus");
+            }
+            Ok(())
+        }
+    }
+}
+
+async fn verify_nm_sender(
+    conn: &zbus::Connection,
+    hdr: &zbus::message::Header<'_>,
+    fenced: bool,
+) -> zbus::fdo::Result<()> {
+    let sender = hdr.sender().map(|s| s.as_str());
+    let nm_owner: Option<String> = match conn
+        .call_method(
+            Some("org.freedesktop.DBus"),
+            "/org/freedesktop/DBus",
+            Some("org.freedesktop.DBus"),
+            "GetNameOwner",
+            &(NM_BUS,),
+        )
+        .await
+    {
+        Ok(reply) => reply.body().deserialize::<String>().ok(),
+        Err(_) => None,
+    };
+    let caller_uid: Option<u32> = match sender {
+        Some(snd) if !snd.is_empty() => match conn
+            .call_method(
+                Some("org.freedesktop.DBus"),
+                "/org/freedesktop/DBus",
+                Some("org.freedesktop.DBus"),
+                "GetConnectionUnixUser",
+                &(snd,),
+            )
+            .await
+        {
+            Ok(reply) => reply.body().deserialize::<u32>().ok(),
+            Err(_) => None,
+        },
+        _ => None,
+    };
+    let allow_own_uid = if fenced {
+        Some(unsafe { libc::geteuid() })
+    } else {
+        None
+    };
+    validate_nm_sender_identity(sender, nm_owner.as_deref(), caller_uid, allow_own_uid)
+        .map_err(|why| zbus::fdo::Error::AccessDenied(why.into()))
+}
+
 #[interface(name = "org.freedesktop.NetworkManager.SecretAgent")]
 impl NetSecretAgent {
+    #[allow(clippy::too_many_arguments)]
     async fn get_secrets(
         &self,
+        #[zbus(connection)] conn: &zbus::Connection,
+        #[zbus(header)] hdr: zbus::message::Header<'_>,
         connection: HashMap<String, HashMap<String, OwnedValue>>,
         connection_path: ObjectPath<'_>,
         setting_name: String,
         hints: Vec<String>,
         flags: u32,
     ) -> zbus::fdo::Result<HashMap<String, HashMap<String, OwnedValue>>> {
+        verify_nm_sender(conn, &hdr, self.fenced).await?;
         let keys = extract_needed_keys(&connection, &setting_name, &hints);
         if keys.is_empty() {
             return Ok(HashMap::new());
         }
 
-        let conn_id = map_str(&connection, "connection", "id")
-            .unwrap_or("Protected Network")
-            .to_string();
+        let conn_id_raw = map_str(&connection, "connection", "id").unwrap_or("Protected Network");
+        let conn_id = {
+            let s = sanitize_display_name(conn_id_raw);
+            if s.is_empty() {
+                "Protected Network".to_string()
+            } else {
+                s
+            }
+        };
         let uuid = map_str(&connection, "connection", "uuid")
             .unwrap_or("")
             .to_string();
@@ -829,13 +1087,24 @@ impl NetSecretAgent {
             retry: (flags & REQUEST_NEW) != 0,
         };
 
-        if let Ok(mut g) = self.q.lock() {
-            if let Some(old_tx) = g.waiters.insert((cp.clone(), setting_name.clone()), tx) {
-                old_tx.send(SecretReply::AgentCanceled);
-            }
-            g.pending.push_back(req);
-            g.wake();
+        let enqueued = if let Ok(mut g) = self.q.lock() {
+            g.enqueue_capped(req, tx.clone())
+        } else {
+            false
+        };
+        if !enqueued {
+            return Err(zbus::fdo::Error::Failed(
+                "org.freedesktop.NetworkManager.SecretAgent.AgentCanceled: secret prompt queue full"
+                    .into(),
+            ));
         }
+        let _timeout_guard = spawn_prompt_timeout(
+            Arc::clone(&self.q),
+            cp,
+            setting_name.clone(),
+            tx,
+            SECRET_PROMPT_TIMEOUT,
+        );
 
         // Await UI response without blocking zbus dispatch (so CancelGetSecrets runs immediately!)
         match rx.await {
@@ -867,11 +1136,14 @@ impl NetSecretAgent {
         }
     }
 
-    fn cancel_get_secrets(
+    async fn cancel_get_secrets(
         &self,
+        #[zbus(connection)] conn: &zbus::Connection,
+        #[zbus(header)] hdr: zbus::message::Header<'_>,
         connection_path: ObjectPath<'_>,
         setting_name: String,
     ) -> zbus::fdo::Result<()> {
+        verify_nm_sender(conn, &hdr, self.fenced).await?;
         let cp = connection_path.to_string();
         if let Ok(mut g) = self.q.lock() {
             if let Some(tx) = g.waiters.remove(&(cp.clone(), setting_name.clone())) {
@@ -883,11 +1155,14 @@ impl NetSecretAgent {
         Ok(())
     }
 
-    fn save_secrets(
+    async fn save_secrets(
         &self,
+        #[zbus(connection)] conn: &zbus::Connection,
+        #[zbus(header)] hdr: zbus::message::Header<'_>,
         connection: HashMap<String, HashMap<String, OwnedValue>>,
         _connection_path: ObjectPath<'_>,
     ) -> zbus::fdo::Result<()> {
+        verify_nm_sender(conn, &hdr, self.fenced).await?;
         let uuid = map_str(&connection, "connection", "uuid").unwrap_or("").to_string();
         let cid = map_str(&connection, "connection", "id").unwrap_or("Network").to_string();
         if !self.fenced && !uuid.is_empty() {
@@ -910,11 +1185,14 @@ impl NetSecretAgent {
         Ok(())
     }
 
-    fn delete_secrets(
+    async fn delete_secrets(
         &self,
+        #[zbus(connection)] conn: &zbus::Connection,
+        #[zbus(header)] hdr: zbus::message::Header<'_>,
         connection: HashMap<String, HashMap<String, OwnedValue>>,
         _connection_path: ObjectPath<'_>,
     ) -> zbus::fdo::Result<()> {
+        verify_nm_sender(conn, &hdr, self.fenced).await?;
         let uuid = map_str(&connection, "connection", "uuid").unwrap_or("").to_string();
         if !self.fenced && !uuid.is_empty() {
             self.keyring.spawn(move || keyring_delete(&uuid, false));
@@ -2040,5 +2318,91 @@ mod tests {
                 ("wireguard".into(), "private-key".into(), "wg-priv-key".into()),
             ]
         );
+    }
+
+    #[test]
+    fn test_validate_nm_sender_identity_fails_closed() {
+        assert!(validate_nm_sender_identity(Some(":1.42"), Some(":1.42"), Some(0), None).is_ok());
+        // Spoofed bus name, non-root UID, or missing owner/sender must be rejected in production.
+        assert!(validate_nm_sender_identity(Some(":1.99"), Some(":1.42"), Some(0), None).is_err());
+        assert!(validate_nm_sender_identity(Some(":1.42"), Some(":1.42"), Some(1000), None).is_err());
+        assert!(validate_nm_sender_identity(Some(":1.42"), Some(":1.42"), None, None).is_err());
+        assert!(validate_nm_sender_identity(Some(":1.42"), None, Some(0), None).is_err());
+        assert!(validate_nm_sender_identity(None, Some(":1.42"), Some(0), None).is_err());
+        assert!(validate_nm_sender_identity(Some(""), Some(""), Some(0), None).is_err());
+        // Fenced test bus allows own UID when mock NM is absent, still rejects wrong UID or spoofed sender when NM exists.
+        assert!(validate_nm_sender_identity(Some(":1.42"), None, Some(1000), Some(1000)).is_ok());
+        assert!(validate_nm_sender_identity(Some(":1.42"), None, Some(1001), Some(1000)).is_err());
+        assert!(validate_nm_sender_identity(Some(":1.42"), Some(":1.42"), Some(1000), Some(1000)).is_ok());
+        assert!(validate_nm_sender_identity(Some(":1.99"), Some(":1.42"), Some(1000), Some(1000)).is_err());
+    }
+
+    #[test]
+    fn test_p2_10_sanitize_queue_cap_zeroize_and_timeout() {
+        // Control & bidi chars stripped cleanly from SSID / display names.
+        assert_eq!(
+            sanitize_display_name("Cafe\x1b[31m\u{202e}WiFi\r\n\x00Net"),
+            "Cafe[31mWiFiNet"
+        );
+        // Zeroization wipes memory in place.
+        let mut s = String::from("TopSecretWifiKey");
+        wipe_string(&mut s);
+        assert!(s.is_empty());
+
+        // Queue enforces MAX_PENDING_SECRETS cap.
+        let mut q = SecretQueue::default();
+        for i in 0..MAX_PENDING_SECRETS {
+            let (tx, _rx) = async_oneshot::<SecretReply>();
+            let req = SecretReq {
+                conn_path: format!("/org/freedesktop/NetworkManager/Settings/{i}"),
+                setting_name: "802-11-wireless-security".into(),
+                id: format!("net-{i}"),
+                display_name: format!("net-{i}"),
+                kind: SecretKind::Wifi,
+                username: String::new(),
+                keys: vec![],
+                retry: false,
+            };
+            assert!(q.enqueue_capped(req, tx));
+        }
+        let (tx_overflow, _rx_overflow) = async_oneshot::<SecretReply>();
+        let extra = SecretReq {
+            conn_path: "/org/freedesktop/NetworkManager/Settings/overflow".into(),
+            setting_name: "802-11-wireless-security".into(),
+            id: "overflow".into(),
+            display_name: "overflow".into(),
+            kind: SecretKind::Wifi,
+            username: String::new(),
+            keys: vec![],
+            retry: false,
+        };
+        assert!(!q.enqueue_capped(extra, tx_overflow));
+
+        // Unanswered prompt times out cleanly and removes itself from pending + waiters.
+        let q_arc = Arc::new(Mutex::new(SecretQueue::default()));
+        let (tx, rx) = async_oneshot::<SecretReply>();
+        let req = SecretReq {
+            conn_path: "/cp/timeout".into(),
+            setting_name: "802-11-wireless-security".into(),
+            id: "t".into(),
+            display_name: "t".into(),
+            kind: SecretKind::Wifi,
+            username: String::new(),
+            keys: vec![],
+            retry: false,
+        };
+        assert!(q_arc.lock().unwrap().enqueue_capped(req, tx.clone()));
+        let _guard = spawn_prompt_timeout(
+            Arc::clone(&q_arc),
+            "/cp/timeout".into(),
+            "802-11-wireless-security".into(),
+            tx,
+            Duration::from_millis(30),
+        );
+        std::thread::sleep(Duration::from_millis(80));
+        assert!(q_arc.lock().unwrap().pending.is_empty());
+        assert!(q_arc.lock().unwrap().waiters.is_empty());
+        let val = rx.inner.lock().unwrap().value.take();
+        assert!(matches!(val, Some(SecretReply::AgentCanceled)));
     }
 }

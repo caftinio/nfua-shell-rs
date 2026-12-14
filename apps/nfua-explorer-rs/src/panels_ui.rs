@@ -447,21 +447,26 @@ pub fn show_batch_rename_dialog(
             // Preview Table
             dlg.surf.fill_rect(tbl_rect.0, tbl_rect.1, tbl_rect.2, tbl_rect.3, pal.bg);
             dlg.surf.stroke_rect(tbl_rect.0, tbl_rect.1, tbl_rect.2, tbl_rect.3, t1, pal.border);
-            let mid_x = tbl_rect.0 + tbl_rect.2 / 2;
+            let tbl_content_right = tbl_sb
+                .map(|sb| sb.track_x)
+                .unwrap_or(tbl_rect.0 + tbl_rect.2 - t1);
+            let tbl_usable_w = (tbl_content_right - (tbl_rect.0 + t1)).max(0);
+            let mid_x = tbl_rect.0 + t1 + tbl_usable_w / 2;
             dlg.surf.fill_rect(tbl_rect.0 + t1, tbl_rect.1 + t1, tbl_rect.2 - t1 * 2, head_h, pal.chrome);
             dlg.surf.fill_rect(tbl_rect.0 + t1, tbl_rect.1 + head_h, tbl_rect.2 - t1 * 2, t1, pal.rule);
             dlg.surf.fill_rect(mid_x, tbl_rect.1 + t1, t1, tbl_rect.3 - t1 * 2, pal.rule);
             draw_text_top(&mut dlg.surf, text, lbl_cur_name, tbl_rect.0 + sp(8, scale), tbl_rect.1 + sp(5, scale), mid_x - sp(6, scale), 11.5, scale, FontRole::UiBold, pal.head_text);
-            draw_text_top(&mut dlg.surf, text, lbl_new_name, mid_x + sp(8, scale), tbl_rect.1 + sp(5, scale), tbl_rect.0 + tbl_rect.2 - sp(6, scale), 11.5, scale, FontRole::UiBold, pal.head_text);
+            draw_text_top(&mut dlg.surf, text, lbl_new_name, mid_x + sp(8, scale), tbl_rect.1 + sp(5, scale), tbl_content_right - sp(6, scale), 11.5, scale, FontRole::UiBold, pal.head_text);
 
-            let half_w = (tbl_rect.2 / 2 - sp(16, scale)).max(sp(40, scale));
+            let old_avail_w = (mid_x - sp(6, scale) - (tbl_rect.0 + sp(8, scale))).max(sp(40, scale));
+            let new_avail_w = (tbl_content_right - sp(6, scale) - (mid_x + sp(8, scale))).max(sp(40, scale));
             let mut ry = tbl_rect.1 + head_h + t1;
             for r in rows.iter().skip(scroll_rows).take(vis_rows) {
                 if r.collision || r.invalid {
-                    dlg.surf.blend_rect(tbl_rect.0 + t1, ry, tbl_rect.2 - t1 * 2, row_h, pal.warn, 45);
+                    dlg.surf.blend_rect(tbl_rect.0 + t1, ry, tbl_usable_w, row_h, pal.warn, 45);
                 }
-                let old_el = text.elide_right(&r.old_name, half_w, 11.5, scale, FontRole::UiRegular);
-                let new_el = text.elide_right(&r.new_name, half_w, 11.5, scale, FontRole::UiRegular);
+                let old_el = text.elide_right(&r.old_name, old_avail_w, 11.5, scale, FontRole::UiRegular);
+                let new_el = text.elide_right(&r.new_name, new_avail_w, 11.5, scale, FontRole::UiRegular);
                 draw_text_top(&mut dlg.surf, text, &old_el, tbl_rect.0 + sp(8, scale), ry + sp(4, scale), mid_x - sp(6, scale), 11.5, scale, FontRole::UiRegular, pal.text);
                 let new_col = if r.collision || r.invalid {
                     pal.warn
@@ -470,7 +475,7 @@ pub fn show_batch_rename_dialog(
                 } else {
                     pal.dim
                 };
-                draw_text_top(&mut dlg.surf, text, &new_el, mid_x + sp(8, scale), ry + sp(4, scale), tbl_rect.0 + tbl_rect.2 - sp(6, scale), 11.5, scale, FontRole::UiRegular, new_col);
+                draw_text_top(&mut dlg.surf, text, &new_el, mid_x + sp(8, scale), ry + sp(4, scale), tbl_content_right - sp(6, scale), 11.5, scale, FontRole::UiRegular, new_col);
                 ry += row_h;
             }
             if let Some(sb) = tbl_sb {

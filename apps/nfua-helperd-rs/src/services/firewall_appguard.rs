@@ -507,8 +507,145 @@ impl Firewall {
         Ok(json!(out))
     }
 
+    /// Primary and supplementary GIDs of `uid` from `/etc/passwd` + `/etc/group`.
+    fn caller_gids(&self, uid: u32) -> Vec<u32> {
+        let mut gids = Vec::new();
+        let mut user = None;
+        if let Ok(passwd) = std::fs::read_to_string(self.cfg.path("/etc/passwd")) {
+            for line in passwd.lines() {
+                let f: Vec<&str> = line.split(':').collect();
+                if f.get(2).and_then(|s| s.parse::<u32>().ok()) == Some(uid) {
+                    if let Some(g) = f.get(3).and_then(|s| s.parse::<u32>().ok()) {
+                        gids.push(g);
+                    }
+                    user = f.first().map(|s| (*s).to_string());
+                    break;
+                }
+            }
+        }
+        if let Some(uname) = user {
+            if let Ok(group) = std::fs::read_to_string(self.cfg.path("/etc/group")) {
+                for line in group.lines() {
+                    let f: Vec<&str> = line.split(':').collect();
+                    let members = f.get(3).copied().unwrap_or("");
+                    if members.split(',').any(|m| m == uname) {
+                        if let Some(g) = f.get(2).and_then(|s| s.parse::<u32>().ok()) {
+                            if !gids.contains(&g) {
+                                gids.push(g);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        gids
+    }
+
+    /// Verify that `uid` has POSIX directory-traverse (`+x`) permission across every ancestor
+    /// directory of `path` (following symlinks up to 40 hops), preventing root `O_PATH` probes
+    /// from leaking file existence or `(dev, ino, gen)` metadata inside `0700` directories.
+    pub(super) fn caller_can_traverse(&self, uid: u32, path: &str) -> Result<()> {
+        use std::collections::VecDeque;
+        use std::os::unix::fs::MetadataExt;
+        if uid == 0 {
+            return Ok(());
+        }
+        let gids = self.caller_gids(uid);
+        let root = self.cfg.path("/");
+        let mut cur = root.clone();
+        let mut rest: VecDeque<String> = path
+            .trim_start_matches('/')
+            .split('/')
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .collect();
+        let mut symlinks = 0u32;
+        while let Some(part) = rest.pop_front() {
+            if part == "." {
+                continue;
+            }
+            if part == ".." {
+                if cur != root {
+                    cur.pop();
+                }
+                continue;
+            }
+            // Check execute/traverse on the parent directory `cur` (when under `root`).
+            if cur != root {
+                let meta = match std::fs::symlink_metadata(&cur) {
+                    Ok(m) => m,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+                    Err(_) => {
+                        return Err(HelperError::new(
+                            crate::error::Kind::NotAuthorized,
+                            "path is not accessible to the caller",
+                        ))
+                    }
+                };
+                if meta.is_dir() {
+                    let mode = meta.mode();
+                    let ok = if meta.uid() == uid {
+                        mode & 0o100 != 0
+                    } else if gids.contains(&meta.gid()) {
+                        mode & 0o010 != 0
+                    } else {
+                        mode & 0o001 != 0
+                    };
+                    if !ok {
+                        return Err(HelperError::new(
+                            crate::error::Kind::NotAuthorized,
+                            "path is not accessible to the caller",
+                        ));
+                    }
+                }
+            }
+            let next = cur.join(&part);
+            let meta = match std::fs::symlink_metadata(&next) {
+                Ok(m) => m,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+                Err(_) => {
+                    return Err(HelperError::new(
+                        crate::error::Kind::NotAuthorized,
+                        "path is not accessible to the caller",
+                    ))
+                }
+            };
+            if meta.file_type().is_symlink() {
+                symlinks += 1;
+                if symlinks > 40 {
+                    return Err(HelperError::new(
+                        crate::error::Kind::NotAuthorized,
+                        "too many symbolic links",
+                    ));
+                }
+                let target = std::fs::read_link(&next).map_err(|_| {
+                    HelperError::new(
+                        crate::error::Kind::NotAuthorized,
+                        "path is not accessible to the caller",
+                    )
+                })?;
+                let target_s = target.to_string_lossy();
+                let new_parts: Vec<String> = target_s
+                    .trim_start_matches('/')
+                    .split('/')
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .collect();
+                if target.is_absolute() {
+                    cur = root.clone();
+                }
+                for p in new_parts.into_iter().rev() {
+                    rest.push_front(p);
+                }
+                continue;
+            }
+            cur = next;
+        }
+        Ok(())
+    }
+
     /// `IdentifyProgram`.
-    pub(super) fn identify(&self, path: &str) -> Result<Value> {
+    pub(super) fn identify(&self, caller: &crate::polkit::Caller, path: &str) -> Result<Value> {
         // A plain full path: no `..` (or `.`, or empty) part, so the answer never describes a file
         // reached by climbing out of a folder.
         if !path.starts_with('/')
@@ -518,6 +655,7 @@ impl Firewall {
         {
             return invalid("a program is a full path");
         }
+        self.caller_can_traverse(caller.uid, path)?;
         let ident = self.guard.ident_of(&self.cfg.path(path));
         let critical = self.critical_target(path, "exe");
         let interp = appguard::safety::interpreter(path);
@@ -549,7 +687,23 @@ impl Firewall {
     }
 
     /// `SetAppVerdict`: allow, block or default (remove the one-click rule).
-    pub(super) fn set_app_verdict(&self, s: &mut State, cfg: &FwConfig, v: &AppVerdict) -> Result<String> {
+    pub(super) fn set_app_verdict(
+        &self,
+        s: &mut State,
+        cfg: &mut FwConfig,
+        v: &AppVerdict,
+        probe_rule: &Rule,
+        elevated: bool,
+        risky_confirmed: bool,
+    ) -> Result<String> {
+        self.check_target(probe_rule)?;
+        let now_risky = v.verdict == "block" && self.critical_target(&v.path, &v.matcher).is_some();
+        if (!elevated && (now_risky || v.loopback)) || (!risky_confirmed && now_risky) {
+            return Err(HelperError::new(
+                crate::error::Kind::Refused,
+                "program target changed during authorization: administrator confirmation is required",
+            ));
+        }
         let matcher = if v.matcher == "exe" { String::new() } else { v.matcher.clone() };
         let existing = Self::one_click(s, &v.path, &matcher);
         let id = match v.verdict.as_str() {
@@ -602,7 +756,22 @@ impl Firewall {
     }
 
     /// `AddAppNetRule`: a program + host/port rule in the managed group.
-    pub(super) fn add_app_net_rule(&self, s: &mut State, cfg: &FwConfig, r: &Rule) -> Result<String> {
+    pub(super) fn add_app_net_rule(
+        &self,
+        s: &mut State,
+        cfg: &FwConfig,
+        r: &Rule,
+        elevated: bool,
+        risky_confirmed: bool,
+    ) -> Result<String> {
+        self.check_target(r)?;
+        let now_risky = self.risky_rule(r);
+        if (!elevated && (r.loopback || now_risky)) || (!risky_confirmed && now_risky) {
+            return Err(HelperError::new(
+                crate::error::Kind::Refused,
+                "program target changed during authorization: administrator confirmation is required",
+            ));
+        }
         let id = self.insert_rule(s, r)?;
         self.sync_nft(s, cfg, false)?;
         Ok(id)

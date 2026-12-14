@@ -24,6 +24,7 @@ use nfua_common_rs::i18n;
 use nfua_common_rs::icon_loader::IconLoader;
 use nfua_common_rs::inotify::FileWatcher;
 use nfua_common_rs::ipc::{self, AskResult, InstanceLock, LineServer};
+use nfua_common_rs::monitor_scale::WindowScale;
 use nfua_common_rs::paths;
 use nfua_common_rs::shm_surface::{
     self, PhysicalKeys, ShmSurface, XK_DOWN, XK_END, XK_ESCAPE, XK_HOME, XK_LEFT, XK_RETURN,
@@ -38,10 +39,11 @@ use nfua_common_rs::xkb;
 use serde_json::{json, Map, Value};
 use x11rb::connection::Connection;
 use x11rb::protocol::xproto::{
-    ConnectionExt, EventMask, KeyButMask,
+    AtomEnum, ConnectionExt, EventMask, KeyButMask, PropMode,
 };
 use x11rb::protocol::Event;
 use x11rb::rust_connection::RustConnection;
+use x11rb::wrapper::ConnectionExt as WrapperConnectionExt;
 
 use crate::info::{PageId, Src};
 use crate::ui::{AppState, DragKind, FocusZone, HoverTarget, FONT_LOGICAL_PX, TITLE};
@@ -463,7 +465,17 @@ fn run_gui(
         eprintln!("{APP}: cannot connect to X11 display");
         return 1;
     };
-    let scale = shm_surface::detect_scale_strict(Some(&conn), screen_num);
+    let geom_store = WindowGeomStore::for_app(FILES).ok();
+    let fallback_scale = shm_surface::detect_scale_strict(Some(&conn), screen_num);
+    let place_hint = if shot_path.is_none() {
+        geom_store
+            .as_ref()
+            .and_then(|s| s.load("main", fallback_scale))
+            .map(|g| (g.x + g.w as i32 / 2, g.y + g.h as i32 / 2))
+    } else {
+        None
+    };
+    let mut scale = WindowScale::guess(&conn, screen_num, place_hint);
     let (light, accent) = ui::current_theme_mode();
 
     let Some(mut text) = TextEngine::new(None) else {
@@ -485,7 +497,6 @@ fn run_gui(
     }
 
     // Geometry store + zero-flicker window creation
-    let geom_store = WindowGeomStore::for_app(FILES).ok();
     let def_w = ((960.0 * scale).round() as u32).max(560);
     let def_h = ((640.0 * scale).round() as u32).max(380);
     let min_w = ((560.0 * scale).round() as u32).max(360);
@@ -538,6 +549,7 @@ fn run_gui(
     };
     window_geom::set_window_title(&conn, zwin.window, i18n::tr(TITLE));
     window_geom::set_wm_class(&conn, zwin.window, APP, APP);
+    let mut win_scale = WindowScale::attach(&conn, zwin.root, zwin.window, scale);
 
     let mut surf = ShmSurface::new(&conn);
     surf.ensure_size(&conn, ww, wh);
@@ -678,6 +690,33 @@ fn run_gui(
         let mut pending_action: Option<String> = None;
 
         while let Some(ev) = stashed_ev.take().or_else(|| conn.poll_for_event().ok().flatten()) {
+            if let Some(ch) = win_scale.on_event(&conn, &ev) {
+                let ratio = if ch.old > 0.0 { ch.new / ch.old } else { 1.0 };
+                scale = ch.new;
+                state.scale = scale;
+                icons.clear();
+                cursors.release(&conn);
+                cursors = CursorManager::new(&conn, screen_num, scale);
+                let min_w = ((560.0 * scale).round() as u32).max(360);
+                let min_h = ((380.0 * scale).round() as u32).max(260);
+                let mut hints = [0u32; 18];
+                hints[0] = 1 << 4; // PMinSize
+                hints[5] = min_w;
+                hints[6] = min_h;
+                let _ = conn.change_property32(
+                    PropMode::REPLACE,
+                    zwin.window,
+                    AtomEnum::WM_NORMAL_HINTS,
+                    AtomEnum::WM_SIZE_HINTS,
+                    &hints,
+                );
+                state.tree_scroll_y = ((state.tree_scroll_y as f32) * ratio).round().max(0.0) as i32;
+                state.table_scroll_y = ((state.table_scroll_y as f32) * ratio).round().max(0.0) as i32;
+                state.table_scroll_x = ((state.table_scroll_x as f32) * ratio).round().max(0.0) as i32;
+                state.drag = DragKind::None;
+                state.hover = HoverTarget::None;
+                dirty = true;
+            }
             match ev {
                 Event::Expose(e) if e.window == zwin.window && e.count == 0 => {
                     need_present = true;
@@ -2357,5 +2396,33 @@ mod tests {
             assert!(app.layout.btn_refresh.w > app.px(74.0));
         }
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn scale_change_renders_crisp_and_preserves_page_state() {
+        use nfua_common_rs::monitor_scale::{WindowScale, WindowScaleValue};
+        let Some(mut text) = TextEngine::new(None) else {
+            return;
+        };
+        let mut app = AppState::new(Src::new(None), 2.0, true, "#0067c0".into());
+        app.show_page(PageId::Display);
+        let mut ws = WindowScale::detached(1, 2.0);
+        for &(pct, want) in &[(100u16, 1.0f32), (150, 1.5), (200, 2.0)] {
+            let ch = ws
+                .apply(WindowScaleValue { pct, gen: 1, monitor: 1 })
+                .expect("scale change");
+            assert!((ch.new - want).abs() < 1e-4);
+            app.scale = ch.new;
+            let w = ((960.0 * ch.new).round() as u32).max(560);
+            let h = ((640.0 * ch.new).round() as u32).max(380);
+            let mut surf = ShmSurface::new_offscreen(w, h);
+            app.render(&mut surf, &mut text);
+            assert!(surf.pixels().iter().any(|&b| b != 0));
+            assert_eq!(app.current_page, PageId::Display);
+        }
+        let src = include_str!("lib.rs");
+        let code = src.split("#[cfg(test)]").next().unwrap();
+        assert!(code.contains("WindowScale::attach(&conn, zwin.root, zwin.window, scale)"));
+        assert!(code.contains("win_scale.on_event(&conn, &ev)"));
     }
 }

@@ -30,6 +30,7 @@ mod sysbus;
 mod ui;
 mod wake;
 
+use std::cell::Cell;
 use std::env;
 use std::os::fd::AsRawFd;
 use std::path::PathBuf;
@@ -48,6 +49,7 @@ use nfua_common_rs::i18n;
 use nfua_common_rs::icon_loader::IconLoader;
 use nfua_common_rs::inotify::FileWatcher;
 use nfua_common_rs::ipc::{self, InstanceLock, LineServer};
+use nfua_common_rs::monitor_scale::WindowScale;
 use nfua_common_rs::paths;
 use nfua_common_rs::protected;
 use nfua_common_rs::shm_surface::{
@@ -62,11 +64,12 @@ use nfua_common_rs::xcursor::{CursorKind, CursorManager};
 use serde_json::{json, Map, Value};
 use x11rb::connection::Connection;
 use x11rb::protocol::xproto::{
-    BackPixmap, ConnectionExt, CreateGCAux, CreateWindowAux, EventMask, Gravity, KeyButMask,
-    Window, WindowClass,
+    AtomEnum, BackPixmap, ConnectionExt, CreateGCAux, CreateWindowAux, EventMask, Gravity,
+    KeyButMask, PropMode, Window, WindowClass,
 };
 use x11rb::protocol::Event;
 use x11rb::rust_connection::RustConnection;
+use x11rb::wrapper::ConnectionExt as WrapperConnectionExt;
 
 use crate::embed::{parse_embed_args, EmbedMsg, EmbedSpec, EmbedWire};
 use crate::icons::{Glyph, IconCache};
@@ -897,7 +900,18 @@ fn __nfua_orig_main() {
     let screen = &conn.setup().roots[screen_num];
     let root = screen.root;
     let depth = screen.root_depth;
-    let scale = detect_scale_strict(Some(&conn), screen_num);
+    let geom_store = WindowGeomStore::for_app(FILES_DIR).ok();
+    let fallback_scale = detect_scale_strict(Some(&conn), screen_num);
+    let place_hint = if opts.embed.is_none() {
+        geom_store
+            .as_ref()
+            .and_then(|st| st.load("main", fallback_scale))
+            .map(|g| (g.x + g.w as i32 / 2, g.y + g.h as i32 / 2))
+    } else {
+        None
+    };
+    let mut scale = WindowScale::guess(&conn, screen_num, place_hint);
+    let scale_cell = Cell::new(scale);
 
     // Load settings & initial state
     let cfg = ConfigStore::new(settings_path(), default_settings_map());
@@ -968,7 +982,6 @@ fn __nfua_orig_main() {
 
     // Create X11 window (either embedded in Computer Management slot OR zero-flicker top-level)
     // Sized cleanly for 1366x768 @ 100%, 1920x1080 @ 150% (1280x720 lpx), and 3840x2160 @ 200%
-    let geom_store = WindowGeomStore::for_app(FILES_DIR).ok();
     let default_w = (1200.0 * scale).round() as u32;
     let default_h = (680.0 * scale).round() as u32;
     let min_w = (700.0 * scale).round() as u32;
@@ -1057,6 +1070,7 @@ fn __nfua_orig_main() {
                 ch,
             )
         };
+    let mut win_scale = WindowScale::attach(&conn, root, win, scale);
 
     // Start Unix socket server (when not embedded)
     let mut ipc_server: Option<LineServer> = if opts.embed.is_none() {
@@ -1151,7 +1165,7 @@ fn __nfua_orig_main() {
             text,
             icons,
             &p,
-            scale,
+            scale_cell.get(),
             &mut ctx.ui,
             &ctx.scan_res.services,
             err_s.as_deref(),
@@ -1236,7 +1250,7 @@ fn __nfua_orig_main() {
                 text,
                 icons,
                 &p,
-                scale,
+                scale_cell.get(),
                 &MessageModalOpts {
                     title: i18n::tr("Services"),
                     heading: None,
@@ -1261,7 +1275,7 @@ fn __nfua_orig_main() {
                 text,
                 icons,
                 &p,
-                scale,
+                scale_cell.get(),
                 &MessageModalOpts {
                     title: i18n::tr("Services"),
                     heading: None,
@@ -1298,7 +1312,7 @@ fn __nfua_orig_main() {
                 text,
                 icons,
                 &p,
-                scale,
+                scale_cell.get(),
                 &MessageModalOpts {
                     title: i18n::tr("Services"),
                     heading: None,
@@ -1328,7 +1342,7 @@ fn __nfua_orig_main() {
                     text,
                     icons,
                     &p,
-                    scale,
+                    scale_cell.get(),
                     &MessageModalOpts {
                         title: &w_title,
                         heading: Some(w_head),
@@ -1353,7 +1367,7 @@ fn __nfua_orig_main() {
                     screen_num,
                     dialog_parent,
                     text,
-                    scale,
+                    scale_cell.get(),
                     p.light,
                     &ConfirmOpts {
                         title: &w_title,
@@ -1418,7 +1432,7 @@ fn __nfua_orig_main() {
                     text,
                     icons,
                     &p,
-                    scale,
+                    scale_cell.get(),
                     &MessageModalOpts {
                         title,
                         heading: None,
@@ -1471,7 +1485,7 @@ fn __nfua_orig_main() {
                 text,
                 icons,
                 &p,
-                scale,
+                scale_cell.get(),
                 &MessageModalOpts {
                     title: i18n::tr("Services"),
                     heading: None,
@@ -1611,7 +1625,7 @@ fn __nfua_orig_main() {
                     text,
                     icons,
                     &p,
-                    scale,
+                    scale_cell.get(),
                     &MessageModalOpts {
                         title: i18n::tr("Export List"),
                         heading: None,
@@ -1648,7 +1662,7 @@ fn __nfua_orig_main() {
                     screen_num,
                     dialog_parent,
                     text,
-                    scale,
+                    scale_cell.get(),
                     p.light,
                     &AboutInfo {
                         app_name: i18n::tr("Services"),
@@ -1702,7 +1716,7 @@ fn __nfua_orig_main() {
                         text,
                         icons,
                         &p,
-                        scale,
+                        scale_cell.get(),
                         &sv,
                         props_tab,
                         lookup,
@@ -1814,7 +1828,7 @@ fn __nfua_orig_main() {
         if let Some(rest) = line.strip_prefix("SELECT\t") {
             window_geom::raise_and_activate(&conn, root, win);
             let res = ctx.select_by_query(rest);
-            ctx.ensure_selection_visible(scale);
+            ctx.ensure_selection_visible(scale_cell.get());
             ctx.request_journal_for_selected(&bg_tx, false);
             repaint_now(ctx, surf, text, icons, win_w, win_h);
             return match res {
@@ -2077,6 +2091,36 @@ fn __nfua_orig_main() {
 
         // 5. Drain X11 events
         while let Some(ev) = next_x_event(&conn, &mut x_lost) {
+            if let Some(ch) = win_scale.on_event(&conn, &ev) {
+                let ratio = if ch.old > 0.0 { ch.new / ch.old } else { 1.0 };
+                scale = ch.new;
+                scale_cell.set(scale);
+                icons.clear();
+                menu_icons.clear();
+                cursors.release(&conn);
+                cursors = CursorManager::new(&conn, screen_num, scale);
+                if opts.embed.is_none() {
+                    let min_w = (700.0 * scale).round() as u32;
+                    let min_h = (420.0 * scale).round() as u32;
+                    let mut hints = [0u32; 18];
+                    hints[0] = 1 << 4; // PMinSize
+                    hints[5] = min_w;
+                    hints[6] = min_h;
+                    let _ = conn.change_property32(
+                        PropMode::REPLACE,
+                        win,
+                        AtomEnum::WM_NORMAL_HINTS,
+                        AtomEnum::WM_SIZE_HINTS,
+                        &hints,
+                    );
+                }
+                ctx.ui.scroll_y = ((ctx.ui.scroll_y as f32) * ratio).round().max(0.0) as i32;
+                ctx.ui.journal.scroll =
+                    ((ctx.ui.journal.scroll as f32) * ratio).round().max(0.0) as i32;
+                drag = DragState::None;
+                ctx.ui.hover = HitTarget::None;
+                need_paint = true;
+            }
             match ev {
                 Event::Expose(e) if e.window == win => {
                     if e.count == 0 {
@@ -3008,5 +3052,42 @@ mod export_dialog_tests {
         assert!(csv.contains("\"Demo \"\"Service\"\"\",\"Sample, desc\twith tab\",\"Running\","));
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn scale_change_renders_crisp_and_preserves_selection() {
+        use nfua_common_rs::monitor_scale::{WindowScale, WindowScaleValue};
+        let Some(mut text) = TextEngine::new(None) else {
+            return;
+        };
+        let mut svc = Service::new(Scope::User, "demo.service".into());
+        svc.display = "Demo Service".into();
+        svc.description = "Sample service".into();
+        svc.active = "active".into();
+        svc.sub = "running".into();
+        let services = vec![svc];
+        let mut ui = UiState::new(ViewMode::Extended, true, false);
+        ui.selected_id = Some(services[0].id());
+        let pal = Palette::for_mode(true, "#0067c0");
+        let mut icons = IconCache::new();
+        let mut ws = WindowScale::detached(1, 2.0);
+        for &(pct, want) in &[(100u16, 1.0f32), (150, 1.5), (200, 2.0)] {
+            let ch = ws
+                .apply(WindowScaleValue { pct, gen: 1, monitor: 1 })
+                .expect("scale change");
+            assert!((ch.new - want).abs() < 1e-4);
+            icons.clear();
+            let w = (1200.0 * ch.new).round() as u32;
+            let h = (680.0 * ch.new).round() as u32;
+            let mut surf = ShmSurface::new_offscreen(w, h);
+            let lay = render_main_window(&mut surf, &mut text, &mut icons, &pal, ch.new, &mut ui, &services, None);
+            assert!(surf.pixels().iter().any(|&b| b != 0));
+            assert!(lay.search_rect.w > 0 && lay.search_rect.h > 0);
+            assert_eq!(ui.selected_id.as_deref(), Some(services[0].id().as_str()));
+        }
+        let src = include_str!("lib.rs");
+        let code = src.split("#[cfg(test)]").next().unwrap();
+        assert!(code.contains("WindowScale::attach(&conn, root, win, scale)"));
+        assert!(code.contains("win_scale.on_event(&conn, &ev)"));
     }
 }

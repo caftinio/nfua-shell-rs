@@ -12,9 +12,9 @@ use crate::Config;
 use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{channel, RecvTimeoutError};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+use std::sync::mpsc::{channel, RecvTimeoutError, Sender};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 use zbus::blocking::{Connection, MessageIterator};
 use zbus::fdo::RequestNameFlags;
@@ -440,24 +440,134 @@ impl Bus for Line {
 }
 
 static STOP: AtomicBool = AtomicBool::new(false);
+static STOP_PIPE_WR: AtomicI32 = AtomicI32::new(-1);
 
 extern "C" fn on_signal(_: libc::c_int) {
     STOP.store(true, Ordering::Relaxed);
+    let fd = STOP_PIPE_WR.load(Ordering::Relaxed);
+    if fd >= 0 {
+        let byte = 1u8;
+        // SAFETY: `write(2)` of 1 byte to a non-blocking pipe fd is async-signal-safe.
+        unsafe {
+            let _ = libc::write(fd, (&byte as *const u8).cast(), 1);
+        }
+    }
+}
+
+enum Control {
+    Call(Message),
+    Stop,
+}
+
+/// Self-pipe bridge turning async-signal-safe `on_signal` into an immediate `Control::Stop`
+/// message on the main loop's channel so `serve()` sleeps with 0.0 wakeups/s at idle.
+struct StopPipe {
+    pipe_wr: &'static AtomicI32,
+    wr: libc::c_int,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl StopPipe {
+    fn install(tx: Sender<Control>) -> Option<Self> {
+        Self::install_on(&STOP_PIPE_WR, &STOP, tx)
+    }
+
+    fn install_on(pipe_wr: &'static AtomicI32, stop_flag: &AtomicBool, tx: Sender<Control>) -> Option<Self> {
+        let mut fds = [-1 as libc::c_int; 2];
+        // SAFETY: `fds` is a valid 2-int buffer; O_CLOEXEC prevents leaking to child commands.
+        if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
+            return None;
+        }
+        let (rd, wr) = (fds[0], fds[1]);
+        // Make only the write end non-blocking so `on_signal` never blocks; `rd` blocks with 0 wakeups.
+        // SAFETY: `wr` is a valid open pipe fd.
+        let fl = unsafe { libc::fcntl(wr, libc::F_GETFL) };
+        if fl < 0 || unsafe { libc::fcntl(wr, libc::F_SETFL, fl | libc::O_NONBLOCK) } != 0 {
+            unsafe {
+                libc::close(rd);
+                libc::close(wr);
+            }
+            return None;
+        }
+        if pipe_wr
+            .compare_exchange(-1, wr, Ordering::AcqRel, Ordering::Relaxed)
+            .is_err()
+        {
+            unsafe {
+                libc::close(rd);
+                libc::close(wr);
+            }
+            return None;
+        }
+        if stop_flag.load(Ordering::Acquire) {
+            let _ = tx.send(Control::Stop);
+        }
+        let thread = std::thread::Builder::new()
+            .name("helperd-sig".into())
+            .spawn(move || {
+                let mut buf = [0u8; 16];
+                loop {
+                    // SAFETY: `rd` is owned by this thread until exit; `buf` is valid writable memory.
+                    let n = unsafe { libc::read(rd, buf.as_mut_ptr().cast(), buf.len()) };
+                    if n > 0 {
+                        if tx.send(Control::Stop).is_err() {
+                            break;
+                        }
+                    } else if n == 0
+                        || std::io::Error::last_os_error().raw_os_error() != Some(libc::EINTR)
+                    {
+                        break;
+                    }
+                }
+                // SAFETY: `rd` is exclusively owned by this thread.
+                unsafe {
+                    libc::close(rd);
+                }
+            })
+            .ok();
+        if thread.is_none() {
+            let _ = pipe_wr.compare_exchange(wr, -1, Ordering::AcqRel, Ordering::Relaxed);
+            unsafe {
+                libc::close(rd);
+                libc::close(wr);
+            }
+            return None;
+        }
+        Some(Self { pipe_wr, wr, thread })
+    }
+}
+
+impl Drop for StopPipe {
+    fn drop(&mut self) {
+        let _ = self.pipe_wr.compare_exchange(self.wr, -1, Ordering::AcqRel, Ordering::Relaxed);
+        // Closing the write end wakes the blocking reader with EOF so it exits cleanly.
+        // SAFETY: `self.wr` is owned by `StopPipe` and no longer published in `pipe_wr`.
+        unsafe {
+            libc::close(self.wr);
+        }
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
 }
 
 struct InFlight {
-    running: Arc<Mutex<HashMap<String, usize>>>,
+    running: Arc<(Mutex<HashMap<String, usize>>, Condvar)>,
     sender: String,
 }
 
 impl Drop for InFlight {
     fn drop(&mut self) {
-        let mut map = self.running.lock().unwrap_or_else(PoisonError::into_inner);
+        let (lock, cvar) = &*self.running;
+        let mut map = lock.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(n) = map.get_mut(&self.sender) {
             *n = n.saturating_sub(1);
             if *n == 0 {
                 map.remove(&self.sender);
             }
+        }
+        if map.is_empty() {
+            cvar.notify_all();
         }
     }
 }
@@ -467,10 +577,11 @@ impl Drop for InFlight {
 pub fn serve(conn: &Connection, disp: Arc<Dispatcher>, idle: Duration, claim: bool) -> Result<(), String> {
     // Listen before the names are ours: the first request may arrive right after.
     let messages = MessageIterator::from(conn);
-    let (tx, rx) = channel();
+    let (tx, rx) = channel::<Control>();
+    let _stop_pipe = StopPipe::install(tx.clone());
     std::thread::spawn(move || {
         for m in messages.map_while(Result::ok) {
-            if m.message_type() == Type::MethodCall && tx.send(m).is_err() {
+            if m.message_type() == Type::MethodCall && tx.send(Control::Call(m)).is_err() {
                 break;
             }
         }
@@ -486,9 +597,9 @@ pub fn serve(conn: &Connection, disp: Arc<Dispatcher>, idle: Duration, claim: bo
         e.service.connect(bus.clone());
         e.service.start();
     }
-    let running: Arc<Mutex<HashMap<String, usize>>> = Arc::default();
-    let count = |m: &Mutex<HashMap<String, usize>>| {
-        m.lock().unwrap_or_else(PoisonError::into_inner).values().sum::<usize>()
+    let running: Arc<(Mutex<HashMap<String, usize>>, Condvar)> = Arc::new((Mutex::default(), Condvar::new()));
+    let count = |r: &(Mutex<HashMap<String, usize>>, Condvar)| {
+        r.0.lock().unwrap_or_else(PoisonError::into_inner).values().sum::<usize>()
     };
     let mut last = Instant::now();
     let mut leaving = false;
@@ -512,13 +623,28 @@ pub fn serve(conn: &Connection, disp: Arc<Dispatcher>, idle: Duration, claim: bo
                 break;
             }
         }
-        let wait = if leaving { Duration::from_millis(200) } else { idle.min(Duration::from_millis(500)) };
+        // Sleep for the exact remaining idle window (0.0 wakeups/s while idle); signals wake
+        // `rx` immediately via `StopPipe` sending `Control::Stop`.
+        let wait = if leaving {
+            Duration::from_millis(200)
+        } else {
+            idle.saturating_sub(last.elapsed())
+        };
         match rx.recv_timeout(wait) {
-            Ok(msg) => {
+            Ok(Control::Stop) => {
+                if !leaving {
+                    release();
+                    leaving = true;
+                }
+                if count(&running) == 0 {
+                    break;
+                }
+            }
+            Ok(Control::Call(msg)) => {
                 last = Instant::now();
                 let sender = msg.header().sender().map(|s| s.to_string()).unwrap_or_default();
                 {
-                    let mut map = running.lock().unwrap_or_else(PoisonError::into_inner);
+                    let mut map = running.0.lock().unwrap_or_else(PoisonError::into_inner);
                     let total: usize = map.values().sum();
                     let own = map.entry(sender.clone()).or_default();
                     if total >= MAX_CALLS || *own >= MAX_CALLS_PER_SENDER {
@@ -564,9 +690,13 @@ pub fn serve(conn: &Connection, disp: Arc<Dispatcher>, idle: Duration, claim: bo
             Err(RecvTimeoutError::Disconnected) => break,
         }
     }
-    // A change may still be writing (the connection ended under it): let it finish.
-    while count(&running) > 0 {
-        std::thread::sleep(Duration::from_millis(50));
+    // A change may still be writing (the connection ended under it): wait on Condvar (0 polling).
+    {
+        let (lock, cvar) = &*running;
+        let mut map = lock.lock().unwrap_or_else(PoisonError::into_inner);
+        while !map.is_empty() {
+            map = cvar.wait(map).unwrap_or_else(PoisonError::into_inner);
+        }
     }
     for e in &disp.entries {
         e.service.stop();
@@ -574,8 +704,168 @@ pub fn serve(conn: &Connection, disp: Arc<Dispatcher>, idle: Duration, claim: bo
     Ok(())
 }
 
+/// Linux capability bit positions (`<linux/capability.h>`).
+pub mod cap {
+    pub const CHOWN: u32 = 0;
+    pub const DAC_OVERRIDE: u32 = 1;
+    pub const DAC_READ_SEARCH: u32 = 2;
+    pub const FOWNER: u32 = 3;
+    pub const FSETID: u32 = 4;
+    pub const SETGID: u32 = 6;
+    pub const SETUID: u32 = 7;
+    pub const NET_ADMIN: u32 = 12;
+    pub const IPC_LOCK: u32 = 14;
+    pub const SYS_PTRACE: u32 = 19;
+    pub const SYS_ADMIN: u32 = 21;
+    pub const SYS_RESOURCE: u32 = 24;
+    pub const AUDIT_WRITE: u32 = 29;
+    pub const PERFMON: u32 = 38;
+    pub const BPF: u32 = 39;
+
+    pub const fn mask(caps: &[u32]) -> u64 {
+        let mut m = 0u64;
+        let mut i = 0;
+        while i < caps.len() {
+            m |= 1u64 << caps[i];
+            i += 1;
+        }
+        m
+    }
+}
+
+/// Minimal capability set retained by each `--service <key>` worker before D-Bus registration.
+/// Package/system services (`install`, `cleanup`, `restore`) run dpkg maintainer scripts and full
+/// btrfs restores under `nfua-helperd-pkg@.service`, so they return `None` (no extra drop).
+pub fn service_cap_mask(key: &str) -> Option<u64> {
+    use cap::*;
+    match key {
+        "firewall" => Some(mask(&[
+            NET_ADMIN,
+            BPF,
+            PERFMON,
+            SYS_RESOURCE,
+            DAC_READ_SEARCH,
+            SYS_PTRACE,
+        ])),
+        "sysprop" => Some(mask(&[
+            SYS_ADMIN,
+            IPC_LOCK,
+            DAC_OVERRIDE,
+            DAC_READ_SEARCH,
+            CHOWN,
+            FOWNER,
+            SYS_PTRACE,
+        ])),
+        "devmgr" => Some(mask(&[SYS_ADMIN, DAC_OVERRIDE, SYS_PTRACE])),
+        "accounts" => Some(mask(&[
+            DAC_OVERRIDE,
+            DAC_READ_SEARCH,
+            CHOWN,
+            FOWNER,
+            FSETID,
+            SETUID,
+            SETGID,
+            AUDIT_WRITE,
+            SYS_PTRACE,
+        ])),
+        "sharing" => Some(mask(&[
+            DAC_OVERRIDE,
+            DAC_READ_SEARCH,
+            CHOWN,
+            FOWNER,
+            FSETID,
+            SETUID,
+            SETGID,
+            SYS_PTRACE,
+        ])),
+        "diskmgmt" => Some(mask(&[
+            SYS_ADMIN,
+            DAC_OVERRIDE,
+            DAC_READ_SEARCH,
+            FOWNER,
+            SYS_PTRACE,
+        ])),
+        "hwsetup" => Some(mask(&[NET_ADMIN, DAC_OVERRIDE, SYS_PTRACE])),
+        "gpu" => Some(mask(&[SYS_ADMIN, DAC_OVERRIDE, SYS_PTRACE])),
+        "chargelimit" => Some(mask(&[DAC_OVERRIDE, SYS_PTRACE])),
+        "locale" => Some(mask(&[DAC_OVERRIDE, CHOWN, FOWNER, SYS_PTRACE])),
+        "memory" => Some(mask(&[DAC_OVERRIDE, SYS_PTRACE])),
+        "install" | "cleanup" | "restore" | "all" => None,
+        _ => Some(0),
+    }
+}
+
+#[repr(C)]
+struct CapHeader {
+    version: u32,
+    pid: i32,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct CapData {
+    effective: u32,
+    permitted: u32,
+    inheritable: u32,
+}
+
+const LINUX_CAPABILITY_VERSION_3: u32 = 0x2008_0522;
+
+fn narrow_cap_data(cur: [CapData; 2], keep: u64) -> [CapData; 2] {
+    let lo = keep as u32;
+    let hi = (keep >> 32) as u32;
+    [
+        CapData {
+            effective: cur[0].effective & lo,
+            permitted: cur[0].permitted & lo,
+            inheritable: cur[0].inheritable & lo,
+        },
+        CapData {
+            effective: cur[1].effective & hi,
+            permitted: cur[1].permitted & hi,
+            inheritable: cur[1].inheritable & hi,
+        },
+    ]
+}
+
+/// Drop bounding (best-effort when `CAP_SETPCAP` is present) and effective/permitted/inheritable
+/// capability sets to `keep` before spawning worker threads or connecting to D-Bus.
+pub fn drop_caps_to(keep: u64) -> Result<(), String> {
+    let hdr = CapHeader { version: LINUX_CAPABILITY_VERSION_3, pid: 0 };
+    let mut data = [CapData::default(); 2];
+    // SAFETY: valid v3 capget header + 2-element CapData buffer for current thread.
+    if unsafe { libc::syscall(libc::SYS_capget, &hdr as *const CapHeader, data.as_mut_ptr()) } != 0 {
+        return Err(format!("capget failed: {}", std::io::Error::last_os_error()));
+    }
+    // Best-effort bounding set drop (only succeeds when CAP_SETPCAP is currently effective).
+    for c in 0u32..64 {
+        if (keep & (1u64 << c)) == 0 {
+            // SAFETY: PR_CAPBSET_DROP takes a capability index and returns EINVAL past CAP_LAST_CAP.
+            let rc = unsafe { libc::prctl(libc::PR_CAPBSET_DROP, c as libc::c_ulong, 0, 0, 0) };
+            if rc != 0 {
+                let err = std::io::Error::last_os_error().raw_os_error();
+                if err == Some(libc::EINVAL) || err == Some(libc::EPERM) {
+                    break;
+                }
+            }
+        }
+    }
+    let next = narrow_cap_data(data, keep);
+    // SAFETY: valid v3 capset header + 2-element narrowed CapData buffer.
+    if unsafe { libc::syscall(libc::SYS_capset, &hdr as *const CapHeader, next.as_ptr()) } != 0 {
+        return Err(format!("capset failed: {}", std::io::Error::last_os_error()));
+    }
+    Ok(())
+}
+
 /// Connect to the system bus and serve.
 pub fn run_system(which: &str, cfg: Config) -> Result<(), String> {
+    if which == "accounts" || which == "sharing" {
+        accounts::harden_process_memory();
+    }
+    if let Some(keep) = service_cap_mask(which) {
+        drop_caps_to(keep)?;
+    }
     let services = create(which, &cfg, Arc::new(SystemRunner))
         .ok_or_else(|| format!("unknown service {which:?}"))?;
     // SAFETY: `on_signal` is an `extern "C"` handler that only stores to an atomic, which is
@@ -1120,5 +1410,96 @@ mod tests {
         drop(inbox);
         drop(conn);
         server.join().unwrap();
+    }
+
+    #[test]
+    fn stop_pipe_wakes_idle_receiver_immediately_and_inflight_condvar_drains() {
+        static TEST_PIPE_WR: AtomicI32 = AtomicI32::new(-1);
+        let test_stop = AtomicBool::new(false);
+        let (tx, rx) = channel();
+        let pipe = StopPipe::install_on(&TEST_PIPE_WR, &test_stop, tx).expect("stop pipe");
+        let start = Instant::now();
+        let wake = std::thread::spawn(|| {
+            std::thread::sleep(Duration::from_millis(20));
+            let fd = TEST_PIPE_WR.load(Ordering::Acquire);
+            assert!(fd >= 0);
+            let b = 1u8;
+            unsafe {
+                assert_eq!(libc::write(fd, (&b as *const u8).cast(), 1), 1);
+            }
+        });
+        assert!(matches!(rx.recv_timeout(Duration::from_secs(30)), Ok(Control::Stop)));
+        assert!(start.elapsed() < Duration::from_millis(500), "event-driven signal wakeup must not sleep");
+        wake.join().unwrap();
+        drop(pipe);
+        assert_eq!(TEST_PIPE_WR.load(Ordering::Acquire), -1);
+
+        // Condvar wakes immediately when the last InFlight drops (zero 50 ms polling).
+        let running: Arc<(Mutex<HashMap<String, usize>>, Condvar)> =
+            Arc::new((Mutex::new(HashMap::from([(":1.1".into(), 1)])), Condvar::new()));
+        let guard = InFlight { running: running.clone(), sender: ":1.1".into() };
+        let t0 = Instant::now();
+        let dropper = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(15));
+            drop(guard);
+        });
+        let (lock, cvar) = &*running;
+        let mut map = lock.lock().unwrap();
+        while !map.is_empty() {
+            map = cvar.wait(map).unwrap();
+        }
+        assert!(t0.elapsed() < Duration::from_millis(200));
+        dropper.join().unwrap();
+    }
+
+    #[test]
+    fn per_service_cap_masks_enforce_least_privilege() {
+        use cap::*;
+        // Every non-package service must have an explicit narrowed mask.
+        for info in SERVICES {
+            if matches!(info.key, "install" | "cleanup" | "restore") {
+                assert!(service_cap_mask(info.key).is_none(), "pkg service {}", info.key);
+                continue;
+            }
+            let m = service_cap_mask(info.key).expect("non-pkg service must have cap mask");
+            assert_ne!(m, 0, "{} cap mask should be non-empty", info.key);
+            // Only firewall gets BPF/PERFMON/SYS_RESOURCE.
+            if info.key == "firewall" {
+                for req in [NET_ADMIN, BPF, PERFMON, SYS_RESOURCE, DAC_READ_SEARCH, SYS_PTRACE] {
+                    assert_ne!(m & (1u64 << req), 0, "firewall missing cap {req}");
+                }
+                for forbidden in [SYS_ADMIN, SETUID, SETGID, DAC_OVERRIDE, CHOWN] {
+                    assert_eq!(m & (1u64 << forbidden), 0, "firewall must drop cap {forbidden}");
+                }
+            } else {
+                for fw_only in [BPF, PERFMON, SYS_RESOURCE] {
+                    assert_eq!(m & (1u64 << fw_only), 0, "{} must not hold cap {fw_only}", info.key);
+                }
+            }
+            if !matches!(info.key, "firewall" | "hwsetup") {
+                assert_eq!(m & (1u64 << NET_ADMIN), 0, "{} must not hold CAP_NET_ADMIN", info.key);
+            }
+            if !matches!(info.key, "sysprop" | "devmgr" | "diskmgmt" | "gpu") {
+                assert_eq!(m & (1u64 << SYS_ADMIN), 0, "{} must not hold CAP_SYS_ADMIN", info.key);
+            }
+        }
+        // Unknown service fails closed to zero capabilities.
+        assert_eq!(service_cap_mask("unknown"), Some(0));
+
+        // Verify 64-bit word splitting across low (0..31) and high (32..63) caps.
+        let full = [
+            CapData { effective: u32::MAX, permitted: u32::MAX, inheritable: u32::MAX },
+            CapData { effective: u32::MAX, permitted: u32::MAX, inheritable: u32::MAX },
+        ];
+        let fw_mask = service_cap_mask("firewall").unwrap();
+        let narrowed = narrow_cap_data(full, fw_mask);
+        assert_eq!(narrowed[0].effective, fw_mask as u32);
+        assert_eq!(narrowed[1].effective, (fw_mask >> 32) as u32);
+        assert_ne!(narrowed[1].effective & (1 << (BPF - 32)), 0);
+        assert_ne!(narrowed[1].effective & (1 << (PERFMON - 32)), 0);
+        assert_eq!(narrowed[0].effective & (1 << SYS_ADMIN), 0);
+
+        // Unprivileged capget/capset(0) succeeds as a safe no-op.
+        drop_caps_to(0).expect("capset(0) should succeed when unprivileged");
     }
 }

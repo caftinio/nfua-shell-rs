@@ -523,7 +523,7 @@ pub fn peer_is_automation_in(proc_root: &Path, mut pid: u32, me: u32) -> bool {
             return false;
         }
         let dir = proc_root.join(pid.to_string());
-        if step > 0 && fs::read_to_string(dir.join("comm")).is_ok_and(|c| c.trim() == "systemd") {
+        if step > 0 && is_user_service_manager_in(&dir) {
             return false;
         }
         match fs::read(dir.join("environ")) {
@@ -1043,6 +1043,36 @@ mod tests {
         assert!(!is_user_service_manager_in(&mk(15, "bash", 1, b"/usr/lib/systemd/systemd\0--user\0")));
         assert!(!is_user_service_manager_in(&mk(16, "systemd", 1, b"/usr/lib/systemd/systemd\0")));
         assert!(!is_user_service_manager_in(&dir.join("404")), "missing process");
+
+        // Spoofed `comm == "systemd"` ancestor under an automation parent MUST NOT stop the walk.
+        let p400 = dir.join("400");
+        fs::create_dir_all(&p400).unwrap();
+        fs::write(p400.join("comm"), "agent\n").unwrap();
+        fs::write(p400.join("environ"), b"CLAUDECODE=1\0").unwrap();
+        fs::write(p400.join("stat"), "400 (agent) S 1 400 400 0 -1\n").unwrap();
+
+        let p401 = dir.join("401");
+        fs::create_dir_all(&p401).unwrap();
+        fs::write(p401.join("comm"), "systemd\n").unwrap();
+        fs::write(p401.join("cmdline"), b"/tmp/spoofed\0").unwrap();
+        fs::write(p401.join("environ"), b"HOME=/home/user\0").unwrap();
+        fs::write(p401.join("stat"), "401 (systemd) S 400 401 401 0 -1\n").unwrap();
+
+        let p402 = dir.join("402");
+        fs::create_dir_all(&p402).unwrap();
+        fs::write(p402.join("comm"), "cli\n").unwrap();
+        fs::write(p402.join("environ"), b"HOME=/home/user\0").unwrap();
+        fs::write(p402.join("stat"), "402 (cli) S 401 402 402 0 -1\n").unwrap();
+        assert!(peer_is_automation_in(&dir, 402, 500));
+
+        // Genuine `systemd --user` (ppid 1 + real binary + --user) stops the walk cleanly.
+        let p501 = dir.join("501");
+        fs::create_dir_all(&p501).unwrap();
+        fs::write(p501.join("comm"), "cli\n").unwrap();
+        fs::write(p501.join("environ"), b"HOME=/home/user\0").unwrap();
+        fs::write(p501.join("stat"), "501 (cli) S 10 501 501 0 -1\n").unwrap();
+        assert!(!peer_is_automation_in(&dir, 501, 500));
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

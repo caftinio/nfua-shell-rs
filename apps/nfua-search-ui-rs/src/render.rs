@@ -7,6 +7,7 @@
 use std::borrow::Cow;
 use std::collections::HashMap;
 
+use nfua_common_rs::glass::PopupGlassCache;
 use nfua_common_rs::i18n;
 use nfua_common_rs::icon_loader::{blit_rgba_to_bgra, IconLoader};
 use nfua_common_rs::modern_ui::{
@@ -578,6 +579,7 @@ pub fn resolve_modern_tokens(
 }
 
 /// Render the entire flyout frame into `surf` using explicit `ModernTokens` and return hit zones.
+#[cfg(test)]
 pub fn render_flyout_with_tokens(
     surf: &mut ShmSurface,
     text: &mut TextEngine,
@@ -587,21 +589,39 @@ pub fn render_flyout_with_tokens(
     pal: &Palette,
     tok: &ModernTokens,
 ) -> (Vec<HitZone>, Vec<usize>) {
+    render_flyout_with_tokens_and_glass(surf, text, icons, thumbs, ctx, pal, tok, None)
+}
+
+/// Render the flyout frame into `surf`, optionally compositing over a Tier 1 [`PopupGlassCache`].
+#[allow(clippy::too_many_arguments)]
+pub fn render_flyout_with_tokens_and_glass(
+    surf: &mut ShmSurface,
+    text: &mut TextEngine,
+    icons: &mut IconLoader,
+    thumbs: &mut ThumbCache,
+    ctx: &RenderCtx<'_>,
+    pal: &Palette,
+    tok: &ModernTokens,
+    glass_bg: Option<&PopupGlassCache>,
+) -> (Vec<HitZone>, Vec<usize>) {
     let regions = ctx.regions();
     let sc = ctx.scale;
     let pw = surf.width() as i32;
     let ph = surf.height() as i32;
     let mut hits = Vec::with_capacity(64);
+    let use_glass = glass_bg.is_some_and(|g| g.blit_into(surf));
 
     if ctx.is_modern() {
         let r_win = ModernTokens::radius_px(tok.r_window, pw, ph, sc);
-        let outer = if tok.is_light {
-            mix_rgb(tok.canvas, (0, 0, 0), 0.08)
-        } else {
-            mix_rgb(tok.canvas, (0, 0, 0), 0.45)
-        };
-        surf.clear(outer);
-        fill_rounded_rect(surf, 0, 0, pw, ph, r_win, tok.canvas);
+        if !use_glass {
+            let outer = if tok.is_light {
+                mix_rgb(tok.canvas, (0, 0, 0), 0.08)
+            } else {
+                mix_rgb(tok.canvas, (0, 0, 0), 0.45)
+            };
+            surf.clear(outer);
+            fill_rounded_rect(surf, 0, 0, pw, ph, r_win, tok.canvas);
+        }
 
         // 1. Top Modern Search Bar (`10 lpx` rounded input card)
         if ctx.has_box {
@@ -617,15 +637,19 @@ pub fn render_flyout_with_tokens(
         // 4. Right Preview / Inspector Card (`12 lpx` card + full-pill action buttons)
         paint_pane(surf, text, icons, thumbs, ctx, &regions, pal, tok, &mut hits);
 
-        // 5. Crisp 1px `tok.border_strong` rounded outer border
-        let bw = (1.0 * sc).round().max(1.0) as i32;
-        stroke_rounded_rect(surf, 0, 0, pw, ph, r_win, bw, tok.border_strong);
+        // 5. Crisp 1px `tok.border_strong` rounded outer border (Fresnel rim already drawn in glass mode)
+        if !use_glass {
+            let bw = (1.0 * sc).round().max(1.0) as i32;
+            stroke_rounded_rect(surf, 0, 0, pw, ph, r_win, bw, tok.border_strong);
+        }
 
         return (hits, overflow_tabs);
     }
 
-    // Classic mode: 100% sharp classic Search UI
-    surf.clear(pal.bg);
+    // Classic mode: 100% sharp classic Search UI (or uncomposited glass when enabled)
+    if !use_glass {
+        surf.clear(pal.bg);
+    }
 
     // 1. Top Category Tabs Bar
     let overflow_tabs = paint_tabs(surf, text, icons, ctx, &regions, pal, tok, &mut hits);
@@ -642,14 +666,17 @@ pub fn render_flyout_with_tokens(
     }
 
     // 5. Crisp 1 physical px cosmetic outer edges on the sides away from the taskbar
-    let edge_y = if ctx.box_top { ph - 1 } else { 0 };
-    surf.fill_rect(0, edge_y, pw, 1, pal.edge);
-    surf.fill_rect(pw - 1, 0, 1, ph, pal.edge);
+    if !use_glass {
+        let edge_y = if ctx.box_top { ph - 1 } else { 0 };
+        surf.fill_rect(0, edge_y, pw, 1, pal.edge);
+        surf.fill_rect(pw - 1, 0, 1, ph, pal.edge);
+    }
 
     (hits, overflow_tabs)
 }
 
 /// Render the entire flyout frame into `surf` and return logical hit zones + overflow tab indices.
+#[cfg(test)]
 pub fn render_flyout(
     surf: &mut ShmSurface,
     text: &mut TextEngine,
@@ -657,12 +684,24 @@ pub fn render_flyout(
     thumbs: &mut ThumbCache,
     ctx: &RenderCtx<'_>,
 ) -> (Vec<HitZone>, Vec<usize>) {
+    render_flyout_with_glass(surf, text, icons, thumbs, ctx, None)
+}
+
+/// Render the entire flyout frame into `surf` with optional pre-rendered Tier 1 [`PopupGlassCache`].
+pub fn render_flyout_with_glass(
+    surf: &mut ShmSurface,
+    text: &mut TextEngine,
+    icons: &mut IconLoader,
+    thumbs: &mut ThumbCache,
+    ctx: &RenderCtx<'_>,
+    glass_bg: Option<&PopupGlassCache>,
+) -> (Vec<HitZone>, Vec<usize>) {
     let light = ctx
         .light_override
         .unwrap_or(ctx.theme.shell_mode == ThemeMode::Light);
     let pal = Palette::from_snapshot(ctx.theme, ctx.light_override);
     let tok = resolve_modern_tokens(light, &ctx.theme.accent, ctx.custom_colors);
-    render_flyout_with_tokens(surf, text, icons, thumbs, ctx, &pal, &tok)
+    render_flyout_with_tokens_and_glass(surf, text, icons, thumbs, ctx, &pal, &tok, glass_bg)
 }
 
 #[allow(clippy::too_many_arguments)]

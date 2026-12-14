@@ -29,14 +29,20 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub const XSECURELOCK: &str = "/usr/bin/xsecurelock";
 pub const HELPERS: &str = "/usr/libexec/xsecurelock";
-pub const PAM_SERVICE_LOCAL: &str = "xfce4-screensaver";
 pub const PAM_SERVICE_PACKAGED: &str = "nfua-lockscreen";
+pub const PAM_SERVICE_FALLBACKS: &[&str] = &["login", "system-auth"];
 pub const PAM_DIR: &str = "/etc/pam.d";
 pub const UI_GRACE_MS: u64 = 10_000;
 pub const ANNOUNCE_EVERY_SECS: f64 = 2.0;
 pub const FORCE_TRIES: u32 = 2;
 
-const SCRUB_PREFIXES: &[&str] = &["XSECURELOCK_", "NFUA_LOCK_", "LD_", "PAM_WRAPPER"];
+const SCRUB_PREFIXES: &[&str] = &[
+    "XSECURELOCK_",
+    "NFUA_LOCK_",
+    "NFUA_LOCKSCREEN_",
+    "LD_",
+    "PAM_WRAPPER",
+];
 const TEST_KEEP: &[&str] = &[
     "LD_PRELOAD",
     "PAM_WRAPPER",
@@ -44,12 +50,20 @@ const TEST_KEEP: &[&str] = &[
     "PAM_WRAPPER_DEBUGLEVEL",
 ];
 
-pub fn pam_service() -> &'static str {
-    if settings::is_packaged_path(None) && Path::new(PAM_DIR).join(PAM_SERVICE_PACKAGED).exists() {
-        PAM_SERVICE_PACKAGED
-    } else {
-        PAM_SERVICE_LOCAL
+/// Resolve the active PAM service file under `pam_dir`: prefer `nfua-lockscreen` regardless
+/// of install prefix, falling back to `login` / `system-auth` only when present on disk.
+pub fn pam_service_in(pam_dir: &Path) -> Option<&'static str> {
+    if pam_dir.join(PAM_SERVICE_PACKAGED).is_file() {
+        return Some(PAM_SERVICE_PACKAGED);
     }
+    PAM_SERVICE_FALLBACKS
+        .iter()
+        .copied()
+        .find(|&cand| pam_dir.join(cand).is_file())
+}
+
+pub fn pam_service() -> &'static str {
+    pam_service_in(Path::new(PAM_DIR)).unwrap_or(PAM_SERVICE_PACKAGED)
 }
 
 fn is_executable(p: &Path) -> bool {
@@ -58,17 +72,46 @@ fn is_executable(p: &Path) -> bool {
         .unwrap_or(false)
 }
 
-/// Returns `None` when xsecurelock & required helpers exist, else an error message.
-pub fn check_core() -> Option<String> {
-    if !is_executable(Path::new(XSECURELOCK)) {
+pub fn check_core_in(xsecurelock: &Path, helpers: &Path, pam_dir: &Path) -> Option<String> {
+    if !is_executable(xsecurelock) {
         return Some("xsecurelock is not installed (sudo apt install xsecurelock)".to_string());
     }
     for h in ["authproto_pam", "auth_x11", "saver_multiplex"] {
-        if !is_executable(&Path::new(HELPERS).join(h)) {
+        if !is_executable(&helpers.join(h)) {
             return Some(format!("xsecurelock helper {h} is missing"));
         }
     }
+    if pam_service_in(pam_dir).is_none() {
+        return Some(format!(
+            "PAM service configuration is missing in {} (expected {} or login)",
+            pam_dir.display(),
+            PAM_SERVICE_PACKAGED
+        ));
+    }
     None
+}
+
+/// Returns `None` when xsecurelock, required helpers, and a valid PAM service exist.
+pub fn check_core() -> Option<String> {
+    check_core_in(Path::new(XSECURELOCK), Path::new(HELPERS), Path::new(PAM_DIR))
+}
+
+/// Native replacement for `touch <ready_file>`: creates/opens the marker with
+/// `O_NOFOLLOW | O_CLOEXEC` and updates its mtime/atime via `futimens(2)`.
+pub fn touch_ready_file(path: &Path) -> std::io::Result<()> {
+    use std::os::fd::AsRawFd as _;
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let file = fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(path)?;
+    let rc = unsafe { libc::futimens(file.as_raw_fd(), std::ptr::null()) };
+    if rc != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 /// Core diagnostic JSON object matching `lockscreen/main.py:core_info()`.
@@ -476,7 +519,10 @@ pub fn run_locker(test_mode: bool, max_wait_secs: f64) -> i32 {
 
         let t0 = Instant::now();
         let mut cmd = Command::new(&xsl);
-        cmd.args(["--", "touch"])
+        let self_argv = paths::self_exec_argv(APP);
+        cmd.arg("--")
+            .args(&self_argv)
+            .arg("--touch-ready")
             .arg(&ready_file)
             .env_clear()
             .envs(&run_env)
@@ -685,6 +731,68 @@ mod tests {
         assert_eq!(fs::read_to_string(&target).unwrap(), body);
         // Re-writing identical content is a clean no-op.
         write_exec_wrapper(&target, body).unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_pam_service_resolution_and_check_core_fail_closed() {
+        let dir = env::temp_dir().join(format!("nfua-lock-pam-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let bin = dir.join("xsecurelock");
+        let helpers = dir.join("helpers");
+        let pam = dir.join("pam.d");
+        fs::create_dir_all(&helpers).unwrap();
+        fs::create_dir_all(&pam).unwrap();
+        for p in [
+            bin.clone(),
+            helpers.join("authproto_pam"),
+            helpers.join("auth_x11"),
+            helpers.join("saver_multiplex"),
+        ] {
+            fs::write(&p, b"#!/bin/sh\n").unwrap();
+            fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        // Empty pam.d fails closed (never falls back to missing xfce4-screensaver).
+        assert_eq!(pam_service_in(&pam), None);
+        assert!(check_core_in(&bin, &helpers, &pam).is_some());
+
+        // Fallback to login when nfua-lockscreen is absent.
+        fs::write(pam.join("login"), b"@include common-auth\n").unwrap();
+        assert_eq!(pam_service_in(&pam), Some("login"));
+        assert_eq!(check_core_in(&bin, &helpers, &pam), None);
+
+        // Dedicated nfua-lockscreen always takes precedence.
+        fs::write(pam.join("nfua-lockscreen"), b"@include common-auth\n").unwrap();
+        assert_eq!(pam_service_in(&pam), Some("nfua-lockscreen"));
+        assert_eq!(check_core_in(&bin, &helpers, &pam), None);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_env_scrubs_nfua_lockscreen_prefix_and_native_touch_rejects_symlink() {
+        let mut base = BTreeMap::new();
+        base.insert("DISPLAY".into(), ":105".into());
+        base.insert("HOME".into(), "/tmp".into());
+        base.insert("NFUA_LOCKSCREEN_EXTRA".into(), "evil".into());
+        base.insert("NFUA_LOCK_OVERRIDE".into(), "evil2".into());
+        let env = build_lock_env(&base, Path::new("/tmp/a"), Path::new("/tmp/s"), true).unwrap();
+        assert!(!env.contains_key("NFUA_LOCKSCREEN_EXTRA"));
+        assert!(!env.contains_key("NFUA_LOCK_OVERRIDE"));
+
+        let dir = env::temp_dir().join(format!("nfua-lock-touch-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let marker = dir.join("ready");
+        touch_ready_file(&marker).unwrap();
+        assert!(marker.is_file());
+        assert_eq!(fs::symlink_metadata(&marker).unwrap().permissions().mode() & 0o777, 0o600);
+        // Symlink target MUST be refused (O_NOFOLLOW).
+        let target = dir.join("victim");
+        let link = dir.join("symlink_ready");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        assert!(touch_ready_file(&link).is_err());
+        assert!(!target.exists());
         let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -5,6 +5,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use nfua_common_rs::glass::PopupGlassCache;
 use nfua_common_rs::icon_loader::{IconLoader, IconPixmap};
 use nfua_common_rs::i18n;
 use nfua_common_rs::modern_ui::{self, mix_rgb, ModernTokens};
@@ -1451,6 +1452,7 @@ fn paint_slider_modern(
     draw_circle(surf, fill_x_l * scale, cy_l * scale, inner_r, Some(fill_col), None);
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub fn render_panel(
     surf: &mut ShmSurface,
@@ -1463,6 +1465,22 @@ pub fn render_panel(
     tok: &ModernTokens,
     scale: f32,
 ) {
+    render_panel_with_glass(surf, store, st, lay, eng, icon_loader, look, tok, scale, None);
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn render_panel_with_glass(
+    surf: &mut ShmSurface,
+    store: &Store,
+    st: &PanelRenderState<'_>,
+    lay: &PanelLayout,
+    eng: &mut Option<TextEngine>,
+    icon_loader: &mut IconLoader,
+    look: &PanelLook,
+    tok: &ModernTokens,
+    scale: f32,
+    glass_bg: Option<&PopupGlassCache>,
+) {
     let s = |v: i32| ((v as f32) * scale).round() as i32;
     let sf = |v: f32| v * scale;
     let pw = surf.width() as i32;
@@ -1471,7 +1489,10 @@ pub fn render_panel(
     let modern = st.ui_style.is_modern();
     let side = if modern { SIDE_MODERN } else { SIDE };
 
-    surf.clear(if modern { tok.canvas } else { look.bg });
+    let use_glass = glass_bg.is_some_and(|g| g.blit_into(surf));
+    if !use_glass {
+        surf.clear(if modern { tok.canvas } else { look.bg });
+    }
 
     // 1. Scrollable Notifications List (painted first; top header & bottom dock overpaint cleanly!)
     let vr = lay.view_rect;
@@ -2008,8 +2029,10 @@ pub fn render_panel(
         }
     }
 
-    // 2. Top opaque region (clips scrolled cards above view_rect cleanly!)
-    if modern {
+    // 2. Top opaque/glass region (clips scrolled cards above view_rect cleanly!)
+    if let Some(g) = glass_bg.filter(|_| use_glass) {
+        g.blit_rect_into(surf, 0, 0, pw, s(vr.y));
+    } else if modern {
         surf.fill_rect(0, 0, pw, s(vr.y), tok.canvas);
     } else {
         surf.fill_rect(edge_w, 0, pw - edge_w, s(vr.y), look.bg);
@@ -2761,9 +2784,20 @@ pub fn render_panel(
         }
     }
 
-    // 3. Bottom Quick Actions Dock (opaque overpaint + subtle divider line)
+    // 3. Bottom Quick Actions Dock (opaque/glass overpaint + subtle divider line)
     let bs_p = s(lay.bottom_start);
-    if modern {
+    if let Some(g) = glass_bg.filter(|_| use_glass) {
+        g.blit_rect_into(surf, 0, bs_p, pw, ph - bs_p);
+        let div_col = if tok.is_light { (24, 30, 42, 42) } else { (255, 255, 255, 40) };
+        nfua_common_rs::glass::blend_rect_rgba(
+            surf,
+            if modern { s(TILE_SIDE) } else { edge_w },
+            bs_p,
+            if modern { pw - s(2 * TILE_SIDE) } else { pw - edge_w },
+            edge_w,
+            div_col,
+        );
+    } else if modern {
         surf.fill_rect(0, bs_p, pw, ph - bs_p, tok.canvas);
         surf.fill_rect(s(TILE_SIDE), bs_p, pw - s(2 * TILE_SIDE), edge_w, tok.border);
     } else {
@@ -3562,13 +3596,15 @@ pub fn render_panel(
         }
     }
 
-    // Outer frame border
-    if modern {
-        let r_win = ModernTokens::radius_px(tok.r_window, pw, ph, scale);
-        modern_ui::stroke_rounded_rect(surf, 0, 0, pw, ph, r_win, edge_w, tok.border_strong);
-    } else {
-        // Left 1px edge line over full height
-        surf.fill_rect(0, 0, edge_w, ph, look.edge);
+    // Outer frame border (Fresnel G2 rim is already drawn once by PopupGlassCache when glass is active)
+    if !use_glass {
+        if modern {
+            let r_win = ModernTokens::radius_px(tok.r_window, pw, ph, scale);
+            modern_ui::stroke_rounded_rect(surf, 0, 0, pw, ph, r_win, edge_w, tok.border_strong);
+        } else {
+            // Left 1px edge line over full height
+            surf.fill_rect(0, 0, edge_w, ph, look.edge);
+        }
     }
 }
 

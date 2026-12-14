@@ -45,6 +45,7 @@ use nfua_common_rs::icon_loader::IconLoader;
 use nfua_common_rs::inotify::FileWatcher;
 use nfua_common_rs::ipc::{self, AskResult, InstanceLock, LineServer};
 use nfua_common_rs::lockwatch::{self, LockCheckOptions, LockState};
+use nfua_common_rs::monitor_scale::{self, ScaleMap};
 use nfua_common_rs::paths;
 use nfua_common_rs::shm_surface::{
     create_popup_window, detect_scale_strict, PhysicalKeys, ShmSurface, XK_DELETE, XK_DOWN, XK_END,
@@ -874,7 +875,7 @@ fn start_alttab<'a>(
     pgc: u32,
     depth: u8,
     cfg: &Cfg,
-    sc: f32,
+    sc_slot: &mut f32,
     reverse: bool,
     sticky: bool,
     immediate: bool,
@@ -903,6 +904,12 @@ fn start_alttab<'a>(
     } else {
         trk.workarea_rect(c)
     };
+    if cfg.scale_override <= 0.0 {
+        let map = ScaleMap::read(c, root);
+        let anchor = (wa.0 + wa.2 / 2, wa.1 + wa.3 / 2);
+        *sc_slot = monitor_scale::resolve_surface_scale_with(map.as_ref(), anchor, *sc_slot);
+    }
+    let sc = *sc_slot;
     let sizes: Vec<(i32, i32)> = wins.iter().map(|w| (w.w, w.h)).collect();
     let mon_w_l = ((wa.2 as f32) / sc).floor() as i32;
     let mon_h_l = ((wa.3 as f32) / sc).floor() as i32;
@@ -1000,7 +1007,7 @@ fn start_taskview<'a>(
     pgc: u32,
     depth: u8,
     cfg: &Cfg,
-    sc: f32,
+    sc_slot: &mut f32,
     write_state: bool,
     metrics: &mut Metrics,
 ) -> bool {
@@ -1010,6 +1017,12 @@ fn start_taskview<'a>(
     let t0 = Instant::now();
     let prev_focus = current_input_focus(c);
     let area = trk.workarea_rect(c);
+    if cfg.scale_override <= 0.0 {
+        let map = ScaleMap::read(c, root);
+        let anchor = (area.0 + area.2 / 2, area.1 + area.3 / 2);
+        *sc_slot = monitor_scale::resolve_surface_scale_with(map.as_ref(), anchor, *sc_slot);
+    }
+    let sc = *sc_slot;
     let desk_count = trk.desktop_count(c) as usize;
     let cur_desk = (trk.current_desktop(c) as usize).min(desk_count.saturating_sub(1));
     let desk_labels = trk.desktop_labels(c);
@@ -1258,7 +1271,9 @@ fn run_daemon(mode: RunMode) -> i32 {
         if c.scale_override > 0.0 {
             c.scale_override.clamp(1.0, 4.0)
         } else {
-            detect_scale_strict(Some(&conn), screen_num)
+            let fallback = detect_scale_strict(Some(&conn), screen_num);
+            let anchor = monitor_scale::query_pointer_root(&conn, screen_num).unwrap_or((0, 0));
+            monitor_scale::resolve_surface_scale(&conn, screen_num, anchor, fallback)
         }
     };
     let mut scale = detect_scale(&cfg);
@@ -1374,7 +1389,7 @@ fn run_daemon(mode: RunMode) -> i32 {
                 popup_gc,
                 depth,
                 &cfg,
-                scale,
+                &mut scale,
                 false,
                 &mut metrics,
             ),
@@ -1390,7 +1405,7 @@ fn run_daemon(mode: RunMode) -> i32 {
                 popup_gc,
                 depth,
                 &cfg,
-                scale,
+                &mut scale,
                 false,
                 true,
                 true,
@@ -1925,7 +1940,7 @@ fn run_daemon(mode: RunMode) -> i32 {
                                     popup_gc,
                                     depth,
                                     &cfg,
-                                    scale,
+                                    &mut scale,
                                     true,
                                     &mut metrics,
                                 );
@@ -1943,7 +1958,7 @@ fn run_daemon(mode: RunMode) -> i32 {
                                     popup_gc,
                                     depth,
                                     &cfg,
-                                    scale,
+                                    &mut scale,
                                     shift,
                                     is_sticky,
                                     false,
@@ -3699,7 +3714,7 @@ fn run_daemon(mode: RunMode) -> i32 {
                         popup_gc,
                         depth,
                         &cfg,
-                        scale,
+                        &mut scale,
                         rev,
                         sticky,
                         true,
@@ -3735,7 +3750,7 @@ fn run_daemon(mode: RunMode) -> i32 {
                         popup_gc,
                         depth,
                         &cfg,
-                        scale,
+                        &mut scale,
                         false,
                         true,
                         true,
@@ -3797,7 +3812,7 @@ fn run_daemon(mode: RunMode) -> i32 {
                             popup_gc,
                             depth,
                             &cfg,
-                            scale,
+                            &mut scale,
                             rev,
                             true,
                             true,
@@ -3884,7 +3899,7 @@ fn run_daemon(mode: RunMode) -> i32 {
                             popup_gc,
                             depth,
                             &cfg,
-                            scale,
+                            &mut scale,
                             true,
                             &mut metrics,
                         );
@@ -4016,7 +4031,7 @@ fn run_daemon(mode: RunMode) -> i32 {
                                         popup_gc,
                                         depth,
                                         &cfg,
-                                        scale,
+                                        &mut scale,
                                         false,
                                         true,
                                         true,
@@ -4105,7 +4120,7 @@ fn run_daemon(mode: RunMode) -> i32 {
                                     popup_gc,
                                     depth,
                                     &cfg,
-                                    scale,
+                                    &mut scale,
                                     false,
                                     true,
                                     true,

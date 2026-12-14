@@ -16,7 +16,7 @@ use crate::names;
 use crate::palette::{CornerStyle, Palette};
 use crate::pictures;
 use crate::rules::{self, Level, Verdict};
-use crate::widgets::{self, px, Rect, TextField};
+use crate::widgets::{self, px, Rect, SecretString, TextField};
 use nfua_common_rs::cli::{self, KeySpec, KeyTable};
 use nfua_common_rs::clipboard::ClipboardManager;
 use nfua_common_rs::config;
@@ -27,6 +27,7 @@ use nfua_common_rs::dialogs::{self, AboutInfo};
 use nfua_common_rs::i18n::{self, MsgKey};
 use nfua_common_rs::icon_loader::IconLoader;
 use nfua_common_rs::ipc::LineServer;
+use nfua_common_rs::monitor_scale::WindowScale;
 use nfua_common_rs::modern_ui::{
     draw_card, draw_toggle_switch, fill_rounded_rect, stroke_rounded_rect, ModernTokens,
 };
@@ -52,6 +53,7 @@ use x11rb::protocol::xproto::{
 use x11rb::protocol::Event;
 use crate::keymap::{self, keysym_to_char, TextKeymap};
 use x11rb::rust_connection::RustConnection;
+use x11rb::wrapper::ConnectionExt as WrapperConnectionExt;
 
 const XK_BACKSPACE: u32 = 0xff08;
 const XK_ISO_LEFT_TAB: u32 = 0xfe20;
@@ -311,12 +313,12 @@ enum Modal {
 enum PendingOp {
     DeleteUser { login: String, files: String },
     SetType { login: String, account_type: i32 },
-    SetPassword { login: String, pw: String, hint: String },
+    SetPassword { login: String, pw: SecretString, hint: String },
     CreateUser {
         display: String,
         login: String,
         account_type: i32,
-        pw: String,
+        pw: SecretString,
         hint: String,
     },
     RenameUser { login: String, new_name: String },
@@ -7810,10 +7812,12 @@ fn submit_cpl_form(app: &mut AppState) {
                 app.f_confirm_pw.clear();
                 return;
             }
-            let pw = app.f_new_pw.value.clone();
+            let pw = SecretString::new(app.f_new_pw.value.clone());
             let hint = app.f_hint.value.trim().to_string();
-            if !pw.is_empty() && !hint.is_empty() && hint.to_lowercase().contains(&pw.to_lowercase())
-            {
+            let mut pw_lower = pw.as_str().to_lowercase();
+            let hint_has_pw = !pw.is_empty() && !hint.is_empty() && hint.to_lowercase().contains(&pw_lower);
+            widgets::zeroize_string(&mut pw_lower);
+            if hint_has_pw {
                 app.form_error = Some(i18n::tr("The password hint can't contain the password.").into());
                 return;
             }
@@ -7914,10 +7918,12 @@ fn submit_cpl_form(app: &mut AppState) {
                 app.f_confirm_pw.clear();
                 return;
             }
-            let pw = app.f_new_pw.value.clone();
+            let pw = SecretString::new(app.f_new_pw.value.clone());
             let hint = app.f_hint.value.trim().to_string();
-            if !pw.is_empty() && !hint.is_empty() && hint.to_lowercase().contains(&pw.to_lowercase())
-            {
+            let mut pw_lower = pw.as_str().to_lowercase();
+            let hint_has_pw = !pw.is_empty() && !hint.is_empty() && hint.to_lowercase().contains(&pw_lower);
+            widgets::zeroize_string(&mut pw_lower);
+            if hint_has_pw {
                 app.form_error = Some(i18n::tr("The password hint can't contain the password.").into());
                 return;
             }
@@ -8266,7 +8272,9 @@ fn submit_modal(app: &mut AppState) {
             let Some(u) = app.state.user(&user_name).cloned() else {
                 return;
             };
-            let v = rules::password(&app.state, &u, new_pw.value.is_empty(), None);
+            let mut new_pw = new_pw;
+            let pw = new_pw.take_secret();
+            let v = rules::password(&app.state, &u, pw.is_empty(), None);
             app.modal = None;
             app.open_warn(
                 i18n::tr("Password"),
@@ -8274,7 +8282,7 @@ fn submit_modal(app: &mut AppState) {
                 i18n::tr("Change password"),
                 PendingOp::SetPassword {
                     login: user_name,
-                    pw: new_pw.value,
+                    pw,
                     hint: hint.value.trim().into(),
                 },
             );
@@ -8311,7 +8319,9 @@ fn submit_modal(app: &mut AppState) {
                 }
                 return;
             }
-            let v = rules::create(&d, &l, account_type == A::ADMINISTRATOR, new_pw.value.is_empty());
+            let mut new_pw = new_pw;
+            let pw = new_pw.take_secret();
+            let v = rules::create(&d, &l, account_type == A::ADMINISTRATOR, pw.is_empty());
             app.modal = None;
             app.open_warn(
                 i18n::tr("Add a user"),
@@ -8321,7 +8331,7 @@ fn submit_modal(app: &mut AppState) {
                     display: d,
                     login: l,
                     account_type,
-                    pw: new_pw.value,
+                    pw,
                     hint: hint.value.trim().into(),
                 },
             );
@@ -8720,15 +8730,29 @@ pub fn run_gui(opts: LaunchOpts, mut server: Option<LineServer>) -> i32 {
     // thread inherits the mask and the signals arrive on `stop` for a clean exit (geometry
     // saved, cursors and the SHM segment released) instead of killing the process mid-frame.
     let stop = StopSignals::new();
-    let scale = shm_surface::detect_scale_strict(Some(&conn), screen_num);
     let mut app = AppState::new(&opts);
-    let (default_w, default_h, geom_key) = match app.mode {
-        ViewMode::Cpl => (px(900.0, scale) as u32, px(640.0, scale) as u32, "cpl"),
-        ViewMode::Lusrmgr => (px(900.0, scale) as u32, px(560.0, scale) as u32, "lusrmgr"),
-        ViewMode::Netplwiz => (px(436.0, scale) as u32, px(470.0, scale) as u32, "netplwiz"),
+    let geom_key = match app.mode {
+        ViewMode::Cpl => "cpl",
+        ViewMode::Lusrmgr => "lusrmgr",
+        ViewMode::Netplwiz => "netplwiz",
+    };
+    let store = WindowGeomStore::for_app("accounts").ok();
+    let fallback_scale = shm_surface::detect_scale_strict(Some(&conn), screen_num);
+    let place_hint = if opts.embed_into.is_none() && opts.shot_path.is_none() && !opts.standalone {
+        store
+            .as_ref()
+            .and_then(|s| s.load(geom_key, fallback_scale))
+            .map(|g| (g.x + g.w as i32 / 2, g.y + g.h as i32 / 2))
+    } else {
+        None
+    };
+    let mut scale = WindowScale::guess(&conn, screen_num, place_hint);
+    let (default_w, default_h) = match app.mode {
+        ViewMode::Cpl => (px(900.0, scale) as u32, px(640.0, scale) as u32),
+        ViewMode::Lusrmgr => (px(900.0, scale) as u32, px(560.0, scale) as u32),
+        ViewMode::Netplwiz => (px(436.0, scale) as u32, px(470.0, scale) as u32),
     };
 
-    let store = WindowGeomStore::for_app("accounts").ok();
     let saved = if opts.embed_into.is_none() && opts.shot_path.is_none() && !opts.standalone {
         store.as_ref().and_then(|s| s.load(geom_key, scale))
     } else {
@@ -8787,6 +8811,7 @@ pub fn run_gui(opts: LaunchOpts, mut server: Option<LineServer>) -> i32 {
 
     window_geom::set_window_title(&conn, win.window, &app.window_title());
     window_geom::set_wm_class(&conn, win.window, "nfua-accounts", "nfua-accounts");
+    let mut win_scale = WindowScale::attach(&conn, win.root, win.window, scale);
 
     // Optional XEMBED reparenting for Computer Management (`--embed-into SLOT`)
     if let Some(slot_id) = opts.embed_into {
@@ -8909,6 +8934,32 @@ pub fn run_gui(opts: LaunchOpts, mut server: Option<LineServer>) -> i32 {
                     }
                 },
             };
+            if let Some(ch) = win_scale.on_event(&conn, &ev) {
+                let ratio = if ch.old > 0.0 { ch.new / ch.old } else { 1.0 };
+                scale = ch.new;
+                icons.clear();
+                cursors.release(&conn);
+                cursors = CursorManager::new(&conn, screen_num, scale);
+                if opts.embed_into.is_none() {
+                    let min_w = px(400.0, scale) as u32;
+                    let min_h = px(320.0, scale) as u32;
+                    let mut hints = [0u32; 18];
+                    hints[0] = 1 << 4; // PMinSize
+                    hints[5] = min_w;
+                    hints[6] = min_h;
+                    let _ = conn.change_property32(
+                        PropMode::REPLACE,
+                        win.window,
+                        AtomEnum::WM_NORMAL_HINTS,
+                        AtomEnum::WM_SIZE_HINTS,
+                        &hints,
+                    );
+                }
+                app.cpl_scroll = ((app.cpl_scroll as f32) * ratio).round().max(0.0) as i32;
+                app.lusr_scroll = ((app.lusr_scroll as f32) * ratio).round().max(0.0) as i32;
+                app.hover_idx = None;
+                dirty = true;
+            }
             match ev {
                 Event::MappingNotify(m) if m.request != Mapping::POINTER => {
                     // Layout reconfigured (setxkbmap, new keyboard): re-read both key tables.
@@ -9543,5 +9594,37 @@ mod qa_tests {
         let h_narrow = pill_action_row_height(&mut text, px(320.0, 2.0), &actions, 2.0);
         assert_eq!(h_wide, px(30.0, 2.0));
         assert!(h_narrow >= px(68.0, 2.0), "narrow={h_narrow}");
+    }
+
+    #[test]
+    fn scale_change_renders_crisp_and_preserves_mode() {
+        use nfua_common_rs::monitor_scale::{WindowScale, WindowScaleValue};
+        let Some(mut text) = TextEngine::new(None) else {
+            return;
+        };
+        let opts = crate::LaunchOpts {
+            mode: ViewMode::Cpl,
+            ..Default::default()
+        };
+        let mut app = AppState::new(&opts);
+        let mut icons = IconLoader::new();
+        let mut ws = WindowScale::detached(1, 2.0);
+        for &(pct, want) in &[(100u16, 1.0f32), (150, 1.5), (200, 2.0)] {
+            let ch = ws
+                .apply(WindowScaleValue { pct, gen: 1, monitor: 1 })
+                .expect("scale change");
+            assert!((ch.new - want).abs() < 1e-4);
+            icons.clear();
+            let w = px(900.0, ch.new) as u32;
+            let h = px(640.0, ch.new) as u32;
+            let mut surf = ShmSurface::new_offscreen(w, h);
+            render(&mut app, &mut surf, &mut text, &mut icons, ch.new);
+            assert!(surf.pixels().iter().any(|&b| b != 0));
+            assert_eq!(app.mode, ViewMode::Cpl);
+        }
+        let src = include_str!("ui.rs");
+        let code = src.split("#[cfg(test)]").next().unwrap();
+        assert!(code.contains("WindowScale::attach(&conn, win.root, win.window, scale)"));
+        assert!(code.contains("win_scale.on_event(&conn, &ev)"));
     }
 }

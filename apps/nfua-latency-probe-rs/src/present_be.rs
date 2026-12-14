@@ -129,6 +129,7 @@ pub fn run(
     let crtc = proof::pick_crtc(&crtcs, cfg.monitor).ok_or("no active monitor")?;
     let randr = (crtc.period_ns > 0).then_some(crtc.period_ns);
     let mut warnings = proof::preflight_warnings(conn, screen, BACKEND_IS_NVIDIA);
+    let display_stack = Some(crate::display_stack::detect(conn, screen));
     let out = |mut stats: VblankStats, ended, warnings, measured: &MeasuredPeriod, wall| ProofOutcome {
         backend: BackendKind::Present,
         stats: {
@@ -141,6 +142,7 @@ pub fn run(
         ended,
         warnings,
         wall_ns: wall,
+        display_stack,
     };
     let mut measured = MeasuredPeriod::default();
     if present_version(conn).is_none() {
@@ -175,7 +177,7 @@ pub fn run(
     // Wait for the map so the first frames are not thrown away.
     let map_deadline = mono_ns() + 1_000_000_000;
     while let Some(ev) = proof::wait_event(conn, Some(map_deadline))? {
-        if matches!(ev, Event::MapNotify(_) | Event::Expose(_)) {
+        if matches!(ev, Event::MapNotify(m) if m.window == win) || matches!(ev, Event::Expose(e) if e.window == win) {
             break;
         }
     }
@@ -202,7 +204,8 @@ pub fn run(
         o
     };
     let t0 = mono_ns();
-    let end_at = cfg.seconds.map(|s| t0 + (s.max(0.0) * 1e9) as u64);
+    let mut end_at = calibration_end_at(t0, cfg.seconds, crtc.period_ns);
+    let wm_delete = pw.wm_delete_window;
     let (mut msc_prev, mut ust_prev) = (sd.msc, sd.ust_ns);
     let mut frame = 0u64;
     let mut last_progress = 0u64;
@@ -230,7 +233,7 @@ pub fn run(
             let wake = if latch && ust_prev > 0 && period > 0 { ust_prev + period.saturating_sub(margin) } else { 0 };
             while mono_ns() < wake {
                 if let Some(ev) = proof::wait_event(conn, Some(wake))? {
-                    if let Some(why) = handle_misc(conn, &ev, win, &crtc, &pix, &mut busy) {
+                    if let Some(why) = handle_misc(conn, &ev, win, wm_delete, &crtc, &pix, &mut busy) {
                         ended = why;
                         break 'outer;
                     }
@@ -246,7 +249,7 @@ pub fn run(
                     break;
                 }
                 if let Some(ev) = proof::wait_event(conn, Some(woke + 100_000_000))? {
-                    if let Some(why) = handle_misc(conn, &ev, win, &crtc, &pix, &mut busy) {
+                    if let Some(why) = handle_misc(conn, &ev, win, wm_delete, &crtc, &pix, &mut busy) {
                         ended = why;
                         break;
                     }
@@ -300,7 +303,7 @@ pub fn run(
             ended = EndReason::Aborted(Abort::Timeout);
             break;
         };
-        if let Some(why) = handle_misc(conn, &ev, win, &crtc, &pix, &mut busy) {
+        if let Some(why) = handle_misc(conn, &ev, win, wm_delete, &crtc, &pix, &mut busy) {
             ended = why;
             break;
         }
@@ -319,11 +322,16 @@ pub fn run(
                             if calibrating == 0 || mono_ns().saturating_sub(t0) >= CALIBRATE_MAX_NS {
                                 calibrating = 0;
                                 stats = VblankStats::new(stats.period_ns);
+                                measured = MeasuredPeriod::default();
+                                // B03: Extend end_at past the calibration window so `--proof-seconds 10`
+                                // covers the full 10.0 s of post-calibration VBlanks.
+                                end_at = calibration_end_at(mono_ns(), cfg.seconds, stats.period_ns);
                             }
                         }
+                        // B07: Advance msc_prev/ust_prev on CompleteMode::SKIP too so the next
+                        // on-time frame does not target the already-elapsed MSC and double-count.
+                        advance_msc(&mut msc_prev, &mut ust_prev, c.msc, ust);
                         if c.mode != present::CompleteMode::SKIP {
-                            msc_prev = c.msc;
-                            ust_prev = ust;
                             measured.note(ust, c.msc);
                             if stats.period_ns == 0 {
                                 if let Some(p) = measured.period_ns() {
@@ -353,13 +361,35 @@ pub fn run(
     Ok(out(stats, ended, warnings, &measured, wall))
 }
 
+/// Compute the deadline after a fresh start or post-calibration reset, with two refresh periods of
+/// headroom so the first post-reset frame (`m0`) still achieves `covered_ns() >= seconds`.
+fn calibration_end_at(now_ns: u64, seconds: Option<f64>, period_ns: u64) -> Option<u64> {
+    seconds.map(|s| now_ns.saturating_add((s.max(0.0) * 1e9) as u64).saturating_add(period_ns.saturating_mul(2)))
+}
+
+/// Advance `msc_prev` and `ust_prev` monotonically on every completion, including `CompleteMode::SKIP`.
+fn advance_msc(msc_prev: &mut u64, ust_prev: &mut u64, msc: u64, ust_ns: u64) {
+    *msc_prev = (*msc_prev).max(msc);
+    if ust_ns > 0 {
+        *ust_prev = (*ust_prev).max(ust_ns);
+    }
+}
+
 /// How long a frame's completion (or a pixmap's release) may take: four periods + 100 ms.
 fn completion_timeout(period_ns: u64) -> u64 {
     4 * period_ns.max(1_000_000) + 100_000_000
 }
 
 /// Idle pixmaps, Esc, window close and display changes. `Some(reason)` = stop.
-fn handle_misc(conn: &RustConnection, ev: &Event, win: u32, crtc: &nfua_common_rs::display_hz::CrtcRate, pix: &[u32; PIXMAPS], busy: &mut [bool; PIXMAPS]) -> Option<EndReason> {
+fn handle_misc(
+    conn: &RustConnection,
+    ev: &Event,
+    win: u32,
+    wm_delete_window: u32,
+    crtc: &nfua_common_rs::display_hz::CrtcRate,
+    pix: &[u32; PIXMAPS],
+    busy: &mut [bool; PIXMAPS],
+) -> Option<EndReason> {
     if let Some(why) = proof::display_change(ev, win, crtc.w, crtc.h) {
         return Some(why);
     }
@@ -371,9 +401,9 @@ fn handle_misc(conn: &RustConnection, ev: &Event, win: u32, crtc: &nfua_common_r
             }
             None
         }
-        Event::KeyPress(_) if proof::is_escape(conn, ev) => Some(EndReason::Escape),
+        Event::KeyPress(k) if k.event == win && proof::is_escape(conn, ev) => Some(EndReason::Escape),
         Event::DestroyNotify(d) if d.window == win => Some(EndReason::Closed),
-        Event::ClientMessage(_) => Some(EndReason::Closed),
+        _ if proof::is_wm_delete(ev, win, wm_delete_window) => Some(EndReason::Closed),
         _ => None,
     }
 }
@@ -389,5 +419,33 @@ mod tests {
         assert_eq!(pixel_of((0, 0, 0), 16), 0);
         assert_eq!(mode_of(present::CompleteMode::FLIP), Mode::Flip);
         assert_eq!(mode_of(present::CompleteMode::COPY), Mode::Copy);
+    }
+
+    #[test]
+    fn calibration_extends_end_at_and_skip_advances_msc_prev() {
+        // B03: after calibration at t = 1.5 s, a 10 s proof ends past 11.5 s + 2 periods.
+        let period = 6_944_444u64; // 144 Hz
+        let cal_done = 1_500_000_000u64;
+        let end = calibration_end_at(cal_done, Some(10.0), period).unwrap();
+        assert!(end >= cal_done + 10_000_000_000 + 2 * period);
+        assert_eq!(calibration_end_at(cal_done, None, period), None);
+
+        // B07: CompleteMode::SKIP at MSC 101 advances msc_prev so MSC 102 is NOT flagged Late.
+        let mut stats = VblankStats::new(period);
+        let mut msc_prev = 100u64;
+        let mut ust_prev = 100 * period;
+        stats.on_complete(Completion { target_msc: 100, msc: 100, ust_ns: 100 * period, submit_ns: 100 * period - 1_000_000, mode: Mode::Flip });
+        // Frame targeting 101 completes as SKIP at 101.
+        let tau1 = msc_prev + 1;
+        stats.on_complete(Completion { target_msc: tau1, msc: 101, ust_ns: 101 * period, submit_ns: 101 * period - 1_000_000, mode: Mode::Skip });
+        advance_msc(&mut msc_prev, &mut ust_prev, 101, 101 * period);
+        assert_eq!((msc_prev, ust_prev), (101, 101 * period));
+        // Next frame targets 102 and lands on time at 102.
+        let tau2 = msc_prev + 1;
+        assert_eq!(tau2, 102);
+        stats.on_complete(Completion { target_msc: tau2, msc: 102, ust_ns: 102 * period, submit_ns: 102 * period - 1_000_000, mode: Mode::Flip });
+        assert_eq!(stats.discarded, 1);
+        assert_eq!(stats.late, 0, "next on-time frame must not be double-counted as Late");
+        assert_eq!(stats.skips(), 1, "one discarded frame is one drop, not two");
     }
 }

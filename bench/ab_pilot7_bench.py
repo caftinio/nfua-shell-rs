@@ -27,9 +27,9 @@ from pathlib import Path
 from PIL import Image, ImageDraw, ImageFont
 
 LAB_ROOT = Path(__file__).resolve().parent.parent
-REF_TASKMGR = Path.home() / "src" / "nfua-taskmgr" / "build" / "nfua-taskmgr"
-REF_PHOTOVIEWER = Path.home() / "src" / "nfua-photoviewer" / "run.py"
-SAMPLE_4K_PNG = Path.home() / "src" / "nfua-backgrounds" / "artwork" / "nfua-midnight-silk-4k.png"
+REF_TASKMGR = Path.home() / "Claude" / "nfua-taskmgr" / "build" / "nfua-taskmgr"
+REF_PHOTOVIEWER = Path.home() / "Claude" / "nfua-photoviewer" / "run.py"
+SAMPLE_4K_PNG = Path.home() / "Claude" / "nfua-backgrounds" / "artwork" / "nfua-midnight-silk-4k.png"
 RUST_TASKMGR = LAB_ROOT / "target" / "release" / "nfua-taskmgr-rs"
 RUST_PHOTOVIEWER = LAB_ROOT / "target" / "release" / "nfua-photoviewer-rs"
 OUT_DIR = LAB_ROOT / "bench" / "out" / "pilot7"

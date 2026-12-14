@@ -459,7 +459,7 @@ impl ReleaseSwitch {
         self.held.iter().any(|&(_, h, _)| h == k)
     }
 
-    fn trigger_held(&self) -> bool {
+    pub fn trigger_held(&self) -> bool {
         self.held.iter().any(|&(_, k, _)| self.is_trigger(k))
     }
 
@@ -482,11 +482,19 @@ impl ReleaseSwitch {
 
     /// Forget keys that are no longer down although their release never arrived. Other keys go at once;
     /// Ctrl, Shift and Alt only after [`STALE_MS`], as their release may simply still be queued behind
-    /// the press handled now.
+    /// the press handled now. Keys confirmed still down refresh their timestamp to `now` so holding
+    /// WASD > `STALE_MS` does not trigger a `QueryKeymap` round trip on every modifier tap.
     pub fn forget_stale(&mut self, now: u32, is_down: impl Fn(u32) -> bool) {
         let pair = self.pair;
         let trigger = |k| Self::new(pair).is_trigger(k);
-        self.held.retain(|&(c, k, t)| is_down(c) || (trigger(k) && now.wrapping_sub(t) <= STALE_MS));
+        self.held.retain_mut(|(c, k, t)| {
+            if is_down(*c) {
+                *t = now;
+                true
+            } else {
+                trigger(*k) && now.wrapping_sub(*t) <= STALE_MS
+            }
+        });
         if !self.trigger_held() {
             (self.armed, self.dirty) = (false, false);
         }
@@ -582,6 +590,11 @@ pub struct LayoutSwitcher {
 impl LayoutSwitcher {
     pub fn active(&self) -> bool {
         self.machine.is_some()
+    }
+
+    /// True while a trigger key of the active release switcher is currently held.
+    pub fn trigger_held(&self) -> bool {
+        self.machine.as_ref().is_some_and(ReleaseSwitch::trigger_held)
     }
 
     /// Turn the switcher on for `pair`, or off.
@@ -1076,6 +1089,20 @@ mod tests {
         let mut w = ctrl_shift();
         w.press(CTRL_L, KeyKind::Ctrl, u32::MAX - 10);
         assert!(!w.has_stale(20), "30 ms across the wrap");
+    }
+
+    #[test]
+    fn forget_stale_refreshes_confirmed_held_keys_to_avoid_query_keymap_storms() {
+        let mut m = ctrl_shift();
+        m.press(KEY_T, KeyKind::Other, 0);
+        assert!(m.has_stale(1200));
+        // Verified still down at t=1200: timestamp refreshes to 1200.
+        m.forget_stale(1200, |c| c == KEY_T);
+        assert!(m.is_held(KEY_T));
+        m.press(SHIFT_L, KeyKind::Shift, 1200);
+        assert!(!m.has_stale(1500), "confirmed held key must stay fresh for STALE_MS");
+        assert!(!m.has_stale(2200));
+        assert!(m.has_stale(2201));
     }
 
     #[test]

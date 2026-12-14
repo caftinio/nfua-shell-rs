@@ -13,6 +13,7 @@
 //!   Help/About (`F1`), `--standalone`, CLI hooks (`--status/--get/--set/--keys/--quit`),
 //!   exact window geometry save & restore, and HiDPI themed Xcursors only.
 
+mod annotate;
 mod icons;
 mod loader;
 mod media;
@@ -21,6 +22,7 @@ mod ui;
 mod video;
 mod x11_util;
 
+use std::collections::{HashMap, HashSet};
 use std::env;
 use std::fs;
 use std::io;
@@ -39,6 +41,7 @@ use nfua_common_rs::i18n;
 use nfua_common_rs::icon_loader::IconLoader;
 use nfua_common_rs::inotify::FileWatcher;
 use nfua_common_rs::ipc::{self, AskResult, LineServer};
+use nfua_common_rs::monitor_scale::WindowScale;
 use nfua_common_rs::paths;
 use nfua_common_rs::scrollbar::clamp_len;
 use nfua_common_rs::shm_surface::{
@@ -59,13 +62,17 @@ use x11rb::protocol::Event;
 use x11rb::rust_connection::RustConnection;
 use x11rb::wrapper::ConnectionExt as WrapperConnectionExt;
 
+use crate::annotate::{
+    composite_annotations_rgba, slide_key, AnnotSettings, AnnotTool, SlideAnnotations, Stroke,
+};
 use crate::icons::GlyphCache;
 use crate::loader::{LoaderEvent, MediaLoader};
 use crate::media::{
-    collect_target_folders, copy_file_to_dir, decode_image_file, discover_open_with_apps,
-    expand_desktop_exec, is_video_path, list_folder_images, move_file_to_dir, move_to_trash,
-    read_camera_info, restore_from_trash, save_rotated_image, CameraInfo, DecodedImage,
-    OpenWithApp, ThumbCache, TrashedEntry, VideoInfo,
+    can_overwrite_annotated_image, collect_target_folders, copy_file_to_dir, decode_image_file,
+    discover_open_with_apps, expand_desktop_exec, is_video_path, list_folder_images,
+    move_file_to_dir, move_to_trash, read_camera_info, restore_from_trash, rgba_to_png_bytes,
+    save_annotated_image, save_rotated_image, CameraInfo, DecodedImage, OpenWithApp, ThumbCache,
+    TrashedEntry, VideoInfo,
 };
 use crate::theme::{
     config_path, format_pct, key_table, socket_path, Palette, ViewerConfig, APP_NAME,
@@ -113,6 +120,7 @@ const XK_R: u32 = 0x0072;
 const XK_S: u32 = 0x0073;
 const XK_V: u32 = 0x0076;
 const XK_W: u32 = 0x0077;
+const XK_Y: u32 = 0x0079;
 const XK_Z: u32 = 0x007a;
 
 /// Coalesce rapid 3x Button4/Button5 wheel bursts into 1 clean zoom step per physical notch.
@@ -437,6 +445,7 @@ struct ViewerApp {
     root: Window,
     depth: u8,
     scale: f32,
+    win_scale: WindowScale,
     win: Window,
     gc: u32,
     atoms: X11Atoms,
@@ -462,6 +471,7 @@ struct ViewerApp {
     cfg: ViewerConfig,
     pal: Palette,
     dark_pal: Palette,
+    modern_ui: bool,
     theme_override: Option<ThemeMode>,
     theme_sig: Option<FileSig>,
     fonts_sig: Option<FileSig>,
@@ -505,6 +515,7 @@ struct ViewerApp {
     press_action: Option<HitAction>,
     mouse_pos: (i32, i32),
     dragging_pan: bool,
+    pan_button: u8,
     drag_last: (i32, i32),
     dragging_nav: bool,
     dragging_zoom_slider: bool,
@@ -515,6 +526,15 @@ struct ViewerApp {
     info_scroll_px: i32,
     modal: ModalState,
     layout: LayoutInfo,
+
+    annotate_mode: bool,
+    annot_settings: AnnotSettings,
+    annotations: HashMap<PathBuf, SlideAnnotations>,
+    dirty_files: HashSet<PathBuf>,
+    active_stroke: Option<Stroke>,
+    active_eraser: bool,
+    active_erase_batch: Vec<(usize, Stroke)>,
+    space_held: bool,
 
     toast: Option<(String, Instant)>,
     nav_until: Option<Instant>,
@@ -542,11 +562,6 @@ impl ViewerApp {
         let screen = &conn.setup().roots[screen_num];
         let root = screen.root;
         let depth = screen.root_depth;
-        let scale = detect_scale_strict(Some(&conn), screen_num);
-        let atoms = X11Atoms::intern(&conn)?;
-        let cursors = ThemedCursors::new(&conn, root, scale);
-        let pkeys = PhysicalKeys::from_connection(&conn);
-
         let cfg_path = config_path();
         let mut cfg = ViewerConfig::load(&cfg_path);
         if let Some(info) = opts.force_info {
@@ -556,8 +571,21 @@ impl ViewerApp {
             cfg.filmstrip = strip;
         }
 
+        let pos_scale = detect_scale_strict(Some(&conn), screen_num);
+        let saved_centre = cfg.geometry.map(|g| {
+            (
+                ((g[0] + g[2] / 2) as f32 * pos_scale).round() as i32,
+                ((g[1] + g[3] / 2) as f32 * pos_scale).round() as i32,
+            )
+        });
+        let scale = WindowScale::guess(&conn, screen_num, saved_centre);
+        let atoms = X11Atoms::intern(&conn)?;
+        let cursors = ThemedCursors::new(&conn, root, scale);
+        let pkeys = PhysicalKeys::from_connection(&conn);
+
         let pal = Palette::from_shell(opts.theme_override);
         let dark_pal = Palette::dark(Some(pal.accent));
+        let modern_ui = shell_theme::effective_ui_style(APP_NAME).is_modern();
         let theme_sig = config::signature(&shell_theme::theme_file());
         let fonts_sig = config::signature(&shell_theme::fonts_file());
         let locale_sig = i18n::reload_active_locale();
@@ -624,6 +652,7 @@ impl ViewerApp {
                     | EventMask::STRUCTURE_NOTIFY
                     | EventMask::PROPERTY_CHANGE
                     | EventMask::KEY_PRESS
+                    | EventMask::KEY_RELEASE
                     | EventMask::BUTTON_PRESS
                     | EventMask::BUTTON_RELEASE
                     | EventMask::POINTER_MOTION
@@ -648,6 +677,7 @@ impl ViewerApp {
         let gc = conn.generate_id().map_err(|e| e.to_string())?;
         conn.create_gc(gc, win, &CreateGCAux::new().graphics_exposures(0))
             .map_err(|e| e.to_string())?;
+        let win_scale = WindowScale::attach(&conn, root, win, scale);
 
         set_wm_class(&conn, win, APP_NAME, APP_NAME);
         set_window_title(&conn, win, &atoms, i18n::tr(WINDOW_TITLE_BASE));
@@ -697,6 +727,7 @@ impl ViewerApp {
             root,
             depth,
             scale,
+            win_scale,
             win,
             gc,
             atoms,
@@ -721,6 +752,7 @@ impl ViewerApp {
             cfg,
             pal,
             dark_pal,
+            modern_ui,
             theme_override: opts.theme_override,
             theme_sig,
             fonts_sig,
@@ -760,6 +792,7 @@ impl ViewerApp {
             press_action: None,
             mouse_pos: (0, 0),
             dragging_pan: false,
+            pan_button: 1,
             drag_last: (0, 0),
             dragging_nav: false,
             dragging_zoom_slider: false,
@@ -781,6 +814,14 @@ impl ViewerApp {
                 missing_thumbs: Vec::new(),
                 hits: Vec::new(),
             },
+            annotate_mode: false,
+            annot_settings: AnnotSettings::default(),
+            annotations: HashMap::new(),
+            dirty_files: HashSet::new(),
+            active_stroke: None,
+            active_eraser: false,
+            active_erase_batch: Vec::new(),
+            space_held: false,
             toast: None,
             nav_until: None,
             anim_paused: false,
@@ -856,6 +897,7 @@ impl ViewerApp {
             self.fullscreen,
             self.cfg.info_panel,
             self.cfg.filmstrip,
+            self.annotate_mode && self.video_player.is_none(),
         )
     }
 
@@ -992,6 +1034,7 @@ impl ViewerApp {
 
     fn sync_window_title(&self) {
         let base = i18n::tr(WINDOW_TITLE_BASE);
+        let dirty_prefix = if self.current_is_dirty() { "*" } else { "" };
         let title = if let Some(ref p) = self.current_path {
             let fname = p
                 .file_name()
@@ -1000,12 +1043,357 @@ impl ViewerApp {
             if fname.is_empty() {
                 base.to_string()
             } else {
-                format!("{fname} - {base}")
+                format!("{dirty_prefix}{fname} - {base}")
             }
         } else {
             base.to_string()
         };
         set_window_title(&self.conn, self.win, &self.atoms, &title);
+    }
+
+    // -----------------------------------------------------------------------
+    // Annotations & Highlight Engine Integration
+    // -----------------------------------------------------------------------
+
+    fn current_slide_key(&self) -> Option<PathBuf> {
+        self.current_path.as_deref().map(slide_key)
+    }
+
+    fn current_annotations(&self) -> Option<&SlideAnnotations> {
+        let key = self.current_slide_key()?;
+        self.annotations.get(&key)
+    }
+
+    fn current_is_dirty(&self) -> bool {
+        self.current_annotations().is_some_and(SlideAnnotations::is_dirty)
+    }
+
+    fn current_can_undo(&self) -> bool {
+        self.current_annotations().is_some_and(SlideAnnotations::can_undo)
+    }
+
+    fn current_can_redo(&self) -> bool {
+        self.current_annotations().is_some_and(SlideAnnotations::can_redo)
+    }
+
+    fn dirty_slide_count(&self) -> usize {
+        self.annotations.values().filter(|a| a.is_dirty()).count()
+    }
+
+    fn rebuild_dirty_files(&mut self) {
+        self.dirty_files.clear();
+        let dirty_keys: HashSet<PathBuf> = self
+            .annotations
+            .iter()
+            .filter(|(_, sa)| sa.is_dirty())
+            .map(|(k, _)| k.clone())
+            .collect();
+        if dirty_keys.is_empty() {
+            return;
+        }
+        for k in &dirty_keys {
+            self.dirty_files.insert(k.clone());
+        }
+        for f in &self.files {
+            if dirty_keys.contains(f) || dirty_keys.contains(&slide_key(f)) {
+                self.dirty_files.insert(f.clone());
+            }
+        }
+    }
+
+    fn toggle_annotate_mode(&mut self) {
+        if self.video_player.is_some() {
+            return;
+        }
+        if !self.annotate_mode && self.image.is_none() {
+            return;
+        }
+        self.finish_active_annotation();
+        self.annotate_mode = !self.annotate_mode;
+        self.zoom_popup_open = false;
+        self.space_held = false;
+        self.clamp_pan();
+        if !self.annotate_mode {
+            self.cursors.set(&self.conn, self.win, CursorKind::Default);
+        }
+    }
+
+    fn finish_active_annotation(&mut self) {
+        if let Some(stroke) = self.active_stroke.take() {
+            if stroke.is_valid() {
+                if let Some(key) = self.current_slide_key() {
+                    self.annotations.entry(key).or_default().push_stroke(stroke);
+                    self.rebuild_dirty_files();
+                    self.sync_window_title();
+                }
+            }
+        }
+        if self.active_eraser {
+            self.active_eraser = false;
+            let batch = std::mem::take(&mut self.active_erase_batch);
+            if !batch.is_empty() {
+                if let Some(key) = self.current_slide_key() {
+                    self.annotations.entry(key).or_default().push_erase_batch(batch);
+                    self.rebuild_dirty_files();
+                    self.sync_window_title();
+                }
+            }
+        }
+    }
+
+    fn canvas_to_image_coords(&self, mx: i32, my: i32, clamp: bool) -> Option<(f32, f32)> {
+        let img = self.image.as_ref()?;
+        let cr = self.layout.canvas_rect;
+        let z = self.eff_zoom().max(1e-4);
+        let (ox_rel, oy_rel) = image_origin(cr, img.w, img.h, self.zoom.is_none(), z, self.cx, self.cy);
+        let ox = (cr.x as f32 + ox_rel).round();
+        let oy = (cr.y as f32 + oy_rel).round();
+        let ix = (mx as f32 - ox) / z;
+        let iy = (my as f32 - oy) / z;
+        let wf = img.w as f32;
+        let hf = img.h as f32;
+        if clamp || (ix >= -8.0 && ix <= wf + 8.0 && iy >= -8.0 && iy <= hf + 8.0) {
+            Some((ix.clamp(0.0, wf), iy.clamp(0.0, hf)))
+        } else {
+            None
+        }
+    }
+
+    fn start_annotation_at(&mut self, mx: i32, my: i32) -> bool {
+        let Some(pt) = self.canvas_to_image_coords(mx, my, false) else {
+            return false;
+        };
+        let Some(ref img) = self.image else {
+            return false;
+        };
+        let (iw, ih) = (img.w, img.h);
+        if self.annot_settings.tool == AnnotTool::Eraser {
+            self.active_eraser = true;
+            self.active_erase_batch.clear();
+            let _ = self.erase_at_canvas(mx, my);
+            return true;
+        }
+        let width = self.annot_settings.stroke_width_for_image(iw, ih);
+        let color = self.annot_settings.active_color();
+        self.active_stroke = Stroke::new_for_tool(self.annot_settings.tool, pt, color, width);
+        self.active_stroke.is_some()
+    }
+
+    fn erase_at_canvas(&mut self, mx: i32, my: i32) -> bool {
+        let Some(pt) = self.canvas_to_image_coords(mx, my, true) else {
+            return false;
+        };
+        let Some(key) = self.current_slide_key() else {
+            return false;
+        };
+        let pad = (14.0 / self.eff_zoom().max(0.05)).max(8.0);
+        let mut erased_any = false;
+        if let Some(sa) = self.annotations.get_mut(&key) {
+            while let Some(removed) = sa.erase_at(pt, pad) {
+                self.active_erase_batch.push(removed);
+                erased_any = true;
+            }
+        }
+        if erased_any {
+            self.rebuild_dirty_files();
+            self.sync_window_title();
+        }
+        erased_any
+    }
+
+    fn update_active_annotation(&mut self, mx: i32, my: i32) -> bool {
+        if self.active_eraser {
+            return self.erase_at_canvas(mx, my);
+        }
+        if self.active_stroke.is_some() {
+            if let Some(pt) = self.canvas_to_image_coords(mx, my, true) {
+                if let Some(ref mut s) = self.active_stroke {
+                    return s.update_drag(pt);
+                }
+            }
+        }
+        false
+    }
+
+    fn annot_undo(&mut self) -> bool {
+        self.finish_active_annotation();
+        let Some(key) = self.current_slide_key() else {
+            return false;
+        };
+        let changed = self
+            .annotations
+            .get_mut(&key)
+            .is_some_and(SlideAnnotations::undo);
+        if changed {
+            self.rebuild_dirty_files();
+            self.sync_window_title();
+        }
+        changed
+    }
+
+    fn annot_redo(&mut self) -> bool {
+        self.finish_active_annotation();
+        let Some(key) = self.current_slide_key() else {
+            return false;
+        };
+        let changed = self
+            .annotations
+            .get_mut(&key)
+            .is_some_and(SlideAnnotations::redo);
+        if changed {
+            self.rebuild_dirty_files();
+            self.sync_window_title();
+        }
+        changed
+    }
+
+    fn annot_clear(&mut self) -> bool {
+        self.finish_active_annotation();
+        let Some(key) = self.current_slide_key() else {
+            return false;
+        };
+        let changed = self
+            .annotations
+            .get_mut(&key)
+            .is_some_and(SlideAnnotations::clear_with_undo);
+        if changed {
+            self.rebuild_dirty_files();
+            self.sync_window_title();
+        }
+        changed
+    }
+
+    fn save_current_annotations(&mut self) -> bool {
+        self.finish_active_annotation();
+        self.poll_loader();
+        let Some(path) = self.current_path.clone() else {
+            return false;
+        };
+        if self.image_path.as_deref() != Some(path.as_path()) {
+            self.flash(i18n::tr("Loading..."), 900);
+            return false;
+        }
+        let key = slide_key(&path);
+        let strokes = match self.annotations.get(&key) {
+            Some(sa) if !sa.strokes.is_empty() => sa.strokes.clone(),
+            _ => {
+                self.flash(tl("No annotations to save", "Немає позначок для збереження"), 1100);
+                return false;
+            }
+        };
+        let Some(ref mut img) = self.image else {
+            return false;
+        };
+        if !can_overwrite_annotated_image(img, &path) {
+            let reason = if img.is_svg || img.frames.len() > 1 {
+                tl("Cannot overwrite this file format", "Неможливо перезаписати цей формат файлу")
+            } else if fs::metadata(&path).is_ok_and(|m| m.permissions().readonly()) {
+                tl("File is read-only", "Файл лише для читання")
+            } else {
+                tl("Cannot overwrite this file format", "Неможливо перезаписати цей формат файлу")
+            };
+            self.flash(reason, 1800);
+            return false;
+        }
+        let composited = match composite_annotations_rgba(img.w, img.h, &img.rgba, &strokes) {
+            Ok(buf) => buf,
+            Err(e) => {
+                self.flash(format!("{}: {e}", i18n::tr("Failed")), 2000);
+                return false;
+            }
+        };
+        if let Err(e) = save_annotated_image(&path, img, &composited) {
+            let msg = match e.as_str() {
+                "unsupported_format" => {
+                    tl("Cannot overwrite this file format", "Неможливо перезаписати цей формат файлу").to_string()
+                }
+                "readonly" => tl("File is read-only", "Файл лише для читання").to_string(),
+                _ => format!("{}: {e}", i18n::tr("Failed")),
+            };
+            self.flash(msg, 2200);
+            return false;
+        }
+        img.rgba = composited;
+        img.rebuild_derived();
+        self.thumbs.forget(&path);
+        self.loader.cache_put(path.clone(), img.clone(), self.camera.clone());
+        // Clear ONLY this slide's unsaved annotations; preserve all other slides!
+        self.annotations.remove(&key);
+        self.rebuild_dirty_files();
+        self.sync_window_title();
+        self.flash(i18n::tr("Saved"), 1200);
+        true
+    }
+
+    fn save_all_annotations(&mut self) -> Result<usize, String> {
+        self.finish_active_annotation();
+        let dirty_keys: Vec<PathBuf> = self
+            .annotations
+            .iter()
+            .filter(|(_, sa)| sa.is_dirty())
+            .map(|(k, _)| k.clone())
+            .collect();
+        let mut saved_count = 0usize;
+        let cur_key = self.current_slide_key();
+        for key in dirty_keys {
+            if cur_key.as_ref() == Some(&key) {
+                if self.save_current_annotations() {
+                    saved_count += 1;
+                } else {
+                    return Err(tl(
+                        "Could not save annotations on current picture",
+                        "Не вдалося зберегти позначки на поточному зображенні",
+                    )
+                    .to_string());
+                }
+                continue;
+            }
+            let strokes = match self.annotations.get(&key) {
+                Some(sa) if !sa.strokes.is_empty() => sa.strokes.clone(),
+                _ => continue,
+            };
+            let target_path = self
+                .files
+                .iter()
+                .find(|p| slide_key(p) == key)
+                .cloned()
+                .unwrap_or_else(|| key.clone());
+            let (mut img, cam) = match self.loader.cache_get(&target_path) {
+                Some(pair) => pair,
+                None => (decode_image_file(&target_path)?, read_camera_info(&target_path)),
+            };
+            if !can_overwrite_annotated_image(&img, &target_path) {
+                return Err(format!(
+                    "{}: {}",
+                    target_path
+                        .file_name()
+                        .map(|s| s.to_string_lossy().to_string())
+                        .unwrap_or_default(),
+                    tl("Cannot overwrite this file format", "Неможливо перезаписати цей формат файлу")
+                ));
+            }
+            let composited = composite_annotations_rgba(img.w, img.h, &img.rgba, &strokes)?;
+            save_annotated_image(&target_path, &img, &composited)?;
+            img.rgba = composited;
+            img.rebuild_derived();
+            self.thumbs.forget(&target_path);
+            self.loader.cache_put(target_path, img, cam);
+            self.annotations.remove(&key);
+            saved_count += 1;
+        }
+        self.rebuild_dirty_files();
+        self.sync_window_title();
+        Ok(saved_count)
+    }
+
+    fn request_close(&mut self) {
+        self.finish_active_annotation();
+        let count = self.dirty_slide_count();
+        if count > 0 {
+            self.modal = ModalState::UnsavedAnnotations { count };
+        } else {
+            self.running = false;
+        }
     }
 
     // -----------------------------------------------------------------------
@@ -1261,6 +1649,7 @@ impl ViewerApp {
     }
 
     fn load_current_impl(&mut self, keep_same_view: bool, sync_initial: bool) {
+        self.finish_active_annotation();
         self.stop_video();
         if !keep_same_view {
             if let (Some(ref img), Some(z)) = (&self.image, self.zoom) {
@@ -1442,9 +1831,11 @@ impl ViewerApp {
             }
             return;
         }
+        self.finish_active_annotation();
         let Some(ref mut img) = self.image else {
             return;
         };
+        let (old_w, old_h) = (img.w, img.h);
         let cw = quarter_turns.rem_euclid(4) == 1;
         if cw {
             img.rotate_cw();
@@ -1452,6 +1843,16 @@ impl ViewerApp {
             img.rotate_ccw();
         }
         let (iw, ih) = (img.w, img.h);
+        if let Some(ref p) = self.current_path {
+            let key = slide_key(p);
+            if let Some(sa) = self.annotations.get_mut(&key) {
+                if cw {
+                    sa.rotate_cw(old_w, old_h);
+                } else {
+                    sa.rotate_ccw(old_w, old_h);
+                }
+            }
+        }
         let save_res = if let Some(ref path) = self.current_path {
             save_rotated_image(path, img, quarter_turns)
         } else {
@@ -1472,23 +1873,43 @@ impl ViewerApp {
     }
 
     fn flip(&mut self, horizontal: bool) {
+        self.finish_active_annotation();
         let Some(ref mut img) = self.image else {
             return;
         };
+        let (iw, ih) = (img.w, img.h);
         if horizontal {
             img.flip_h();
+            if let Some(ref p) = self.current_path {
+                if let Some(sa) = self.annotations.get_mut(&slide_key(p)) {
+                    sa.flip_h(iw);
+                }
+            }
             self.flash(i18n::tr("Flipped on screen only"), 1200);
         } else {
             img.flip_v();
+            if let Some(ref p) = self.current_path {
+                if let Some(sa) = self.annotations.get_mut(&slide_key(p)) {
+                    sa.flip_v(ih);
+                }
+            }
             self.flash(i18n::tr("Flipped on screen only"), 1200);
         }
     }
 
     fn copy_image(&mut self) {
+        self.finish_active_annotation();
         let (Some(ref path), Some(ref img)) = (&self.current_path, &self.image) else {
             return;
         };
-        if let Ok(png) = img.to_png_bytes() {
+        let key = slide_key(path);
+        let png_res = if let Some(sa) = self.annotations.get(&key).filter(|a| !a.strokes.is_empty()) {
+            composite_annotations_rgba(img.w, img.h, &img.rgba, &sa.strokes)
+                .and_then(|rgba| rgba_to_png_bytes(img.w, img.h, rgba))
+        } else {
+            img.to_png_bytes()
+        };
+        if let Ok(png) = png_res {
             self.clipboard
                 .set_image(&self.conn, self.win, &self.atoms, path, png);
             self.flash(i18n::tr("Copied"), 900);
@@ -1533,6 +1954,8 @@ impl ViewerApp {
         }
         match move_to_trash(&path) {
             Ok(entry) => {
+                self.annotations.remove(&slide_key(&path));
+                self.rebuild_dirty_files();
                 self.undo_stack.push(UndoAction::Trash(entry));
                 if self.undo_stack.len() > 20 {
                     self.undo_stack.remove(0);
@@ -1613,6 +2036,8 @@ impl ViewerApp {
         self.stop_video();
         match move_file_to_dir(&path, dst_dir) {
             Ok(dest) => {
+                self.annotations.remove(&slide_key(&path));
+                self.rebuild_dirty_files();
                 self.remember_target_folder(dst_dir);
                 self.undo_stack.push(UndoAction::Move {
                     orig_path: path.clone(),
@@ -1929,6 +2354,17 @@ impl ViewerApp {
             .as_ref()
             .is_some_and(|(_, started)| now.duration_since(*started) >= Duration::from_millis(120));
         let video_hud = self.video_player.as_ref().map(|vp| vp.hud_state());
+        let cur_key = self.current_slide_key();
+        let cur_annot = cur_key.as_ref().and_then(|k| self.annotations.get(k));
+        let current_strokes: &[Stroke] = cur_annot.map(|a| a.strokes.as_slice()).unwrap_or(&[]);
+        let current_dirty = cur_annot.is_some_and(SlideAnnotations::is_dirty);
+        let current_can_undo = cur_annot.is_some_and(SlideAnnotations::can_undo);
+        let current_can_redo = cur_annot.is_some_and(SlideAnnotations::can_redo);
+        let current_can_save = self
+            .image
+            .as_ref()
+            .zip(self.current_path.as_deref())
+            .is_some_and(|(img, p)| can_overwrite_annotated_image(img, p));
         let snap = ViewSnapshot {
             win_w: self.win_w,
             win_h: self.win_h,
@@ -1965,6 +2401,16 @@ impl ViewerApp {
             info_scroll_px: self.info_scroll_px,
             modal: &self.modal,
             can_paint: self.can_edit_current(),
+            modern_ui: self.modern_ui,
+            annotate_mode: self.annotate_mode,
+            annot_settings: &self.annot_settings,
+            current_strokes,
+            active_stroke: self.active_stroke.as_ref(),
+            current_dirty,
+            current_can_undo,
+            current_can_redo,
+            current_can_save,
+            dirty_files: &self.dirty_files,
         };
         self.layout = render_frame(
             &mut self.surface,
@@ -2029,7 +2475,16 @@ impl ViewerApp {
                         }
                     }
                 });
-                build_file_menu(have, can_paint, undo_lbl.as_deref(), &self.folder_targets_cache)
+                let can_annotate = self.image.is_some() && self.video_player.is_none();
+                build_file_menu(
+                    have,
+                    can_paint,
+                    can_annotate,
+                    self.annotate_mode,
+                    self.current_is_dirty(),
+                    undo_lbl.as_deref(),
+                    &self.folder_targets_cache,
+                )
             }
             1 => {
                 self.open_with_cache = self
@@ -2143,6 +2598,10 @@ impl ViewerApp {
     fn dispatch_menu_id(&mut self, id: &str) {
         match id {
             "open_dialog" => self.open_file_dialog(),
+            "toggle_annotate" => self.toggle_annotate_mode(),
+            "save_annotations" => {
+                self.save_current_annotations();
+            }
             "make_copy" => self.make_copy_dialog(),
             "copy" => self.copy_image(),
             "copy_path" => self.copy_path(),
@@ -2160,7 +2619,7 @@ impl ViewerApp {
                     self.modal = ModalState::Properties { scroll_px: 0 };
                 }
             }
-            "exit" => self.running = false,
+            "exit" => self.request_close(),
             "toggle_info" => {
                 self.cfg.info_panel = !self.cfg.info_panel;
                 self.cfg.save_keys(&self.cfg_path, &["info_panel"]);
@@ -2353,6 +2812,29 @@ impl ViewerApp {
             HitAction::OverlayExitFull => self.leave_fullscreen(),
             HitAction::RotateLeft => self.rotate(-1),
             HitAction::RotateRight => self.rotate(1),
+            HitAction::ToggleAnnotate => self.toggle_annotate_mode(),
+            HitAction::AnnotTool(tool) => {
+                self.finish_active_annotation();
+                self.annot_settings.tool = tool;
+            }
+            HitAction::AnnotColor(ci) => {
+                self.annot_settings.set_active_color_idx(ci);
+            }
+            HitAction::AnnotSize(sz) => {
+                self.annot_settings.size = sz;
+            }
+            HitAction::AnnotUndo => {
+                self.annot_undo();
+            }
+            HitAction::AnnotRedo => {
+                self.annot_redo();
+            }
+            HitAction::AnnotClear => {
+                self.annot_clear();
+            }
+            HitAction::AnnotSave => {
+                self.save_current_annotations();
+            }
             HitAction::EditInPaint => self.edit_in_paint(),
             HitAction::Delete => self.request_delete(),
             HitAction::PagePrev => self.step_anim_frame(-1),
@@ -2371,6 +2853,21 @@ impl ViewerApp {
             }
             HitAction::ModalDeleteConfirm => {
                 self.execute_delete();
+            }
+            HitAction::ModalSaveAll => {
+                self.modal = ModalState::None;
+                match self.save_all_annotations() {
+                    Ok(_) => {
+                        self.running = false;
+                    }
+                    Err(e) => {
+                        self.flash(e, 2400);
+                    }
+                }
+            }
+            HitAction::ModalDiscard => {
+                self.modal = ModalState::None;
+                self.running = false;
             }
         }
     }
@@ -2489,6 +2986,16 @@ impl ViewerApp {
         st.insert("filmstrip".into(), json!(self.cfg.filmstrip));
         st.insert("fullscreen".into(), json!(self.fullscreen));
         st.insert("slideshow".into(), json!(self.slideshow));
+        st.insert("annotate_mode".into(), json!(self.annotate_mode));
+        st.insert("annot_tool".into(), json!(self.annot_settings.tool.as_str()));
+        st.insert("annot_dirty".into(), json!(self.current_is_dirty()));
+        st.insert("annot_dirty_slides".into(), json!(self.dirty_slide_count()));
+        st.insert(
+            "annot_strokes".into(),
+            json!(self.current_annotations().map(|a| a.strokes.len()).unwrap_or(0)),
+        );
+        st.insert("annot_can_undo".into(), json!(self.current_can_undo()));
+        st.insert("annot_can_redo".into(), json!(self.current_can_redo()));
         st.insert("geometry".into(), json!(self.last_normal_geo));
         st.insert(
             "modal".into(),
@@ -2496,6 +3003,7 @@ impl ViewerApp {
                 ModalState::None => "none",
                 ModalState::Properties { .. } => "properties",
                 ModalState::DeleteConfirm { .. } => "delete_confirm",
+                ModalState::UnsavedAnnotations { .. } => "unsaved_annotations",
                 ModalState::HelpAbout => "help_about",
             }),
         );
@@ -2616,6 +3124,7 @@ impl ViewerApp {
             self.theme_sig = ts;
             self.pal = Palette::from_shell(self.theme_override);
             self.dark_pal = Palette::dark(Some(self.pal.accent));
+            self.modern_ui = shell_theme::effective_ui_style(APP_NAME).is_modern();
             changed = true;
         }
         let fs = config::signature(&shell_theme::fonts_file());
@@ -2639,6 +3148,36 @@ impl ViewerApp {
     // -----------------------------------------------------------------------
     // Event Loop (Zero-Flicker Coalesced Motion + 45 ms Wheel Coalescing)
     // -----------------------------------------------------------------------
+
+    fn apply_scale_change(&mut self, new_scale: f32) {
+        let old_scale = self.scale.max(0.5);
+        self.scale = new_scale;
+        self.info_scroll_px =
+            ((self.info_scroll_px as f32) * (new_scale / old_scale)).round().max(0.0) as i32;
+        self.cursors.release(&self.conn);
+        self.cursors = ThemedCursors::new(&self.conn, self.root, new_scale);
+        self.thumbs.clear();
+        self.hover_action = None;
+        self.press_action = None;
+        self.finish_active_annotation();
+        self.dragging_pan = false;
+        self.space_held = false;
+        self.dragging_nav = false;
+        self.dragging_zoom_slider = false;
+        self.dragging_video_seek = false;
+        self.dragging_video_vol = false;
+        self.zoom_popup_open = false;
+        self.drag_out_pending = None;
+        set_wm_normal_hints(
+            &self.conn,
+            self.win,
+            (0, 0, self.win_w.max(1) as u32, self.win_h.max(1) as u32),
+            (dp(420, new_scale) as u32, dp(300, new_scale) as u32),
+            false,
+        );
+        self.clamp_pan();
+        self.sync_video_window();
+    }
 
     fn run_event_loop(&mut self, max_ms: Option<u64>) {
         let start = Instant::now();
@@ -2721,6 +3260,10 @@ impl ViewerApp {
                         _ => break,
                     },
                 };
+                if let Some(ch) = self.win_scale.on_event(&self.conn, &ev) {
+                    self.apply_scale_change(ch.new);
+                    dirty = true;
+                }
                 match ev {
                     Event::MappingNotify(m) if m.request != Mapping::POINTER => {
                         // setxkbmap / xmodmap at runtime: rebuild the keycode table.
@@ -2775,7 +3318,8 @@ impl ViewerApp {
                         if cm.type_ == self.atoms.wm_protocols
                             && cm.data.as_data32()[0] == self.atoms.wm_delete_window
                         {
-                            self.running = false;
+                            self.request_close();
+                            dirty = true;
                         }
                     }
                     Event::SelectionRequest(req) => {
@@ -2796,6 +3340,12 @@ impl ViewerApp {
                             dirty = true;
                         }
                     }
+                    Event::FocusOut(_) => {
+                        if self.space_held {
+                            self.space_held = false;
+                            dirty = true;
+                        }
+                    }
                     Event::LeaveNotify(_) => {
                         if self.hover_action.is_some() {
                             self.hover_action = None;
@@ -2803,7 +3353,15 @@ impl ViewerApp {
                         }
                     }
                     Event::MotionNotify(mn) => {
-                        latest_motion = Some((mn.event_x as i32, mn.event_y as i32));
+                        let (mx, my) = (mn.event_x as i32, mn.event_y as i32);
+                        if self.active_eraser || self.active_stroke.as_ref().is_some_and(|_| self.annot_settings.tool.is_freehand()) {
+                            self.mouse_pos = (mx, my);
+                            if self.update_active_annotation(mx, my) {
+                                dirty = true;
+                            }
+                        } else {
+                            latest_motion = Some((mx, my));
+                        }
                     }
                     Event::ButtonPress(bp) => {
                         if pending_nav_delta != 0 {
@@ -2832,6 +3390,11 @@ impl ViewerApp {
                             }
                         }
                         if self.handle_button_release(br.detail, br.event_x as i32, br.event_y as i32) {
+                            dirty = true;
+                        }
+                    }
+                    Event::KeyRelease(kr) => {
+                        if self.handle_key_release(kr.detail) {
                             dirty = true;
                         }
                     }
@@ -3011,6 +3574,12 @@ impl ViewerApp {
                 return false;
             }
         }
+        if self.active_stroke.is_some() || self.active_eraser {
+            if self.update_active_annotation(mx, my) {
+                dirty = true;
+            }
+            return dirty;
+        }
         if self.dragging_pan {
             let dx = (mx - self.drag_last.0) as f32;
             let dy = (my - self.drag_last.1) as f32;
@@ -3040,6 +3609,21 @@ impl ViewerApp {
             CursorKind::Pointer
         } else if new_hover.is_some() {
             CursorKind::Default
+        } else if self.layout.canvas_rect.contains(mx, my)
+            && self.annotate_mode
+            && self.video_player.is_none()
+            && self.image.is_some()
+            && !self.slideshow
+        {
+            if self.space_held {
+                if self.pannable() {
+                    CursorKind::OpenHand
+                } else {
+                    CursorKind::Default
+                }
+            } else {
+                CursorKind::Crosshair
+            }
         } else if self.layout.canvas_rect.contains(mx, my) && self.pannable() && !self.slideshow {
             CursorKind::OpenHand
         } else {
@@ -3071,8 +3655,17 @@ impl ViewerApp {
             return true;
         }
 
-        // Middle click: toggle Fit <-> 100% around cursor
+        // Middle click: pan while annotating, or toggle Fit <-> 100% around cursor otherwise
         if detail == 2 && self.modal == ModalState::None && self.layout.canvas_rect.contains(mx, my) && !self.slideshow {
+            if self.annotate_mode && self.video_player.is_none() && self.image.is_some() {
+                if self.pannable() {
+                    self.dragging_pan = true;
+                    self.pan_button = 2;
+                    self.drag_last = (mx, my);
+                    self.cursors.set(&self.conn, self.win, CursorKind::ClosedHand);
+                }
+                return true;
+            }
             let anchor = (
                 (mx - self.layout.canvas_rect.x) as f32,
                 (my - self.layout.canvas_rect.y) as f32,
@@ -3095,6 +3688,8 @@ impl ViewerApp {
                         self.current_path.is_some(),
                         self.image.is_some(),
                         self.can_edit_current(),
+                        self.annotate_mode,
+                        self.current_is_dirty(),
                         self.fullscreen,
                         !self.files.is_empty(),
                         animated,
@@ -3181,8 +3776,20 @@ impl ViewerApp {
             }
         }
 
-        // Canvas click: double-click toggles fullscreen, drag pans when zoomed
+        // Canvas click: annotate when markup mode is ON; otherwise double-click fullscreen / pan / drag-out
         if self.layout.canvas_rect.contains(mx, my) {
+            if self.annotate_mode && self.video_player.is_none() && self.image.is_some() && !self.slideshow {
+                if self.space_held {
+                    if self.pannable() {
+                        self.dragging_pan = true;
+                        self.pan_button = 1;
+                        self.drag_last = (mx, my);
+                        self.cursors.set(&self.conn, self.win, CursorKind::ClosedHand);
+                    }
+                    return true;
+                }
+                return self.start_annotation_at(mx, my);
+            }
             let now = Instant::now();
             let dist = (mx - self.last_click_pos.0).abs() + (my - self.last_click_pos.1).abs();
             if now.duration_since(self.last_click_at).as_millis() < DOUBLE_CLICK_MS && dist < dp(12, self.scale) {
@@ -3194,6 +3801,7 @@ impl ViewerApp {
             self.last_click_pos = (mx, my);
             if self.pannable() && !self.slideshow && !state.contains(KeyButMask::MOD1) {
                 self.dragging_pan = true;
+                self.pan_button = 1;
                 self.drag_last = (mx, my);
                 self.cursors.set(&self.conn, self.win, CursorKind::ClosedHand);
             } else if self.current_path.is_some() && !self.slideshow {
@@ -3205,10 +3813,25 @@ impl ViewerApp {
     }
 
     fn handle_button_release(&mut self, detail: u8, mx: i32, my: i32) -> bool {
+        if detail == 2 && self.dragging_pan && self.pan_button == 2 {
+            self.dragging_pan = false;
+            let cur = if self.annotate_mode && self.layout.canvas_rect.contains(mx, my) {
+                CursorKind::Crosshair
+            } else {
+                CursorKind::Default
+            };
+            self.cursors.set(&self.conn, self.win, cur);
+            return true;
+        }
         if detail != 1 {
             return false;
         }
         let mut dirty = false;
+        if self.active_stroke.is_some() || self.active_eraser {
+            let _ = self.update_active_annotation(mx, my);
+            self.finish_active_annotation();
+            dirty = true;
+        }
         if self.dragging_video_seek {
             self.dragging_video_seek = false;
             dirty = true;
@@ -3237,7 +3860,13 @@ impl ViewerApp {
         }
         if self.dragging_pan {
             self.dragging_pan = false;
-            let cur = if self.pannable() && self.layout.canvas_rect.contains(mx, my) {
+            let cur = if self.annotate_mode && self.layout.canvas_rect.contains(mx, my) {
+                if self.space_held && self.pannable() {
+                    CursorKind::OpenHand
+                } else {
+                    CursorKind::Crosshair
+                }
+            } else if self.pannable() && self.layout.canvas_rect.contains(mx, my) {
                 CursorKind::OpenHand
             } else {
                 CursorKind::Default
@@ -3339,6 +3968,17 @@ impl ViewerApp {
         true
     }
 
+    fn handle_key_release(&mut self, kc: u8) -> bool {
+        if self.pkeys.is_keycode(kc, XK_SPACE) && self.space_held {
+            self.space_held = false;
+            if self.annotate_mode && self.layout.canvas_rect.contains(self.mouse_pos.0, self.mouse_pos.1) && !self.dragging_pan {
+                self.cursors.set(&self.conn, self.win, CursorKind::Crosshair);
+            }
+            return true;
+        }
+        false
+    }
+
     fn handle_key_press(&mut self, kc: u8, state: KeyButMask) -> bool {
         let ctrl = state.contains(KeyButMask::CONTROL);
         let shift = state.contains(KeyButMask::SHIFT);
@@ -3354,6 +3994,13 @@ impl ViewerApp {
             if is(XK_RETURN) || is(XK_KP_ENTER) {
                 match self.modal {
                     ModalState::DeleteConfirm { .. } => self.execute_delete(),
+                    ModalState::UnsavedAnnotations { .. } => {
+                        self.modal = ModalState::None;
+                        match self.save_all_annotations() {
+                            Ok(_) => self.running = false,
+                            Err(e) => self.flash(e, 2400),
+                        }
+                    }
                     _ => self.modal = ModalState::None,
                 }
                 return true;
@@ -3362,6 +4009,12 @@ impl ViewerApp {
         }
 
         if is(XK_ESCAPE) {
+            if self.active_stroke.is_some() || self.active_eraser {
+                self.active_stroke = None;
+                self.active_eraser = false;
+                self.active_erase_batch.clear();
+                return true;
+            }
             if self.dragging_out {
                 self.dragging_out = false;
                 self.drag_out_pending = None;
@@ -3375,12 +4028,16 @@ impl ViewerApp {
                 self.zoom_popup_open = false;
                 return true;
             }
+            if self.annotate_mode {
+                self.toggle_annotate_mode();
+                return true;
+            }
             if self.fullscreen || self.slideshow {
                 self.leave_fullscreen();
                 return true;
             }
-            self.running = false;
-            return false;
+            self.request_close();
+            return true;
         }
 
         if is(XK_F1) {
@@ -3402,6 +4059,19 @@ impl ViewerApp {
             return true;
         }
         if is(XK_SPACE) {
+            if self.annotate_mode
+                && self.video_player.is_none()
+                && !self.slideshow
+                && !self.image.as_ref().is_some_and(|i| i.frames.len() > 1)
+            {
+                if !self.space_held {
+                    self.space_held = true;
+                    if self.pannable() && self.layout.canvas_rect.contains(self.mouse_pos.0, self.mouse_pos.1) {
+                        self.cursors.set(&self.conn, self.win, CursorKind::OpenHand);
+                    }
+                }
+                return true;
+            }
             if let Some(ref mut vp) = self.video_player {
                 vp.toggle_pause();
                 let paused = vp.paused;
@@ -3418,15 +4088,21 @@ impl ViewerApp {
         // Ctrl combinations
         if ctrl {
             if is(XK_Q) || is(XK_W) {
-                self.running = false;
-                return false;
+                self.request_close();
+                return true;
             }
             if is(XK_O) {
                 self.open_file_dialog();
                 return true;
             }
             if is(XK_S) {
-                self.make_copy_dialog();
+                if shift {
+                    self.make_copy_dialog();
+                } else if self.current_is_dirty() || self.annotate_mode {
+                    self.save_current_annotations();
+                } else {
+                    self.make_copy_dialog();
+                }
                 return true;
             }
             if is(XK_C) {
@@ -3442,7 +4118,17 @@ impl ViewerApp {
                 return true;
             }
             if is(XK_Z) {
-                self.undo_delete();
+                if shift {
+                    self.annot_redo();
+                } else if self.current_can_undo() {
+                    self.annot_undo();
+                } else {
+                    self.undo_delete();
+                }
+                return true;
+            }
+            if is(XK_Y) {
+                self.annot_redo();
                 return true;
             }
             if is(XK_0) {
@@ -3535,6 +4221,8 @@ impl ViewerApp {
                 self.flash(i18n::tr(if self.video_muted { "Muted" } else { "Unmuted" }), 800);
                 return true;
             }
+            self.toggle_annotate_mode();
+            return true;
         }
         if is(XK_PAGE_UP) {
             self.navigate(-1);
@@ -3590,7 +4278,11 @@ impl ViewerApp {
             return true;
         }
         if is(XK_H) {
-            self.flip(true);
+            if shift {
+                self.flip(true);
+            } else {
+                self.toggle_annotate_mode();
+            }
             return true;
         }
         if is(XK_V) {
@@ -4338,7 +5030,7 @@ mod tests {
         assert_eq!(i18n::tr(WINDOW_TITLE_BASE), "Переглядач фотографій");
         assert_eq!(i18n::tr("Loading..."), "Завантаження...");
         assert_eq!(crate::media::mime_for_ext("png").0, "Зображення PNG");
-        let fmenu = build_file_menu(true, true, None, &[]);
+        let fmenu = build_file_menu(true, true, true, false, false, None, &[]);
         assert_eq!(item_label(&fmenu[0]), "Відкрити...");
         assert_eq!(item_label(&build_view_menu(&ViewerConfig::default(), false, true)[0]), "Панель відомостей");
         assert_eq!(item_label(&build_slideshow_menu(true, &ViewerConfig::default())[0]), "Відтворити");
@@ -4468,6 +5160,106 @@ mod tests {
         if rc == 0 {
             let _ = open_error_headline(&fifo);
         }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn scale_change_invalidates_thumb_cache_and_tracks_window_scale() {
+        use crate::media::ThumbPixmap;
+        use nfua_common_rs::monitor_scale::WindowScaleValue;
+        let mut ws = WindowScale::detached(42, 2.0);
+        let mut thumbs = ThumbCache::new(16);
+        let p = PathBuf::from("/tmp/sample.png");
+        thumbs.insert(
+            p.clone(),
+            Some(ThumbPixmap { w: 168, h: 128, rgba: vec![255; 168 * 128 * 4] }),
+        );
+        assert!(thumbs.contains(&p));
+        for &(pct, want) in &[(100u16, 1.0f32), (150, 1.5), (200, 2.0)] {
+            let ch = ws.apply(WindowScaleValue { pct, gen: 1, monitor: 1 }).expect("change");
+            assert!((ch.new - want).abs() < 1e-4);
+            thumbs.clear();
+            assert!(!thumbs.contains(&p));
+            let bw = dp(84, ch.new).max(16) as u32;
+            let bh = dp(64, ch.new).max(16) as u32;
+            thumbs.insert(
+                p.clone(),
+                Some(ThumbPixmap { w: bw, h: bh, rgba: vec![0; (bw * bh * 4) as usize] }),
+            );
+            assert_eq!(thumbs.get_cached(&p).unwrap().w, bw);
+        }
+        let src = include_str!("lib.rs");
+        let code = src.split("#[cfg(test)]").next().unwrap();
+        assert!(code.contains("WindowScale::attach(&conn, root, win, scale)"));
+        assert!(code.contains("self.win_scale.on_event(&self.conn, &ev)"));
+    }
+
+    #[test]
+    fn test_save_annotated_image_formats_and_svg_guard() {
+        let dir = env::temp_dir().join(format!(
+            "nfua-rust-lab-annot-fmt-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        // Build a 120x80 solid dark-slate image and encode as PNG, JPEG, WebP, BMP
+        let base_img = image::RgbaImage::from_pixel(120, 80, image::Rgba([30, 40, 60, 255]));
+        let mut hl = Stroke::new_for_tool(
+            AnnotTool::Highlighter,
+            (10.0, 40.0),
+            crate::annotate::ANNOT_COLORS[1],
+            18.0,
+        )
+        .unwrap();
+        hl.update_drag((110.0, 40.0));
+
+        for (ext, fmt) in [
+            ("png", image::ImageFormat::Png),
+            ("jpg", image::ImageFormat::Jpeg),
+            ("webp", image::ImageFormat::WebP),
+            ("bmp", image::ImageFormat::Bmp),
+        ] {
+            let p = dir.join(format!("sample.{ext}"));
+            if fmt == image::ImageFormat::Jpeg {
+                let rgb = image::DynamicImage::ImageRgba8(base_img.clone()).to_rgb8();
+                rgb.save_with_format(&p, fmt).unwrap();
+            } else {
+                base_img.save_with_format(&p, fmt).unwrap();
+            }
+            let decoded = decode_image_file(&p).unwrap();
+            assert!(can_overwrite_annotated_image(&decoded, &p), "should allow {ext}");
+            let comp = composite_annotations_rgba(decoded.w, decoded.h, &decoded.rgba, &[hl.clone()]).unwrap();
+            save_annotated_image(&p, &decoded, &comp).unwrap();
+
+            // Re-decode from disk and verify yellow highlight is baked in at (60, 40)
+            let reloaded = decode_image_file(&p).unwrap();
+            let off = (40 * reloaded.w as usize + 60) * 4;
+            assert!(
+                reloaded.rgba[off] > 100 && reloaded.rgba[off + 1] > 100,
+                "{ext}: highlight pixel must be composited on disk, got {:?}",
+                &reloaded.rgba[off..off + 4]
+            );
+            // Unpainted corner (4, 4) stays dark slate
+            let c_off = (4 * reloaded.w as usize + 4) * 4;
+            assert!(
+                reloaded.rgba[c_off] < 60 && reloaded.rgba[c_off + 1] < 70,
+                "{ext}: unpainted corner must remain untouched, got {:?}",
+                &reloaded.rgba[c_off..c_off + 4]
+            );
+        }
+
+        // SVG must NOT be overwritable
+        let svg_p = dir.join("vec.svg");
+        fs::write(
+            &svg_p,
+            r##"<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64"><rect width="64" height="64" fill="#224466"/></svg>"##,
+        )
+        .unwrap();
+        let svg_dec = decode_image_file(&svg_p).unwrap();
+        assert!(!can_overwrite_annotated_image(&svg_dec, &svg_p));
+        assert!(save_annotated_image(&svg_p, &svg_dec, &svg_dec.rgba).is_err());
 
         let _ = fs::remove_dir_all(&dir);
     }

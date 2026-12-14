@@ -363,7 +363,7 @@ for raw in sys.stdin:
         );
     }
 
-    // Navigate to hosted Services snap-in & verify full embed protocol + merged menus + agent-session safety gate
+    // Navigate to hosted Services snap-in & verify full embed protocol + merged menus + CLAUDE* safety gate
     assert_eq!(
         ipc::ask(&sock, "NODE\tservices", Duration::from_secs(2)),
         AskResult::Reply("OK".to_string())

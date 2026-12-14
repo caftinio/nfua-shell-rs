@@ -30,6 +30,7 @@ use nfua_common_rs::i18n;
 use nfua_common_rs::icon_loader::IconLoader;
 use nfua_common_rs::inotify::FileWatcher;
 use nfua_common_rs::ipc::{self, AskResult, InstanceLock, LineServer};
+use nfua_common_rs::monitor_scale::WindowScale;
 use nfua_common_rs::shm_surface::{self, PhysicalKeys};
 use nfua_common_rs::text::TextEngine;
 use nfua_common_rs::theme::{self, ThemeCache, ThemeMode, ThemeTarget};
@@ -46,9 +47,10 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
 use x11rb::connection::Connection;
-use x11rb::protocol::xproto::{ConnectionExt, EventMask, KeyButMask, Window};
+use x11rb::protocol::xproto::{AtomEnum, ConnectionExt, EventMask, KeyButMask, PropMode, Window};
 use x11rb::protocol::Event;
 use x11rb::rust_connection::RustConnection;
+use x11rb::wrapper::ConnectionExt as WrapperConnectionExt;
 
 const HELP_TEXT: &str = "\
 The Fonts folder and the Font Viewer (nfua-fontmgr).
@@ -322,7 +324,13 @@ fn run_shot(parsed: &ParsedArgs, out_png: &Path) -> Result<(), String> {
     i18n::reload_active_locale();
     let (conn, screen_num) =
         RustConnection::connect(None).map_err(|e| format!("X11 connect: {e}"))?;
-    let scale = shm_surface::detect_scale_strict(Some(&conn), screen_num);
+    let geom_store = WindowGeomStore::for_app(SHORT)
+        .unwrap_or_else(|_| WindowGeomStore::from_path(appconf::options_file().with_file_name("windows.json")));
+    let fallback_scale = shm_surface::detect_scale_strict(Some(&conn), screen_num);
+    let place_hint = geom_store
+        .load("main", fallback_scale)
+        .map(|g| (g.x + g.w as i32 / 2, g.y + g.h as i32 / 2));
+    let scale = WindowScale::guess(&conn, screen_num, place_hint);
     let snap = theme::current_theme();
     let mode = parsed.theme_override.unwrap_or(snap.apps_mode);
     let pal = Palette::from_mode(mode, &snap.accent);
@@ -409,7 +417,14 @@ fn run_gui(
     i18n::reload_active_locale();
     let (conn, screen_num) =
         RustConnection::connect(None).map_err(|e| format!("X11 connect: {e}"))?;
-    let scale = shm_surface::detect_scale_strict(Some(&conn), screen_num);
+    let geom_store = WindowGeomStore::for_app(SHORT)
+        .unwrap_or_else(|_| WindowGeomStore::from_path(appconf::options_file().with_file_name("windows.json")));
+    let fallback_scale = shm_surface::detect_scale_strict(Some(&conn), screen_num);
+    let place_hint = geom_store
+        .load("main", fallback_scale)
+        .map(|g| (g.x + g.w as i32 / 2, g.y + g.h as i32 / 2));
+    let scale = WindowScale::guess(&conn, screen_num, place_hint);
+    let scale_cell = std::cell::Cell::new(scale);
 
     let mut theme_cache = ThemeCache::new();
     let mut theme_sig = config::signature(&theme::theme_file());
@@ -434,8 +449,6 @@ fn run_gui(
     let mut cursors = CursorManager::new(&conn, screen_num, scale);
     let mut clip = ClipboardManager::new(&conn)?;
     let mut xdnd = XdndTarget::new(&conn)?;
-    let geom_store = WindowGeomStore::for_app(SHORT)
-        .unwrap_or_else(|_| WindowGeomStore::from_path(appconf::options_file().with_file_name("windows.json")));
 
     // Watch theme, smoothing, hidden list, and user font dir via inotify (zero polling!)
     let watch_paths = vec![
@@ -467,11 +480,12 @@ fn run_gui(
         let mut f = FontsFolderWin::open(
             &conn,
             screen_num,
-            scale,
+            scale_cell.get(),
             vm,
             &geom_store,
             window_event_mask(),
         )?;
+        let fscale = f.scale;
         let _ = xdnd.advertise(&conn, f.window_id());
         if let Some(ref pt) = parsed.preview_text {
             f.custom_preview_open = true;
@@ -481,7 +495,7 @@ fn run_gui(
             f.select_names(std::slice::from_ref(sel));
         }
         // Paint initial frame BEFORE mapping -> zero flash!
-        f.render(&conn, text_eng, faces, pal, scale, false);
+        f.render(&conn, text_eng, faces, pal, fscale, false);
         let _ = conn.map_window(f.window_id());
         let _ = f.surf.present(&conn, f.win.window, f.win.gc, f.win.depth);
         let _ = conn.flush();
@@ -513,12 +527,13 @@ fn run_gui(
             window_geom::query_outer_geometry(&conn, f.win.root, f.win.window)
                 .map(|(x, y, _, _)| (x, y))
         });
+        let vscale = folder.as_ref().map(|f| f.scale).unwrap_or_else(|| scale_cell.get());
         let mut v = FontViewerWin::open(
             &conn,
             screen_num,
             abs,
             idx,
-            scale,
+            vscale,
             viewers.len(),
             parent_pos,
             window_event_mask(),
@@ -528,7 +543,7 @@ fn run_gui(
             v.mark_dirty();
         }
         // Paint initial frame BEFORE mapping -> zero flash!
-        v.render(&conn, text_eng, faces, pal, scale, false);
+        v.render(&conn, text_eng, faces, pal, v.scale, false);
         let _ = conn.map_window(v.window_id());
         let _ = v.surf.present(&conn, v.win.window, v.win.gc, v.win.depth);
         let _ = conn.flush();
@@ -575,6 +590,64 @@ fn run_gui(
                     break;
                 }
             };
+            if let Some(ref mut f) = folder {
+                if let Some(ch) = f.win_scale.on_event(&conn, &ev) {
+                    let ratio = if ch.old > 0.0 { ch.new / ch.old } else { 1.0 };
+                    f.scale = ch.new;
+                    scale_cell.set(ch.new);
+                    icons.clear();
+                    faces.clear_caches();
+                    cursors.release(&conn);
+                    cursors = CursorManager::new(&conn, screen_num, f.scale);
+                    let min_w = (640.0 * f.scale).round().max(1.0) as u32;
+                    let min_h = (420.0 * f.scale).round().max(1.0) as u32;
+                    let mut hints = [0u32; 18];
+                    hints[0] = 1 << 4; // PMinSize
+                    hints[5] = min_w;
+                    hints[6] = min_h;
+                    let _ = conn.change_property32(
+                        PropMode::REPLACE,
+                        f.window_id(),
+                        AtomEnum::WM_NORMAL_HINTS,
+                        AtomEnum::WM_SIZE_HINTS,
+                        &hints,
+                    );
+                    f.scroll_y = ((f.scroll_y as f32) * ratio).round().max(0.0) as i32;
+                    f.sb_drag_offset = None;
+                    f.hover_pos = (-1, -1);
+                    folder_dirty = true;
+                }
+            }
+            for (vi, v) in viewers.iter_mut().enumerate() {
+                if let Some(ch) = v.win_scale.on_event(&conn, &ev) {
+                    let ratio = if ch.old > 0.0 { ch.new / ch.old } else { 1.0 };
+                    v.scale = ch.new;
+                    icons.clear();
+                    faces.clear_caches();
+                    cursors.release(&conn);
+                    cursors = CursorManager::new(&conn, screen_num, v.scale);
+                    let min_w = (440.0 * v.scale).round().max(1.0) as u32;
+                    let min_h = (320.0 * v.scale).round().max(1.0) as u32;
+                    let mut hints = [0u32; 18];
+                    hints[0] = 1 << 4; // PMinSize
+                    hints[5] = min_w;
+                    hints[6] = min_h;
+                    let _ = conn.change_property32(
+                        PropMode::REPLACE,
+                        v.window_id(),
+                        AtomEnum::WM_NORMAL_HINTS,
+                        AtomEnum::WM_SIZE_HINTS,
+                        &hints,
+                    );
+                    v.scroll_y = ((v.scroll_y as f32) * ratio).round().max(0.0) as i32;
+                    v.sb_drag_offset = None;
+                    v.hover_pos = (-1, -1);
+                    v.mark_dirty();
+                    if vi < viewer_dirty.len() {
+                        viewer_dirty[vi] = true;
+                    }
+                }
+            }
             match ev {
                 Event::Expose(e) => {
                     if e.count == 0 {
@@ -681,15 +754,16 @@ fn run_gui(
 
                     // Mouse wheel: every event scrolls a small natural step (never coalesced)
                     if let Some(dir) = WheelCoalescer::dir_from_button(e.detail) {
-                        let step = ((20.0 * scale).round() as i32) * (-dir);
                         if let Some(ref mut f) = folder {
                             if f.window_id() == e.event {
+                                let step = ((20.0 * f.scale).round() as i32) * (-dir);
                                 f.scroll_by(step);
                                 folder_dirty = true;
                             }
                         }
                         if let Some(vi) = viewers.iter().position(|v| v.window_id() == e.event)
                         {
+                            let step = ((20.0 * viewers[vi].scale).round() as i32) * (-dir);
                             viewers[vi].scroll_by(step);
                             viewer_dirty[vi] = true;
                         }
@@ -729,7 +803,7 @@ fn run_gui(
                                 &mut faces,
                                 &mut icons,
                                 &pal,
-                                scale,
+                                f.scale,
                             );
                             if dirty {
                                 folder_dirty = true;
@@ -740,6 +814,7 @@ fn run_gui(
                     if let Some(vi) = viewers.iter().position(|v| v.window_id() == e.event) {
                         if e.detail == 1 {
                             let before_inst = viewers[vi].installs;
+                            let vscale = viewers[vi].scale;
                             let (dirty, db_changed) = viewers[vi].handle_button_press(
                                 &conn,
                                 screen_num,
@@ -751,7 +826,7 @@ fn run_gui(
                                 &mut text_eng,
                                 &mut icons,
                                 &pal,
-                                scale,
+                                vscale,
                             );
                             if dirty {
                                 viewer_dirty[vi] = true;
@@ -803,7 +878,7 @@ fn run_gui(
                                 &mut faces,
                                 &mut clip,
                                 &pal,
-                                scale,
+                                f.scale,
                             );
                             if dirty {
                                 folder_dirty = true;
@@ -812,7 +887,8 @@ fn run_gui(
                         }
                     }
                     if let Some(vi) = viewers.iter().position(|v| v.window_id() == e.event) {
-                        if viewers[vi].handle_key(keysym, shift, ctrl, &conn, &mut clip, scale) {
+                        let vscale = viewers[vi].scale;
+                        if viewers[vi].handle_key(keysym, shift, ctrl, &conn, &mut clip, vscale) {
                             viewer_dirty[vi] = true;
                         }
                     }
@@ -846,7 +922,7 @@ fn run_gui(
                                     &mut text_eng,
                                     &mut faces,
                                     &pal,
-                                    scale,
+                                    f.scale,
                                 ) {
                                     installed_this_run += 1;
                                     any_installed = true;
@@ -1116,7 +1192,7 @@ fn run_gui(
         // 6. Close any windows requested to close
         if folder.as_ref().is_some_and(|f| f.closed) {
             if let Some(mut f) = folder.take() {
-                f.save_geometry(&conn, &geom_store, scale);
+                f.save_geometry(&conn, &geom_store, f.scale);
                 f.destroy(&conn);
             }
         }
@@ -1142,12 +1218,14 @@ fn run_gui(
         // 7. Repaint dirty windows
         if folder_dirty {
             if let Some(ref mut f) = folder {
-                f.render(&conn, &mut text_eng, &mut faces, &pal, scale, true);
+                let fs = f.scale;
+                f.render(&conn, &mut text_eng, &mut faces, &pal, fs, true);
             }
         }
         for (i, v) in viewers.iter_mut().enumerate() {
             if viewer_dirty.get(i).copied().unwrap_or(false) {
-                v.render(&conn, &mut text_eng, &mut faces, &pal, scale, true);
+                let vs = v.scale;
+                v.render(&conn, &mut text_eng, &mut faces, &pal, vs, true);
             }
         }
 
@@ -1261,5 +1339,28 @@ mod tests {
         assert_eq!(ViewMode::from_str("details").as_str(), "details");
         assert_eq!(ViewMode::from_str("icons").as_str(), "icons");
         assert_eq!(ViewMode::from_str("other").as_str(), "icons");
+    }
+
+    #[test]
+    fn scale_change_updates_window_scale_across_scales() {
+        use nfua_common_rs::monitor_scale::{WindowScale, WindowScaleValue};
+        let mut ws = WindowScale::detached(1, 2.0);
+        for &(pct, want) in &[(100u16, 1.0f32), (150, 1.5), (200, 2.0)] {
+            let ch = ws
+                .apply(WindowScaleValue { pct, gen: 1, monitor: 1 })
+                .expect("scale change");
+            assert!((ch.new - want).abs() < 1e-4);
+            let min_w = (640.0 * ch.new).round() as u32;
+            let min_h = (420.0 * ch.new).round() as u32;
+            assert_eq!(min_w, (640.0 * want).round() as u32);
+            assert_eq!(min_h, (420.0 * want).round() as u32);
+        }
+        let fsrc = include_str!("folder_ui.rs");
+        let vsrc = include_str!("viewer_ui.rs");
+        let lsrc = include_str!("lib.rs").split("#[cfg(test)]").next().unwrap();
+        assert!(fsrc.contains("WindowScale::attach(conn, win.root, win.window, scale)"));
+        assert!(vsrc.contains("WindowScale::attach(conn, win.root, win.window, scale)"));
+        assert!(lsrc.contains("f.win_scale.on_event(&conn, &ev)"));
+        assert!(lsrc.contains("v.win_scale.on_event(&conn, &ev)"));
     }
 }

@@ -4065,14 +4065,22 @@ fn draw_sharp_slider(
 
 /// Square scrollbar: `shown` of `total` rows from `first`.
 fn draw_scrollbar(surf: &mut ShmSurface, r: [i32; 4], first: usize, shown: usize, total: usize, rail: Rgb, thumb: Rgb) {
-    if r[2] <= 0 || total <= shown || total == 0 {
+    let min_thumb = (r[2] * 2).max(12);
+    let Some(sb) = nfua_common_rs::scrollbar::VScrollbar::from_counts(
+        r[0],
+        r[1],
+        r[2],
+        r[3],
+        shown as i32,
+        total as i32,
+        first as i32,
+        min_thumb,
+        r[2].max(14),
+    ) else {
         return;
-    }
-    surf.fill_rect(r[0], r[1], r[2], r[3], rail);
-    let th = ((r[3] as f32) * shown as f32 / total as f32).round().max(r[2] as f32 * 2.0) as i32;
-    let span = (r[3] - th).max(0);
-    let ty = r[1] + ((span as f32) * first as f32 / (total - shown) as f32).round() as i32;
-    surf.fill_rect(r[0], ty, r[2], th.min(r[3]), thumb);
+    };
+    surf.fill_rect(sb.track_x, sb.track_y, sb.track_w, sb.track_h, rail);
+    surf.fill_rect(sb.track_x, sb.thumb_y, sb.track_w, sb.thumb_h, thumb);
 }
 
 /// Slider value (0..=`max`) under `mx`.
@@ -4340,6 +4348,7 @@ pub struct VolumeFlyoutPopup {
     pub noise: Option<NoiseFilterState>,
     pub dragging_mic: bool,
     pub dragging_rec: Option<usize>,
+    dragging_bar: Option<(MenuKind, nfua_common_rs::scrollbar::VScrollbar, i32)>,
     focus: Option<Focus>,
     /// Highest level a slider reaches (100–150, `volume_boost_max`).
     pub boost_max: u16,
@@ -4404,6 +4413,7 @@ impl VolumeFlyoutPopup {
             noise: None,
             dragging_mic: false,
             dragging_rec: None,
+            dragging_bar: None,
             focus: None,
             boost_max: 100,
             server_down: false,
@@ -5981,7 +5991,40 @@ impl VolumeFlyoutPopup {
         }
     }
 
+    fn list_scrollbar(&self, kind: MenuKind) -> Option<nfua_common_rs::scrollbar::VScrollbar> {
+        let (bar, scroll, shown, total) = match kind {
+            MenuKind::App => (self.app_bar_rect, self.app_scroll, MAX_APP_ROWS, self.streams.len()),
+            MenuKind::Rec => (self.rec_bar_rect, self.rec_scroll, MAX_REC_ROWS, self.recs.len()),
+        };
+        if bar[2] <= 0 || total <= shown {
+            return None;
+        }
+        let min_thumb = (bar[2] * 2).max(12);
+        let min_hit = (bar[2] * 3).max(14);
+        nfua_common_rs::scrollbar::VScrollbar::from_counts(
+            bar[0],
+            bar[1],
+            bar[2],
+            bar[3],
+            shown as i32,
+            total as i32,
+            scroll as i32,
+            min_thumb,
+            min_hit,
+        )
+    }
+
     pub fn handle_motion(&mut self, mx: i32, my: i32) -> (bool, Option<u8>) {
+        if let Some((kind, sb, grab)) = self.dragging_bar {
+            let next = sb.drag_scroll(my, grab) as usize;
+            let slot = match kind {
+                MenuKind::App => &mut self.app_scroll,
+                MenuKind::Rec => &mut self.rec_scroll,
+            };
+            let changed = *slot != next;
+            *slot = next;
+            return (changed, None);
+        }
         if self.dragging_slider {
             // The taskbar knows the current level; the guard only needs to know it is <= 100.
             let v = self.guarded_value(self.track_rect, mx, 0);
@@ -6020,6 +6063,7 @@ impl VolumeFlyoutPopup {
             || self.dragging_stream.is_some()
             || self.dragging_rec.is_some()
             || self.dragging_mic
+            || self.dragging_bar.is_some()
             || self.menu.is_some()
             || self.pressed.is_some()
     }
@@ -6097,6 +6141,20 @@ impl VolumeFlyoutPopup {
         self.pressed = None;
         self.focus = None;
         if self.menu.is_none() {
+            for kind in [MenuKind::App, MenuKind::Rec] {
+                if let Some((sb, (grab, jumped))) =
+                    self.list_scrollbar(kind).and_then(|sb| sb.on_press(mx, my).map(|r| (sb, r)))
+                {
+                    self.dragging_bar = Some((kind, sb, grab));
+                    if let Some(next) = jumped {
+                        match kind {
+                            MenuKind::App => self.app_scroll = next as usize,
+                            MenuKind::Rec => self.rec_scroll = next as usize,
+                        }
+                    }
+                    return VolumeFlyoutHit::StreamChanged;
+                }
+            }
             if hit(self.track_rect) {
                 self.dragging_slider = true;
                 let v = self.guarded_value(self.track_rect, mx, 0);
@@ -6133,6 +6191,10 @@ impl VolumeFlyoutPopup {
     /// Left button up: ends a slider drag, or acts on the pressed target when the pointer is
     /// still over it (dragged off = cancelled).
     pub fn handle_release(&mut self, mx: i32, my: i32) -> VolumeFlyoutHit {
+        if self.dragging_bar.take().is_some() {
+            self.pressed = None;
+            return VolumeFlyoutHit::None;
+        }
         if self.dragging_slider || self.dragging_stream.is_some() || self.dragging_rec.is_some() || self.dragging_mic {
             self.dragging_slider = false;
             self.dragging_stream = None;
@@ -6518,6 +6580,7 @@ impl VolumeFlyoutPopup {
         self.dragging_stream = None;
         self.dragging_rec = None;
         self.dragging_mic = false;
+        self.dragging_bar = None;
         self.inputs_open = false;
         self.focus = None;
         self.boost_free = false;
@@ -7903,6 +7966,40 @@ mod tests {
                 }
                 assert_eq!(vol.app_scroll, 4, "stops at the last row ({ctx})");
             }
+        }
+    }
+
+    #[test]
+    fn test_long_lists_scrollbar_thumb_drag_and_track_jump() {
+        for style in [UiStyle::Classic, UiStyle::Modern] {
+            let mut vol = capture_mixer(9, 5);
+            lay(&mut vol, 1.5, style);
+
+            // App list scrollbar: thumb drag (including off-track X) + release + track click jump
+            let app_sb = vol.list_scrollbar(MenuKind::App).expect("app scrollbar");
+            vol.handle_press(app_sb.track_x + 1, app_sb.thumb_y + 2);
+            assert!(vol.busy());
+            let (changed, _) = vol.handle_motion(app_sb.track_x - 30, app_sb.track_y + app_sb.track_h + 40);
+            assert!(changed);
+            assert_eq!(vol.app_scroll, 9 - MAX_APP_ROWS);
+            vol.handle_release(app_sb.track_x - 30, app_sb.track_y + app_sb.track_h + 40);
+            assert!(!vol.busy());
+            // Track click near top jumps back toward 0
+            lay(&mut vol, 1.5, style);
+            let app_sb2 = vol.list_scrollbar(MenuKind::App).expect("app scrollbar scrolled");
+            vol.handle_press(app_sb2.hit_x + 1, app_sb2.track_y + 2);
+            assert_eq!(vol.app_scroll, 0);
+            vol.handle_release(app_sb2.hit_x + 1, app_sb2.track_y + 2);
+
+            // Recording list scrollbar: track click jump + thumb drag
+            let rec_sb = vol.list_scrollbar(MenuKind::Rec).expect("rec scrollbar");
+            vol.handle_press(rec_sb.hit_x + 1, rec_sb.track_y + rec_sb.track_h - 2);
+            assert_eq!(vol.rec_scroll, 5 - MAX_REC_ROWS);
+            let (changed, _) = vol.handle_motion(rec_sb.track_x + 20, rec_sb.track_y - 20);
+            assert!(changed);
+            assert_eq!(vol.rec_scroll, 0);
+            vol.handle_release(rec_sb.track_x + 20, rec_sb.track_y - 20);
+            assert!(!vol.busy());
         }
     }
 

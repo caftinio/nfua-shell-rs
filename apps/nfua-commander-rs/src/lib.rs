@@ -39,6 +39,7 @@ use nfua_common_rs::context_menu::{
 use nfua_common_rs::i18n;
 use nfua_common_rs::inotify::FileWatcher;
 use nfua_common_rs::ipc::{self, AskResult, LineServer};
+use nfua_common_rs::monitor_scale::WindowScale;
 use nfua_common_rs::shm_surface::{
     self, PhysicalKeys, ShmSurface, XK_DOWN, XK_END, XK_ESCAPE, XK_HOME, XK_LEFT, XK_RETURN,
     XK_RIGHT, XK_SPACE, XK_TAB, XK_UP,
@@ -49,9 +50,10 @@ use nfua_common_rs::xcursor::{CursorKind, CursorManager};
 use nfua_common_rs::xdnd::{XdndEvent, XdndTarget};
 use serde_json::{json, Value};
 use x11rb::connection::Connection;
-use x11rb::protocol::xproto::{ConnectionExt, EventMask, KeyButMask, Window};
+use x11rb::protocol::xproto::{AtomEnum, ConnectionExt, EventMask, KeyButMask, PropMode, Window};
 use x11rb::protocol::Event;
 use x11rb::rust_connection::RustConnection;
+use x11rb::wrapper::ConnectionExt as WrapperConnectionExt;
 
 use crate::archive::{
     extract_member_to_temp, is_browsable_archive, stage_members_for_copy, ArchiveCache,
@@ -1332,6 +1334,23 @@ impl CommanderApp {
             &self.right,
             text,
         );
+    }
+
+    fn apply_scale_change(
+        &mut self,
+        new_scale: f32,
+        text: &mut CommanderFontEngine,
+        icons: &mut CommanderIcons,
+    ) {
+        self.scale = new_scale;
+        icons.clear();
+        self.hover = HitTarget::None;
+        self.active_menu = None;
+        self.drag = DragMode::None;
+        self.left.drop_hover_row = None;
+        self.right.drop_hover_row = None;
+        self.relayout(text);
+        self.dirty = true;
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -4448,7 +4467,17 @@ fn __nfua_orig_main() {
         }
     };
     let root = conn.setup().roots[screen_num].root;
-    let scale = shm_surface::detect_scale_strict(Some(&conn), screen_num);
+    let geom_store = WindowGeomStore::for_app(APP_ID).ok();
+    let fallback_scale = shm_surface::detect_scale_strict(Some(&conn), screen_num);
+    let place_hint = if cli_args.shot.is_some() {
+        None
+    } else {
+        geom_store
+            .as_ref()
+            .and_then(|s| s.load("main", fallback_scale))
+            .map(|g| (g.x + g.w as i32 / 2, g.y + g.h as i32 / 2))
+    };
+    let mut scale = WindowScale::guess(&conn, screen_num, place_hint);
 
     // Match twincmd.py: classic TrueType bytecode interpreter (v35) in hard-pixel mode for razor-sharp stems
     let want_hard_pixel = settings.smooth_fonts == Some(false)
@@ -4468,7 +4497,6 @@ fn __nfua_orig_main() {
     let mut icons = CommanderIcons::new();
 
     // Window geometry restore (zero drift, clamped to workarea)
-    let geom_store = WindowGeomStore::for_app(APP_ID).ok();
     let default_w = (1500.0 * scale).round() as u32;
     let default_h = (1000.0 * scale).round() as u32;
     let saved = if cli_args.shot.is_some() {
@@ -4528,6 +4556,7 @@ fn __nfua_orig_main() {
         &format!("{} - {user}@{host}", i18n::tr(APP_NAME)),
     );
     window_geom::set_wm_class(&conn, win.window, "nfua-commander", "NFUACommander");
+    let mut win_scale = WindowScale::attach(&conn, root, win.window, scale);
 
     // Override initial left/right paths from CLI args
     if let Some(p0) = cli_args.paths.first() {
@@ -4769,6 +4798,23 @@ fn __nfua_orig_main() {
         // Drain all queued X11 events (coalescing MotionNotify to eliminate flicker!)
         let mut last_motion: Option<(i32, i32)> = None;
         while let Some(ev) = pending_ev.take().or_else(|| conn.poll_for_event().ok().flatten()) {
+            if let Some(ch) = win_scale.on_event(&conn, &ev) {
+                scale = ch.new;
+                app.apply_scale_change(scale, &mut fonts.panel, &mut icons);
+                let mut hints = [0u32; 18];
+                hints[0] = 1 << 4; // PMinSize
+                hints[5] = (680.0 * scale).round() as u32;
+                hints[6] = (420.0 * scale).round() as u32;
+                let _ = conn.change_property32(
+                    PropMode::REPLACE,
+                    win.window,
+                    AtomEnum::WM_NORMAL_HINTS,
+                    AtomEnum::WM_SIZE_HINTS,
+                    &hints,
+                );
+                cursors.release(&conn);
+                cursors = CursorManager::new(&conn, screen_num, scale);
+            }
             match ev {
                 Event::MotionNotify(m) if m.event == win.window => {
                     last_motion = Some((m.event_x as i32, m.event_y as i32));
@@ -6012,5 +6058,38 @@ mod tests {
         assert!(is_untrusted_desktop_file(Path::new("/tmp/Invoice.desktop")));
         assert!(is_untrusted_appimage(Path::new("/tmp/Tool.AppImage")));
         assert!(!is_untrusted_desktop_file(Path::new("/tmp/notes.txt")));
+    }
+
+    #[test]
+    fn test_window_scale_change_preserves_panes_and_rebuilds_layout() {
+        use nfua_common_rs::monitor_scale::WindowScaleValue;
+        let Some(mut font) = CommanderFontEngine::new(None, None, TextMode::HardPixel) else {
+            return;
+        };
+        let mut icons = CommanderIcons::new();
+        let mut app = CommanderApp::new(CommanderSettings::default(), None, 2.0, 1500, 1000);
+        app.left.path = PathBuf::from("/tmp");
+        app.right.path = PathBuf::from("/etc");
+        app.hover = HitTarget::Splitter;
+        app.drag = DragMode::Splitter;
+
+        let mut ws = WindowScale::detached(15, 2.0);
+        for &(pct, want) in &[(100u16, 1.0f32), (150, 1.5), (200, 2.0)] {
+            let ch = ws.apply(WindowScaleValue { pct, gen: 1, monitor: 1 }).expect("scale change");
+            assert!((ch.new - want).abs() < 1e-4);
+            app.width = (1000.0 * ch.new).round() as i32;
+            app.height = (680.0 * ch.new).round() as i32;
+            app.apply_scale_change(ch.new, &mut font, &mut icons);
+            assert!((app.scale - ch.new).abs() < 1e-4);
+            assert_eq!(app.hover, HitTarget::None);
+            assert_eq!(app.drag, DragMode::None);
+            assert_eq!(app.left.path, PathBuf::from("/tmp"));
+            assert_eq!(app.right.path, PathBuf::from("/etc"));
+            assert!(app.layout.left.bounds.w > 0 && app.layout.right.bounds.w > 0);
+        }
+        let src = include_str!("lib.rs");
+        let code = src.split("\n#[cfg(test)]").next().unwrap();
+        assert!(code.contains("WindowScale::attach(&conn, root, win.window, scale)"));
+        assert!(code.contains("win_scale.on_event(&conn, &ev)"));
     }
 }

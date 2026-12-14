@@ -1723,7 +1723,8 @@ fn render_layers_panel(
             let th_x = px + s(32);
             let th_y = y + (row_h - th_h) / 2;
             if th_y >= list_y && th_y + th_h <= foot_y {
-                draw_layer_thumbnail(surf, layer, st.canvas.w, st.canvas.h, th_x, th_y, th_w, th_h);
+                let active_fp = if is_active { st.select.floating.as_ref() } else { None };
+                draw_layer_thumbnail(surf, layer, active_fp, st.canvas.w, st.canvas.h, th_x, th_y, th_w, th_h);
                 surf.stroke_rect(th_x, th_y, th_w, th_h, line_px, if is_active { pal.accent } else { pal.border });
             }
 
@@ -1786,9 +1787,10 @@ fn render_layers_panel(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn draw_layer_thumbnail(
+pub(crate) fn draw_layer_thumbnail(
     surf: &mut ShmSurface,
     layer: &Layer,
+    floating: Option<&FloatingPiece>,
     cw: u32,
     ch: u32,
     x: i32,
@@ -1803,6 +1805,9 @@ fn draw_layer_thumbnail(
     if src.len() < (cw as usize) * (ch as usize) * 4 || tw <= 0 || th <= 0 {
         return;
     }
+    let fp_valid = floating.filter(|fp| {
+        fp.w > 0 && fp.h > 0 && fp.rgba.len() >= (fp.w as usize) * (fp.h as usize) * 4
+    });
     for row in 0..th {
         let dy = y + row;
         if dy < 0 || dy >= bh {
@@ -1816,13 +1821,23 @@ fn draw_layer_thumbnail(
             }
             let sx = ((col as u64 * cw as u64) / tw as u64).min(cw.saturating_sub(1) as u64) as usize;
             let si = (sy * cw as usize + sx) * 4;
+            let mut px = [src[si], src[si + 1], src[si + 2], src[si + 3]];
+            if let Some(fp) = fp_valid {
+                let fx = sx as i32 - fp.x;
+                let fy = sy as i32 - fp.y;
+                if fx >= 0 && fy >= 0 && fx < fp.w as i32 && fy < fp.h as i32 {
+                    let fi = ((fy as usize) * (fp.w as usize) + (fx as usize)) * 4;
+                    let fpx = [fp.rgba[fi], fp.rgba[fi + 1], fp.rgba[fi + 2], fp.rgba[fi + 3]];
+                    px = crate::canvas::blend_over_rgba(px, fpx);
+                }
+            }
             let di = ((dy as usize) * (bw as usize) + (dx as usize)) * 4;
-            let a = src[si + 3] as u32;
+            let a = px[3] as u32;
             let chk = if (((col >> 2) + (row >> 2)) & 1) == 0 { 245u32 } else { 195u32 };
             if a == 255 {
-                dst[di] = src[si + 2];
-                dst[di + 1] = src[si + 1];
-                dst[di + 2] = src[si];
+                dst[di] = px[2];
+                dst[di + 1] = px[1];
+                dst[di + 2] = px[0];
                 dst[di + 3] = 255;
             } else if a == 0 {
                 dst[di] = chk as u8;
@@ -1831,9 +1846,9 @@ fn draw_layer_thumbnail(
                 dst[di + 3] = 255;
             } else {
                 let inv = 255 - a;
-                dst[di] = ((src[si + 2] as u32 * a + chk * inv + 127) / 255) as u8;
-                dst[di + 1] = ((src[si + 1] as u32 * a + chk * inv + 127) / 255) as u8;
-                dst[di + 2] = ((src[si] as u32 * a + chk * inv + 127) / 255) as u8;
+                dst[di] = ((px[2] as u32 * a + chk * inv + 127) / 255) as u8;
+                dst[di + 1] = ((px[1] as u32 * a + chk * inv + 127) / 255) as u8;
+                dst[di + 2] = ((px[0] as u32 * a + chk * inv + 127) / 255) as u8;
                 dst[di + 3] = 255;
             }
         }
@@ -2273,36 +2288,48 @@ fn render_canvas_viewport(
         }
     }
 
-    // Floating selection / pasted image piece
-    if let Some(fp) = st.select.floating.as_ref().filter(|fp| fp.w > 0 && fp.h > 0 && fp.rgba.len() >= fp.w as usize * fp.h as usize * 4) {
-        let bw = surf.width() as usize;
-        let dst = surf.pixels_mut();
-        let (fx0, fy0) = v.img_to_win(fp.x as f32, fp.y as f32);
-        let (fx1, fy1) = v.img_to_win((fp.x + fp.w as i32) as f32, (fp.y + fp.h as i32) as f32);
-        let px0 = (fx0.floor() as i32).max(v.vx);
-        let py0 = (fy0.floor() as i32).max(v.vy);
-        let px1 = (fx1.ceil() as i32).min(v.vx + v.vw);
-        let py1 = (fy1.ceil() as i32).min(v.vy + v.vh);
-        let inv_z = 1.0 / z;
-        for py in py0..py1 {
-            let sy = (((py as f32 + 0.5 - fy0) * inv_z).floor() as i32).clamp(0, fp.h as i32 - 1);
-            for px in px0..px1 {
-                let sx = (((px as f32 + 0.5 - fx0) * inv_z).floor() as i32).clamp(0, fp.w as i32 - 1);
-                let si = ((sy as usize) * (fp.w as usize) + (sx as usize)) * 4;
-                let a = fp.rgba[si + 3] as u32;
-                if a == 255 {
-                    let di = ((py as usize) * bw + (px as usize)) * 4;
-                    dst[di] = fp.rgba[si + 2];
-                    dst[di + 1] = fp.rgba[si + 1];
-                    dst[di + 2] = fp.rgba[si];
-                    dst[di + 3] = 255;
-                } else if a > 0 {
-                    let di = ((py as usize) * bw + (px as usize)) * 4;
-                    let inv = 255 - a;
-                    dst[di] = ((fp.rgba[si + 2] as u32 * a + dst[di] as u32 * inv + 127) / 255) as u8;
-                    dst[di + 1] = ((fp.rgba[si + 1] as u32 * a + dst[di + 1] as u32 * inv + 127) / 255) as u8;
-                    dst[di + 2] = ((fp.rgba[si] as u32 * a + dst[di + 2] as u32 * inv + 127) / 255) as u8;
-                    dst[di + 3] = 255;
+    // Floating selection / pasted image piece (respects active layer visibility & opacity)
+    let act_layer = st.canvas.active_layer_ref();
+    if act_layer.visible && act_layer.opacity > 0 {
+        if let Some(fp) = st.select.floating.as_ref().filter(|fp| fp.w > 0 && fp.h > 0 && fp.rgba.len() >= fp.w as usize * fp.h as usize * 4) {
+            let layer_op = act_layer.opacity as u32;
+            let bw = surf.width() as usize;
+            let dst = surf.pixels_mut();
+            let (fx0, fy0) = v.img_to_win(fp.x as f32, fp.y as f32);
+            let (fx1, fy1) = v.img_to_win((fp.x + fp.w as i32) as f32, (fp.y + fp.h as i32) as f32);
+            let px0 = (fx0.floor() as i32).max(v.vx);
+            let py0 = (fy0.floor() as i32).max(v.vy);
+            let px1 = (fx1.ceil() as i32).min(v.vx + v.vw);
+            let py1 = (fy1.ceil() as i32).min(v.vy + v.vh);
+            let inv_z = 1.0 / z;
+            for py in py0..py1 {
+                let sy = (((py as f32 + 0.5 - fy0) * inv_z).floor() as i32).clamp(0, fp.h as i32 - 1);
+                for px in px0..px1 {
+                    let sx = (((px as f32 + 0.5 - fx0) * inv_z).floor() as i32).clamp(0, fp.w as i32 - 1);
+                    let si = ((sy as usize) * (fp.w as usize) + (sx as usize)) * 4;
+                    let raw_a = fp.rgba[si + 3] as u32;
+                    if raw_a == 0 {
+                        continue;
+                    }
+                    let a = if layer_op == 255 {
+                        raw_a
+                    } else {
+                        (raw_a * layer_op + 127) / 255
+                    };
+                    if a == 255 {
+                        let di = ((py as usize) * bw + (px as usize)) * 4;
+                        dst[di] = fp.rgba[si + 2];
+                        dst[di + 1] = fp.rgba[si + 1];
+                        dst[di + 2] = fp.rgba[si];
+                        dst[di + 3] = 255;
+                    } else if a > 0 {
+                        let di = ((py as usize) * bw + (px as usize)) * 4;
+                        let inv = 255 - a;
+                        dst[di] = ((fp.rgba[si + 2] as u32 * a + dst[di] as u32 * inv + 127) / 255) as u8;
+                        dst[di + 1] = ((fp.rgba[si + 1] as u32 * a + dst[di + 1] as u32 * inv + 127) / 255) as u8;
+                        dst[di + 2] = ((fp.rgba[si] as u32 * a + dst[di + 2] as u32 * inv + 127) / 255) as u8;
+                        dst[di + 3] = 255;
+                    }
                 }
             }
         }

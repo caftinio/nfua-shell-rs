@@ -228,8 +228,11 @@ fn draw_input(
             pal.text,
         );
         if focused {
-            let cx = (r.x as i32 + pad + w_drawn + 1).min(r.right() as i32 - pad);
-            surf.fill_rect(cx, (r.y + 5.0 * scale) as i32, scale.max(1.0) as i32, (r.h - 10.0 * scale) as i32, pal.select);
+            let cx = (r.x.round() as i32 + pad + w_drawn + 1).min(r.right().round() as i32 - pad);
+            let cy0 = (r.y + 5.0 * scale).round() as i32;
+            let cy1 = (r.bottom() - 5.0 * scale).round() as i32;
+            let cw = scale.round().max(1.0) as i32;
+            surf.fill_rect(cx, cy0, cw, (cy1 - cy0).max(1), pal.select);
         }
     }
 }

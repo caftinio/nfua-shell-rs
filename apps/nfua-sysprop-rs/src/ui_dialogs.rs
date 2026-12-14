@@ -3510,10 +3510,8 @@ pub fn show_performance_dialog(
     let mut tab_rects: Vec<Rect> = Vec::new();
     let mut radio_rects: Vec<Rect> = Vec::new();
     let mut eff_rects: Vec<(usize, Rect)> = Vec::new();
-    let mut eff_scroll = 0usize;
+    let mut eff_sb = EffScrollState::default();
     let mut eff_hover: Option<usize> = None;
-    let mut eff_list = Rect::default();
-    let mut eff_max_scroll = 0usize;
     let mut vm_btn = Rect::default();
     let mut mit_on_r = Rect::default();
     let mut mit_off_r = Rect::default();
@@ -3552,10 +3550,8 @@ pub fn show_performance_dialog(
                  tab_rects: &mut Vec<Rect>,
                  radio_rects: &mut Vec<Rect>,
                  eff_rects: &mut Vec<(usize, Rect)>,
-                 eff_scroll: usize,
+                 eff_sb: &mut EffScrollState,
                  eff_hover: Option<usize>,
-                 eff_list: &mut Rect,
-                 eff_max_scroll: &mut usize,
                  vm_btn: &mut Rect,
                  mit_on_r: &mut Rect,
                  mit_off_r: &mut Rect,
@@ -3585,6 +3581,7 @@ pub fn show_performance_dialog(
 
         radio_rects.clear();
         eff_rects.clear();
+        eff_sb.sb = None;
         let x = pane.x;
         let pw = pane.w;
         let mut cy = pane.y;
@@ -3624,15 +3621,17 @@ pub fn show_performance_dialog(
                 let total = sysinfo::EFFECTS.len();
                 let room = inner.y + inner.h - hint_h - spx(8, s) - iy - inner_pad * 2;
                 let vis = ((room / row_h).max(3) as usize).min(total);
-                *eff_max_scroll = total - vis;
-                let first = eff_scroll.min(*eff_max_scroll);
+                eff_sb.max_scroll = total - vis;
+                eff_sb.scroll = eff_sb.scroll.min(eff_sb.max_scroll);
+                let first = eff_sb.scroll;
                 let lr = Rect::new(inner.x, iy, inner.w, row_h * vis as i32 + inner_pad * 2);
-                *eff_list = lr;
+                eff_sb.list = lr;
                 let lrad = spx(8, s).min((lr.w.min(lr.h) / 2).max(0));
                 fill_rounded_rect(&mut dlg.surf, lr.x, lr.y, lr.w, lr.h, lrad, pal.table);
 
                 let sb_w = spx(12, s);
-                let sb = VScrollbar::from_counts(lr.x + lr.w - b - sb_w - spx(3, s), lr.y + spx(3, s), sb_w, (lr.h - spx(6, s)).max(1), vis as i32, total as i32, first as i32, spx(20, s), sb_w);
+                let sb = VScrollbar::from_counts(lr.x + lr.w - b - sb_w - spx(3, s), lr.y + spx(3, s), sb_w, (lr.h - spx(6, s)).max(1), vis as i32, total as i32, first as i32, spx(20, s), sb_w.max(spx(14, s)));
+                eff_sb.sb = sb;
                 let row_w = lr.w - b * 2 - if sb.is_some() { sb_w + spx(6, s) } else { spx(4, s) };
                 let avail = gate.is_none();
                 let mut ey = lr.y + inner_pad;
@@ -3648,7 +3647,7 @@ pub fn show_performance_dialog(
                     ey += row_h;
                 }
                 if let Some(sb) = sb {
-                    draw_pill_scrollbar(&mut dlg.surf, &sb, false, false, s, pal);
+                    draw_pill_scrollbar(&mut dlg.surf, &sb, eff_sb.hover, eff_sb.drag.is_some(), s, pal);
                 }
                 stroke_rounded_rect(&mut dlg.surf, lr.x, lr.y, lr.w, lr.h, lrad, b, pal.field_border);
                 iy += lr.h + spx(8, s);
@@ -3804,13 +3803,13 @@ pub fn show_performance_dialog(
         dlg.present(ctx.depth);
     };
 
-    paint(&mut dlg, ctx, active_tab, preset_idx, &eff_vals, &eff_base, mit_want_on, &mit_state, hover_tab, &mut tab_rects, &mut radio_rects, &mut eff_rects, eff_scroll, eff_hover, &mut eff_list, &mut eff_max_scroll, &mut vm_btn, &mut mit_on_r, &mut mit_off_r, &mut ok_r, &mut cancel_r, &mut apply_r, &mut vuln_r, &vtbl);
+    paint(&mut dlg, ctx, active_tab, preset_idx, &eff_vals, &eff_base, mit_want_on, &mit_state, hover_tab, &mut tab_rects, &mut radio_rects, &mut eff_rects, &mut eff_sb, eff_hover, &mut vm_btn, &mut mit_on_r, &mut mit_off_r, &mut ok_r, &mut cancel_r, &mut apply_r, &mut vuln_r, &vtbl);
     if let Some(sp) = shot_path {
         let _ = dlg.surf.save_png(sp);
         return;
     }
     dlg.map();
-    paint(&mut dlg, ctx, active_tab, preset_idx, &eff_vals, &eff_base, mit_want_on, &mit_state, hover_tab, &mut tab_rects, &mut radio_rects, &mut eff_rects, eff_scroll, eff_hover, &mut eff_list, &mut eff_max_scroll, &mut vm_btn, &mut mit_on_r, &mut mit_off_r, &mut ok_r, &mut cancel_r, &mut apply_r, &mut vuln_r, &vtbl);
+    paint(&mut dlg, ctx, active_tab, preset_idx, &eff_vals, &eff_base, mit_want_on, &mit_state, hover_tab, &mut tab_rects, &mut radio_rects, &mut eff_rects, &mut eff_sb, eff_hover, &mut vm_btn, &mut mit_on_r, &mut mit_off_r, &mut ok_r, &mut cancel_r, &mut apply_r, &mut vuln_r, &vtbl);
 
     let mut enter_click: Option<Event> = None;
     loop {
@@ -3828,19 +3827,26 @@ pub fn show_performance_dialog(
         match ev {
             Event::Expose(ex) => {
                 if ex.window == dlg.win {
-                    paint(&mut dlg, ctx, active_tab, preset_idx, &eff_vals, &eff_base, mit_want_on, &mit_state, hover_tab, &mut tab_rects, &mut radio_rects, &mut eff_rects, eff_scroll, eff_hover, &mut eff_list, &mut eff_max_scroll, &mut vm_btn, &mut mit_on_r, &mut mit_off_r, &mut ok_r, &mut cancel_r, &mut apply_r, &mut vuln_r, &vtbl);
+                    paint(&mut dlg, ctx, active_tab, preset_idx, &eff_vals, &eff_base, mit_want_on, &mit_state, hover_tab, &mut tab_rects, &mut radio_rects, &mut eff_rects, &mut eff_sb, eff_hover, &mut vm_btn, &mut mit_on_r, &mut mit_off_r, &mut ok_r, &mut cancel_r, &mut apply_r, &mut vuln_r, &vtbl);
                 } else if parent == Some(ex.window) {
                     on_host_expose(ctx.conn);
                 }
             }
             Event::MotionNotify(m) if m.event == dlg.win => {
                 let (x, y) = (m.event_x as i32, m.event_y as i32);
-                if active_tab == 3 && vtbl.sb_drag.is_some() {
-                    if vtbl.sb_motion(vuln_r, true, mit_state.vulnerabilities.len(), ctx.scale, x, y) {
-                        paint(&mut dlg, ctx, active_tab, preset_idx, &eff_vals, &eff_base, mit_want_on, &mit_state, hover_tab, &mut tab_rects, &mut radio_rects, &mut eff_rects, eff_scroll, eff_hover, &mut eff_list, &mut eff_max_scroll, &mut vm_btn, &mut mit_on_r, &mut mit_off_r, &mut ok_r, &mut cancel_r, &mut apply_r, &mut vuln_r, &vtbl);
+                if active_tab == 0 && eff_sb.drag.is_some() {
+                    if eff_sb.on_motion(x, y) {
+                        paint(&mut dlg, ctx, active_tab, preset_idx, &eff_vals, &eff_base, mit_want_on, &mit_state, hover_tab, &mut tab_rects, &mut radio_rects, &mut eff_rects, &mut eff_sb, eff_hover, &mut vm_btn, &mut mit_on_r, &mut mit_off_r, &mut ok_r, &mut cancel_r, &mut apply_r, &mut vuln_r, &vtbl);
                     }
                     continue;
                 }
+                if active_tab == 3 && vtbl.sb_drag.is_some() {
+                    if vtbl.sb_motion(vuln_r, true, mit_state.vulnerabilities.len(), ctx.scale, x, y) {
+                        paint(&mut dlg, ctx, active_tab, preset_idx, &eff_vals, &eff_base, mit_want_on, &mit_state, hover_tab, &mut tab_rects, &mut radio_rects, &mut eff_rects, &mut eff_sb, eff_hover, &mut vm_btn, &mut mit_on_r, &mut mit_off_r, &mut ok_r, &mut cancel_r, &mut apply_r, &mut vuln_r, &vtbl);
+                    }
+                    continue;
+                }
+                let eff_sb_changed = active_tab == 0 && eff_sb.on_motion(x, y);
                 let sb_changed = active_tab == 3
                     && vtbl.sb_motion(vuln_r, true, mit_state.vulnerabilities.len(), ctx.scale, x, y);
                 let nt = tab_rects.iter().position(|r| r.contains(x, y));
@@ -3849,49 +3855,57 @@ pub fn show_performance_dialog(
                 } else {
                     None
                 };
-                if nt != hover_tab || sb_changed || ne != eff_hover {
+                if nt != hover_tab || eff_sb_changed || sb_changed || ne != eff_hover {
                     hover_tab = nt;
                     eff_hover = ne;
-                    paint(&mut dlg, ctx, active_tab, preset_idx, &eff_vals, &eff_base, mit_want_on, &mit_state, hover_tab, &mut tab_rects, &mut radio_rects, &mut eff_rects, eff_scroll, eff_hover, &mut eff_list, &mut eff_max_scroll, &mut vm_btn, &mut mit_on_r, &mut mit_off_r, &mut ok_r, &mut cancel_r, &mut apply_r, &mut vuln_r, &vtbl);
+                    paint(&mut dlg, ctx, active_tab, preset_idx, &eff_vals, &eff_base, mit_want_on, &mit_state, hover_tab, &mut tab_rects, &mut radio_rects, &mut eff_rects, &mut eff_sb, eff_hover, &mut vm_btn, &mut mit_on_r, &mut mit_off_r, &mut ok_r, &mut cancel_r, &mut apply_r, &mut vuln_r, &vtbl);
                 }
             }
             Event::ButtonRelease(br) if br.event == dlg.win && br.detail == 1 => {
-                if vtbl.sb_release(br.event_x as i32, br.event_y as i32) {
-                    paint(&mut dlg, ctx, active_tab, preset_idx, &eff_vals, &eff_base, mit_want_on, &mit_state, hover_tab, &mut tab_rects, &mut radio_rects, &mut eff_rects, eff_scroll, eff_hover, &mut eff_list, &mut eff_max_scroll, &mut vm_btn, &mut mit_on_r, &mut mit_off_r, &mut ok_r, &mut cancel_r, &mut apply_r, &mut vuln_r, &vtbl);
+                let (x, y) = (br.event_x as i32, br.event_y as i32);
+                let c1 = eff_sb.on_release(x, y);
+                let c2 = vtbl.sb_release(x, y);
+                if c1 || c2 {
+                    paint(&mut dlg, ctx, active_tab, preset_idx, &eff_vals, &eff_base, mit_want_on, &mit_state, hover_tab, &mut tab_rects, &mut radio_rects, &mut eff_rects, &mut eff_sb, eff_hover, &mut vm_btn, &mut mit_on_r, &mut mit_off_r, &mut ok_r, &mut cancel_r, &mut apply_r, &mut vuln_r, &vtbl);
                 }
             }
             Event::ButtonPress(bp) if bp.event == dlg.win => {
                 let (x, y) = (bp.event_x as i32, bp.event_y as i32);
                 if let Some(dir) = WheelCoalescer::dir_from_button(bp.detail) {
-                    if active_tab == 0 && eff_list.contains(x, y) {
-                        let next = if dir > 0 { eff_scroll.saturating_sub(1) } else { (eff_scroll + 1).min(eff_max_scroll) };
-                        if next != eff_scroll {
-                            eff_scroll = next;
-                            paint(&mut dlg, ctx, active_tab, preset_idx, &eff_vals, &eff_base, mit_want_on, &mit_state, hover_tab, &mut tab_rects, &mut radio_rects, &mut eff_rects, eff_scroll, eff_hover, &mut eff_list, &mut eff_max_scroll, &mut vm_btn, &mut mit_on_r, &mut mit_off_r, &mut ok_r, &mut cancel_r, &mut apply_r, &mut vuln_r, &vtbl);
+                    if active_tab == 0 && eff_sb.list.contains(x, y) {
+                        let next = if dir > 0 { eff_sb.scroll.saturating_sub(1) } else { (eff_sb.scroll + 1).min(eff_sb.max_scroll) };
+                        if next != eff_sb.scroll {
+                            eff_sb.scroll = next;
+                            paint(&mut dlg, ctx, active_tab, preset_idx, &eff_vals, &eff_base, mit_want_on, &mit_state, hover_tab, &mut tab_rects, &mut radio_rects, &mut eff_rects, &mut eff_sb, eff_hover, &mut vm_btn, &mut mit_on_r, &mut mit_off_r, &mut ok_r, &mut cancel_r, &mut apply_r, &mut vuln_r, &vtbl);
                             // The row under the pointer changed: highlight the new one.
                             let ne = if gate.is_none() { eff_rects.iter().find(|(_, r)| r.contains(x, y)).map(|(i, _)| *i) } else { None };
                             if ne != eff_hover {
                                 eff_hover = ne;
-                                paint(&mut dlg, ctx, active_tab, preset_idx, &eff_vals, &eff_base, mit_want_on, &mit_state, hover_tab, &mut tab_rects, &mut radio_rects, &mut eff_rects, eff_scroll, eff_hover, &mut eff_list, &mut eff_max_scroll, &mut vm_btn, &mut mit_on_r, &mut mit_off_r, &mut ok_r, &mut cancel_r, &mut apply_r, &mut vuln_r, &vtbl);
+                                paint(&mut dlg, ctx, active_tab, preset_idx, &eff_vals, &eff_base, mit_want_on, &mit_state, hover_tab, &mut tab_rects, &mut radio_rects, &mut eff_rects, &mut eff_sb, eff_hover, &mut vm_btn, &mut mit_on_r, &mut mit_off_r, &mut ok_r, &mut cancel_r, &mut apply_r, &mut vuln_r, &vtbl);
                             }
                         }
                     } else if active_tab == 3 && vuln_r.contains(x, y) {
                         let vis = vtbl.visible_count(vuln_r, true, ctx.scale);
                         vtbl.scroll_by(if dir > 0 { -1 } else { 1 }, mit_state.vulnerabilities.len(), vis);
-                        paint(&mut dlg, ctx, active_tab, preset_idx, &eff_vals, &eff_base, mit_want_on, &mit_state, hover_tab, &mut tab_rects, &mut radio_rects, &mut eff_rects, eff_scroll, eff_hover, &mut eff_list, &mut eff_max_scroll, &mut vm_btn, &mut mit_on_r, &mut mit_off_r, &mut ok_r, &mut cancel_r, &mut apply_r, &mut vuln_r, &vtbl);
+                        paint(&mut dlg, ctx, active_tab, preset_idx, &eff_vals, &eff_base, mit_want_on, &mit_state, hover_tab, &mut tab_rects, &mut radio_rects, &mut eff_rects, &mut eff_sb, eff_hover, &mut vm_btn, &mut mit_on_r, &mut mit_off_r, &mut ok_r, &mut cancel_r, &mut apply_r, &mut vuln_r, &vtbl);
                     }
                     continue;
                 }
                 if bp.detail != 1 {
                     continue;
                 }
+                if active_tab == 0 && eff_sb.on_press(x, y) {
+                    paint(&mut dlg, ctx, active_tab, preset_idx, &eff_vals, &eff_base, mit_want_on, &mit_state, hover_tab, &mut tab_rects, &mut radio_rects, &mut eff_rects, &mut eff_sb, eff_hover, &mut vm_btn, &mut mit_on_r, &mut mit_off_r, &mut ok_r, &mut cancel_r, &mut apply_r, &mut vuln_r, &vtbl);
+                    continue;
+                }
                 if active_tab == 3 && vtbl.sb_press(vuln_r, true, mit_state.vulnerabilities.len(), ctx.scale, x, y) {
-                    paint(&mut dlg, ctx, active_tab, preset_idx, &eff_vals, &eff_base, mit_want_on, &mit_state, hover_tab, &mut tab_rects, &mut radio_rects, &mut eff_rects, eff_scroll, eff_hover, &mut eff_list, &mut eff_max_scroll, &mut vm_btn, &mut mit_on_r, &mut mit_off_r, &mut ok_r, &mut cancel_r, &mut apply_r, &mut vuln_r, &vtbl);
+                    paint(&mut dlg, ctx, active_tab, preset_idx, &eff_vals, &eff_base, mit_want_on, &mit_state, hover_tab, &mut tab_rects, &mut radio_rects, &mut eff_rects, &mut eff_sb, eff_hover, &mut vm_btn, &mut mit_on_r, &mut mit_off_r, &mut ok_r, &mut cancel_r, &mut apply_r, &mut vuln_r, &vtbl);
                     continue;
                 }
                 if let Some(t) = tab_rects.iter().position(|r| r.contains(x, y)) {
                     active_tab = t;
-                    paint(&mut dlg, ctx, active_tab, preset_idx, &eff_vals, &eff_base, mit_want_on, &mit_state, hover_tab, &mut tab_rects, &mut radio_rects, &mut eff_rects, eff_scroll, eff_hover, &mut eff_list, &mut eff_max_scroll, &mut vm_btn, &mut mit_on_r, &mut mit_off_r, &mut ok_r, &mut cancel_r, &mut apply_r, &mut vuln_r, &vtbl);
+                    eff_sb.drag = None;
+                    paint(&mut dlg, ctx, active_tab, preset_idx, &eff_vals, &eff_base, mit_want_on, &mit_state, hover_tab, &mut tab_rects, &mut radio_rects, &mut eff_rects, &mut eff_sb, eff_hover, &mut vm_btn, &mut mit_on_r, &mut mit_off_r, &mut ok_r, &mut cancel_r, &mut apply_r, &mut vuln_r, &vtbl);
                     continue;
                 }
                 if cancel_r.contains(x, y) {
@@ -3903,7 +3917,7 @@ pub fn show_performance_dialog(
                         if let Some(vals) = sysinfo::effects_preset(ri) {
                             eff_vals = vals;
                         }
-                        paint(&mut dlg, ctx, active_tab, preset_idx, &eff_vals, &eff_base, mit_want_on, &mit_state, hover_tab, &mut tab_rects, &mut radio_rects, &mut eff_rects, eff_scroll, eff_hover, &mut eff_list, &mut eff_max_scroll, &mut vm_btn, &mut mit_on_r, &mut mit_off_r, &mut ok_r, &mut cancel_r, &mut apply_r, &mut vuln_r, &vtbl);
+                        paint(&mut dlg, ctx, active_tab, preset_idx, &eff_vals, &eff_base, mit_want_on, &mit_state, hover_tab, &mut tab_rects, &mut radio_rects, &mut eff_rects, &mut eff_sb, eff_hover, &mut vm_btn, &mut mit_on_r, &mut mit_off_r, &mut ok_r, &mut cancel_r, &mut apply_r, &mut vuln_r, &vtbl);
                         continue;
                     }
                     if let Some(&(i, _)) = eff_rects.iter().find(|(_, r)| r.contains(x, y)) {
@@ -3911,21 +3925,21 @@ pub fn show_performance_dialog(
                         let cur = *eff_vals.get(k).unwrap_or(&false);
                         eff_vals.insert(k.to_string(), !cur);
                         preset_idx = 3;
-                        paint(&mut dlg, ctx, active_tab, preset_idx, &eff_vals, &eff_base, mit_want_on, &mit_state, hover_tab, &mut tab_rects, &mut radio_rects, &mut eff_rects, eff_scroll, eff_hover, &mut eff_list, &mut eff_max_scroll, &mut vm_btn, &mut mit_on_r, &mut mit_off_r, &mut ok_r, &mut cancel_r, &mut apply_r, &mut vuln_r, &vtbl);
+                        paint(&mut dlg, ctx, active_tab, preset_idx, &eff_vals, &eff_base, mit_want_on, &mit_state, hover_tab, &mut tab_rects, &mut radio_rects, &mut eff_rects, &mut eff_sb, eff_hover, &mut vm_btn, &mut mit_on_r, &mut mit_off_r, &mut ok_r, &mut cancel_r, &mut apply_r, &mut vuln_r, &vtbl);
                         continue;
                     }
                 } else if active_tab == 1 && vm_btn.contains(x, y) {
                     show_virtual_memory_dialog(ctx, Some(dlg.win), &swap, &mut |_| {});
-                    paint(&mut dlg, ctx, active_tab, preset_idx, &eff_vals, &eff_base, mit_want_on, &mit_state, hover_tab, &mut tab_rects, &mut radio_rects, &mut eff_rects, eff_scroll, eff_hover, &mut eff_list, &mut eff_max_scroll, &mut vm_btn, &mut mit_on_r, &mut mit_off_r, &mut ok_r, &mut cancel_r, &mut apply_r, &mut vuln_r, &vtbl);
+                    paint(&mut dlg, ctx, active_tab, preset_idx, &eff_vals, &eff_base, mit_want_on, &mit_state, hover_tab, &mut tab_rects, &mut radio_rects, &mut eff_rects, &mut eff_sb, eff_hover, &mut vm_btn, &mut mit_on_r, &mut mit_off_r, &mut ok_r, &mut cancel_r, &mut apply_r, &mut vuln_r, &vtbl);
                     continue;
                 } else if active_tab == 3 && gate.is_none() && mit_state.helper_installed {
                     if mit_on_r.contains(x, y) {
                         mit_want_on = true;
-                        paint(&mut dlg, ctx, active_tab, preset_idx, &eff_vals, &eff_base, mit_want_on, &mit_state, hover_tab, &mut tab_rects, &mut radio_rects, &mut eff_rects, eff_scroll, eff_hover, &mut eff_list, &mut eff_max_scroll, &mut vm_btn, &mut mit_on_r, &mut mit_off_r, &mut ok_r, &mut cancel_r, &mut apply_r, &mut vuln_r, &vtbl);
+                        paint(&mut dlg, ctx, active_tab, preset_idx, &eff_vals, &eff_base, mit_want_on, &mit_state, hover_tab, &mut tab_rects, &mut radio_rects, &mut eff_rects, &mut eff_sb, eff_hover, &mut vm_btn, &mut mit_on_r, &mut mit_off_r, &mut ok_r, &mut cancel_r, &mut apply_r, &mut vuln_r, &vtbl);
                         continue;
                     } else if mit_off_r.contains(x, y) {
                         mit_want_on = false;
-                        paint(&mut dlg, ctx, active_tab, preset_idx, &eff_vals, &eff_base, mit_want_on, &mit_state, hover_tab, &mut tab_rects, &mut radio_rects, &mut eff_rects, eff_scroll, eff_hover, &mut eff_list, &mut eff_max_scroll, &mut vm_btn, &mut mit_on_r, &mut mit_off_r, &mut ok_r, &mut cancel_r, &mut apply_r, &mut vuln_r, &vtbl);
+                        paint(&mut dlg, ctx, active_tab, preset_idx, &eff_vals, &eff_base, mit_want_on, &mit_state, hover_tab, &mut tab_rects, &mut radio_rects, &mut eff_rects, &mut eff_sb, eff_hover, &mut vm_btn, &mut mit_on_r, &mut mit_off_r, &mut ok_r, &mut cancel_r, &mut apply_r, &mut vuln_r, &vtbl);
                         continue;
                     }
                 }
@@ -3977,7 +3991,7 @@ pub fn show_performance_dialog(
                     if close {
                         break;
                     }
-                    paint(&mut dlg, ctx, active_tab, preset_idx, &eff_vals, &eff_base, mit_want_on, &mit_state, hover_tab, &mut tab_rects, &mut radio_rects, &mut eff_rects, eff_scroll, eff_hover, &mut eff_list, &mut eff_max_scroll, &mut vm_btn, &mut mit_on_r, &mut mit_off_r, &mut ok_r, &mut cancel_r, &mut apply_r, &mut vuln_r, &vtbl);
+                    paint(&mut dlg, ctx, active_tab, preset_idx, &eff_vals, &eff_base, mit_want_on, &mit_state, hover_tab, &mut tab_rects, &mut radio_rects, &mut eff_rects, &mut eff_sb, eff_hover, &mut vm_btn, &mut mit_on_r, &mut mit_off_r, &mut ok_r, &mut cancel_r, &mut apply_r, &mut vuln_r, &vtbl);
                 }
             }
             Event::KeyPress(kp) if kp.event == dlg.win => {
@@ -3989,10 +4003,10 @@ pub fn show_performance_dialog(
                     enter_click = Some(click_at_center(dlg.win, ok_r, kp.time));
                 }
                 if active_tab == 0 && (sym == XK_UP || sym == XK_DOWN) {
-                    let next = if sym == XK_UP { eff_scroll.saturating_sub(1) } else { (eff_scroll + 1).min(eff_max_scroll) };
-                    if next != eff_scroll {
-                        eff_scroll = next;
-                        paint(&mut dlg, ctx, active_tab, preset_idx, &eff_vals, &eff_base, mit_want_on, &mit_state, hover_tab, &mut tab_rects, &mut radio_rects, &mut eff_rects, eff_scroll, eff_hover, &mut eff_list, &mut eff_max_scroll, &mut vm_btn, &mut mit_on_r, &mut mit_off_r, &mut ok_r, &mut cancel_r, &mut apply_r, &mut vuln_r, &vtbl);
+                    let next = if sym == XK_UP { eff_sb.scroll.saturating_sub(1) } else { (eff_sb.scroll + 1).min(eff_sb.max_scroll) };
+                    if next != eff_sb.scroll {
+                        eff_sb.scroll = next;
+                        paint(&mut dlg, ctx, active_tab, preset_idx, &eff_vals, &eff_base, mit_want_on, &mit_state, hover_tab, &mut tab_rects, &mut radio_rects, &mut eff_rects, &mut eff_sb, eff_hover, &mut vm_btn, &mut mit_on_r, &mut mit_off_r, &mut ok_r, &mut cancel_r, &mut apply_r, &mut vuln_r, &vtbl);
                     }
                 }
             }
@@ -4553,6 +4567,54 @@ pub fn show_name_changes_dialog(
     false
 }
 
+#[derive(Default)]
+struct EffScrollState {
+    scroll: usize,
+    max_scroll: usize,
+    list: Rect,
+    sb: Option<VScrollbar>,
+    hover: bool,
+    drag: Option<(VScrollbar, i32)>,
+}
+
+impl EffScrollState {
+    fn on_press(&mut self, x: i32, y: i32) -> bool {
+        let Some(sb) = self.sb else {
+            return false;
+        };
+        let Some((grab, jumped)) = sb.on_press(x, y) else {
+            return false;
+        };
+        self.drag = Some((sb, grab));
+        self.hover = true;
+        if let Some(ns) = jumped {
+            self.scroll = (ns as usize).min(self.max_scroll);
+        }
+        true
+    }
+
+    fn on_motion(&mut self, x: i32, y: i32) -> bool {
+        if let Some((sb, grab)) = self.drag {
+            let ns = (sb.drag_scroll(y, grab) as usize).min(self.max_scroll);
+            let changed = ns != self.scroll;
+            self.scroll = ns;
+            return changed;
+        }
+        let nh = self.sb.is_some_and(|sb| sb.hit_track(x, y));
+        let changed = nh != self.hover;
+        self.hover = nh;
+        changed
+    }
+
+    fn on_release(&mut self, x: i32, y: i32) -> bool {
+        if self.drag.take().is_some() {
+            self.hover = self.sb.is_some_and(|sb| sb.hit_track(x, y));
+            return true;
+        }
+        false
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4591,5 +4653,29 @@ mod tests {
         assert!(t.ends_with("installer (it reads the boot menu, which only root may read, and changes it)."), "{t}");
         assert!(!t.contains(". ("));
         assert_eq!(helper_reason_text("No helper"), "No helper (it reads the boot menu, which only root may read, and changes it).");
+    }
+
+    #[test]
+    fn visual_effects_scrollbar_supports_thumb_drag_and_track_jump() {
+        let mut st = EffScrollState {
+            scroll: 0,
+            max_scroll: 10,
+            list: Rect::new(20, 100, 400, 200),
+            sb: VScrollbar::from_counts(404, 103, 12, 194, 8, 18, 0, 20, 14),
+            hover: false,
+            drag: None,
+        };
+        let sb = st.sb.expect("effects scrollbar");
+        assert!(st.on_press(sb.track_x + 2, sb.thumb_y + 4));
+        assert!(st.drag.is_some());
+        assert!(st.on_motion(sb.track_x - 40, sb.track_y + sb.track_h + 30));
+        assert_eq!(st.scroll, 10);
+        assert!(st.on_motion(sb.track_x + 40, sb.track_y - 30));
+        assert_eq!(st.scroll, 0);
+        assert!(st.on_release(sb.track_x, sb.track_y));
+        assert!(st.drag.is_none());
+        assert!(st.on_press(sb.hit_x + 1, sb.track_y + sb.track_h - 4));
+        assert!(st.scroll > 5);
+        assert!(st.on_release(sb.hit_x + 1, sb.track_y + sb.track_h - 4));
     }
 }

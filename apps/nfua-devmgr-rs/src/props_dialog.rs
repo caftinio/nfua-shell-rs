@@ -16,7 +16,7 @@ use nfua_common_rs::clipboard::ClipboardManager;
 use nfua_common_rs::context_menu::{self, MenuItem};
 use nfua_common_rs::i18n;
 use nfua_common_rs::icon_loader::IconLoader;
-use nfua_common_rs::scrollbar::clamp_len;
+use nfua_common_rs::scrollbar::VScrollbar;
 use nfua_common_rs::shm_surface::{
     PhysicalKeys, ShmSurface, XK_DOWN, XK_ESCAPE, XK_LEFT, XK_RETURN, XK_RIGHT, XK_UP,
 };
@@ -297,11 +297,19 @@ pub fn show_properties_dialog(
         combo_item_h: i32,
         combo_visible: usize,
         combo_sb_w: i32,
+        combo_sb: Option<nfua_common_rs::scrollbar::VScrollbar>,
         val_list: Rect,
         val_row_h: i32,
+        val_sb: Option<nfua_common_rs::scrollbar::VScrollbar>,
         evt_list: Rect,
         evt_row_h: i32,
     }
+    #[derive(Clone, Copy)]
+    enum PropsSbDrag {
+        Val(nfua_common_rs::scrollbar::VScrollbar, i32),
+        Combo(nfua_common_rs::scrollbar::VScrollbar, i32),
+    }
+    let mut sb_drag: Option<PropsSbDrag> = None;
     let mut hits = HitAreas::default();
 
     let paint = |surf: &mut ShmSurface,
@@ -332,6 +340,8 @@ pub fn show_properties_dialog(
 
         // Segmented Pill Tabs Bar
         hits.tabs.clear();
+        hits.val_sb = None;
+        hits.combo_sb = None;
         let tab_bar = Rect::new(m, m, (w - 2 * m).max(px(100, scale)), tab_h);
         let tb_rad = pal.pill_rad(tab_bar.w, tab_bar.h, scale);
         fill_round_rect(surf, tab_bar.x, tab_bar.y, tab_bar.w, tab_bar.h, tb_rad, pal.chrome);
@@ -797,7 +807,7 @@ pub fn show_properties_dialog(
                         );
                     }
                     if sb_w > 0 {
-                        draw_vscroll(
+                        hits.val_sb = draw_vscroll(
                             surf,
                             list_r.x + list_r.w - sb_w - b1,
                             list_r.y + b1,
@@ -858,7 +868,7 @@ pub fn show_properties_dialog(
                         );
                     }
                     if pop_sb_w > 0 {
-                        draw_vscroll(
+                        hits.combo_sb = draw_vscroll(
                             surf,
                             pr.x + pr.w - pop_sb_w - b1,
                             pr.y + b1,
@@ -1098,7 +1108,24 @@ pub fn show_properties_dialog(
             Event::MotionNotify(m) if m.event == zw.window => {
                 let x = m.event_x as i32;
                 let y = m.event_y as i32;
-                if combo_open && hits.combo_popup.contains(x, y) {
+                if let Some(drag) = sb_drag {
+                    match drag {
+                        PropsSbDrag::Combo(sb, grab) => {
+                            let ns = sb.drag_scroll(y, grab) as usize;
+                            if ns != combo_scroll {
+                                combo_scroll = ns;
+                                dirty = true;
+                            }
+                        }
+                        PropsSbDrag::Val(sb, grab) => {
+                            let ns = sb.drag_scroll(y, grab) as usize;
+                            if ns != val_scroll {
+                                val_scroll = ns;
+                                dirty = true;
+                            }
+                        }
+                    }
+                } else if combo_open && hits.combo_popup.contains(x, y) {
                     let rel = (y - hits.combo_popup.y - 1) / hits.combo_item_h.max(1);
                     let idx = combo_scroll + rel.max(0) as usize;
                     let nh = if idx < detail_rows.len() { Some(idx) } else { None };
@@ -1122,6 +1149,11 @@ pub fn show_properties_dialog(
                         hover_btn = nh;
                         dirty = true;
                     }
+                }
+            }
+            Event::ButtonRelease(br) if br.event == zw.window && br.detail == 1 => {
+                if sb_drag.take().is_some() {
+                    dirty = true;
                 }
             }
             Event::ButtonPress(bp) if bp.event == zw.window => {
@@ -1161,20 +1193,17 @@ pub fn show_properties_dialog(
                     }
                 } else if bp.detail == 1 {
                     if combo_open
-                        && hits.combo_sb_w > 0
-                        && hits.combo_popup.contains(x, y)
-                        && x >= hits.combo_popup.x + hits.combo_popup.w - hits.combo_sb_w - px(1, scale)
+                        && hits.combo_sb.is_some_and(|sb| sb.hit_track(x, y))
                     {
-                        // Click on the list's scrollbar pages it; the list stays open.
-                        let vis = hits.combo_visible.max(1);
-                        let max_s = detail_rows.len().saturating_sub(vis);
-                        let mid = hits.combo_popup.y + hits.combo_popup.h / 2;
-                        combo_scroll = if y < mid {
-                            combo_scroll.saturating_sub(vis)
-                        } else {
-                            (combo_scroll + vis).min(max_s)
-                        };
-                        dirty = true;
+                        if let Some((sb, (grab, jumped))) =
+                            hits.combo_sb.and_then(|sb| sb.on_press(x, y).map(|r| (sb, r)))
+                        {
+                            sb_drag = Some(PropsSbDrag::Combo(sb, grab));
+                            if let Some(ns) = jumped {
+                                combo_scroll = ns as usize;
+                            }
+                            dirty = true;
+                        }
                     } else if combo_open {
                         if hits.combo_popup.contains(x, y) {
                             let rel = (y - hits.combo_popup.y - 1) / hits.combo_item_h.max(1);
@@ -1234,6 +1263,14 @@ pub fn show_properties_dialog(
                                     combo_scroll_for(prop_idx, combo_scroll, hits.combo_visible);
                             } else if prop_idx < combo_scroll {
                                 combo_scroll = prop_idx;
+                            }
+                            dirty = true;
+                        } else if let Some((sb, (grab, jumped))) =
+                            hits.val_sb.and_then(|sb| sb.on_press(x, y).map(|r| (sb, r)))
+                        {
+                            sb_drag = Some(PropsSbDrag::Val(sb, grab));
+                            if let Some(ns) = jumped {
+                                val_scroll = ns as usize;
                             }
                             dirty = true;
                         } else if hits.val_list.contains(x, y) {
@@ -1669,23 +1706,47 @@ fn draw_vscroll(
     vis: usize,
     total: usize,
     pal: &Palette,
-) {
+) -> Option<VScrollbar> {
     let tr_rad = pal.pill_rad(w, h, 1.0);
     fill_round_rect(surf, x, y, w, h, tr_rad, pal.scroll_track);
     if total <= vis || h <= 4 {
-        return;
+        return None;
     }
-    let handle_h = clamp_len((h as f64 * vis as f64 / total as f64).round() as i32, 24, h);
-    let max_s = (total - vis).max(1) as f64;
-    let ty = y + ((h - handle_h) as f64 * (scroll as f64 / max_s)).round() as i32;
+    let sb = VScrollbar::from_counts(
+        x,
+        y,
+        w,
+        h,
+        vis as i32,
+        total as i32,
+        scroll as i32,
+        24,
+        w.max(14),
+    )?;
     let tw = (w - 4).max(3);
     let tx = x + (w - tw) / 2;
-    fill_round_rect(surf, tx, ty, tw, handle_h, pal.pill_rad(tw, handle_h, 1.0), pal.scroll_handle);
+    fill_round_rect(surf, tx, sb.thumb_y, tw, sb.thumb_h, pal.pill_rad(tw, sb.thumb_h, 1.0), pal.scroll_handle);
+    Some(sb)
 }
 
 #[cfg(test)]
 mod qa_tests {
     use super::*;
+
+    #[test]
+    fn draw_vscroll_returns_interactive_scrollbar_for_value_and_combo_lists() {
+        let pal = Palette::for_mode(nfua_common_rs::theme::ThemeMode::Dark, "#0078d7");
+        let mut surf = ShmSurface::new_offscreen(60, 240);
+        assert!(draw_vscroll(&mut surf, 40, 10, 14, 200, 0, 10, 10, &pal).is_none());
+        let sb = draw_vscroll(&mut surf, 40, 10, 14, 200, 0, 8, 28, &pal).expect("vscroll");
+        assert_eq!(sb.max_scroll, 20);
+        let (grab, jumped) = sb.on_press(sb.track_x + 4, sb.thumb_y + 4).expect("thumb press");
+        assert_eq!(jumped, None);
+        assert_eq!(sb.drag_scroll(sb.track_y + sb.track_h + 40, grab), 20);
+        assert_eq!(sb.drag_scroll(sb.track_y - 40, grab), 0);
+        let (_, jumped2) = sb.on_press(sb.track_x + 4, sb.track_y + sb.track_h - 4).expect("track press");
+        assert!(jumped2.unwrap() > 10);
+    }
 
     #[test]
     fn short_property_list_scrollbar_does_not_panic() {

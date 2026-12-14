@@ -18,9 +18,19 @@ use nfua_common_rs::theme::UiStyle;
 use nfua_common_rs::window_geom;
 use x11rb::connection::Connection;
 use x11rb::protocol::shape::{self, SK, SO};
-use x11rb::protocol::xproto::{ClipOrdering, Rectangle, Window};
+use x11rb::protocol::xproto::{AtomEnum, ClipOrdering, ConnectionExt, Rectangle, Window};
 
 use crate::math_ui::{squircle_inset_x, SQUIRCLE_N};
+
+/// Let the WM own the clip so tiling, fullscreen and theme changes can
+/// remove it completely. Older WMs and bare X servers need a local mask.
+pub fn wm_radius_atom(conn: &impl Connection, root: Window) -> Option<u32> {
+    let radius = conn.intern_atom(true, b"_NFUA_CSD_RADIUS").ok()?.reply().ok()?.atom;
+    let supported = conn.intern_atom(true, b"_NET_SUPPORTED").ok()?.reply().ok()?.atom;
+    let reply = conn.get_property(false, root, supported, AtomEnum::ATOM, 0, 1024).ok()?.reply().ok()?;
+    let found = reply.value32()?.any(|a| a == radius);
+    found.then_some(radius)
+}
 
 /// Corner curve of a SHAPE mask.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]

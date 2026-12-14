@@ -52,6 +52,11 @@ impl SoundIconCache {
         Self::default()
     }
 
+    pub fn clear(&mut self) {
+        self.devices.clear();
+        self.speakers.clear();
+    }
+
     pub fn device(&mut self, name: &str, size: u32, status: &str) -> &IconPixmap {
         let badge = BadgeKind::from_status(status);
         let key = (name.to_string(), size.max(16), badge);

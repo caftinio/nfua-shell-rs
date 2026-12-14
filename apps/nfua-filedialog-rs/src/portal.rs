@@ -1115,24 +1115,63 @@ pub fn validate_open_uri(uri: &str) -> Result<ValidatedOpenTarget, String> {
             validate_mailto_rest(rest)?;
             Ok(ValidatedOpenTarget::ExternalUri(uri.to_string()))
         }
-        "file" => {
-            if !rest.starts_with("//") {
-                return Err("file URI must start with 'file://'".into());
-            }
-            let Some(path) = fdcore::path_from_uri(uri) else {
-                return Err("Invalid file:// URI".into());
-            };
-            let valid = validate_open_path(&path)?;
-            Ok(ValidatedOpenTarget::LocalPath(valid))
-        }
+        "file" => Err(
+            "Local files must be opened via OpenFile with a file descriptor, not OpenURI".into(),
+        ),
         _ => Err(format!("Blocked URI scheme: {scheme}")),
     }
 }
 
-/// Safely resolve a portal Unix FD via `/proc/self/fd/<fd>`, verifying via `fstat` that it is a
-/// live regular file or directory on the filesystem (not a pipe, socket, device, anon_inode,
-/// deleted file, or `/proc`/`/sys`/`/dev` entry).
-pub fn resolve_safe_fd_path(raw_fd: RawFd, for_directory: bool) -> Result<PathBuf, String> {
+/// Verified metadata resolved directly from an open portal file descriptor.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedFdTarget {
+    pub path: PathBuf,
+    pub dev: u64,
+    pub ino: u64,
+    pub mode: u32,
+    pub is_dir: bool,
+    pub executable_magic: bool,
+}
+
+const DANGEROUS_OPEN_EXTS: &[&str] = &[
+    "desktop", "sh", "bash", "zsh", "ksh", "csh", "dash", "fish", "appimage", "run", "bin",
+    "elf", "exe", "bat", "cmd", "com", "msi", "jar", "py", "pl", "rb", "awk", "command",
+];
+
+/// Returns `true` if opening `path` could directly execute code (execute bit set, ELF/shebang
+/// magic bytes read from the verified FD, or an executable/launcher extension such as `.desktop`,
+/// `.sh`, `.AppImage`).
+pub fn is_dangerous_executable_target(path: &Path, mode: u32, executable_magic: bool) -> bool {
+    if (mode & libc::S_IFMT) == libc::S_IFDIR {
+        return false;
+    }
+    if executable_magic || (mode & 0o111) != 0 {
+        return true;
+    }
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| {
+            let low = ext.to_ascii_lowercase();
+            DANGEROUS_OPEN_EXTS.contains(&low.as_str())
+        })
+}
+
+fn fd_has_executable_magic(raw_fd: RawFd) -> bool {
+    let mut head = [0u8; 4];
+    // SAFETY: `pread(2)` reads up to 4 bytes at offset 0 without mutating the file offset.
+    let n = unsafe { libc::pread(raw_fd, head.as_mut_ptr().cast(), head.len(), 0) };
+    if n >= 4 && head == [0x7f, b'E', b'L', b'F'] {
+        return true;
+    }
+    if n >= 2 && head[0] == b'#' && head[1] == b'!' {
+        return true;
+    }
+    false
+}
+
+/// Safely resolve a portal Unix FD via `fstat` + `/proc/self/fd/<fd>`, returning verified identity
+/// metadata and executable magic detection directly from the open descriptor.
+pub fn resolve_safe_fd_target(raw_fd: RawFd, for_directory: bool) -> Result<ResolvedFdTarget, String> {
     if raw_fd < 0 {
         return Err("Invalid negative file descriptor".into());
     }
@@ -1168,17 +1207,47 @@ pub fn resolve_safe_fd_path(raw_fd: RawFd, for_directory: bool) -> Result<PathBu
     }
 
     if for_directory {
-        if is_dir {
-            Ok(canon)
+        let dir_path = if is_dir {
+            canon
         } else {
             let parent = canon
                 .parent()
                 .ok_or_else(|| "File has no parent directory".to_string())?;
-            validate_open_path(parent)
-        }
+            validate_open_path(parent)?
+        };
+        let dmeta = fs::metadata(&dir_path)
+            .map_err(|e| format!("Resolved directory target does not exist: {e}"))?;
+        Ok(ResolvedFdTarget {
+            path: dir_path,
+            dev: dmeta.dev(),
+            ino: dmeta.ino(),
+            mode: dmeta.mode(),
+            is_dir: true,
+            executable_magic: false,
+        })
     } else {
-        Ok(canon)
+        let executable_magic = if is_reg {
+            fd_has_executable_magic(raw_fd)
+        } else {
+            false
+        };
+        Ok(ResolvedFdTarget {
+            path: canon,
+            dev: fd_stat.st_dev,
+            ino: fd_stat.st_ino,
+            mode: fd_stat.st_mode,
+            is_dir,
+            executable_magic,
+        })
     }
+}
+
+/// Safely resolve a portal Unix FD via `/proc/self/fd/<fd>`, verifying via `fstat` that it is a
+/// live regular file or directory on the filesystem (not a pipe, socket, device, anon_inode,
+/// deleted file, or `/proc`/`/sys`/`/dev` entry).
+#[cfg(test)]
+pub fn resolve_safe_fd_path(raw_fd: RawFd, for_directory: bool) -> Result<PathBuf, String> {
+    resolve_safe_fd_target(raw_fd, for_directory).map(|t| t.path)
 }
 
 /// Build the `(program, args)` command line for launching a validated target.
@@ -1231,6 +1300,50 @@ fn launch_open_target(target: &ValidatedOpenTarget, force_dir_opener: bool) -> R
         .map_err(|e| format!("Failed to spawn {prog}: {e}"))
 }
 
+fn confirm_open_target(title: &str, heading: &str, body: &str, danger: bool) -> bool {
+    use x11rb::connection::Connection as _;
+    if open_uri_dry_run() {
+        return false;
+    }
+    let Ok((conn, screen_num)) = x11rb::connect(None) else {
+        return false;
+    };
+    let Some(mut text) = nfua_common_rs::text::TextEngine::new(None) else {
+        return false;
+    };
+    let scale = nfua_common_rs::monitor_scale::WindowScale::guess(&conn, screen_num, None);
+    let light = nfua_common_rs::theme::current_theme().apps_mode
+        == nfua_common_rs::theme::ThemeMode::Light;
+    let root = conn.setup().roots[screen_num].root;
+    let mut noop = || {};
+    nfua_common_rs::dialogs::show_confirm_dialog(
+        &conn,
+        screen_num,
+        root,
+        &mut text,
+        scale,
+        light,
+        &nfua_common_rs::dialogs::ConfirmOpts {
+            title,
+            heading,
+            body,
+            confirm_label: "Open",
+            cancel_label: "Cancel",
+            danger,
+        },
+        &mut noop,
+    )
+}
+
+fn verify_fd_unchanged(resolved: &ResolvedFdTarget) -> Result<(), String> {
+    let meta = fs::metadata(&resolved.path)
+        .map_err(|e| format!("Target disappeared before launch: {e}"))?;
+    if meta.dev() != resolved.dev || meta.ino() != resolved.ino {
+        return Err("Target file changed after descriptor verification (TOCTOU)".into());
+    }
+    Ok(())
+}
+
 struct PortalOpenUri {
     shared: Arc<DaemonShared>,
 }
@@ -1252,11 +1365,19 @@ impl PortalOpenUri {
         _app_id: &str,
         _parent_window: &str,
         uri: &str,
-        _options: HashMap<String, Value<'_>>,
+        options: HashMap<String, Value<'_>>,
     ) -> zbus::fdo::Result<(u32, HashMap<String, OwnedValue>)> {
         verify_portal_sender(conn, &hdr).await?;
         self.shared.touch();
         let target = validate_open_uri(uri).map_err(zbus::fdo::Error::InvalidArgs)?;
+        let ask = options.get("ask").and_then(value_as_bool).unwrap_or(false);
+        if ask {
+            let preview: String = uri.chars().take(180).collect();
+            let ok = confirm_open_target("Open link", "Open external link?", &preview, false);
+            if !ok {
+                return Ok((1u32, HashMap::new()));
+            }
+        }
         match launch_open_target(&target, false) {
             Ok(()) => Ok((0u32, HashMap::new())),
             Err(e) => {
@@ -1275,13 +1396,38 @@ impl PortalOpenUri {
         _app_id: &str,
         _parent_window: &str,
         fd: Fd<'_>,
-        _options: HashMap<String, Value<'_>>,
+        options: HashMap<String, Value<'_>>,
     ) -> zbus::fdo::Result<(u32, HashMap<String, OwnedValue>)> {
         verify_portal_sender(conn, &hdr).await?;
         self.shared.touch();
-        let path = resolve_safe_fd_path(fd.as_raw_fd(), false)
+        let resolved = resolve_safe_fd_target(fd.as_raw_fd(), false)
             .map_err(zbus::fdo::Error::InvalidArgs)?;
-        match launch_open_target(&ValidatedOpenTarget::LocalPath(path), false) {
+        let ask = options.get("ask").and_then(value_as_bool).unwrap_or(false);
+        let dangerous =
+            is_dangerous_executable_target(&resolved.path, resolved.mode, resolved.executable_magic);
+        if ask || dangerous {
+            let name = resolved
+                .path
+                .file_name()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_else(|| resolved.path.display().to_string());
+            let (heading, body) = if dangerous {
+                (
+                    format!("Open executable file \"{name}\"?"),
+                    "This file is an executable, script, or application launcher. Only open it if you trust the source.".to_string(),
+                )
+            } else {
+                (
+                    format!("Open \"{name}\"?"),
+                    resolved.path.display().to_string(),
+                )
+            };
+            if !confirm_open_target("Open file", &heading, &body, dangerous) {
+                return Ok((1u32, HashMap::new()));
+            }
+        }
+        verify_fd_unchanged(&resolved).map_err(zbus::fdo::Error::Failed)?;
+        match launch_open_target(&ValidatedOpenTarget::LocalPath(resolved.path), false) {
             Ok(()) => Ok((0u32, HashMap::new())),
             Err(e) => {
                 eprintln!("{APP_NAME}: OpenFile launch error: {e}");
@@ -1299,13 +1445,21 @@ impl PortalOpenUri {
         _app_id: &str,
         _parent_window: &str,
         fd: Fd<'_>,
-        _options: HashMap<String, Value<'_>>,
+        options: HashMap<String, Value<'_>>,
     ) -> zbus::fdo::Result<(u32, HashMap<String, OwnedValue>)> {
         verify_portal_sender(conn, &hdr).await?;
         self.shared.touch();
-        let dir = resolve_safe_fd_path(fd.as_raw_fd(), true)
+        let resolved = resolve_safe_fd_target(fd.as_raw_fd(), true)
             .map_err(zbus::fdo::Error::InvalidArgs)?;
-        match launch_open_target(&ValidatedOpenTarget::LocalPath(dir), true) {
+        let ask = options.get("ask").and_then(value_as_bool).unwrap_or(false);
+        if ask {
+            let body = resolved.path.display().to_string();
+            if !confirm_open_target("Open folder", "Open this folder?", &body, false) {
+                return Ok((1u32, HashMap::new()));
+            }
+        }
+        verify_fd_unchanged(&resolved).map_err(zbus::fdo::Error::Failed)?;
+        match launch_open_target(&ValidatedOpenTarget::LocalPath(resolved.path), true) {
             Ok(()) => Ok((0u32, HashMap::new())),
             Err(e) => {
                 eprintln!("{APP_NAME}: OpenDirectory launch error: {e}");
@@ -2500,14 +2654,38 @@ mod tests {
         fs::create_dir_all(&tmp).unwrap();
         let demo = tmp.join("demo.txt");
         fs::write(&demo, "ok").unwrap();
-        let demo_canon = fs::canonicalize(&demo).unwrap();
         let uri = path_to_uri(&demo);
-        assert_eq!(
-            validate_open_uri(&uri),
-            Ok(ValidatedOpenTarget::LocalPath(demo_canon))
-        );
-        // Non-existent file:// target must fail closed
+        // P1-12: raw `file://` URIs are rejected by OpenURI (must use OpenFile with an FD).
+        assert!(validate_open_uri(&uri).is_err());
         assert!(validate_open_uri(&path_to_uri(&tmp.join("does-not-exist.txt"))).is_err());
+
+        // Executable / script / .desktop detection via extension, mode bit, and ELF/shebang magic.
+        let txt_f = fs::File::open(&demo).unwrap();
+        let resolved_txt = resolve_safe_fd_target(txt_f.as_raw_fd(), false).unwrap();
+        assert!(!is_dangerous_executable_target(
+            &resolved_txt.path,
+            resolved_txt.mode,
+            resolved_txt.executable_magic
+        ));
+        let script = tmp.join("payload.txt");
+        fs::write(&script, "#!/bin/sh\necho hi\n").unwrap();
+        let sf = fs::File::open(&script).unwrap();
+        let resolved_sh = resolve_safe_fd_target(sf.as_raw_fd(), false).unwrap();
+        assert!(resolved_sh.executable_magic);
+        assert!(is_dangerous_executable_target(
+            &resolved_sh.path,
+            resolved_sh.mode,
+            resolved_sh.executable_magic
+        ));
+        let desk = tmp.join("evil.desktop");
+        fs::write(&desk, "[Desktop Entry]\nExec=sh\n").unwrap();
+        let df = fs::File::open(&desk).unwrap();
+        let resolved_d = resolve_safe_fd_target(df.as_raw_fd(), false).unwrap();
+        assert!(is_dangerous_executable_target(
+            &resolved_d.path,
+            resolved_d.mode,
+            resolved_d.executable_magic
+        ));
         let _ = fs::remove_dir_all(&tmp);
     }
 

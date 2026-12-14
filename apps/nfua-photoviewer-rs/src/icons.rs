@@ -31,6 +31,14 @@ pub enum GlyphKind {
     Warn,
     VolumeOn,
     VolumeMute,
+    Highlighter,
+    Pen,
+    Arrow,
+    RectShape,
+    Eraser,
+    Undo,
+    Redo,
+    Save,
 }
 
 impl GlyphKind {
@@ -54,6 +62,14 @@ impl GlyphKind {
             Self::Warn => "symbol.warning",
             Self::VolumeOn => "symbol.volume",
             Self::VolumeMute => "symbol.volume-mute",
+            Self::Highlighter => "photoviewer.highlighter",
+            Self::Pen => "photoviewer.pen",
+            Self::Arrow => "photoviewer.arrow",
+            Self::RectShape => "photoviewer.rect",
+            Self::Eraser => "photoviewer.eraser",
+            Self::Undo => "photoviewer.undo",
+            Self::Redo => "photoviewer.redo",
+            Self::Save => "photoviewer.save",
         }
     }
 
@@ -183,6 +199,63 @@ impl GlyphKind {
                   <path d="M3.2 7.8h3.1l4.0-3.4v11.2l-4.0-3.4H3.2a.8.8 0 0 1-.8-.8V8.6a.8.8 0 0 1 .8-.8z" fill="none" stroke="#fff" stroke-width="1.4" stroke-linejoin="round"/>
                   <line x1="13.2" y1="7.4" x2="17.6" y2="11.8" stroke="#fff" stroke-width="1.45" stroke-linecap="round"/>
                   <line x1="17.6" y1="7.4" x2="13.2" y2="11.8" stroke="#fff" stroke-width="1.45" stroke-linecap="round"/>
+                </svg>"##
+            }
+            // Chisel highlighter marker
+            Self::Highlighter => {
+                r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20">
+                  <path d="M12.2 3.0l4.8 4.8-6.8 6.8-4.8-4.8 6.8-6.8z" fill="none" stroke="#fff" stroke-width="1.45" stroke-linejoin="round"/>
+                  <path d="M5.4 9.8l-2.2 4.0 2.6 2.6 4.4-1.8" fill="none" stroke="#fff" stroke-width="1.45" stroke-linejoin="round"/>
+                  <line x1="2.8" y1="17.4" x2="17.2" y2="17.4" stroke="#fff" stroke-width="1.6" stroke-linecap="round"/>
+                </svg>"##
+            }
+            // Freehand pen
+            Self::Pen => {
+                r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20">
+                  <path d="M3.2 15.2c1.8-4.2 3.8-4.2 5.2-1.2 1.4 3.0 3.4 3.0 5.4-1.8l3.0-7.4" fill="none" stroke="#fff" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"/>
+                </svg>"##
+            }
+            // Diagonal arrow
+            Self::Arrow => {
+                r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20">
+                  <line x1="4.0" y1="16.0" x2="15.4" y2="4.6" stroke="#fff" stroke-width="1.6" stroke-linecap="round"/>
+                  <polyline points="8.6,4.2 15.8,4.2 15.8,11.4" fill="none" stroke="#fff" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
+                </svg>"##
+            }
+            // Hollow sharp rectangle
+            Self::RectShape => {
+                r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20">
+                  <rect x="3.2" y="4.5" width="13.6" height="11.0" fill="none" stroke="#fff" stroke-width="1.6"/>
+                </svg>"##
+            }
+            // Slanted eraser
+            Self::Eraser => {
+                r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20">
+                  <path d="M11.6 3.6l5.0 5.0-7.0 7.0H5.2l-2.0-2.0 8.4-10.0z" fill="none" stroke="#fff" stroke-width="1.45" stroke-linejoin="round"/>
+                  <line x1="7.4" y1="8.4" x2="12.2" y2="13.2" stroke="#fff" stroke-width="1.35"/>
+                  <line x1="5.0" y1="15.8" x2="17.2" y2="15.8" stroke="#fff" stroke-width="1.5" stroke-linecap="round"/>
+                </svg>"##
+            }
+            // Curved undo arrow
+            Self::Undo => {
+                r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20">
+                  <polyline points="7.4,5.0 3.6,8.8 7.4,12.6" fill="none" stroke="#fff" stroke-width="1.55" stroke-linecap="round" stroke-linejoin="round"/>
+                  <path d="M4.2 8.8h7.6a4.6 4.6 0 0 1 0 9.2H8.4" fill="none" stroke="#fff" stroke-width="1.55" stroke-linecap="round"/>
+                </svg>"##
+            }
+            // Curved redo arrow
+            Self::Redo => {
+                r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20">
+                  <polyline points="12.6,5.0 16.4,8.8 12.6,12.6" fill="none" stroke="#fff" stroke-width="1.55" stroke-linecap="round" stroke-linejoin="round"/>
+                  <path d="M15.8 8.8H8.2a4.6 4.6 0 0 0 0 9.2h3.4" fill="none" stroke="#fff" stroke-width="1.55" stroke-linecap="round"/>
+                </svg>"##
+            }
+            // Floppy save icon
+            Self::Save => {
+                r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20">
+                  <path d="M3.4 3.4h10.4l2.8 2.8v10.4H3.4V3.4z" fill="none" stroke="#fff" stroke-width="1.45" stroke-linejoin="round"/>
+                  <rect x="6.0" y="3.4" width="6.8" height="4.8" fill="none" stroke="#fff" stroke-width="1.35"/>
+                  <rect x="5.8" y="11.4" width="8.4" height="5.2" fill="none" stroke="#fff" stroke-width="1.35"/>
                 </svg>"##
             }
         }

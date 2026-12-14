@@ -44,6 +44,12 @@ static struct task_struct *(* const bpf_get_current_task_btf)(void) = (void *)15
 #define CLASS_INTERACTIVE 4
 #define CLASS_BATCH_BG    5
 
+/* Silicon Link v1 (optional nvidia_rs lock-holder immunity & render-TID strict VIP) */
+#define TID_FLAG_STRICT_VIP    0x80U
+#define TID_CLASS_MASK         0x7FU
+#define NV_RS_SCHED_LINK_MAGIC 0x4C53464EU /* "NFSL" */
+#define RS_CRIT_GRACE_NS       250000ULL   /* 250 us hard cap once per lock acquisition */
+
 /* Scheduler modes */
 #define MODE_BALANCED 0
 #define MODE_ESPORTS  1
@@ -134,7 +140,9 @@ struct nfua_sched_cfg {
     __u32 nr_online_cpus;      /* actual online CPU count (keeps vtime accurate under nosmt) */
     __u64 gpu_irq_mask;        /* CPUs handling high-rate GPU MSI/MSI-X IRQs (avoid for game threads) */
     __u64 prefcore_top_mask;   /* Top AMD prefcore / ITMT golden cores in LLC 0 (strict VIP first pick) */
+    __u64 rs_hot_kaddr;        /* Kernel VA of nvidia_rs Cache Line 0 (0 when absent/unloaded) */
 };
+_Static_assert(sizeof(struct nfua_sched_cfg) == 136, "nfua_sched_cfg ABI size must match Rust SchedCfgVal");
 
 /* Dedicated 64-byte cache line per CPU — zero cross-core false sharing! */
 struct nfua_cpu_state {
@@ -142,7 +150,7 @@ struct nfua_cpu_state {
     __u8  perf_state;    /* PERF_UNKNOWN / PERF_BOOSTED / PERF_LOW */
     __u8  cur_is_worker;
     __u8  pad0;
-    __u8  pad[4];
+    __u32 cur_tid;       /* Currently running thread PID (0 when idle/stopping) */
     __u64 last_kick_ns;
     __u64 fast_vtime_acc;
     __u64 slow_vtime_acc;
@@ -164,9 +172,20 @@ struct nfua_task_ctx {
     __u8  cached_strict_vip;
     __u8  counted_fg;
     __u8  counted_batch;
-    __u8  pad_t[4];
+    __u32 crit_grace_tok; /* Single-use 250 us lock-immunity token ((u32)lock_ts | 1) */
     __u64 enq_ns;        /* last insert into a shared DSQ (runnable-age floor) */
 };
+
+/* First 32 bytes of nvidia_rs Cache Line 0 (ABI v1); read ONLY during preemption contention. */
+struct nv_rs_sched_hot_bpf {
+    __u32 magic;
+    __u32 rmapi_lock_tid;
+    __u64 rmapi_lock_ts_ns;
+    __u32 uvm_lock_tid;
+    __u32 abi_version;
+    __u64 uvm_lock_ts_ns;
+};
+_Static_assert(sizeof(struct nv_rs_sched_hot_bpf) == 32, "nv_rs_sched_hot_bpf must be 32 B");
 
 struct {
     __uint(type, BPF_MAP_TYPE_ARRAY);
@@ -278,7 +297,7 @@ static __always_inline __u64 read_vtime(const volatile __u64 *vp)
     return *vp;
 }
 
-static __always_inline void stat_inc(__u32 idx)
+__attribute__((noinline)) void stat_inc(__u32 idx)
 {
     __u64 *p = bpf_map_lookup_elem(&stats_map, &idx);
     if (p)
@@ -363,14 +382,14 @@ static __always_inline __u32 cpu_perf_cap(s32 cpu)
     return ci->perf_cap;
 }
 
-static __always_inline bool cpu_is_online_safe(s32 cpu)
+__attribute__((noinline)) int cpu_is_online_safe(s32 cpu)
 {
     if (cpu < 0 || cpu >= NFUA_MAX_CPUS)
-        return false;
+        return 0;
     const struct cpumask *online = scx_bpf_get_online_cpumask();
-    bool ok = false;
+    int ok = 0;
     if (online) {
-        ok = bpf_cpumask_test_cpu((__u32)cpu, online);
+        ok = bpf_cpumask_test_cpu((__u32)cpu, online) ? 1 : 0;
         scx_bpf_put_cpumask(online);
     }
     return ok;
@@ -440,20 +459,21 @@ static __always_inline void note_slow_drain(__u64 now)
         g_drain.slow_last_drain_ns = now;
 }
 
-static __always_inline bool batch_dsq_starved(__u64 now)
+static __always_inline bool batch_dsq_starved_ts(__u64 now)
 {
-    if (scx_bpf_dsq_nr_queued(DSQ_BATCH_DOMAIN) <= 0)
-        return false;
     __u64 last = g_drain.batch_last_drain_ns;
     return last != 0 && now > last + STARVE_BATCH_NS;
 }
 
-static __always_inline bool slow_dsq_starved(__u64 now, __u64 thresh_ns)
+static __always_inline bool slow_dsq_starved_ts(__u64 now, __u64 thresh_ns)
 {
-    if (scx_bpf_dsq_nr_queued(DSQ_SLOW_DOMAIN) <= 0)
-        return false;
     __u64 last = g_drain.slow_last_drain_ns;
     return last != 0 && now > last + thresh_ns;
+}
+
+static __always_inline bool slow_dsq_starved(__u64 now, __u64 thresh_ns)
+{
+    return scx_bpf_dsq_nr_queued(DSQ_SLOW_DOMAIN) > 0 && slow_dsq_starved_ts(now, thresh_ns);
 }
 
 static __always_inline bool sibling_running_fg(s32 cpu)
@@ -503,17 +523,12 @@ static __always_inline bool ccd_iso_for_class(const struct nfua_sched_cfg *cfg, 
     return batch_storm_latched(now);
 }
 
-static __always_inline bool comm_eq(const char *comm, const char *lit, __u32 len_with_nul)
-{
-    return bpf_strncmp(comm, len_with_nul, lit) == 0;
-}
-
 static __always_inline bool comm_prefix(const char *comm, const char *lit, __u32 prefix_len)
 {
     return bpf_strncmp(comm, prefix_len, lit) == 0;
 }
 
-__attribute__((noinline)) int is_ccd0_strict_vip(struct task_struct *p __arg_trusted, __u8 cls)
+__attribute__((noinline, minsize)) int is_ccd0_strict_vip(struct task_struct *p __arg_trusted, __u8 cls)
 {
     /* Audio is not glued to the game CCD: its RR data loops bypass sched_ext anyway, and the
      * TS main threads belong with the rest of the non-game work on the other CCD. */
@@ -526,6 +541,10 @@ __attribute__((noinline)) int is_ccd0_strict_vip(struct task_struct *p __arg_tru
      * while allowing secondary worker pools to elastically overflow to CCD1 on >8-core bursts. */
     if (p->pid == p->tgid)
         return 1;
+    __u32 tid = (__u32)p->pid;
+    __u8 *th = bpf_map_lookup_elem(&tid_class_map, &tid);
+    if (th && (*th & TID_FLAG_STRICT_VIP))
+        return 1;
     if (comm_prefix(p->comm, "VKRender", 8) ||
         comm_prefix(p->comm, "vkd3d_qu", 8) ||
         comm_prefix(p->comm, "vkd3d-sw", 8) ||
@@ -537,7 +556,150 @@ __attribute__((noinline)) int is_ccd0_strict_vip(struct task_struct *p __arg_tru
     return 0;
 }
 
-static __attribute__((noinline)) __u8 classify_task(
+#define PACK8_AT(s, o) \
+    (((__u64)(unsigned char)(s)[(o) + 0] << 0)  | \
+     ((__u64)(unsigned char)(s)[(o) + 1] << 8)  | \
+     ((__u64)(unsigned char)(s)[(o) + 2] << 16) | \
+     ((__u64)(unsigned char)(s)[(o) + 3] << 24) | \
+     ((__u64)(unsigned char)(s)[(o) + 4] << 32) | \
+     ((__u64)(unsigned char)(s)[(o) + 5] << 40) | \
+     ((__u64)(unsigned char)(s)[(o) + 6] << 48) | \
+     ((__u64)(unsigned char)(s)[(o) + 7] << 56))
+
+#define BYTES_MASK(n) ((n) >= 8 ? ~0ULL : ((n) == 0 ? 0ULL : ((1ULL << (((n) & 7U) * 8U)) - 1ULL)))
+
+#define COMM_RULE_LEN(lit, len, tag_v) { \
+    .lo      = PACK8_AT(lit "\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0", 0) & BYTES_MASK(len), \
+    .hi      = PACK8_AT(lit "\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0", 8) & BYTES_MASK((len) > 8 ? ((len) - 8) : 0), \
+    .lo_mask = BYTES_MASK(len), \
+    .hi_mask = BYTES_MASK((len) > 8 ? ((len) - 8) : 0), \
+    .tag     = (tag_v), \
+}
+
+#define COMM_RULE_EQ(lit, tag_v)  COMM_RULE_LEN(lit, sizeof(lit), tag_v)
+#define COMM_RULE_PFX(lit, tag_v) COMM_RULE_LEN(lit, sizeof(lit) - 1, tag_v)
+
+enum nfua_comm_tag {
+    COMM_TAG_NONE = 0,
+    COMM_TAG_AUDIO = 1,
+    COMM_TAG_WM_GPU = 2,
+    COMM_TAG_AUTO_GAME = 3,
+    COMM_TAG_WINE = 4,
+    COMM_TAG_BATCH_ALWAYS = 5,
+    COMM_TAG_CAPTURE = 6,
+    COMM_TAG_BATCH_GAME = 7,
+};
+
+struct nfua_comm_rule {
+    __u64 lo;
+    __u64 hi;
+    __u64 lo_mask;
+    __u64 hi_mask;
+    __u8 tag;
+    __u8 _pad[7];
+};
+
+#define COMM_SPLIT_VIP_END 19U
+
+static const struct nfua_comm_rule comm_rules[] = {
+    /* 0..COMM_SPLIT_VIP_END: checked for both userspace and kthreads */
+    COMM_RULE_EQ("pipewire", COMM_TAG_AUDIO),
+    COMM_RULE_EQ("pipewire-pulse", COMM_TAG_AUDIO),
+    COMM_RULE_EQ("wireplumber", COMM_TAG_AUDIO),
+    COMM_RULE_EQ("pw-data-loop", COMM_TAG_AUDIO),
+    COMM_RULE_EQ("jackd", COMM_TAG_AUDIO),
+    COMM_RULE_EQ("nfua-wm", COMM_TAG_WM_GPU),
+    COMM_RULE_EQ("Xorg", COMM_TAG_WM_GPU),
+    COMM_RULE_EQ("Xwayland", COMM_TAG_WM_GPU),
+    COMM_RULE_EQ("kwin_wayland", COMM_TAG_WM_GPU),
+    COMM_RULE_EQ("Hyprland", COMM_TAG_WM_GPU),
+    COMM_RULE_EQ("sway", COMM_TAG_WM_GPU),
+    COMM_RULE_EQ("gnome-shell", COMM_TAG_WM_GPU),
+    COMM_RULE_EQ("nfua-taskbar", COMM_TAG_WM_GPU),
+    COMM_RULE_EQ("nfua-overlay", COMM_TAG_WM_GPU),
+    COMM_RULE_EQ("nv_queue", COMM_TAG_WM_GPU),
+    COMM_RULE_EQ("nv_open_q", COMM_TAG_WM_GPU),
+    COMM_RULE_PFX("nvidia", COMM_TAG_WM_GPU),
+    COMM_RULE_PFX("nv_rs", COMM_TAG_WM_GPU),
+    COMM_RULE_PFX("nvrs", COMM_TAG_WM_GPU),
+    /* COMM_SPLIT_VIP_END..end: userspace only (skipped by PF_KTHREAD fast-out) */
+    COMM_RULE_PFX("dxvk", COMM_TAG_AUTO_GAME),
+    COMM_RULE_PFX("vkd3d", COMM_TAG_AUTO_GAME),
+    COMM_RULE_PFX("gamescope", COMM_TAG_AUTO_GAME),
+    COMM_RULE_PFX("wine", COMM_TAG_WINE),
+    COMM_RULE_PFX("proton", COMM_TAG_WINE),
+    COMM_RULE_EQ("dpkg", COMM_TAG_BATCH_ALWAYS),
+    COMM_RULE_EQ("zstd", COMM_TAG_BATCH_ALWAYS),
+    COMM_RULE_EQ("nfua-arcworker", COMM_TAG_BATCH_ALWAYS),
+    COMM_RULE_EQ("nfua-capture-d", COMM_TAG_CAPTURE),
+    COMM_RULE_EQ("rustc", COMM_TAG_BATCH_GAME),
+    COMM_RULE_EQ("cargo", COMM_TAG_BATCH_GAME),
+    COMM_RULE_EQ("cc1", COMM_TAG_BATCH_GAME),
+    COMM_RULE_EQ("cc1plus", COMM_TAG_BATCH_GAME),
+    COMM_RULE_EQ("clang", COMM_TAG_BATCH_GAME),
+    COMM_RULE_EQ("ld", COMM_TAG_BATCH_GAME),
+    COMM_RULE_EQ("lld", COMM_TAG_BATCH_GAME),
+    COMM_RULE_EQ("ninja", COMM_TAG_BATCH_GAME),
+    COMM_RULE_EQ("make", COMM_TAG_BATCH_GAME),
+    COMM_RULE_EQ("go", COMM_TAG_BATCH_GAME),
+    COMM_RULE_EQ("ffmpeg", COMM_TAG_BATCH_GAME),
+    COMM_RULE_EQ("7z", COMM_TAG_BATCH_GAME),
+    COMM_RULE_EQ("7za", COMM_TAG_BATCH_GAME),
+    COMM_RULE_EQ("7zz", COMM_TAG_BATCH_GAME),
+    COMM_RULE_EQ("xz", COMM_TAG_BATCH_GAME),
+    COMM_RULE_EQ("tar", COMM_TAG_BATCH_GAME),
+};
+
+#define COMM_RULES_COUNT ((__u32)(sizeof(comm_rules) / sizeof(comm_rules[0])))
+
+static __attribute__((noinline, minsize)) __u8 match_comm_range(__u64 lo, __u64 hi, __u32 start, __u32 end)
+{
+    struct bpf_iter_num it;
+    int *vp;
+    __u8 found = COMM_TAG_NONE;
+    bpf_iter_num_new(&it, (int)start, (int)end);
+    while ((vp = bpf_iter_num_next(&it))) {
+        __u32 idx = (__u32)*vp;
+        if (idx >= COMM_RULES_COUNT)
+            break;
+        const struct nfua_comm_rule *r = &comm_rules[idx];
+        if ((lo & r->lo_mask) == r->lo && (hi & r->hi_mask) == r->hi) {
+            found = r->tag;
+            break;
+        }
+    }
+    bpf_iter_num_destroy(&it);
+    return found;
+}
+
+static __always_inline bool is_gpu_irq_comm(__u64 lo, __u64 hi)
+{
+    if ((lo & 0xFFFFFFFFULL) != PACK8_AT("irq/\0\0\0\0", 0))
+        return false;
+    /* Find '-' at byte index 5..8 (1..4 digit IRQ number) and check the next 4 bytes
+     * (at most byte 12 < 16) for GPU drivers: nvidia/nvidia_rs, nv_rs, nvrs, amdgpu, i915, xe. */
+    #pragma clang loop unroll(disable)
+    for (int i = 5; i <= 8; i++) {
+        __u32 sh = (__u32)i * 8U;
+        __u64 tail = (sh < 64U) ? ((lo >> sh) | (hi << (64U - sh))) : (hi >> (sh - 64U));
+        if ((tail & 0xFFULL) == '-') {
+            __u32 dev = (__u32)((tail >> 8) & 0xFFFFFFFFULL);
+            __u16 d2 = (__u16)(dev & 0xFFFFU);
+            __u8 d3 = (__u8)((dev >> 16) & 0xFFU);
+            if (dev == (__u32)PACK8_AT("nvid\0\0\0\0", 0) ||
+                dev == (__u32)PACK8_AT("nv_r\0\0\0\0", 0) ||
+                dev == (__u32)PACK8_AT("nvrs\0\0\0\0", 0) ||
+                dev == (__u32)PACK8_AT("amdg\0\0\0\0", 0) ||
+                dev == (__u32)PACK8_AT("i915\0\0\0\0", 0) ||
+                (d2 == (__u16)PACK8_AT("xe\0\0\0\0\0\0", 0) && (d3 == 0 || d3 == ':' || d3 == '-')))
+                return true;
+            return false;
+        }
+    }
+    return false;
+}
+
+static __attribute__((noinline, minsize)) __u8 classify_task(
     struct task_struct *p,
     struct nfua_task_ctx *tctx,
     const struct nfua_sched_cfg *cfg,
@@ -545,7 +707,7 @@ static __attribute__((noinline)) __u8 classify_task(
 )
 {
     /* 2-instruction hot-path classification cache: skips 2 hash map lookups +
-     * ~20 bpf_strncmp calls on 99.9%+ of game wakeups! */
+     * comm matching on 99.9%+ of game wakeups! */
     if (tctx && tctx->cached_class >= CLASS_AUDIO_RT && tctx->cached_class <= CLASS_BATCH_BG &&
         now < tctx->class_valid_until_ns)
         return tctx->cached_class;
@@ -561,56 +723,45 @@ static __attribute__((noinline)) __u8 classify_task(
     /* 1. Explicit root-supplied live hints (TID overrides TGID; trusted PIDs never hog-demote off CCD0) */
     __u32 tid = (__u32)p->pid;
     __u8 *tid_hint = bpf_map_lookup_elem(&tid_class_map, &tid);
-    if (tid_hint && *tid_hint >= CLASS_AUDIO_RT && *tid_hint <= CLASS_BATCH_BG)
-        return *tid_hint;
+    if (tid_hint) {
+        __u8 tc = *tid_hint & TID_CLASS_MASK;
+        if (tc >= CLASS_AUDIO_RT && tc <= CLASS_BATCH_BG)
+            return tc;
+    }
 
     __u32 tgid = (__u32)p->tgid;
     __u8 *hint = bpf_map_lookup_elem(&tgid_class_map, &tgid);
     if (hint && *hint >= CLASS_AUDIO_RT && *hint <= CLASS_BATCH_BG)
         return *hint;
 
-    /* 2. Built-in zero-config recognition (sustained hogs demote to prevent prctl spoofing!) */
-    if (comm_eq(p->comm, "pipewire", 9) ||
-        comm_eq(p->comm, "pipewire-pulse", 15) ||
-        comm_eq(p->comm, "wireplumber", 12) ||
-        comm_eq(p->comm, "pw-data-loop", 13) ||
-        comm_eq(p->comm, "jackd", 6))
-        return hog ? CLASS_INTERACTIVE : CLASS_AUDIO_RT;
+    /* Load 16-byte comm once into two u64 registers for zero-helper .rodata table matching. */
+    struct { __u64 lo; __u64 hi; } cw = {};
+    bpf_probe_read_kernel(&cw, sizeof(cw), p->comm);
+    bool is_kth = (p->flags & 0x00200000U) != 0; /* PF_KTHREAD never demotes off VIP */
 
-    /* Xorg's input thread reads the mouse (8 kHz on this desk): VIP like Xorg itself. The thread
-     * name alone is generic, so the process (group leader) must be Xorg too. */
-    if (comm_eq(p->comm, "InputThread", 12)) {
-        char leader[16] = {};
+    /* 2. Built-in zero-config recognition (Audio, Xorg InputThread, WM/GPU kthreads) */
+    if (cw.lo == PACK8_AT("InputThr", 0) &&
+        (cw.hi & BYTES_MASK(4)) == PACK8_AT("ead\0\0\0\0\0", 0)) {
+        __u64 gl_lo = 0;
         struct task_struct *gl = p->group_leader;
-        if (gl && bpf_probe_read_kernel(leader, sizeof(leader), &gl->comm) == 0 &&
-            comm_eq(leader, "Xorg", 5))
+        if (gl && bpf_probe_read_kernel(&gl_lo, sizeof(gl_lo), &gl->comm) == 0 &&
+            (gl_lo & BYTES_MASK(5)) == PACK8_AT("Xorg\0\0\0\0", 0))
             return hog ? CLASS_INTERACTIVE : CLASS_SHELL_WM;
     }
 
-    if (comm_eq(p->comm, "nfua-wm", 8) ||
-        comm_eq(p->comm, "Xorg", 5) ||
-        comm_eq(p->comm, "Xwayland", 9) ||
-        comm_eq(p->comm, "kwin_wayland", 13) ||
-        comm_eq(p->comm, "Hyprland", 9) ||
-        comm_eq(p->comm, "sway", 5) ||
-        comm_eq(p->comm, "gnome-shell", 12) ||
-        comm_eq(p->comm, "nfua-taskbar", 13) ||
-        comm_eq(p->comm, "nfua-overlay", 13) ||
-        comm_eq(p->comm, "nv_queue", 9) ||
-        comm_prefix(p->comm, "nvidia", 6) ||
-        comm_prefix(p->comm, "irq/", 4)) {
-        bool is_kth = (p->flags & 0x00200000U) != 0; /* PF_KTHREAD never demotes off VIP */
+    __u8 vip_tag = match_comm_range(cw.lo, cw.hi, 0, COMM_SPLIT_VIP_END);
+    if (vip_tag == COMM_TAG_AUDIO)
+        return hog ? CLASS_INTERACTIVE : CLASS_AUDIO_RT;
+    if (vip_tag == COMM_TAG_WM_GPU || is_gpu_irq_comm(cw.lo, cw.hi))
         return (!is_kth && hog) ? CLASS_INTERACTIVE : CLASS_SHELL_WM;
-    }
 
-    /* Early PF_KTHREAD fast-out: kworkers skip ~20 user-space bpf_strncmp calls! */
-    if ((p->flags & 0x00200000U) != 0)
+    /* Early PF_KTHREAD fast-out: kworkers skip userspace rules! */
+    if (is_kth)
         return (p->static_prio >= 125) ? CLASS_BATCH_BG : CLASS_INTERACTIVE;
 
-    /* Auto-promote entire TGID when dxvk/vkd3d/gamescope threads appear (zero-config Proton/Wine!) */
-    if (comm_prefix(p->comm, "dxvk", 4) ||
-        comm_prefix(p->comm, "vkd3d", 5) ||
-        comm_prefix(p->comm, "gamescope", 9)) {
+    /* 3. Userspace auto-game, wine/proton plumbing, background batch & build tools */
+    __u8 utag = match_comm_range(cw.lo, cw.hi, COMM_SPLIT_VIP_END, COMM_RULES_COUNT);
+    if (utag == COMM_TAG_AUTO_GAME) {
         if (!hog) {
             __u64 *exp = bpf_map_lookup_elem(&auto_game_tgid_map, &tgid);
             if (!exp || now + 2000000000ULL > *exp) {
@@ -621,48 +772,18 @@ static __attribute__((noinline)) __u8 classify_task(
         }
         return CLASS_INTERACTIVE;
     }
-
-    /* Wine/Proton plumbing (wineserver, winedevice, tray apps, the proton script) serves the
-     * game but is not the game: it never takes the game tier and never sets the game latch.
-     * The game itself is a daemon-confirmed TGID hint or a dxvk/vkd3d TGID above. Kept
-     * interactive (never hog-demoted) so wineserver round trips stay fast under compiles. */
-    if (comm_prefix(p->comm, "wine", 4) ||
-        comm_prefix(p->comm, "proton", 6))
+    if (utag == COMM_TAG_WINE)
         return CLASS_INTERACTIVE;
 
     __u64 *auto_exp = bpf_map_lookup_elem(&auto_game_tgid_map, &tgid);
     if (auto_exp && now < *auto_exp)
         return hog ? CLASS_INTERACTIVE : CLASS_GAME_FG;
 
-    /* 3. Background work always batches; compilers batch ONLY while a game is active.
-     * nfua-searchd is not listed: its indexer runs at nice +10 (batch via step 4), while its
-     * query thread answers the Start menu and must stay interactive. */
-    if (comm_eq(p->comm, "dpkg", 5) ||
-        comm_eq(p->comm, "zstd", 5) ||
-        comm_eq(p->comm, "nfua-arcworker", 15))
+    if (utag == COMM_TAG_BATCH_ALWAYS)
         return CLASS_BATCH_BG;
-    /* Capture runs at nice +10 but must keep up with the game's frames: interactive, never
-     * batch (the daemon also hints its whole TGID and fences it off the game CCD). */
-    if (comm_eq(p->comm, "nfua-capture-d", 15))
+    if (utag == COMM_TAG_CAPTURE)
         return CLASS_INTERACTIVE;
-
-    if (game_active && (
-        comm_eq(p->comm, "rustc", 6) ||
-        comm_eq(p->comm, "cargo", 6) ||
-        comm_eq(p->comm, "cc1", 4) ||
-        comm_eq(p->comm, "cc1plus", 8) ||
-        comm_eq(p->comm, "clang", 6) ||
-        comm_eq(p->comm, "ld", 3) ||
-        comm_eq(p->comm, "lld", 4) ||
-        comm_eq(p->comm, "ninja", 6) ||
-        comm_eq(p->comm, "make", 5) ||
-        comm_eq(p->comm, "go", 3) ||
-        comm_eq(p->comm, "ffmpeg", 7) ||
-        comm_eq(p->comm, "7z", 3) ||
-        comm_eq(p->comm, "7za", 4) ||
-        comm_eq(p->comm, "7zz", 4) ||
-        comm_eq(p->comm, "xz", 3) ||
-        comm_eq(p->comm, "tar", 4)))
+    if (game_active && utag == COMM_TAG_BATCH_GAME)
         return CLASS_BATCH_BG;
 
     /* 4. Nice priority (never classify generic nice<=-5 daemons as CLASS_GAME_FG!) */
@@ -673,112 +794,44 @@ static __attribute__((noinline)) __u8 classify_task(
 
     /* 5. Dynamic sustained CPU-hog detection (never demote PF_KTHREAD workers or the NFUA
      * desktop's own processes, whose bursts are user-facing). */
-    if ((p->flags & 0x00200000U) == 0 &&
-        tctx && tctx->sleep_score == 0 && tctx->ewma_run_ns > 20000000ULL &&
-        !comm_prefix(p->comm, "nfua-", 5))
+    if (tctx && tctx->sleep_score == 0 && tctx->ewma_run_ns > 20000000ULL &&
+        (cw.lo & BYTES_MASK(5)) != PACK8_AT("nfua-\0\0\0", 0))
         return CLASS_BATCH_BG;
 
     return CLASS_INTERACTIVE;
 }
 
-__attribute__((noinline)) s32 pick_idle_smt_free(
-    struct task_struct *p __arg_trusted,
-    __u64 mask,
-    s32 limit,
-    s32 prefer_cpu
-)
-{
-    /* Use kernel's precomputed idle_smtmask (zero per-CPU cpu_topo_map lookups!) */
-    if (limit <= 0 || limit > 64)
-        return -1;
-    const struct cpumask *smt_mask = scx_bpf_get_idle_smtmask();
-    struct bpf_iter_num it;
-    int *vp;
-    s32 chosen = -1;
+/* Unified idle-CPU scanner (mode bit 0 = SMT-free cores only, bit 1 = avoid_fg_sib). */
+#define SCAN_MODE_SMT_ONLY     (1U << 0)
+#define SCAN_MODE_AVOID_FG_SIB (1U << 1)
 
-    if (!smt_mask)
-        return -1;
-    if (bpf_cpumask_empty(smt_mask)) {
-        scx_bpf_put_idle_cpumask(smt_mask);
-        return -1;
-    }
-
-    if (prefer_cpu >= 0 && prefer_cpu < limit &&
-        cpu_in_mask(prefer_cpu, mask) &&
-        bpf_cpumask_test_cpu((__u32)prefer_cpu, smt_mask) &&
-        bpf_cpumask_test_cpu((__u32)prefer_cpu, p->cpus_ptr) &&
-        scx_bpf_test_and_clear_cpu_idle(prefer_cpu)) {
-        scx_bpf_put_idle_cpumask(smt_mask);
-        return prefer_cpu;
-    }
-
-    s32 start = (prefer_cpu >= 0 && prefer_cpu < limit && cpu_in_mask(prefer_cpu, mask))
-        ? (prefer_cpu + 1)
-        : (s32)((__u32)p->pid % (__u32)limit);
-    if (start >= limit)
-        start = 0;
-
-    bpf_iter_num_new(&it, 0, limit);
-    while ((vp = bpf_iter_num_next(&it))) {
-        s32 off = *vp;
-        if (off < 0 || off >= 64)
-            break;
-        s32 i = start + off;
-        if (i >= limit)
-            i -= limit;
-        if (i < 0 || i >= 64 || i == prefer_cpu)
-            continue;
-        if ((mask & (1ULL << (__u32)i)) &&
-            bpf_cpumask_test_cpu((__u32)i, smt_mask) &&
-            bpf_cpumask_test_cpu((__u32)i, p->cpus_ptr) &&
-            scx_bpf_test_and_clear_cpu_idle(i)) {
-            chosen = i;
-            break;
-        }
-    }
-    bpf_iter_num_destroy(&it);
-    scx_bpf_put_idle_cpumask(smt_mask);
-    return chosen;
-}
-
-__attribute__((noinline)) s32 pick_idle_any(
+__attribute__((noinline, minsize)) s32 pick_idle_scan(
     struct task_struct *p __arg_trusted,
     __u64 mask,
     s32 limit,
     s32 prefer_cpu,
-    bool avoid_fg_sib
+    __u32 mode
 )
 {
     if (limit <= 0 || limit > 64)
         return -1;
-    const struct cpumask *idle_mask = scx_bpf_get_idle_cpumask();
+    bool smt_only = (mode & SCAN_MODE_SMT_ONLY) != 0;
+    bool avoid_fg_sib = (mode & SCAN_MODE_AVOID_FG_SIB) != 0;
+    const struct cpumask *idle_mask = smt_only ? scx_bpf_get_idle_smtmask() : scx_bpf_get_idle_cpumask();
     struct bpf_iter_num it;
     int *vp;
     s32 chosen = -1;
 
     if (!idle_mask)
         return -1;
-    /* O(1) fast-out under full saturation (~3ns vs 64 atomic test-and-clears!) */
     if (bpf_cpumask_empty(idle_mask)) {
         scx_bpf_put_idle_cpumask(idle_mask);
         return -1;
     }
 
-    if (prefer_cpu >= 0 && prefer_cpu < limit &&
-        cpu_in_mask(prefer_cpu, mask) &&
-        bpf_cpumask_test_cpu((__u32)prefer_cpu, idle_mask) &&
-        bpf_cpumask_test_cpu((__u32)prefer_cpu, p->cpus_ptr) &&
-        (!avoid_fg_sib || !sibling_running_fg(prefer_cpu)) &&
-        scx_bpf_test_and_clear_cpu_idle(prefer_cpu)) {
-        scx_bpf_put_idle_cpumask(idle_mask);
-        return prefer_cpu;
-    }
-
     s32 start = (prefer_cpu >= 0 && prefer_cpu < limit && cpu_in_mask(prefer_cpu, mask))
-        ? (prefer_cpu + 1)
+        ? prefer_cpu
         : (s32)((__u32)p->pid % (__u32)limit);
-    if (start >= limit)
-        start = 0;
 
     bpf_iter_num_new(&it, 0, limit);
     while ((vp = bpf_iter_num_next(&it))) {
@@ -788,7 +841,7 @@ __attribute__((noinline)) s32 pick_idle_any(
         s32 i = start + off;
         if (i >= limit)
             i -= limit;
-        if (i < 0 || i >= 64 || i == prefer_cpu)
+        if (i < 0 || i >= 64)
             continue;
         if ((mask & (1ULL << (__u32)i)) &&
             bpf_cpumask_test_cpu((__u32)i, idle_mask) &&
@@ -804,6 +857,74 @@ __attribute__((noinline)) s32 pick_idle_any(
     return chosen;
 }
 
+/* Packed flags for pick_idle_from_mask() / pick_idle_esports() (5-arg BPF subprog ABI). */
+#define PICK_FLAG_STRICT_VIP   (1U << 8)
+#define PICK_FLAG_CHECK_SMT    (1U << 9)
+#define PICK_FLAG_AVOID_FG_SIB (1U << 10)
+#define PICK_FLAG_CCD_ISO      (1U << 11)
+#define PICK_FLAG_IS_PINNED    (1U << 12)
+#define PICK_FLAG_USE_ESPORTS  (1U << 13)
+#define PICK_FLAG_USE_SLOW_DSQ (1U << 14)
+
+static __always_inline __u32 pack_pick_flags(__u8 cls, bool strict_vip, bool check_smt, bool avoid_fg_sib)
+{
+    return (__u32)cls |
+           (strict_vip ? PICK_FLAG_STRICT_VIP : 0U) |
+           (check_smt ? PICK_FLAG_CHECK_SMT : 0U) |
+           (avoid_fg_sib ? PICK_FLAG_AVOID_FG_SIB : 0U) |
+           PICK_FLAG_USE_ESPORTS;
+}
+
+/* Esports-aware idle selection (out-of-line subprog to stay inside 32 KB L1i):
+ * When PICK_FLAG_USE_ESPORTS is set:
+ *   1. Strict VIPs (Game main / Vulkan submit / Audio / WM) prefer top AMD prefcore golden cores.
+ *   2. Game threads avoid GPU MSI/MSI-X IRQ core(s) whenever any clean core in mask is idle.
+ *   3. Falls back to full mask under saturation so no CPU core is ever wasted.
+ * When PICK_FLAG_USE_ESPORTS is clear: scans `mask` directly (SMT-free first if CHECK_SMT). */
+__attribute__((noinline)) s32 pick_idle_esports(
+    struct task_struct *p __arg_trusted,
+    __u64 mask,
+    s32 nr_cpus,
+    s32 prefer_cpu,
+    __u32 flags
+)
+{
+    s32 limit = nr_cpus > 64 ? 64 : nr_cpus;
+    if (!mask || limit <= 0)
+        return -1;
+    bool check_smt = (flags & PICK_FLAG_CHECK_SMT) != 0;
+    __u32 scan_mode = (flags & PICK_FLAG_AVOID_FG_SIB) ? SCAN_MODE_AVOID_FG_SIB : 0U;
+    __u64 try_masks[3] = { 0ULL, 0ULL, mask };
+
+    if (flags & PICK_FLAG_USE_ESPORTS) {
+        struct nfua_sched_cfg *cfg = get_cfg();
+        __u8 cls = (__u8)(flags & 0xFFU);
+        bool strict_vip = (flags & PICK_FLAG_STRICT_VIP) != 0;
+        __u64 irq_m = (cfg && cls == CLASS_GAME_FG) ? cfg->gpu_irq_mask : 0ULL;
+        __u64 clean = mask & ~irq_m;
+        if (strict_vip && cfg && cfg->prefcore_top_mask)
+            try_masks[0] = (clean ? clean : mask) & cfg->prefcore_top_mask;
+        if (irq_m && clean && clean != mask)
+            try_masks[1] = clean;
+    }
+
+    #pragma clang loop unroll(disable)
+    for (int k = 0; k < 3; k++) {
+        __u64 m = try_masks[k];
+        if (!m)
+            continue;
+        if (check_smt) {
+            s32 full = pick_idle_scan(p, m, limit, prefer_cpu, SCAN_MODE_SMT_ONLY);
+            if (full >= 0)
+                return full;
+        }
+        s32 c = pick_idle_scan(p, m, limit, prefer_cpu, scan_mode);
+        if (c >= 0)
+            return c;
+    }
+    return -1;
+}
+
 static __always_inline s32 pick_idle_from_mask(
     struct task_struct *p,
     __u64 mask,
@@ -813,53 +934,100 @@ static __always_inline s32 pick_idle_from_mask(
     bool avoid_fg_sib
 )
 {
-    s32 limit = nr_cpus > 64 ? 64 : nr_cpus;
-    if (!mask || limit <= 0)
-        return -1;
-
-    if (check_smt) {
-        s32 full_core = pick_idle_smt_free(p, mask, limit, prefer_cpu);
-        if (full_core >= 0)
-            return full_core;
-    }
-    return pick_idle_any(p, mask, limit, prefer_cpu, avoid_fg_sib);
+    __u32 flags = (check_smt ? PICK_FLAG_CHECK_SMT : 0U) |
+                  (avoid_fg_sib ? PICK_FLAG_AVOID_FG_SIB : 0U);
+    return pick_idle_esports(p, mask, nr_cpus, prefer_cpu, flags);
 }
 
-/* Esports-aware idle selection:
- * 1. Strict VIPs (Game main / Vulkan submit / Audio / WM) prefer top AMD prefcore golden cores first.
- * 2. Game threads avoid GPU MSI/MSI-X IRQ core(s) whenever any clean core in the target mask is idle.
- * 3. Falls back to full mask under saturation so no CPU core is ever wasted. */
-static __always_inline s32 pick_idle_esports(
-    struct task_struct *p,
-    const struct nfua_sched_cfg *cfg,
-    __u64 mask,
-    s32 nr_cpus,
-    s32 prefer_cpu,
-    bool check_smt,
-    bool avoid_fg_sib,
-    __u8 cls,
-    bool strict_vip
+/* Shared topology-aware idle picker for nfua_enqueue() (both first-attempt local fast-path
+ * and repeat-safe SCX_ENQ_REENQ VIP wake kick). */
+__attribute__((noinline, minsize)) s32 pick_enq_idle(
+    struct task_struct *p __arg_trusted,
+    s32 prev_cpu,
+    s32 cur_cpu,
+    __u32 flags
 )
 {
-    __u64 irq_m = (cfg && cls == CLASS_GAME_FG) ? cfg->gpu_irq_mask : 0ULL;
-    __u64 clean = mask & ~irq_m;
-    if (strict_vip && cfg && cfg->prefcore_top_mask) {
-        __u64 gold = (clean ? clean : mask) & cfg->prefcore_top_mask;
-        if (gold) {
-            s32 g = pick_idle_from_mask(p, gold, nr_cpus, prefer_cpu, check_smt, avoid_fg_sib);
-            if (g >= 0)
-                return g;
+    struct nfua_sched_cfg *cfg = get_cfg();
+    if (!cfg || cfg->nr_cpus > 64)
+        return -1;
+    s32 nr = (s32)(cfg->nr_cpus ? cfg->nr_cpus : 64);
+    __u8 cls = (__u8)(flags & 0xFFU);
+    bool strict_vip = (flags & PICK_FLAG_STRICT_VIP) != 0;
+    bool ccd_iso = (flags & PICK_FLAG_CCD_ISO) != 0;
+    bool is_pinned = (flags & PICK_FLAG_IS_PINNED) != 0;
+    bool use_esports = (flags & PICK_FLAG_USE_ESPORTS) != 0;
+    bool use_slow_dsq = (flags & PICK_FLAG_USE_SLOW_DSQ) != 0;
+    s32 idle = -1;
+
+    if (ccd_iso) {
+        __u64 pmask = (cls <= CLASS_GAME_FG) ? cfg->ccd0_mask : cfg->ccd_other_mask;
+        __u64 smask = (cls <= CLASS_GAME_FG) ? cfg->ccd_other_mask : cfg->ccd0_mask;
+        bool no_ccd0 = (cls <= CLASS_GAME_FG) && is_pinned &&
+            !task_has_online_in_mask(p, cfg->ccd0_mask, nr);
+        if (!no_ccd0)
+            idle = pick_idle_esports(p, pmask, nr, prev_cpu, flags);
+        if (idle < 0 && cls <= CLASS_GAME_FG &&
+            (cfg->ccd_game_isolate != 1 || !strict_vip || no_ccd0)) {
+            idle = pick_idle_esports(p, smask, nr, cur_cpu, flags);
+            if (idle >= 0 && use_esports && !no_ccd0)
+                stat_inc(STAT_SPILL);
         }
+        return idle;
     }
-    if (irq_m && clean && clean != mask) {
-        s32 c = pick_idle_from_mask(p, clean, nr_cpus, prefer_cpu, check_smt, avoid_fg_sib);
-        if (c >= 0)
-            return c;
+
+    if (!cfg->has_asymmetric && cfg->llc_count > 1) {
+        bool vip_ccd0_ok = strict_vip && cfg->ccd0_mask &&
+            (!is_pinned || task_has_online_in_mask(p, cfg->ccd0_mask, nr));
+        __u64 same_llc = vip_ccd0_ok
+            ? (cfg->ccd0_mask & cfg->fast_cpu_mask)
+            : (cpu_llc_mask(prev_cpu, cfg->fast_cpu_mask) & cfg->fast_cpu_mask);
+        idle = pick_idle_esports(p, same_llc, nr, prev_cpu, flags);
+        if (idle < 0) {
+            __u64 other_llc = cfg->fast_cpu_mask & ~same_llc;
+            if (other_llc)
+                idle = pick_idle_esports(p, other_llc, nr, cur_cpu, flags);
+        }
+        return idle;
     }
-    return pick_idle_from_mask(p, mask, nr_cpus, prefer_cpu, check_smt, avoid_fg_sib);
+
+    idle = pick_idle_esports(p, cfg->fast_cpu_mask, nr, prev_cpu, flags);
+    if (idle < 0 && cfg->has_asymmetric && cfg->slow_cpu_mask) {
+        bool spill_ok = use_esports
+            ? ((cfg->game_elastic_spill && (cls == CLASS_GAME_FG || cls == CLASS_INTERACTIVE)) ||
+               (cls <= CLASS_GAME_FG && is_pinned && !task_has_online_in_mask(p, cfg->fast_cpu_mask, nr)))
+            : (cfg->game_elastic_spill || use_slow_dsq);
+        if (spill_ok)
+            idle = pick_idle_esports(p, cfg->slow_cpu_mask, nr, cur_cpu, 0);
+    }
+    return idle;
 }
 
-__attribute__((noinline)) s32 find_preempt_victim(
+/* Bounded (<= 250 us) nvidia_rs critical-section lock-holder check (Silicon Link v1).
+ * Reads Cache Line 0 ONLY on active preemption contention; 0 ns when kaddr == 0 or idle. */
+__attribute__((noinline, minsize)) __u32 tid_in_rs_crit(__u32 tid, __u64 kaddr)
+{
+    if (!kaddr || !tid)
+        return 0;
+    struct nv_rs_sched_hot_bpf hot = {};
+    if (bpf_probe_read_kernel(&hot, sizeof(hot), (const void *)kaddr) != 0)
+        return 0;
+    if (hot.magic != NV_RS_SCHED_LINK_MAGIC)
+        return 0;
+    __u64 ts;
+    if (tid == hot.rmapi_lock_tid)
+        ts = hot.rmapi_lock_ts_ns;
+    else if (tid == hot.uvm_lock_tid)
+        ts = hot.uvm_lock_ts_ns;
+    else
+        return 0;
+    __u64 now = bpf_ktime_get_ns();
+    if (now >= ts && (now - ts) <= RS_CRIT_GRACE_NS)
+        return ((__u32)ts) | 1U;
+    return 0;
+}
+
+__attribute__((noinline, minsize)) s32 find_preempt_victim(
     struct task_struct *p __arg_trusted,
     __u64 search_mask,
     s32 nr_cpus,
@@ -883,33 +1051,16 @@ __attribute__((noinline)) s32 find_preempt_victim(
     if (wake_cls >= CLASS_GAME_FG && !wake_strict_vip && g_batch.active_tasks <= 0)
         return -1;
 
+    struct nfua_sched_cfg *cfg = get_cfg();
+    __u64 rs_kaddr = cfg ? cfg->rs_hot_kaddr : 0;
     __u64 now = scx_bpf_now();
     online = scx_bpf_get_online_cpumask();
     if (!online)
         return -1;
 
-    if (prefer_cpu >= 0 && prefer_cpu < limit &&
-        cpu_in_mask(prefer_cpu, search_mask) &&
-        bpf_cpumask_test_cpu((__u32)prefer_cpu, online) &&
-        bpf_cpumask_test_cpu((__u32)prefer_cpu, p->cpus_ptr)) {
-        struct nfua_cpu_state *pst = get_cpu_state(prefer_cpu);
-        if (pst && now > (pst->last_kick_ns + 50000ULL)) {
-            if (pst->cur_class == CLASS_BATCH_BG ||
-                ((wake_cls == CLASS_AUDIO_RT || wake_cls == CLASS_SHELL_WM) &&
-                 pst->cur_class == CLASS_INTERACTIVE) ||
-                (wake_strict_vip && pst->cur_class == CLASS_GAME_FG && pst->cur_is_worker)) {
-                pst->last_kick_ns = now;
-                scx_bpf_put_cpumask(online);
-                return prefer_cpu;
-            }
-        }
-    }
-
     s32 start = (prefer_cpu >= 0 && prefer_cpu < limit && cpu_in_mask(prefer_cpu, search_mask))
-        ? (prefer_cpu + 1)
+        ? prefer_cpu
         : (s32)((__u32)p->pid % (__u32)limit);
-    if (start >= limit)
-        start = 0;
 
     bpf_iter_num_new(&it, 0, limit);
     while ((vp = bpf_iter_num_next(&it))) {
@@ -919,7 +1070,7 @@ __attribute__((noinline)) s32 find_preempt_victim(
         s32 i = start + off;
         if (i >= limit)
             i -= limit;
-        if (i < 0 || i >= 64 || i == prefer_cpu)
+        if (i < 0 || i >= 64)
             continue;
         if (!(search_mask & (1ULL << (__u32)i)))
             continue;
@@ -929,23 +1080,31 @@ __attribute__((noinline)) s32 find_preempt_victim(
         struct nfua_cpu_state *st = get_cpu_state(i);
         if (!st || now <= (st->last_kick_ns + 50000ULL))
             continue;
-        if (st->cur_class == CLASS_BATCH_BG) {
-            st->last_kick_ns = now;
+        bool is_batch = st->cur_class == CLASS_BATCH_BG;
+        bool is_inter = (wake_cls == CLASS_AUDIO_RT || wake_cls == CLASS_SHELL_WM) &&
+                        st->cur_class == CLASS_INTERACTIVE;
+        bool is_worker = wake_strict_vip && st->cur_class == CLASS_GAME_FG && st->cur_is_worker;
+        if (!is_batch && !is_inter && !is_worker)
+            continue;
+        if (rs_kaddr && st->cur_tid && tid_in_rs_crit(st->cur_tid, rs_kaddr))
+            continue;
+        if (is_batch) {
             victim = i;
             break;
         }
-        if ((wake_cls == CLASS_AUDIO_RT || wake_cls == CLASS_SHELL_WM) &&
-            st->cur_class == CLASS_INTERACTIVE && inter_cand < 0)
+        if (i == prefer_cpu && (is_inter || is_worker)) {
+            victim = i;
+            break;
+        }
+        if (is_inter && inter_cand < 0)
             inter_cand = i;
-        if (wake_strict_vip && st->cur_class == CLASS_GAME_FG && st->cur_is_worker && worker_cand < 0)
+        if (is_worker && worker_cand < 0)
             worker_cand = i;
     }
     bpf_iter_num_destroy(&it);
     scx_bpf_put_cpumask(online);
 
-    if (victim >= 0)
-        return victim;
-    s32 chosen = (inter_cand >= 0) ? inter_cand : worker_cand;
+    s32 chosen = (victim >= 0) ? victim : ((inter_cand >= 0) ? inter_cand : worker_cand);
     if (chosen >= 0) {
         struct nfua_cpu_state *cst = get_cpu_state(chosen);
         if (cst)
@@ -1054,7 +1213,7 @@ static __always_inline void refill_prev_slice(
  * straight into the local DSQ of a CPU it may run on (an idle one first). Local DSQs run before
  * any .dispatch, so that CPU runs it next however busy it is. Returns 1 when the task moved to
  * this CPU, 2 when it moved to another CPU, 0 when nothing aged. */
-__attribute__((noinline)) int age_rescue_dsq(s32 cpu, __u64 dsq_id, __u64 now)
+__attribute__((noinline, minsize)) int age_rescue_dsq(s32 cpu, __u64 dsq_id, __u64 now)
 {
     struct bpf_iter_scx_dsq it;
     struct task_struct *p;
@@ -1098,84 +1257,85 @@ __attribute__((noinline)) int age_rescue_dsq(s32 cpu, __u64 dsq_id, __u64 now)
 }
 
 /* One rescue pass over every shared DSQ, on one CPU at a time, every AGE_SCAN_NS. One aged task
- * per pass; true when it now sits in this CPU's local DSQ. */
-static __always_inline bool age_rescue(s32 cpu, __u64 now)
+ * per pass; returns 1 when it now sits in this CPU's local DSQ. Out-of-line cold path. */
+__attribute__((noinline, minsize)) int age_rescue(s32 cpu, __u64 now)
 {
     __u64 due = g_age.next_scan_ns;
     if (now < due)
-        return false;
+        return 0;
     if (__sync_val_compare_and_swap(&g_age.next_scan_ns, due, now + AGE_SCAN_NS) != due)
-        return false;
-    #pragma unroll
-    for (int k = 0; k < 7; k++) {
+        return 0;
+    struct bpf_iter_num it;
+    int *vp;
+    int local_hit = 0;
+    bpf_iter_num_new(&it, 0, 7);
+    while ((vp = bpf_iter_num_next(&it))) {
+        int k = *vp;
+        if (k < 0 || k >= 7)
+            break;
         int r = age_rescue_dsq(cpu, DSQ_FAST_DOMAIN + (__u64)k, now);
-        if (r)
-            return r == 1;
+        if (r) {
+            local_hit = (r == 1) ? 1 : 0;
+            break;
+        }
     }
-    return false;
+    bpf_iter_num_destroy(&it);
+    return local_hit;
 }
 
 static __always_inline void record_class_stat(__u8 cls)
 {
-    switch (cls) {
-    case CLASS_AUDIO_RT:
-        stat_inc(STAT_AUDIO);
-        break;
-    case CLASS_SHELL_WM:
-        stat_inc(STAT_SHELL_WM);
-        break;
-    case CLASS_GAME_FG:
-        stat_inc(STAT_GAME);
-        break;
-    case CLASS_BATCH_BG:
-        stat_inc(STAT_BATCH);
-        break;
-    default:
-        stat_inc(STAT_INTER);
-        break;
-    }
+    stat_inc((cls >= CLASS_AUDIO_RT && cls <= CLASS_BATCH_BG) ? (__u32)cls : STAT_INTER);
 }
 
 /*
- * P0-1 Share-based Anti-Starvation Pass (Fable High audit fix):
- * 1 dispatch in 16 per CPU rotates across all 6 DSQs (10..15) so NO queue can starve past
+ * Share-based Anti-Starvation Pass (out-of-line cold path):
+ * 1 dispatch in 16 per CPU rotates across all 7 DSQs (10..16) so NO queue can starve past
  * ~80-150ms regardless of queue depth K (even with 500 queued tasks or Battery mode E-core VIPs),
  * while respecting CCD0 sanctuary (skips DSQ_BATCH_DOMAIN on CCD0 during ccd_iso) and P-core
  * game sanctuary (skips DSQ_SLOW_DOMAIN on P-cores while game_active).
  */
-static __always_inline bool antistarve_rotate(
-    s32 cpu,
-    const struct nfua_sched_cfg *cfg,
-    bool fast,
-    bool ccd_iso,
-    bool game_active,
-    __u64 now
-)
+#define ROTATE_FLAG_FAST        (1U << 0)
+#define ROTATE_FLAG_CCD_ISO     (1U << 1)
+#define ROTATE_FLAG_GAME_ACTIVE (1U << 2)
+
+__attribute__((noinline, minsize)) int antistarve_rotate(s32 cpu, __u32 flags, __u64 now)
 {
     struct nfua_cpu_state *st = get_cpu_state(cpu);
     if (!st)
-        return false;
+        return 0;
     __u32 n = ++st->disp_seq;
     if (n & 15U)
-        return false;
+        return 0;
     /* Never waste a fresh SCX_KICK_PREEMPT meant for a VIP Audio/WM/Game wakeup! */
     if (now < st->last_kick_ns + 500000ULL)
-        return false;
+        return 0;
+
+    struct nfua_sched_cfg *cfg = get_cfg();
+    bool fast = (flags & ROTATE_FLAG_FAST) != 0;
+    bool ccd_iso = (flags & ROTATE_FLAG_CCD_ISO) != 0;
+    bool game_active = (flags & ROTATE_FLAG_GAME_ACTIVE) != 0;
 
     bool on_ccd0_iso = ccd_iso && cfg && cpu_in_mask(cpu, cfg->ccd0_mask);
     /* In strict X3D esports mode, defer rotation while VIP queue is active except 1-in-32
      * so CCD0-pinned DSQ_LLC_0 / DSQ_WORKER_FIFO tasks can never hit the 15s watchdog. */
     if (on_ccd0_iso && cfg->ccd_game_isolate == 1 &&
         scx_bpf_dsq_nr_queued(DSQ_FAST_DOMAIN) > 0 && (n & 31U) != 0)
-        return false;
+        return 0;
     bool on_ccd1_strict_iso = ccd_iso && cfg && cfg->ccd_game_isolate == 1 &&
                               cpu_in_mask(cpu, cfg->ccd_other_mask);
     bool skip_slow = fast && cfg && cfg->has_asymmetric && game_active &&
                      !slow_dsq_starved(now, STARVE_SLOW_P_NS);
     __u32 base_idx = (n >> 4) % 7U;
 
-    #pragma unroll
-    for (int k = 0; k < 7; k++) {
+    struct bpf_iter_num it;
+    int *vp;
+    int moved = 0;
+    bpf_iter_num_new(&it, 0, 7);
+    while ((vp = bpf_iter_num_next(&it))) {
+        int k = *vp;
+        if (k < 0 || k >= 7)
+            break;
         __u32 off = (base_idx + (__u32)k) % 7U;
         __u64 dsq = DSQ_FAST_DOMAIN + (__u64)off;
         if (on_ccd0_iso && (dsq == DSQ_BATCH_DOMAIN || dsq == DSQ_LLC_1))
@@ -1189,10 +1349,12 @@ static __always_inline bool antistarve_rotate(
                 note_batch_drain(now);
             else if (dsq == DSQ_SLOW_DOMAIN)
                 note_slow_drain(now);
-            return true;
+            moved = 1;
+            break;
         }
     }
-    return false;
+    bpf_iter_num_destroy(&it);
+    return moved;
 }
 
 __attribute__((noinline)) s32 try_fast_idle_pair(
@@ -1287,9 +1449,8 @@ s32 BPF_STRUCT_OPS(nfua_select_cpu, struct task_struct *p, s32 prev_cpu, u64 wak
             (cls == CLASS_INTERACTIVE && cfg->mode != MODE_BATTERY)) {
             s32 fast = pick_idle_from_mask(p, cfg->fast_cpu_mask, nr, prefer, check_smt, false);
             if (fast >= 0) {
-                stat_inc(STAT_LOCAL_FAST);
-                scx_bpf_dsq_insert(p, SCX_DSQ_LOCAL, slice, immed);
-                return fast;
+                cpu = fast;
+                goto local_hit;
             }
             bool ecore_only_vip = (cls <= CLASS_GAME_FG) &&
                 (p->nr_cpus_allowed < (int)(cfg->nr_online_cpus ? cfg->nr_online_cpus : 1)) &&
@@ -1301,38 +1462,27 @@ s32 BPF_STRUCT_OPS(nfua_select_cpu, struct task_struct *p, s32 prev_cpu, u64 wak
                 if (slow >= 0) {
                     if (cls == CLASS_GAME_FG && !ecore_only_vip)
                         stat_inc(STAT_SPILL);
-                    stat_inc(STAT_LOCAL_FAST);
-                    scx_bpf_dsq_insert(p, SCX_DSQ_LOCAL, slice, immed);
-                    return slow;
+                    cpu = slow;
+                    goto local_hit;
                 }
             }
-            if (prev_cpu >= 0 && prev_cpu < NFUA_MAX_CPUS &&
-                cpu_is_online_safe(prev_cpu) &&
-                bpf_cpumask_test_cpu((__u32)prev_cpu, p->cpus_ptr))
-                return prev_cpu;
-            return scx_bpf_select_cpu_dfl(p, prev_cpu, wake_flags, &is_idle);
+            goto prev_or_dfl;
         }
 
         s32 slow = pick_idle_from_mask(p, cfg->slow_cpu_mask, nr, prev_cpu, false, false);
         if (slow >= 0) {
-            stat_inc(STAT_LOCAL_FAST);
-            scx_bpf_dsq_insert(p, SCX_DSQ_LOCAL, slice, immed);
-            return slow;
+            cpu = slow;
+            goto local_hit;
         }
         bool pcore_headroom = !game_active;
         if ((cfg->allow_batch_on_fast && pcore_headroom) || cls != CLASS_BATCH_BG) {
             s32 fast = pick_idle_from_mask(p, cfg->fast_cpu_mask, nr, prev_cpu, check_smt, avoid_fg_sib);
             if (fast >= 0) {
-                stat_inc(STAT_LOCAL_FAST);
-                scx_bpf_dsq_insert(p, SCX_DSQ_LOCAL, slice, immed);
-                return fast;
+                cpu = fast;
+                goto local_hit;
             }
         }
-        if (prev_cpu >= 0 && prev_cpu < NFUA_MAX_CPUS &&
-            cpu_is_online_safe(prev_cpu) &&
-            bpf_cpumask_test_cpu((__u32)prev_cpu, p->cpus_ptr))
-            return prev_cpu;
-        return scx_bpf_select_cpu_dfl(p, prev_cpu, wake_flags, &is_idle);
+        goto prev_or_dfl;
     }
 
     /* Case B: Dual-CCD Asymmetric Isolation (1=Always, 2=Dynamic on batch contention) */
@@ -1352,26 +1502,16 @@ s32 BPF_STRUCT_OPS(nfua_select_cpu, struct task_struct *p, s32 prev_cpu, u64 wak
                 : primary;
             s32 fast_hit = try_fast_idle_pair(p, fast_m, cur_hint, prev_cpu);
             if (fast_hit >= 0) {
-                stat_inc(STAT_LOCAL_FAST);
-                scx_bpf_dsq_insert(p, SCX_DSQ_LOCAL, slice, immed);
-                return fast_hit;
+                cpu = fast_hit;
+                goto local_hit;
             }
         }
 
-        s32 c = pick_idle_esports(p, cfg, primary, nr, cur_hint, check_smt, avoid_fg_sib, cls, strict_vip);
+        s32 c = pick_idle_esports(p, primary, nr, cur_hint, pack_pick_flags(cls, strict_vip, check_smt, avoid_fg_sib));
         if (c >= 0) {
-            stat_inc(STAT_LOCAL_FAST);
-            scx_bpf_dsq_insert(p, SCX_DSQ_LOCAL, slice, immed);
-            return c;
+            cpu = c;
+            goto local_hit;
         }
-        /* In strict esports mode (ccd_game_isolate == 1) while a game is active:
-         *  - Audio/WM + Game main thread (pid==tgid) & hot GPU render/submit threads stay
-         *    STRICTLY glued to CCD0's single L3 cache (zero Infinity Fabric hops!).
-         *  - Secondary game worker threads prefer CCD0 first (staying inside CCD0 L3 whenever
-         *    any CCD0 core is idle), and elastically spill to idle CCD1 cores ONLY when all
-         *    CCD0 cores are genuinely saturated (so >8-thread bursts like OW2 teamfights or
-         *    Deadlock shader compiles keep full 16-core throughput!).
-         *  - Non-VIP tasks (Interactive & Batch) stay strictly on CCD1. */
         __u32 nr_onl = cfg->nr_online_cpus ? cfg->nr_online_cpus : 1;
         bool ccd0_disallowed = prefer_ccd0 &&
             (p->nr_cpus_allowed < (int)nr_onl) &&
@@ -1384,26 +1524,11 @@ s32 BPF_STRUCT_OPS(nfua_select_cpu, struct task_struct *p, s32 prev_cpu, u64 wak
             if (c2 >= 0) {
                 if (prefer_ccd0 && !ccd0_disallowed)
                     stat_inc(STAT_SPILL);
-                stat_inc(STAT_LOCAL_FAST);
-                scx_bpf_dsq_insert(p, SCX_DSQ_LOCAL, slice, immed);
-                return c2;
+                cpu = c2;
+                goto local_hit;
             }
         }
-        if (prev_cpu >= 0 && prev_cpu < NFUA_MAX_CPUS &&
-            cpu_is_online_safe(prev_cpu) &&
-            bpf_cpumask_test_cpu((__u32)prev_cpu, p->cpus_ptr) &&
-            (!strict_vip || cfg->ccd_game_isolate != 1 || ccd0_disallowed ||
-             cpu_in_mask(prev_cpu, primary)))
-            return prev_cpu;
-        /* A strict CCD0 VIP waits in DSQ_FAST_DOMAIN for a CCD0 CPU: never let the default
-         * picker claim (and IPI) an idle CCD1 CPU it is not going to run on. */
-        if (strict_vip && cfg->ccd_game_isolate == 1 && !ccd0_disallowed &&
-            prev_cpu >= 0 && prev_cpu < NFUA_MAX_CPUS &&
-            cpu_is_online_safe(prev_cpu) &&
-            bpf_cpumask_test_cpu((__u32)prev_cpu, p->cpus_ptr))
-            return prev_cpu;
-        /* Terminal fallback: never fall through from Case B into Case C/D! */
-        return scx_bpf_select_cpu_dfl(p, prev_cpu, wake_flags, &is_idle);
+        goto prev_or_dfl;
     }
 
     /* Case C: Symmetric Multi-LLC (L3 cache locality across both CCDs) */
@@ -1412,14 +1537,9 @@ s32 BPF_STRUCT_OPS(nfua_select_cpu, struct task_struct *p, s32 prev_cpu, u64 wak
         __u32 nr_onl = cfg->nr_online_cpus ? cfg->nr_online_cpus : 1;
         bool vip_ccd0_ok = strict_vip && cfg->ccd0_mask &&
             (p->nr_cpus_allowed >= (int)nr_onl || task_has_online_in_mask(p, cfg->ccd0_mask, nr));
-        /* Deterministic VIP co-location: keep strict VIPs (Game main, vkd3d/dxvk submit,
-         * Xorg/nvidia, Audio — ~3-4 threads total) on CCD0 next to GPU IRQs so the frame
-         * submission pipeline NEVER RNG-lands on CCD1 across Infinity Fabric, while all
-         * secondary game workers stay freely L3-sticky across all 16 cores (zero packing!). */
         __u64 same_llc = vip_ccd0_ok
             ? (cfg->ccd0_mask & cfg->fast_cpu_mask)
             : (cpu_llc_mask(prefer, cfg->fast_cpu_mask) & cfg->fast_cpu_mask);
-        /* O(1) L1/L2 cache-hot direct idle fast-path inside task's target LLC! */
         if (!check_smt && !avoid_fg_sib) {
             __u64 fast_m = (cls == CLASS_GAME_FG && cfg->gpu_irq_mask &&
                             (same_llc & ~cfg->gpu_irq_mask))
@@ -1427,36 +1547,28 @@ s32 BPF_STRUCT_OPS(nfua_select_cpu, struct task_struct *p, s32 prev_cpu, u64 wak
                 : same_llc;
             s32 fast_hit = try_fast_idle_pair(p, fast_m, prefer, prev_cpu);
             if (fast_hit >= 0) {
-                stat_inc(STAT_LOCAL_FAST);
-                scx_bpf_dsq_insert(p, SCX_DSQ_LOCAL, slice, immed);
-                return fast_hit;
+                cpu = fast_hit;
+                goto local_hit;
             }
         }
-        s32 local_ccd = pick_idle_esports(p, cfg, same_llc, nr, prefer, check_smt, avoid_fg_sib, cls, strict_vip);
+        s32 local_ccd = pick_idle_esports(p, same_llc, nr, prefer, pack_pick_flags(cls, strict_vip, check_smt, avoid_fg_sib));
         if (local_ccd >= 0) {
-            stat_inc(STAT_LOCAL_FAST);
-            scx_bpf_dsq_insert(p, SCX_DSQ_LOCAL, slice, immed);
-            return local_ccd;
+            cpu = local_ccd;
+            goto local_hit;
         }
         __u64 other_llc = cfg->fast_cpu_mask & ~same_llc;
         if (other_llc) {
             s32 remote_ccd = pick_idle_from_mask(p, other_llc, nr, prefer, check_smt, avoid_fg_sib);
             if (remote_ccd >= 0) {
-                stat_inc(STAT_LOCAL_FAST);
-                scx_bpf_dsq_insert(p, SCX_DSQ_LOCAL, slice, immed);
-                return remote_ccd;
+                cpu = remote_ccd;
+                goto local_hit;
             }
         }
         if (prev_cpu >= 0 && prev_cpu < NFUA_MAX_CPUS &&
             cpu_is_online_safe(prev_cpu) &&
             bpf_cpumask_test_cpu((__u32)prev_cpu, p->cpus_ptr))
             return prev_cpu;
-        cpu = scx_bpf_select_cpu_dfl(p, prev_cpu, wake_flags, &is_idle);
-        if (is_idle) {
-            stat_inc(STAT_LOCAL_FAST);
-            scx_bpf_dsq_insert(p, SCX_DSQ_LOCAL, slice, immed);
-        }
-        return cpu;
+        goto dfl_idle;
     }
 
     /* Case D: Uniform topology (1-CCD / single-LLC, including SMT ON + >64 CPU fallback!) */
@@ -1464,11 +1576,10 @@ s32 BPF_STRUCT_OPS(nfua_select_cpu, struct task_struct *p, s32 prev_cpu, u64 wak
         (avoid_fg_sib ||
          (cls <= CLASS_GAME_FG && (cfg->gpu_irq_mask || cfg->prefcore_top_mask)))) {
         s32 nr = (s32)(cfg->nr_cpus ? cfg->nr_cpus : 64);
-        s32 u = pick_idle_esports(p, cfg, cfg->fast_cpu_mask, nr, prefer, check_smt, avoid_fg_sib, cls, strict_vip);
+        s32 u = pick_idle_esports(p, cfg->fast_cpu_mask, nr, prefer, pack_pick_flags(cls, strict_vip, check_smt, avoid_fg_sib));
         if (u >= 0) {
-            stat_inc(STAT_LOCAL_FAST);
-            scx_bpf_dsq_insert(p, SCX_DSQ_LOCAL, slice, immed);
-            return u;
+            cpu = u;
+            goto local_hit;
         }
         if (prev_cpu >= 0 && prev_cpu < NFUA_MAX_CPUS &&
             cpu_is_online_safe(prev_cpu) &&
@@ -1476,12 +1587,21 @@ s32 BPF_STRUCT_OPS(nfua_select_cpu, struct task_struct *p, s32 prev_cpu, u64 wak
             return prev_cpu;
     }
 
+dfl_idle:
     cpu = scx_bpf_select_cpu_dfl(p, prev_cpu, wake_flags, &is_idle);
     if (is_idle) {
+local_hit:
         stat_inc(STAT_LOCAL_FAST);
         scx_bpf_dsq_insert(p, SCX_DSQ_LOCAL, slice, immed);
     }
     return cpu;
+
+prev_or_dfl:
+    if (prev_cpu >= 0 && prev_cpu < NFUA_MAX_CPUS &&
+        cpu_is_online_safe(prev_cpu) &&
+        bpf_cpumask_test_cpu((__u32)prev_cpu, p->cpus_ptr))
+        return prev_cpu;
+    return scx_bpf_select_cpu_dfl(p, prev_cpu, wake_flags, &is_idle);
 }
 
 /* Truly migration-disabled (can only run on its current CPU). The BPF prolog itself disables
@@ -1512,8 +1632,11 @@ void BPF_STRUCT_OPS(nfua_enqueue, struct task_struct *p, u64 enq_flags)
     __u64 now = scx_bpf_now();
     u64 immed = nfua_immed_flag();
     bool is_reenq = (enq_flags & nfua_enum(enum scx_enq_flags, SCX_ENQ_REENQ)) != 0;
-    /* Strip SCX_ENQ_IMMED for all non-local DSQ and 1-CPU pinned inserts (scx_vet_enq_flags) */
+    /* Strip SCX_ENQ_IMMED for all non-local DSQ and 1-CPU pinned inserts (scx_vet_enq_flags).
+     * Also strip SCX_ENQ_CPU_SELECTED on remote SCX_DSQ_LOCAL_ON inserts so ext.c does not
+     * falsely count remote target placements as SCX_EV_SELECT_CPU_FALLBACK. */
     u64 base_enq_flags = enq_flags & ~immed;
+    u64 remote_enq_flags = base_enq_flags & ~nfua_enum(enum scx_enq_flags, SCX_ENQ_CPU_SELECTED);
     bool cpu_selected = (enq_flags & nfua_enum(enum scx_enq_flags, SCX_ENQ_CPU_SELECTED)) != 0;
 
     /* Exiting task (SCX_OPS_ENQ_EXITING): it stays on its own CPU, where the kernel would have
@@ -1615,6 +1738,8 @@ void BPF_STRUCT_OPS(nfua_enqueue, struct task_struct *p, u64 enq_flags)
 
     s32 nr = (s32)((cfg && cfg->nr_cpus) ? cfg->nr_cpus : 64);
     s32 cur_cpu = (s32)bpf_get_smp_processor_id();
+    __u32 nr_online = (cfg && cfg->nr_online_cpus) ? cfg->nr_online_cpus : 1;
+    bool is_pinned = (p->nr_cpus_allowed < (int)nr_online);
 
     /* >64 CPU fallback idle kick when select_cpu was bypassed (first attempt only; never re-arm
      * SCX_ENQ_IMMED on SCX_ENQ_REENQ bounces so reenq_cnt can never escalate to SCX_REENQ_MAX_REPEAT). */
@@ -1622,7 +1747,7 @@ void BPF_STRUCT_OPS(nfua_enqueue, struct task_struct *p, u64 enq_flags)
         s32 wide_idle = scx_bpf_pick_idle_cpu(p->cpus_ptr, 0);
         if (wide_idle >= 0) {
             stat_inc(STAT_LOCAL_FAST);
-            scx_bpf_dsq_insert(p, SCX_DSQ_LOCAL_ON | (u64)wide_idle, slice, base_enq_flags | immed);
+            scx_bpf_dsq_insert(p, SCX_DSQ_LOCAL_ON | (u64)wide_idle, slice, remote_enq_flags | immed);
             scx_bpf_kick_cpu(wide_idle, SCX_KICK_IDLE);
             return;
         }
@@ -1633,58 +1758,18 @@ void BPF_STRUCT_OPS(nfua_enqueue, struct task_struct *p, u64 enq_flags)
      * (without SCX_ENQ_IMMED) so a task can never ping-pong across busy CPUs and hit SCX_REENQ_MAX_REPEAT. */
     if (!cpu_selected && !is_reenq && !one_cpu && cfg && cfg->nr_cpus <= 64 &&
         (cls <= CLASS_GAME_FG || (cls == CLASS_INTERACTIVE && sleep_sensitive))) {
-        s32 idle_fast = -1;
-
-        if (ccd_iso) {
-            __u64 pmask = (cls <= CLASS_GAME_FG) ? cfg->ccd0_mask : cfg->ccd_other_mask;
-            __u64 smask = (cls <= CLASS_GAME_FG) ? cfg->ccd_other_mask : cfg->ccd0_mask;
-            idle_fast = pick_idle_esports(p, cfg, pmask, nr, prev_cpu, check_smt, false, cls, strict_vip);
-            /* Strict esports (ccd_game_isolate == 1): keep Audio/WM/Game-main/Render strictly
-             * inside CCD0 L3, while letting secondary game workers spill to idle CCD1 cores
-             * ONLY when all CCD0 cores are full. */
-            if (idle_fast < 0 && cls <= CLASS_GAME_FG) {
-                __u32 nr_onl = cfg->nr_online_cpus ? cfg->nr_online_cpus : 1;
-                bool no_ccd0 = (p->nr_cpus_allowed < (int)nr_onl) &&
-                    !task_has_online_in_mask(p, cfg->ccd0_mask, nr);
-                if (cfg->ccd_game_isolate != 1 || !strict_vip || no_ccd0) {
-                    idle_fast = pick_idle_esports(p, cfg, smask, nr, cur_cpu, check_smt, false, cls, strict_vip);
-                    if (idle_fast >= 0 && !no_ccd0)
-                        stat_inc(STAT_SPILL);
-                }
-            }
-        } else if (!cfg->has_asymmetric && cfg->llc_count > 1) {
-            __u32 nr_onl = cfg->nr_online_cpus ? cfg->nr_online_cpus : 1;
-            bool vip_ccd0_ok = strict_vip && cfg->ccd0_mask &&
-                (p->nr_cpus_allowed >= (int)nr_onl || task_has_online_in_mask(p, cfg->ccd0_mask, nr));
-            __u64 same_llc = vip_ccd0_ok
-                ? (cfg->ccd0_mask & cfg->fast_cpu_mask)
-                : (cpu_llc_mask(prev_cpu, cfg->fast_cpu_mask) & cfg->fast_cpu_mask);
-            idle_fast = pick_idle_esports(p, cfg, same_llc, nr, prev_cpu, check_smt, false, cls, strict_vip);
-            if (idle_fast < 0) {
-                __u64 other_llc = cfg->fast_cpu_mask & ~same_llc;
-                if (other_llc)
-                    idle_fast = pick_idle_esports(p, cfg, other_llc, nr, cur_cpu, check_smt, false, cls, strict_vip);
-            }
-        } else {
-            idle_fast = pick_idle_esports(p, cfg, cfg->fast_cpu_mask, nr, prev_cpu, check_smt, false, cls, strict_vip);
-            if (idle_fast < 0 && cfg->has_asymmetric && cfg->slow_cpu_mask &&
-                ((cfg->game_elastic_spill && (cls == CLASS_GAME_FG || cls == CLASS_INTERACTIVE)) ||
-                 (cls <= CLASS_GAME_FG &&
-                  p->nr_cpus_allowed < (int)(cfg->nr_online_cpus ? cfg->nr_online_cpus : 1) &&
-                  !task_has_online_in_mask(p, cfg->fast_cpu_mask, nr))))
-                idle_fast = pick_idle_from_mask(p, cfg->slow_cpu_mask, nr, cur_cpu, false, false);
-        }
-
+        __u32 eflags = pack_pick_flags(cls, strict_vip, check_smt, false) |
+                       (ccd_iso ? PICK_FLAG_CCD_ISO : 0U) |
+                       (is_pinned ? PICK_FLAG_IS_PINNED : 0U) |
+                       PICK_FLAG_USE_ESPORTS;
+        s32 idle_fast = pick_enq_idle(p, prev_cpu, cur_cpu, eflags);
         if (idle_fast >= 0 && idle_fast < NFUA_MAX_CPUS) {
             stat_inc(STAT_LOCAL_FAST);
-            scx_bpf_dsq_insert(p, SCX_DSQ_LOCAL_ON | (u64)idle_fast, slice, base_enq_flags | immed);
+            scx_bpf_dsq_insert(p, SCX_DSQ_LOCAL_ON | (u64)idle_fast, slice, remote_enq_flags | immed);
             scx_bpf_kick_cpu(idle_fast, SCX_KICK_IDLE);
             return;
         }
     }
-
-    __u32 nr_online = (cfg && cfg->nr_online_cpus) ? cfg->nr_online_cpus : 1;
-    bool is_pinned = (p->nr_cpus_allowed < (int)nr_online);
 
     bool use_slow_dsq = false;
     if (cfg && cfg->has_asymmetric && cfg->slow_cpu_mask != 0) {
@@ -1707,7 +1792,7 @@ void BPF_STRUCT_OPS(nfua_enqueue, struct task_struct *p, u64 enq_flags)
         s32 idle_other = pick_idle_from_mask(p, cfg->ccd_other_mask, nr, prev_cpu, check_smt, false);
         if (idle_other >= 0 && idle_other < NFUA_MAX_CPUS) {
             stat_inc(STAT_LOCAL_FAST);
-            scx_bpf_dsq_insert(p, SCX_DSQ_LOCAL_ON | (u64)idle_other, slice, base_enq_flags);
+            scx_bpf_dsq_insert(p, SCX_DSQ_LOCAL_ON | (u64)idle_other, slice, remote_enq_flags);
             scx_bpf_kick_cpu(idle_other, SCX_KICK_IDLE);
             return;
         }
@@ -1717,9 +1802,14 @@ void BPF_STRUCT_OPS(nfua_enqueue, struct task_struct *p, u64 enq_flags)
                      ((cfg && cfg->passive_smt_shield) ||
                       (ccd_iso_capable(cfg) && game_active));
 
+    bool multi_llc = cfg && !cfg->has_asymmetric && cfg->llc_count > 1;
+    bool has_ccd0 = !multi_llc || !is_pinned || !cfg->ccd0_mask ||
+                    task_has_online_in_mask(p, cfg->ccd0_mask, nr);
+    bool has_ccd1 = !multi_llc || !is_pinned || !cfg->ccd_other_mask ||
+                    task_has_online_in_mask(p, cfg->ccd_other_mask, nr);
+
     /* P0 Guard: never trap a CCD0-pinned batch task in DSQ_BATCH_DOMAIN! */
-    if (sep_batch && ccd_iso_capable(cfg) && is_pinned &&
-        !task_has_online_in_mask(p, cfg->ccd_other_mask, nr))
+    if (sep_batch && ccd_iso_capable(cfg) && !has_ccd1)
         sep_batch = false;
 
     __u64 target_dsq;
@@ -1729,32 +1819,23 @@ void BPF_STRUCT_OPS(nfua_enqueue, struct task_struct *p, u64 enq_flags)
         target_dsq = DSQ_BATCH_DOMAIN;
     } else if (cfg && cfg->has_asymmetric && cls == CLASS_INTERACTIVE) {
         target_dsq = DSQ_INTER_DOMAIN;
-    } else if (cfg && !cfg->has_asymmetric && cfg->llc_count > 1 &&
-               cls <= CLASS_GAME_FG && is_pinned && cfg->ccd0_mask &&
-               !task_has_online_in_mask(p, cfg->ccd0_mask, nr)) {
+    } else if (multi_llc && cls <= CLASS_GAME_FG && !has_ccd0) {
         /* P0 Guard: VIP/Game task pinned strictly off CCD0 ALWAYS routes to DSQ_LLC_1
          * (even before strict isolation activates) so it can never be stranded in DSQ_FAST_DOMAIN. */
         target_dsq = DSQ_LLC_1;
-    } else if (cfg && !cfg->has_asymmetric && cfg->llc_count > 1 && ccd_iso &&
-               cls == CLASS_GAME_FG && cfg->ccd_game_isolate == 1 &&
-               !strict_vip) {
+    } else if (multi_llc && ccd_iso && cls == CLASS_GAME_FG && cfg->ccd_game_isolate == 1 && !strict_vip) {
         /* Dedicated permanent FIFO queue for strict dual-CCD/X3D game workers (never mixes vtime!). */
         target_dsq = DSQ_WORKER_FIFO;
-    } else if (cfg && !cfg->has_asymmetric && cfg->llc_count > 1 && ccd_iso &&
-               cls == CLASS_INTERACTIVE) {
+    } else if (multi_llc && ccd_iso && cls == CLASS_INTERACTIVE) {
         /* Pure DSQ_FAST_DOMAIN under ccd_iso: route Interactive to CCD1 (DSQ_LLC_1),
          * or DSQ_LLC_0 only if pinned strictly to CCD0, keeping DSQ_FAST_DOMAIN pure VIP! */
-        if (is_pinned && !task_has_online_in_mask(p, cfg->ccd_other_mask, nr))
-            target_dsq = DSQ_LLC_0;
-        else
-            target_dsq = DSQ_LLC_1;
-    } else if (cfg && !cfg->has_asymmetric && cfg->llc_count > 1 && !ccd_iso &&
-               ((cls == CLASS_GAME_FG && !strict_vip) || cls >= CLASS_INTERACTIVE)) {
+        target_dsq = !has_ccd1 ? DSQ_LLC_0 : DSQ_LLC_1;
+    } else if (multi_llc && !ccd_iso && ((cls == CLASS_GAME_FG && !strict_vip) || cls >= CLASS_INTERACTIVE)) {
         /* Per-LLC sticky vtime queue: keeps game workers & interactive tasks L3-local inside
          * their own CCD while DSQ_FAST_DOMAIN stays pure strict-VIP! Respect cpuset pinning first. */
-        if (is_pinned && cfg->ccd0_mask && !task_has_online_in_mask(p, cfg->ccd0_mask, nr))
+        if (!has_ccd0)
             target_dsq = DSQ_LLC_1;
-        else if (is_pinned && cfg->ccd_other_mask && !task_has_online_in_mask(p, cfg->ccd_other_mask, nr))
+        else if (!has_ccd1)
             target_dsq = DSQ_LLC_0;
         else
             target_dsq = (cpu_llc_id(prev_cpu) == 0) ? DSQ_LLC_0 : DSQ_LLC_1;
@@ -1771,117 +1852,113 @@ void BPF_STRUCT_OPS(nfua_enqueue, struct task_struct *p, u64 enq_flags)
     bool fifo = (target_dsq == DSQ_WORKER_FIFO);
     __u64 dispatch_v = 0;
     if (!fifo) {
+        static const struct {
+            __u32 cap_us;
+            __u32 credit_us;
+            __u32 floor_us;
+            __u32 batch_min_us;
+        } v_tbl[6] = {
+            /* 0 NONE  */ {  8000, 1500, 2000,     0 },
+            /* 1 AUDIO */ {  4000, 8000, 8000,     0 },
+            /* 2 WM    */ {  4000, 5000, 5000,     0 },
+            /* 3 GAME  */ {  4000, 2500, 3000,     0 },
+            /* 4 INTER */ {  8000, 1500, 2000,     0 },
+            /* 5 BATCH */ { 24000,    0,    0, 12000 },
+        };
+        __u32 ci = (__u32)cls;
+        asm volatile("" : "+r"(ci));
+        if (ci > CLASS_BATCH_BG)
+            ci = CLASS_INTERACTIVE;
         __u64 base = use_slow_dsq ? read_vtime(&slow_vtime) : read_vtime(&fast_vtime);
         __u64 v = tctx ? tctx->vtime : base;
 
         if (vtime_before(v, base - 4000000ULL))
             v = base - 4000000ULL;
 
-        dispatch_v = v;
+        __u64 bmin = (__u64)v_tbl[ci].batch_min_us * 1000ULL;
+        if (bmin && vtime_before(v, base + bmin))
+            v = base + bmin;
+        __u64 cap = (__u64)v_tbl[ci].cap_us * 1000ULL;
+        if (!vtime_before(v, base + cap))
+            v = base + cap;
 
-        switch (cls) {
-        case CLASS_AUDIO_RT:
-            if (!vtime_before(v, base + 4000000ULL))
-                v = base + 4000000ULL;
-            dispatch_v = v;
-            if (bursty) {
-                __u64 floor_v = base - 8000000ULL;
-                __u64 credited = v - 8000000ULL;
-                dispatch_v = vtime_before(credited, floor_v) ? floor_v : credited;
-            }
-            break;
-        case CLASS_SHELL_WM:
-            if (!vtime_before(v, base + 4000000ULL))
-                v = base + 4000000ULL;
-            dispatch_v = v;
-            if (bursty) {
-                __u64 floor_v = base - 5000000ULL;
-                __u64 credited = v - 5000000ULL;
-                dispatch_v = vtime_before(credited, floor_v) ? floor_v : credited;
-            }
-            break;
-        case CLASS_GAME_FG:
-            if (!vtime_before(v, base + 4000000ULL))
-                v = base + 4000000ULL;
-            dispatch_v = v;
-            if (bursty) {
-                __u64 floor_v = base - 3000000ULL;
-                __u64 credited = v - 2500000ULL;
-                dispatch_v = vtime_before(credited, floor_v) ? floor_v : credited;
-            }
-            break;
-        case CLASS_BATCH_BG:
-            if (vtime_before(v, base + 12000000ULL))
-                v = base + 12000000ULL;
-            if (!vtime_before(v, base + 24000000ULL))
-                v = base + 24000000ULL;
-            dispatch_v = v;
-            break;
-        default:
-            if (!vtime_before(v, base + 8000000ULL))
-                v = base + 8000000ULL;
-            dispatch_v = v;
-            if (sleep_sensitive) {
-                __u64 floor_v = base - 2000000ULL;
-                __u64 credited = v - 1500000ULL;
-                dispatch_v = vtime_before(credited, floor_v) ? floor_v : credited;
-            }
-            break;
+        dispatch_v = v;
+        bool apply_credit = (cls <= CLASS_GAME_FG) ? bursty : (cls != CLASS_BATCH_BG && sleep_sensitive);
+        if (apply_credit && v_tbl[ci].credit_us) {
+            __u64 floor_v = base - (__u64)v_tbl[ci].floor_us * 1000ULL;
+            __u64 credited = v - (__u64)v_tbl[ci].credit_us * 1000ULL;
+            dispatch_v = vtime_before(credited, floor_v) ? floor_v : credited;
         }
 
         if (tctx)
             tctx->vtime = v;
     }
+    /* Repeat-safe wake kick for SCX_ENQ_REENQ VIP bounces: leave the task in its shared DSQ
+     * (never re-inserting into SCX_DSQ_LOCAL_ON, so SCX_EV_REENQ_REPEAT stays 0), but wake an
+     * idle core in its target mask — or fall through to find_preempt_victim + SCX_KICK_PREEMPT
+     * if all target cores are busy — instead of letting it wait an entire 2.5–8 ms slice. */
+    s32 reenq_idle = -1;
+    if (is_reenq && !one_cpu && cls <= CLASS_GAME_FG && cfg) {
+        if (cfg->nr_cpus > 64) {
+            reenq_idle = scx_bpf_pick_idle_cpu(p->cpus_ptr, 0);
+        } else {
+            __u32 rflags = (pack_pick_flags(cls, strict_vip, check_smt, false) & ~PICK_FLAG_USE_ESPORTS) |
+                           (ccd_iso ? PICK_FLAG_CCD_ISO : 0U) |
+                           (is_pinned ? PICK_FLAG_IS_PINNED : 0U) |
+                           (use_slow_dsq ? PICK_FLAG_USE_SLOW_DSQ : 0U);
+            reenq_idle = pick_enq_idle(p, prev_cpu, cur_cpu, rflags);
+        }
+    }
+
     /* CLASS_GAME_FG can ALWAYS preempt CLASS_BATCH_BG. Audio/WM (Xorg, its InputThread, nfua-wm)
      * preempt non-VIP game workers in EVERY mode, strict VIPs (game main/render) do so in packed
-     * mode. Skip preempt IPIs on SCX_ENQ_REENQ bounces so immediate re-enqueues don't trigger
-     * IPI storms. */
-    bool can_preempt = !is_reenq && ((cls == CLASS_GAME_FG) ||
-                       (bursty && (cls < CLASS_GAME_FG || (cls == CLASS_INTERACTIVE && sleep_sensitive))));
+     * mode. On SCX_ENQ_REENQ VIP bounces with no idle target core, find_preempt_victim runs
+     * rate-limited (50 us cooldown) and issues SCX_KICK_PREEMPT after shared-DSQ insert. */
+    bool can_preempt = is_reenq
+        ? (!one_cpu && cls <= CLASS_GAME_FG && reenq_idle < 0)
+        : ((cls == CLASS_GAME_FG) ||
+           (bursty && (cls < CLASS_GAME_FG || (cls == CLASS_INTERACTIVE && sleep_sensitive))));
     s32 victim = -1;
     if (cfg && cfg->nr_cpus <= 64 && can_preempt) {
         bool vip_bit = cls == CLASS_AUDIO_RT || cls == CLASS_SHELL_WM ||
                        (strict_vip && ccd_iso && cfg->ccd_game_isolate == 1);
         __u8 vip_cls = cls | (vip_bit ? 0x80U : 0U);
+        __u64 m1 = 0, m2 = 0;
+        __u8 c1 = vip_cls;
         if (ccd_iso) {
             if (cls <= CLASS_GAME_FG) {
-                victim = find_preempt_victim(p, cfg->ccd0_mask, nr, prev_cpu, vip_cls);
-                if (victim < 0 && (cfg->ccd_game_isolate != 1 || !strict_vip))
-                    victim = find_preempt_victim(p, cfg->ccd_other_mask, nr, cur_cpu, cls);
+                m1 = cfg->ccd0_mask;
+                if (cfg->ccd_game_isolate != 1 || !strict_vip)
+                    m2 = cfg->ccd_other_mask;
             } else {
                 /* Interactive tasks on CCD1 must NEVER send preemption IPIs to CCD0! */
-                victim = find_preempt_victim(p, cfg->ccd_other_mask, nr, prev_cpu, cls);
+                m1 = cfg->ccd_other_mask;
+                c1 = cls;
             }
-        } else if (!cfg->has_asymmetric && cfg->llc_count > 1) {
-            bool vip_ccd0_ok = strict_vip && cfg->ccd0_mask &&
-                (!is_pinned || task_has_online_in_mask(p, cfg->ccd0_mask, nr));
-            __u64 same_llc = vip_ccd0_ok
+        } else if (multi_llc) {
+            bool vip_ccd0_ok = strict_vip && cfg->ccd0_mask && has_ccd0;
+            m1 = vip_ccd0_ok
                 ? (cfg->ccd0_mask & cfg->fast_cpu_mask)
                 : (cpu_llc_mask(prev_cpu, cfg->fast_cpu_mask) & cfg->fast_cpu_mask);
-            victim = find_preempt_victim(p, same_llc, nr, prev_cpu, vip_cls);
-            if (victim < 0) {
-                __u64 other_llc = cfg->fast_cpu_mask & ~same_llc;
-                if (other_llc)
-                    victim = find_preempt_victim(p, other_llc, nr, cur_cpu, cls);
-            }
+            m2 = cfg->fast_cpu_mask & ~m1;
         } else {
-            victim = find_preempt_victim(p, cfg->fast_cpu_mask, nr, prev_cpu, vip_cls);
-            if (victim < 0 && cfg->has_asymmetric && cfg->slow_cpu_mask &&
-                (cfg->game_elastic_spill || use_slow_dsq))
-                victim = find_preempt_victim(p, cfg->slow_cpu_mask, nr, cur_cpu, cls);
+            m1 = cfg->fast_cpu_mask;
+            if (cfg->has_asymmetric && cfg->slow_cpu_mask && (cfg->game_elastic_spill || use_slow_dsq))
+                m2 = cfg->slow_cpu_mask;
         }
+        victim = find_preempt_victim(p, m1, nr, prev_cpu, c1);
+        if (victim < 0 && m2)
+            victim = find_preempt_victim(p, m2, nr, cur_cpu, cls);
     }
 
     /* Targeted preemption for the latency VIPs: straight into the victim's local DSQ head with
-     * SCX_ENQ_PREEMPT, so the waking thread is what that CPU runs next. A plain kick only ends
-     * the victim's slice, after which its .dispatch may pick other work or skip the wakee's DSQ.
-     * The victim was chosen from CPUs this task may run on that run batch/interactive work or a
-     * non-VIP game worker. */
-    if (victim >= 0 && victim < NFUA_MAX_CPUS &&
+     * SCX_ENQ_PREEMPT, so the waking thread is what that CPU runs next. Never used on is_reenq
+     * (stays in shared DSQ + SCX_KICK_PREEMPT so SCX_EV_REENQ_REPEAT stays 0). */
+    if (!is_reenq && victim >= 0 && victim < NFUA_MAX_CPUS &&
         (cls == CLASS_AUDIO_RT || cls == CLASS_SHELL_WM || (cls == CLASS_GAME_FG && strict_vip))) {
         stat_inc(STAT_PREEMPT);
         scx_bpf_dsq_insert(p, SCX_DSQ_LOCAL_ON | (u64)victim, slice,
-                           base_enq_flags | nfua_enum(enum scx_enq_flags, SCX_ENQ_PREEMPT));
+                           remote_enq_flags | nfua_enum(enum scx_enq_flags, SCX_ENQ_PREEMPT));
         return;
     }
 
@@ -1890,7 +1967,9 @@ void BPF_STRUCT_OPS(nfua_enqueue, struct task_struct *p, u64 enq_flags)
     else
         scx_bpf_dsq_insert_vtime(p, target_dsq, slice, dispatch_v, base_enq_flags);
 
-    if (victim >= 0) {
+    if (reenq_idle >= 0) {
+        scx_bpf_kick_cpu(reenq_idle, SCX_KICK_IDLE);
+    } else if (victim >= 0) {
         stat_inc(STAT_PREEMPT);
         scx_bpf_kick_cpu(victim, SCX_KICK_PREEMPT);
     }
@@ -1920,21 +1999,27 @@ static __always_inline bool dispatch_shared(s32 cpu, struct nfua_sched_cfg *cfg,
     bool ccd_iso = ccd_iso_for_class(cfg, CLASS_BATCH_BG, now);
 
     /* 0. Share-based 1-in-16 anti-starvation rotation across all 7 DSQs */
-    if (antistarve_rotate(cpu, cfg, fast, ccd_iso, game_active, now))
+    __u32 rot_flags = (fast ? ROTATE_FLAG_FAST : 0U) |
+                      (ccd_iso ? ROTATE_FLAG_CCD_ISO : 0U) |
+                      (game_active ? ROTATE_FLAG_GAME_ACTIVE : 0U);
+    if (antistarve_rotate(cpu, rot_flags, now))
         return true;
 
     if (fast) {
-        if (q_batch > 0 && batch_dsq_starved(now) && scx_bpf_dsq_move_to_local(DSQ_BATCH_DOMAIN)) {
-            note_batch_drain(now);
-            return true;
-        }
-
+        bool on_ccd0_iso = ccd_iso && cfg && cpu_in_mask(cpu, cfg->ccd0_mask);
         /* 1. Foreground VIP (Audio/WM + Game main/render) always drains first on CCD0!
          *    In strict X3D mode (ccd_game_isolate == 1), CCD1 cores NEVER steal DSQ_FAST_DOMAIN. */
         bool strict_ccd1_no_steal = ccd_iso && cfg && cfg->ccd_game_isolate == 1 &&
                                     cpu_in_mask(cpu, cfg->ccd_other_mask);
         if (q_fast > 0 && !strict_ccd1_no_steal && scx_bpf_dsq_move_to_local(DSQ_FAST_DOMAIN))
             return true;
+
+        /* 1a. Batch starvation floor: never breach CCD0 during ccd_iso and never invert VIPs. */
+        if (!on_ccd0_iso && q_batch > 0 && batch_dsq_starved_ts(now) &&
+            scx_bpf_dsq_move_to_local(DSQ_BATCH_DOMAIN)) {
+            note_batch_drain(now);
+            return true;
+        }
 
         /* 1b. Hybrid P+E Interactive queue (vtime) AND strict Dual-CCD/X3D worker queue (FIFO):
          *     Always drain DSQ_WORKER_FIFO if non-empty even after leaving strict isolation! */
@@ -1950,20 +2035,24 @@ static __always_inline bool dispatch_shared(s32 cpu, struct nfua_sched_cfg *cfg,
             }
         }
 
-        /* 1c. Dual-CCD per-LLC sharded queues (own LLC first -> work-steal remote LLC ONLY when !ccd_iso or not CCD0!) */
+        /* 1c. Dual-CCD per-LLC sharded queues (own LLC first -> work-steal remote LLC ONLY when
+         *     non-empty and permitted by CCD0/strict-iso rules; skips empty DSQ spinlocks!) */
         if (cfg && !cfg->has_asymmetric && cfg->llc_count > 1) {
             __u32 my_llc = cpu_llc_id(cpu);
             __u64 local_q = (my_llc == 0) ? DSQ_LLC_0 : DSQ_LLC_1;
             __u64 remote_q = (my_llc == 0) ? DSQ_LLC_1 : DSQ_LLC_0;
-            if (scx_bpf_dsq_move_to_local(local_q))
+            __s32 q_local = (my_llc == 0) ? q_l0 : q_l1;
+            __s32 q_remote = (my_llc == 0) ? q_l1 : q_l0;
+            if (q_local > 0 && scx_bpf_dsq_move_to_local(local_q))
                 return true;
-            if (!(ccd_iso && my_llc == 0) && scx_bpf_dsq_move_to_local(remote_q))
+            if (q_remote > 0 && !(ccd_iso && my_llc == 0) && !strict_ccd1_no_steal &&
+                scx_bpf_dsq_move_to_local(remote_q))
                 return true;
         }
 
         /* 2. Separate DSQ_BATCH_DOMAIN */
-        if (scx_bpf_dsq_nr_queued(DSQ_BATCH_DOMAIN) > 0) {
-            if (ccd_iso && cfg && cpu_in_mask(cpu, cfg->ccd0_mask))
+        if (q_batch > 0) {
+            if (on_ccd0_iso)
                 return false;
 
             if (passive_shield_active(cfg) && sibling_running_fg(cpu))
@@ -1980,8 +2069,8 @@ static __always_inline bool dispatch_shared(s32 cpu, struct nfua_sched_cfg *cfg,
          *    laptop TDP for P-cores + iGPU, while E-cores drain batch; 250ms hatch prevents stall). */
         bool allow_slow_on_p = !cfg || !cfg->has_asymmetric ||
                                (cfg->allow_batch_on_fast && !game_active) ||
-                               slow_dsq_starved(now, STARVE_SLOW_P_NS);
-        if (allow_slow_on_p && scx_bpf_dsq_nr_queued(DSQ_SLOW_DOMAIN) > 0) {
+                               slow_dsq_starved_ts(now, STARVE_SLOW_P_NS);
+        if (q_slow > 0 && allow_slow_on_p) {
             if (scx_bpf_dsq_move_to_local(DSQ_SLOW_DOMAIN)) {
                 note_slow_drain(now);
                 stat_inc(STAT_SPILL);
@@ -1991,14 +2080,14 @@ static __always_inline bool dispatch_shared(s32 cpu, struct nfua_sched_cfg *cfg,
     } else {
         /* Hybrid E-core dispatch:
          * 0. Anti-starvation floor FIRST (guarantees DSQ_SLOW_DOMAIN never stalls!) */
-        if (slow_dsq_starved(now, STARVE_SLOW_E_NS) &&
+        if (q_slow > 0 && slow_dsq_starved_ts(now, STARVE_SLOW_E_NS) &&
             scx_bpf_dsq_move_to_local(DSQ_SLOW_DOMAIN)) {
             note_slow_drain(now);
             return true;
         }
 
         /* 1. Drain overflow CLASS_INTERACTIVE cleanly (WITHOUT stealing Audio/WM/Game VIP!) */
-        if (cfg && cfg->game_elastic_spill && scx_bpf_dsq_move_to_local(DSQ_INTER_DOMAIN)) {
+        if (q_inter > 0 && cfg && cfg->game_elastic_spill && scx_bpf_dsq_move_to_local(DSQ_INTER_DOMAIN)) {
             stat_inc(STAT_SPILL);
             return true;
         }
@@ -2007,7 +2096,7 @@ static __always_inline bool dispatch_shared(s32 cpu, struct nfua_sched_cfg *cfg,
          *    (prevents >nr_fast game threads from waiting 82s behind bg-worker on E-cores!). */
         if (cfg && cfg->game_elastic_spill) {
             s32 nr_fast = (s32)(cfg->nr_fast_cpus ? cfg->nr_fast_cpus : 2);
-            if (scx_bpf_dsq_nr_queued(DSQ_FAST_DOMAIN) >= nr_fast) {
+            if (q_fast >= nr_fast) {
                 if (scx_bpf_dsq_move_to_local(DSQ_FAST_DOMAIN)) {
                     stat_inc(STAT_SPILL);
                     return true;
@@ -2016,12 +2105,11 @@ static __always_inline bool dispatch_shared(s32 cpu, struct nfua_sched_cfg *cfg,
         }
 
         /* 3. Drain batch/background on E-cores at full speed. */
-        if (scx_bpf_dsq_move_to_local(DSQ_SLOW_DOMAIN)) {
+        if (q_slow > 0 && scx_bpf_dsq_move_to_local(DSQ_SLOW_DOMAIN)) {
             note_slow_drain(now);
             return true;
         }
-        if (scx_bpf_dsq_nr_queued(DSQ_BATCH_DOMAIN) > 0 &&
-            scx_bpf_dsq_move_to_local(DSQ_BATCH_DOMAIN)) {
+        if (q_batch > 0 && scx_bpf_dsq_move_to_local(DSQ_BATCH_DOMAIN)) {
             note_batch_drain(now);
             return true;
         }
@@ -2038,6 +2126,22 @@ void BPF_STRUCT_OPS(nfua_dispatch, s32 cpu, struct task_struct *prev)
     struct nfua_cpu_state *st = get_cpu_state(cpu);
     if (st && st->local_burst)
         st->local_burst = 0;
+    /* Bounded once-per-acquisition 250 us grace when @prev is holding a hot nvidia_rs lock. */
+    if (prev && cfg && cfg->rs_hot_kaddr && !prev->scx.slice &&
+        (prev->scx.flags & nfua_enum(enum scx_ent_flags, SCX_TASK_QUEUED))) {
+        __u32 tok = tid_in_rs_crit((__u32)prev->pid, cfg->rs_hot_kaddr);
+        if (tok) {
+            struct nfua_task_ctx *tctx = bpf_task_storage_get(&task_ctx_map, prev, NULL, 0);
+            if (tctx && tctx->crit_grace_tok != tok) {
+                tctx->crit_grace_tok = tok;
+                if (bpf_ksym_exists(scx_bpf_task_set_slice))
+                    scx_bpf_task_set_slice(prev, RS_CRIT_GRACE_NS);
+                else
+                    prev->scx.slice = RS_CRIT_GRACE_NS;
+                return;
+            }
+        }
+    }
     /* dispatch_shared() also reports a task it moved to ANOTHER CPU (age floor, anti-starvation
      * rotation); only a task that landed here ends this dispatch. */
     if (dispatch_shared(cpu, cfg, now) && scx_bpf_dsq_nr_queued(SCX_DSQ_LOCAL) > 0)
@@ -2083,6 +2187,7 @@ void BPF_STRUCT_OPS(nfua_running, struct task_struct *p)
     if (st) {
         st->cur_class = cls;
         st->cur_is_worker = (cls == CLASS_GAME_FG && (!tctx || !tctx->cached_strict_vip)) ? 1 : 0;
+        st->cur_tid = (__u32)p->pid;
     }
 
     /* cpuperf target (read by schedutil): the kernel starts every CPU at SCX_CPUPERF_ONE on
@@ -2121,6 +2226,7 @@ void BPF_STRUCT_OPS(nfua_stopping, struct task_struct *p, bool runnable)
     if (st) {
         st->cur_class = CLASS_NONE;
         st->cur_is_worker = 0;
+        st->cur_tid = 0;
     }
 
     if (!tctx)

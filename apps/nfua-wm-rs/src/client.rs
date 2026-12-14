@@ -224,6 +224,8 @@ pub enum Life {
 pub struct Client {
     pub win: Window,
     pub frame: Window,
+    /// Client PID from `_NET_WM_PID` (`0` when unset).
+    pub pid: u32,
     /// Title bar strip inside the frame (exists always, mapped only when decorated).
     pub title: Window,
     /// Invisible resize ring right below the frame, a child of the root.
@@ -337,14 +339,57 @@ impl Dpi {
     }
 }
 
-/// Rounded-corner state of a frame.
+/// Corner rendering phase of a frame.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CornerPhase {
+    /// Square frame (Classic 0 px, maximized, fullscreen, snapped/tiled, or client-shaped).
+    #[default]
+    None,
+    /// Classic explicit `corner_radius > 0`: 1-bit `n = 4` squircle XShape + solid border pieces.
+    ClassicShape,
+    /// Modern (Soft) active drag / resize / glide: fast `n = 3.10` superellipse XShape + solid
+    /// border pieces (zero backdrop capture, zero stale trails at 144 Hz).
+    ModernDragShape,
+    /// Modern (Soft) settled state: silky 8-bit anti-aliased `n = 3.10` superellipse corners blended
+    /// against captured behind-frame backdrops + crisp 1-lpx inner border contour.
+    ModernSettledAa,
+}
+
+impl CornerPhase {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::ClassicShape => "classic_shape",
+            Self::ModernDragShape => "modern_drag_shape",
+            Self::ModernSettledAa => "modern_settled_aa",
+        }
+    }
+}
+
+/// Cached `patch × patch` backdrop RGB squares for fast focus/border repaints without X11 `GetImage`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AaCornerCache {
+    pub r: i32,
+    pub patch: i32,
+    pub outer: (i32, i32, i32, i32),
+    pub backdrops: [Vec<crate::frame::Rgb>; 4],
+    pub interiors: [crate::frame::Rgb; 4],
+}
+
+/// Rounded-corner state of a frame.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Rounding {
-    /// Border-coloured corner pieces (children of the frame, above the title bar and the client),
+    /// Corner pieces (children of the frame, above the title bar and the client),
     /// in [`crate::frame::Corner::ALL`] order; `NONE` until first needed.
     pub pieces: [Window; 4],
     /// Frame size and radius the bounding shape was last set for; `None` = the plain rectangle.
     pub applied: Option<(i32, i32, i32)>,
+    /// Physical border width last applied to the corner pieces.
+    pub border: i32,
+    /// Active corner rendering phase.
+    pub phase: CornerPhase,
+    /// Cached behind-frame corner backdrops for settled Modern (Soft) 8-bit AA corners.
+    pub aa_cache: Option<AaCornerCache>,
 }
 
 impl Client {
@@ -528,6 +573,13 @@ impl Ewmh {
         self.get32(win, self.atoms._NET_WM_BYPASS_COMPOSITOR, AtomEnum::CARDINAL, 1) == [1]
     }
 
+    pub fn read_pid(&self, win: Window) -> u32 {
+        self.get32(win, self.atoms._NET_WM_PID, AtomEnum::CARDINAL, 1)
+            .first()
+            .copied()
+            .unwrap_or(0)
+    }
+
     /// `(accepts input, urgent, starts iconic)`
     pub fn read_wm_hints(&self, win: Window) -> (bool, bool, bool) {
         let h = WmHints::get(&self.conn, win).ok().and_then(|c| c.reply().ok().flatten());
@@ -583,6 +635,152 @@ impl Ewmh {
         let a = self.atoms.WM_STATE;
         self.get32(win, a, a, 2).first().copied()
     }
+
+    /// Read every initial read-only property needed by `manage()` in ONE pipelined X11 batch
+    /// (collapsing ~16 sequential round trips into a single server round trip).
+    pub fn read_manage_props(&self, win: Window, adopt: bool, screen: Rect) -> ManageProps {
+        let c = &self.conn;
+        let a = &self.atoms;
+        let transient_c = c.get_property(false, win, AtomEnum::WM_TRANSIENT_FOR, AtomEnum::WINDOW, 0, 1).ok();
+        let kind_c = c.get_property(false, win, a._NET_WM_WINDOW_TYPE, AtomEnum::ATOM, 0, 32).ok();
+        let wm_hints_c = WmHints::get(c, win).ok();
+        let class_c = x11rb::properties::WmClass::get(c, win).ok();
+        let role_c = c.get_property(false, win, a.WM_WINDOW_ROLE, AtomEnum::STRING, 0, 32).ok();
+        let net_state_c = c.get_property(false, win, a._NET_WM_STATE, AtomEnum::ATOM, 0, 64).ok();
+        let wm_state_c = adopt.then(|| c.get_property(false, win, a.WM_STATE, a.WM_STATE, 0, 2).ok()).flatten();
+        let desktop_c = c.get_property(false, win, a._NET_WM_DESKTOP, AtomEnum::CARDINAL, 0, 1).ok();
+        let motif_c = c.get_property(false, win, a._MOTIF_WM_HINTS, a._MOTIF_WM_HINTS, 0, 5).ok();
+        let size_hints_c = WmSizeHints::get_normal_hints(c, win).ok();
+        let protocols_c = c.get_property(false, win, a.WM_PROTOCOLS, AtomEnum::ATOM, 0, 64).ok();
+        let net_name_c = c.get_property(false, win, a._NET_WM_NAME, a.UTF8_STRING, 0, 1024).ok();
+        let wm_name_c = c.get_property(false, win, AtomEnum::WM_NAME, AtomEnum::ANY, 0, 1024).ok();
+        let counters_c = c.get_property(false, win, a._NET_WM_SYNC_REQUEST_COUNTER, AtomEnum::CARDINAL, 0, 2).ok();
+        let bypass_c = c.get_property(false, win, a._NET_WM_BYPASS_COMPOSITOR, AtomEnum::CARDINAL, 0, 1).ok();
+        let pid_c = c.get_property(false, win, a._NET_WM_PID, AtomEnum::CARDINAL, 0, 1).ok();
+        let strut_p_c = c.get_property(false, win, a._NET_WM_STRUT_PARTIAL, AtomEnum::CARDINAL, 0, 12).ok();
+        let strut_c = c.get_property(false, win, a._NET_WM_STRUT, AtomEnum::CARDINAL, 0, 4).ok();
+
+        let prop32 = |cookie: Option<x11rb::cookie::Cookie<'_, x11rb::rust_connection::RustConnection, x11rb::protocol::xproto::GetPropertyReply>>| -> Vec<u32> {
+            cookie
+                .and_then(|ck| ck.reply().ok())
+                .and_then(|r| r.value32().map(Iterator::collect))
+                .unwrap_or_default()
+        };
+
+        let transient_for = prop32(transient_c)
+            .first()
+            .copied()
+            .filter(|&w| w != x11rb::NONE && w != win && w != self.root);
+        let kind = WinType::from_atoms(a, &prop32(kind_c), transient_for.is_some());
+        let (input, urgent, iconic) = wm_hints_c
+            .and_then(|ck| ck.reply().ok().flatten())
+            .map_or((true, false, false), |h| {
+                (h.input.unwrap_or(true), h.urgent, matches!(h.initial_state, Some(WmHintsState::Iconic)))
+            });
+        let (instance, class) = class_c
+            .and_then(|ck| ck.reply().ok().flatten())
+            .map_or_else(Default::default, |cls| {
+                let s = |b: &[u8]| String::from_utf8_lossy(b).into_owned();
+                (s(cls.instance()), s(cls.class()))
+            });
+        let role = role_c
+            .and_then(|ck| ck.reply().ok())
+            .map_or_else(String::new, |r| {
+                String::from_utf8_lossy(&r.value)
+                    .trim_matches(|ch: char| ch.is_control() || ch.is_whitespace())
+                    .to_string()
+            });
+        let net_state = net_state_c
+            .and_then(|ck| ck.reply().ok())
+            .and_then(|r| (r.type_ != x11rb::NONE).then(|| r.value32().map(Iterator::collect).unwrap_or_default()));
+        let wm_state = wm_state_c
+            .and_then(|ck| ck.reply().ok())
+            .and_then(|r| r.value32().and_then(|mut it| it.next()));
+        let desktop = prop32(desktop_c)
+            .first()
+            .map(|&d| (d != ALL_DESKTOPS).then_some(d));
+        let motif = Motif::parse(&prop32(motif_c));
+        let hints = size_hints_c
+            .and_then(|ck| ck.reply().ok().flatten())
+            .map(|h| size_hints(&h))
+            .unwrap_or_default();
+        let pv = prop32(protocols_c);
+        let protocols = Protocols {
+            delete: pv.contains(&a.WM_DELETE_WINDOW),
+            take_focus: pv.contains(&a.WM_TAKE_FOCUS),
+            ping: pv.contains(&a._NET_WM_PING),
+            sync: pv.contains(&a._NET_WM_SYNC_REQUEST),
+        };
+        let net_name = net_name_c
+            .and_then(|ck| ck.reply().ok())
+            .map(|r| r.value)
+            .filter(|v| !v.is_empty());
+        let wm_name = wm_name_c
+            .and_then(|ck| ck.reply().ok())
+            .map(|r| r.value)
+            .filter(|v| !v.is_empty());
+        let name = if let Some(v) = net_name {
+            clean_title(&String::from_utf8_lossy(&v))
+        } else if let Some(v) = wm_name {
+            clean_title(&String::from_utf8(v).unwrap_or_else(|e| {
+                e.into_bytes().iter().map(|&b| char::from(b)).collect()
+            }))
+        } else {
+            String::new()
+        };
+        let counters = prop32(counters_c);
+        let bypass = prop32(bypass_c) == [1];
+        let pid = prop32(pid_c).first().copied().unwrap_or(0);
+        let sp = prop32(strut_p_c);
+        let s4 = prop32(strut_c);
+        let strut = Strut::from_cardinals(&sp, screen.w, screen.h)
+            .or_else(|| Strut::from_cardinals(&s4, screen.w, screen.h));
+
+        ManageProps {
+            transient_for,
+            kind,
+            input,
+            urgent,
+            iconic,
+            instance,
+            class,
+            role,
+            net_state,
+            wm_state,
+            desktop,
+            motif,
+            hints,
+            protocols,
+            name,
+            counters,
+            bypass,
+            pid,
+            strut,
+        }
+    }
+}
+
+/// Pipelined initial properties of a client window fetched in one round trip by [`Ewmh::read_manage_props`].
+pub struct ManageProps {
+    pub transient_for: Option<Window>,
+    pub kind: WinType,
+    pub input: bool,
+    pub urgent: bool,
+    pub iconic: bool,
+    pub instance: String,
+    pub class: String,
+    pub role: String,
+    pub net_state: Option<Vec<u32>>,
+    pub wm_state: Option<u32>,
+    pub desktop: Option<Option<u32>>,
+    pub motif: Motif,
+    pub hints: SizeHints,
+    pub protocols: Protocols,
+    pub name: String,
+    pub counters: Vec<u32>,
+    pub bypass: bool,
+    pub pid: u32,
+    pub strut: Option<Strut>,
 }
 
 /// Single-line title without control characters.

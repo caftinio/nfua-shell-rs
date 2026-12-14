@@ -22,8 +22,8 @@ from PIL import Image, ImageDraw, ImageFont
 
 ROOT = Path(__file__).resolve().parent.parent
 RUST_BIN = ROOT / "target/release/nfua-network-agent-rs"
-PY_NET_DIR = Path.home() / "src" / "nfua-network"
-PY_BAR_DIR = Path.home() / "src" / "nfua-taskbar"
+PY_NET_DIR = Path.home() / "Claude" / "nfua-network"
+PY_BAR_DIR = Path.home() / "Claude" / "nfua-taskbar"
 OUT_DIR = ROOT / "bench/out/network_1to1"
 
 

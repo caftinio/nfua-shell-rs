@@ -719,34 +719,73 @@ fn discover_nodes(stats: &mut InputStats, root: &std::path::Path) -> Vec<EvdevNo
 }
 
 /// The first candidate that delivered motion becomes the kernel source; the others are closed.
-/// Packets read before that are not measured (the source was not known yet).
-fn adopt_candidate(stats: &mut InputStats, candidates: &mut Vec<EvdevNode>, buf: &mut [u8], ready: &[bool]) -> Option<EvdevNode> {
+/// Dead candidates (`POLLERR | POLLHUP` or `read` error such as `ENODEV`) are removed immediately
+/// so hot-unplugging an idle mouse on XWayland never spins `ppoll` at 100% CPU.
+/// Returns `(adopted_node, changed)`.
+fn adopt_candidate(
+    stats: &mut InputStats,
+    candidates: &mut Vec<EvdevNode>,
+    buf: &mut [u8],
+    revents: &[libc::c_short],
+) -> (Option<EvdevNode>, bool) {
     let mut winner = None;
+    let mut dead: Vec<usize> = Vec::new();
     for (i, c) in candidates.iter().enumerate() {
-        if !ready.get(i).copied().unwrap_or(false) {
+        let rev = revents.get(i).copied().unwrap_or(0);
+        if rev == 0 {
+            continue;
+        }
+        if rev & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0 {
+            dead.push(i);
             continue;
         }
         let mut parser = FrameParser::new();
         let mut packets = Vec::new();
-        while let Ok(len) = c.read_into(buf) {
-            if len == 0 {
-                break;
+        loop {
+            match c.read_into(buf) {
+                Ok(0) => break,
+                Ok(len) => parser.push_bytes(&buf[..len], &mut packets),
+                Err(_) => {
+                    dead.push(i);
+                    break;
+                }
             }
-            parser.push_bytes(&buf[..len], &mut packets);
         }
         if winner.is_none() && packets.iter().any(Packet::moved) {
             winner = Some(i);
         }
     }
-    let i = winner?;
-    let node = candidates.swap_remove(i);
-    candidates.clear();
-    stats.node = Some(node.path.to_string_lossy().into_owned());
-    stats.kernel_state = KernelState::On;
-    // The headline source changes from X delivery to kernel stamps: start the numbers over.
-    stats.reset_counters();
-    stats.bench.restart();
-    Some(node)
+    if let Some(i) = winner {
+        let node = candidates.swap_remove(i);
+        candidates.clear();
+        stats.node = Some(node.path.to_string_lossy().into_owned());
+        stats.kernel_state = KernelState::On;
+        // The headline source changes from X delivery to kernel stamps: start the numbers over.
+        stats.reset_counters();
+        stats.bench.restart();
+        return (Some(node), true);
+    }
+    if !dead.is_empty() {
+        for &i in dead.iter().rev() {
+            candidates.remove(i);
+        }
+        if candidates.is_empty() && stats.kernel_state != KernelState::On {
+            stats.kernel_state = KernelState::NoNode;
+        }
+        return (None, true);
+    }
+    (None, false)
+}
+
+/// Whether `src` may auto-lock the probe: ignore XTEST whenever at least one enabled non-virtual
+/// pointer exists (preserving Xvfb XTEST-only test compatibility where `Xvfb mouse` is also listed).
+pub(crate) fn should_autolock(pointers: &[XiPointer], src: u16) -> bool {
+    let is_virtual = |name: &str| name.contains("XTEST") || name.starts_with("Xvfb ");
+    let has_physical = pointers.iter().any(|p| p.enabled && !is_virtual(&p.name));
+    if !has_physical {
+        return true;
+    }
+    pointers.iter().find(|p| p.id == src).is_some_and(|p| !p.name.contains("XTEST"))
 }
 
 fn open_path(stats: &mut InputStats, root: &std::path::Path, node: &str) -> Option<EvdevNode> {
@@ -992,15 +1031,17 @@ fn run(shared: &Shared, root: &std::path::Path) -> Result<(), String> {
             parser = FrameParser::new();
             dirty = true;
         }
-        // 0. XWayland: the first candidate that moves is the measured mouse.
+        // 0. XWayland: the first candidate that moves is the measured mouse; drop dead fds on unplug.
         if !candidates.is_empty() {
-            let ready: Vec<bool> = fds[3..kb0.min(fds.len())].iter().map(|f| f.revents != 0).collect();
-            if ready.len() == candidates.len() && ready.iter().any(|&r| r) {
-                if let Some(n) = adopt_candidate(&mut st, &mut candidates, &mut buf, &ready) {
+            let revents: Vec<libc::c_short> = fds[3..kb0.min(fds.len())].iter().map(|f| f.revents).collect();
+            if revents.len() == candidates.len() && revents.iter().any(|&r| r != 0) {
+                let (adopted, changed) = adopt_candidate(&mut st, &mut candidates, &mut buf, &revents);
+                if let Some(n) = adopted {
                     node = Some(n);
                     parser = FrameParser::new();
                     force = true;
                 }
+                dirty |= changed;
             }
         }
         // 1. Kernel packets first.
@@ -1015,14 +1056,14 @@ fn run(shared: &Shared, root: &std::path::Path) -> Result<(), String> {
                         // Packets behind a SYN_DROPPED carry `resync`; `on_kernel` resets the
                         // matcher before counting them.
                         for p in &packets {
-                            st.on_kernel_gated(p);
+                            dirty |= st.on_kernel_gated(p);
                         }
                         if parser.resync_pending() && st.bench.records() {
                             // A drop with no packet behind it yet: X events read below must not
                             // pair with packets from before the hole either.
                             st.kernel_discontinuity();
+                            dirty = true;
                         }
-                        dirty = true;
                     }
                     Err(e) => {
                         if e.raw_os_error() == Some(libc::ENODEV) {
@@ -1093,13 +1134,16 @@ fn run(shared: &Shared, root: &std::path::Path) -> Result<(), String> {
                     continue;
                 }
             };
-            if follow.is_none() && st.source_id.is_none() {
-                // Auto: lock onto the first pointer that moves.
-                st.pointers = xi2::list_pointers(&conn);
-                st.source_id = Some(src);
-                (node, candidates) = open_node(&mut st, root);
-                force = true;
-                dirty = true;
+            if follow.is_none() && st.source_id.is_none() && matches!(raw, Raw::Motion { .. }) {
+                // B16: Auto-lock only on Raw::Motion, skipping XTEST when physical pointers exist.
+                let pointers = xi2::list_pointers(&conn);
+                if should_autolock(&pointers, src) {
+                    st.pointers = pointers;
+                    st.source_id = Some(src);
+                    (node, candidates) = open_node(&mut st, root);
+                    force = true;
+                    dirty = true;
+                }
             }
             if st.source_id != Some(src) {
                 continue;
@@ -1109,8 +1153,7 @@ fn run(shared: &Shared, root: &std::path::Path) -> Result<(), String> {
             }
         }
         if !motions.is_empty() {
-            st.on_xi2_batch_gated(t_recv, &motions);
-            dirty = true;
+            dirty |= st.on_xi2_batch_gated(t_recv, &motions);
         }
         // A run that just locked shows at once.
         force |= st.bench.frozen() && !was_frozen;
@@ -1437,5 +1480,55 @@ mod tests {
         assert_eq!(st.node, None);
         assert_eq!(st.kernel_state, KernelState::NoNode);
         assert_eq!(st.kernel.packets, 0, "old mouse counts cleared");
+    }
+
+    #[test]
+    fn autolock_skips_xtest_when_physical_pointer_exists_and_frozen_returns_false() {
+        // B16: skip XTEST when physical pointers exist, allow XTEST on Xvfb (XTEST + Xvfb mouse only).
+        let xtest_only = vec![
+            XiPointer { id: 4, name: "Virtual core XTEST pointer".into(), node: None, enabled: true },
+            XiPointer { id: 6, name: "Xvfb mouse".into(), node: None, enabled: true },
+        ];
+        assert!(should_autolock(&xtest_only, 4));
+        let with_mouse = vec![
+            XiPointer { id: 4, name: "Virtual core XTEST pointer".into(), node: None, enabled: true },
+            XiPointer { id: 9, name: "Pulsar X2".into(), node: Some("/dev/input/event3".into()), enabled: true },
+        ];
+        assert!(!should_autolock(&with_mouse, 4));
+        assert!(should_autolock(&with_mouse, 9));
+
+        // B13: frozen benchmark returns false from gated handlers so dirty stays false.
+        let mut s = InputStats { kernel_state: KernelState::On, ..InputStats::default() };
+        s.bench_command(BenchCmd::Freeze, T0);
+        assert!(s.bench.frozen());
+        assert!(!s.on_kernel_gated(&kpacket(T0 + 1_000_000, 1)));
+        assert!(!s.on_xi2_batch_gated(T0 + 1_000_000, &[(3.0, 2.0)]));
+
+        // B11: 10000 Hz tier detected cleanly by PollingTracker in SourceStats.
+        let mut s10k = InputStats { kernel_state: KernelState::On, ..InputStats::default() };
+        for i in 0..5000u64 {
+            s10k.on_kernel(&kpacket(T0 + i * 100_000, i));
+        }
+        assert_eq!(s10k.kernel.poll.tier(), Some(10000));
+    }
+
+    #[test]
+    fn adopt_candidate_prunes_dead_pollhup_fds() {
+        // B08: POLLERR/POLLHUP candidate must be removed instead of spinning forever.
+        let mut fds = [-1i32; 2];
+        // SAFETY: valid 2-element fd array.
+        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+        // Close write end so read end is hung up, wrap read end in EvdevNode via temp test helper.
+        // SAFETY: valid fds from pipe().
+        unsafe { libc::close(fds[1]) };
+        let node = EvdevNode::from_raw_for_test(fds[0], PathBuf::from("/dev/input/event99"));
+        let mut candidates = vec![node];
+        let mut st = InputStats { xwayland: true, kernel_state: KernelState::NoAccess, ..InputStats::default() };
+        let mut buf = [0u8; 64];
+        let (adopted, changed) = adopt_candidate(&mut st, &mut candidates, &mut buf, &[libc::POLLHUP]);
+        assert!(adopted.is_none());
+        assert!(changed);
+        assert!(candidates.is_empty(), "dead candidate removed");
+        assert_eq!(st.kernel_state, KernelState::NoNode);
     }
 }

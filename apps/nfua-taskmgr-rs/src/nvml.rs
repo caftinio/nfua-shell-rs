@@ -598,14 +598,14 @@ impl NvmlReader {
                 let mut pcie_ok = false;
                 if let Some(f) = self.fn_pcie_gen {
                     let mut g = 0u32;
-                    if f(d.dev, &mut g) == 0 {
+                    if f(d.dev, &mut g) == 0 && g > 0 {
                         s.pcie_gen = g;
                         pcie_ok = true;
                     }
                 }
                 if let Some(f) = self.fn_pcie_width {
                     let mut w = 0u32;
-                    if f(d.dev, &mut w) == 0 {
+                    if f(d.dev, &mut w) == 0 && w > 0 {
                         s.pcie_width = w;
                         pcie_ok = true;
                     }
@@ -1059,22 +1059,26 @@ impl DrmScanner {
                 ..Default::default()
             };
 
+            // PCIe link speed/width. Also read for NVIDIA cards: `merge_gpus` prefers it over NVML,
+            // whose width query answers 0 under the `nvidia_rs` kernel driver. A sleeping card is
+            // left alone.
+            if !asleep && !tray_placeholder {
+                if let (Some(spd), Some(wid)) = (
+                    fs::read_to_string(dev.join("current_link_speed")).ok().and_then(|t| parse_f64_prefix(&t)),
+                    fs::read_to_string(dev.join("current_link_width")).ok().and_then(|t| parse_f64_prefix(&t)),
+                ) {
+                    let gen = pcie_gen_from_gt(spd);
+                    if gen > 0 && wid > 0.0 {
+                        s.pcie_gen = gen;
+                        s.pcie_width = wid.round() as u32;
+                        s.has |= GPU_HAS_PCIE;
+                    }
+                }
+            }
+
             if asleep || tray_placeholder || is_nvidia_driver(&driver) {
                 cards.push(RawCard { card_num, boot_vga, sample: s });
                 continue;
-            }
-
-            // PCIe link speed/width
-            if let (Some(spd), Some(wid)) = (
-                fs::read_to_string(dev.join("current_link_speed")).ok().and_then(|t| parse_f64_prefix(&t)),
-                fs::read_to_string(dev.join("current_link_width")).ok().and_then(|t| parse_f64_prefix(&t)),
-            ) {
-                let gen = pcie_gen_from_gt(spd);
-                if gen > 0 && wid > 0.0 {
-                    s.pcie_gen = gen;
-                    s.pcie_width = wid.round() as u32;
-                    s.has |= GPU_HAS_PCIE;
-                }
             }
 
             let is_amd = matches!(driver.as_str(), "amdgpu" | "radeon");
@@ -1515,6 +1519,11 @@ pub fn merge_gpus(drm_cards: Vec<GpuSample>, nvml_devs: Vec<GpuSample>) -> Vec<G
                 g.slot = c.slot;
             }
             g.boot_vga = c.boot_vga;
+            if (c.has & GPU_HAS_PCIE) != 0 {
+                g.pcie_gen = c.pcie_gen;
+                g.pcie_width = c.pcie_width;
+                g.has |= GPU_HAS_PCIE;
+            }
             out.push(g);
         } else {
             out.push(c);
@@ -1543,6 +1552,23 @@ pub fn merge_gpus(drm_cards: Vec<GpuSample>, nvml_devs: Vec<GpuSample>) -> Vec<G
 
 #[cfg(test)]
 mod nvml_tests {
+    #[test]
+    fn test_drm_scan_reads_pcie_link_of_nvidia_rs_card() {
+        let root = std::env::temp_dir().join(format!("nfua-tm-pcie-{}", std::process::id()));
+        let dev = root.join("sys/class/drm/card0/device");
+        std::fs::create_dir_all(&dev).unwrap();
+        std::fs::write(dev.join("vendor"), "0x10de\n").unwrap();
+        std::fs::write(dev.join("uevent"), "DRIVER=nvidia_rs\nPCI_SLOT_NAME=0000:2b:00.0\n").unwrap();
+        std::fs::write(dev.join("boot_vga"), "1\n").unwrap();
+        std::fs::write(dev.join("current_link_speed"), "16.0 GT/s PCIe\n").unwrap();
+        std::fs::write(dev.join("current_link_width"), "16\n").unwrap();
+        let cards = super::DrmScanner::with_sysroot(root.clone()).sample_drm_cards(1.0, false, 1 << 20);
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(cards.len(), 1);
+        assert_eq!((cards[0].pcie_gen, cards[0].pcie_width), (4, 16));
+        assert_ne!(cards[0].has & super::GPU_HAS_PCIE, 0);
+    }
+
     use super::*;
 
     #[test]
@@ -1673,6 +1699,25 @@ mod nvml_tests {
         assert_eq!(merged_rs[0].index, 0);
         assert!(merged_rs[0].is_nvml);
         assert!(merged_rs[0].boot_vga);
+
+        // The sysfs link wins over NVML, which reports width 0 under `nvidia_rs`.
+        let link_drm = GpuSample {
+            driver: "nvidia_rs".into(),
+            slot: "0000:2b:00.0".into(),
+            pcie_gen: 4,
+            pcie_width: 16,
+            has: GPU_HAS_PCIE,
+            ..Default::default()
+        };
+        let link_nvml = GpuSample {
+            slot: "0000:2b:00.0".into(),
+            is_nvml: true,
+            pcie_gen: 4,
+            has: GPU_HAS_PCIE,
+            ..Default::default()
+        };
+        let linked = merge_gpus(vec![link_drm], vec![link_nvml]);
+        assert_eq!((linked[0].pcie_gen, linked[0].pcie_width), (4, 16));
         assert_eq!(merged[1].procs[&200].engine, "GPU 1 - Compute");
         assert_eq!(merged[1].procs[&300].engine, "GPU 1 - Video Decode");
     }

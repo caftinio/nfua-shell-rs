@@ -5,8 +5,9 @@
 //! new plan. A package file is copied with the caller's own rights into a folder only root can read, and
 //! only that copy, with the hash the user saw, is installed. Old versions are kept for Undo.
 //!
-//! One job at a time. The slot is taken only after polkit said yes. A running job can be stopped while it
-//! downloads; once packages are unpacked it is never stopped.
+//! One job at a time. The slot is taken only after polkit said yes. Cancellation requests a graceful group interrupt.
+
+mod corefonts;
 
 use super::{args, brief, locale, method, not_supported, Access, Bus, Event, Info, Method, Prepared, Reply, Service};
 use crate::debconf::{Answers, Debconf};
@@ -99,6 +100,7 @@ struct Job {
     method: String,
     cancelled: bool,
     phase: String,
+    status: String,
     percent: f64,
     started: f64,
     /// The last `Transfer` of a parallel download (for `GetJob` mirrors).
@@ -199,6 +201,7 @@ impl Slot<'_> {
     fn progress(&self, phase: &str, percent: f64, text: &str) {
         self.job(|j| {
             j.phase = phase.into();
+            j.status = text.into();
             j.percent = percent;
         });
         self.emit(Event::Progress { token: &self.token, phase, percent, text });
@@ -208,7 +211,7 @@ impl Slot<'_> {
     }
     /// The next package manager call of this job starts fresh.
     fn again(&self) {
-        self.job(|j| (j.touched, j.cancelled) = (false, false));
+        self.job(|j| j.touched = false);
     }
     fn outcome(&self, rc: Option<i32>, tail: Vec<String>, note: &str) -> Outcome {
         let (cancelled, phase) = self.job(|j| (j.cancelled, j.phase.clone())).unwrap_or_default();
@@ -342,13 +345,10 @@ impl Install {
             return true;
         }
         let Some(j) = jobs.running.as_mut().filter(|j| mine(j)) else { return false };
-        let asking = j.questions.clone().filter(|q| q.waiting());
-        if j.phase == "install" {
-            // Cancel on a question = no answer, so the package keeps its default.
-            return asking.inspect(|q| q.cancel()).is_some();
-        }
         j.cancelled = true;
-        asking.inspect(|q| q.cancel());
+        if let Some(q) = &j.questions {
+            q.cancel();
+        }
         true
     }
 
@@ -429,7 +429,7 @@ impl Install {
                         s.emit(Event::Progress { token: &s.token, phase: &phase, percent: 0.0, text: &text });
                     }
                 }
-                s.job(|j| j.cancelled && !j.touched).unwrap_or(false)
+                s.cancelled()
             };
             let io = Io {
                 fds: &[to.as_raw_fd()], watch: Some(&mut watch), env: &env, package_job: true, ..Io::default()
@@ -439,8 +439,6 @@ impl Install {
             ran
         });
         let o = ran.map_err(HelperError::failed)?;
-        // Too late to be stopped: packages were changed, and that is what the result says.
-        s.job(|j| j.cancelled &= !j.touched);
         let text = match o.code {
             Some(0) => "Finished".to_string(),
             Some(n) => format!("Ended with code {n}"),
@@ -712,7 +710,19 @@ impl Install {
             s.output("The package lists changed since the download; apt downloads the rest itself.");
             change.no_download = false;
         }
-        let mut ran = self.ask_questions(&s, c, r.debconf).and_then(|()| self.execute(&s, &change));
+        let mut fonts = None;
+        let mut ran = (|| {
+            let installs_fonts = plan.install.iter().chain(&plan.reinstall).chain(&plan.upgrade)
+                .chain(&plan.downgrade).any(|p| pk::base(&p.name) == "ttf-mscorefonts-installer");
+            if r.mscorefonts_accepted && installs_fonts && !s.cancelled() {
+                fonts = corefonts::stage(&s)?;
+            }
+            if s.cancelled() {
+                return Ok(s.nothing_ran());
+            }
+            self.ask_questions(&s, c, r.debconf && fonts.is_none())?;
+            self.execute(&s, &change)
+        })();
         if change.no_download && ran.as_ref().is_ok_and(|o| !o.ok && !o.cancelled && !s.job(|j| j.touched).unwrap_or(true)) {
             // apt stopped before dpkg ran (it wanted a file it could not take from the cache).
             s.output("apt needs other files than were downloaded; trying again with apt's own download.");
@@ -728,10 +738,12 @@ impl Install {
                 return Err(with_pre_prune(e, pre_pruned.as_ref()));
             }
         };
+        let fonts_staged = fonts.is_some();
+        drop(fonts);
         self.finish_set(&s, set, &mut o)?;
         self.after_questions(&s, &plan, &mut o)?;
         if o.ok && !o.cancelled {
-            self.fetch_package_data(&s, &plan, &mut o);
+            self.fetch_package_data(&s, &plan, &mut o, fonts_staged);
         }
         if let Some(e) = r.expect.as_ref().filter(|_| o.ok) {
             self.expect(&mut o, e);
@@ -943,12 +955,15 @@ impl Install {
         Ok(v)
     }
 
-    fn get_job(&self) -> Value {
+    fn get_job(&self, uid: u32) -> Value {
         let jobs = self.jobs();
         let Some(j) = jobs.running.as_ref() else { return json!({}) };
         let transfer = j.transfer.as_deref().and_then(|t| serde_json::from_str::<Value>(t).ok());
+        let can_cancel = j.uid == uid || uid == 0;
         json!({
-            "token": brief(&j.token), "op": j.method, "phase": j.phase, "percent": j.percent, "started": j.started,
+            "token": if can_cancel { j.token.clone() } else { brief(&j.token) }, "can_cancel": can_cancel,
+            "op": j.method, "phase": j.phase, "status": can_cancel.then_some(&j.status),
+            "percent": j.percent, "started": j.started,
             "transfer": transfer,
         })
     }
@@ -1036,19 +1051,32 @@ impl Install {
     /// data itself comes from the system's package data downloader. Run it once the install finished,
     /// and rebuild the font cache when fonts arrived. Offline is not an error: the downloader keeps the
     /// request and tries again later.
-    fn fetch_package_data(&self, s: &Slot<'_>, plan: &Plan, o: &mut Outcome) {
+    fn fetch_package_data(&self, s: &Slot<'_>, plan: &Plan, o: &mut Outcome, staged: bool) {
         if !self.data_downloads {
             return;
         }
         let names = plan.install.iter().chain(&plan.upgrade).chain(&plan.reinstall).map(|i| i.name.as_str());
-        let hooks = data_hooks(&self.cfg, names);
+        let hooks = data_hooks(&self.cfg, names.filter(|n| !staged || pk::base(n) != "ttf-mscorefonts-installer"));
         if hooks.is_empty() || !self.cfg.path(Tool::PackageData.path()).is_file() {
             return;
         }
         let before = font_files(&self.cfg.path(FONT_DIR));
         s.again();
         s.progress("install", 90.0, &format!("Downloading the data {} needs", hooks.join(", ")));
-        let ran = self.apt.runner.run(Tool::PackageData, &[]);
+        let started = Instant::now();
+        let mut watch = |line: Option<&str>| {
+            if let Some(l) = line {
+                s.output(l);
+            }
+            s.cancelled() || started.elapsed() >= Duration::from_secs(900)
+        };
+        let io = Io { download_job: true, watch: Some(&mut watch), ..Io::default() };
+        let ran = self.apt.runner.run_io(Tool::PackageData, &[], io);
+        if s.cancelled() {
+            o.ok = false;
+            o.cancelled = true;
+            return;
+        }
         let ok = ran.as_ref().is_ok_and(|r| r.ok);
         match &ran {
             Ok(r) => {
@@ -1503,7 +1531,7 @@ impl Service for Install {
         }
         jobs.waiting.push(Job {
             token: token.into(), uid: caller.uid, method: method.into(), cancelled: false, phase: "authorize".into(),
-            percent: 0.0, started: 0.0, transfer: None, touched: false, questions: None,
+            status: String::new(), percent: 0.0, started: 0.0, transfer: None, touched: false, questions: None,
         });
         drop(jobs);
         self.emit(Event::Progress { token, phase: "authorize", percent: 0.0, text: "Waiting for permission" });
@@ -1523,7 +1551,7 @@ impl Service for Install {
                     "busy": self.jobs().running.is_some(), "features": FEATURES,
                 })))
             }),
-            "GetJob" => Prepared::new(Access::Open, json!({}), move |_| Ok(text(self.get_job()))),
+            "GetJob" => Prepared::new(Access::Open, json!({}), move |c| Ok(text(self.get_job(c.uid)))),
             "KernelPlan" => {
                 let (raw,): (String,) = args(body)?;
                 let v: Value = if raw.trim().is_empty() { json!({}) } else { serde_json::from_str(&raw).map_err(|_| HelperError::invalid("request must be a JSON object"))? };
@@ -1889,32 +1917,52 @@ mod tests {
     }
 
     #[test]
-    fn a_job_can_be_stopped_only_before_packages_change() {
-        for (status, stopped) in [("dlstatus:1:10:x\n", true), ("pmstatus:new1:10:x\n", false)] {
+    fn unverified_fonts_never_reach_debconf_or_dpkg() {
+        let r = root("in-fonts");
+        let run = system("Inst ttf-mscorefonts-installer (3.8 x [all])\n", |_| panic!("unexpected install"));
+        let g = rig(&r, run);
+        let mut req = json!({"op":"install", "packages":["other"], "debconf":true, "mscorefonts_accepted":true});
+        assert_eq!(g.kind("Run", req.clone()), "Invalid");
+        req["packages"] = json!(["ttf-mscorefonts-installer"]);
+        assert_eq!(g.kind("Run", req), "Failed");
+        let calls = g.run.lines();
+        assert!(calls.iter().any(|l| l.starts_with("AptGet -s --no-install-recommends")));
+        assert!(calls.iter().any(|l| l.starts_with("Curl ") && l.contains("pilotfiber")));
+        assert!(!calls.iter().any(|l| l.starts_with("DebconfSetSelections")));
+        assert!(!r.path(&format!("/run/nfua-install/fonts-{T}")).exists());
+        assert_eq!(g.svc.get_job(0), json!({}));
+    }
+
+    #[test]
+    fn cancel_interrupts_download_and_install_and_releases_the_slot() {
+        for (status, touched) in [("dlstatus:1:10:x\n", false), ("pmstatus:new1:10:x\n", true)] {
             let r = root("in-cancel");
             let me: Arc<Mutex<Option<Arc<Install>>>> = Arc::default();
             let m = me.clone();
             let g = rig(&r, system("Inst new1 (1 x [all])\n", move |a| {
                 let svc = m.lock().unwrap().clone().unwrap();
                 say(a, status);
-                let want = if stopped { "download" } else { "install" };
+                let want = if touched { "install" } else { "download" };
                 while svc.jobs().running.as_ref().unwrap().phase != want {
                     std::thread::sleep(Duration::from_millis(2));
                 }
                 let uid = svc.jobs().running.as_ref().unwrap().uid;
+                assert_eq!(svc.get_job(uid)["can_cancel"], true);
+                assert_eq!(svc.get_job(uid + 1)["can_cancel"], false);
                 assert!(!svc.cancel(T, uid + 1) && !svc.cancel("other", uid));
-                assert_eq!(svc.cancel(T, uid), stopped);
+                assert!(svc.cancel(T, uid));
                 // A second job is refused at once, without a password prompt.
                 assert!(svc.claim("Run", "x", 1, "install").is_err());
                 ok("line\n")
             }));
             *me.lock().unwrap() = Some(g.svc.clone());
             let v = g.go("Run", json!({"op": "install", "packages": ["new1"]})).unwrap();
-            assert_eq!((&v["cancelled"], &v["ok"]), (&json!(stopped), &json!(!stopped)));
+            assert_eq!((&v["cancelled"], &v["ok"]), (&json!(true), &json!(false)));
             // No exit code: the program itself was stopped, not only the result marked.
-            assert_eq!(v["rc"], if stopped { Value::Null } else { json!(0) });
+            assert_eq!(v["rc"], Value::Null);
             let sets = std::fs::read_dir(r.path("/var/lib/nfua-install/rollback")).unwrap().count();
-            assert_eq!(sets, usize::from(!stopped), "nothing ran: no update set");
+            assert_eq!(sets, usize::from(touched));
+            assert_eq!(g.svc.get_job(0), json!({}));
             *me.lock().unwrap() = None;
         }
     }

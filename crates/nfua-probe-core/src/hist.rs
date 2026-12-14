@@ -1,15 +1,16 @@
 //! Fixed-size interval / latency histogram.
 //!
-//! 8192 one-microsecond buckets cover `0..8191 µs` exactly (every USB rate from 125 Hz to 16 kHz
-//! and every sane delivery latency), then 48 fifth-octave buckets reach past 4 s for pauses and
-//! stalls. Percentiles inside the linear part are exact to 1 µs; the log part reports the lower
-//! edge of its bucket. Mean and σ come from a running Welford sum, so they are exact everywhere.
+//! 32768 one-microsecond buckets cover `0..32767 µs` exactly (every USB rate from 125 Hz — including
+//! its full `0..4·T` = `0..32000 µs` histogram and `±T/8` stability band — up to 16 kHz and every
+//! sane delivery latency), then 48 fifth-octave buckets reach past 20 s for pauses and stalls.
+//! Percentiles inside the linear part are exact to 1 µs; the log part reports the lower edge of its
+//! bucket. Mean and σ come from a running Welford sum, so they are exact everywhere.
 //!
-//! A snapshot is a plain `Clone` of about 33 KB; the input thread copies one at most 10 times a
+//! A snapshot is a plain `Clone` of about 131 KB; the input thread copies one at most 10 times a
 //! second, and only when new packets arrived.
 
-/// Linear buckets, one per microsecond.
-pub const LINEAR: usize = 8192;
+/// Linear buckets, one per microsecond (covers 0..32 767 µs, full 4·T for 125 Hz).
+pub const LINEAR: usize = 32768;
 /// Logarithmic buckets above the linear part.
 pub const LOG: usize = 48;
 /// Log buckets per doubling.
@@ -255,13 +256,13 @@ mod tests {
         assert_eq!(log_edge(0), LINEAR as u64);
         assert!(log_edge(LOG - 1) >= 4_000_000, "{}", log_edge(LOG - 1));
         let mut h = FixedHist::new();
-        h.record(10_000);
+        h.record(40_000);
         h.record(4_500_000);
         h.record(60_000_000);
         assert_eq!(h.overflow(), 3);
         assert_eq!(h.count_range(0, LINEAR), 0);
         let p = h.percentile(0.3).unwrap();
-        assert!((LINEAR as u64..=10_000).contains(&p), "{p}");
+        assert!((LINEAR as u64..=40_000).contains(&p), "{p}");
         // Edges never go backwards.
         for i in 1..LOG {
             assert!(log_edge(i) > log_edge(i - 1));
@@ -269,5 +270,30 @@ mod tests {
         h.reset();
         assert_eq!(h.count(), 0);
         assert_eq!(h.overflow(), 0);
+    }
+
+    #[test]
+    fn linear_range_covers_125hz_stability_and_4t_histogram() {
+        // B05: 125 Hz has T = 8000 µs, ±T/8 = [7000, 9000] µs, and 4·T = 32000 µs.
+        let mut h = FixedHist::new();
+        for _ in 0..500 {
+            h.record(7_800);
+        }
+        for _ in 0..500 {
+            h.record(8_300);
+        }
+        assert_eq!(h.overflow(), 0);
+        assert_eq!(h.share_within(8000, 1000), Some(1.0));
+        let c = h.compact(8000);
+        assert_eq!(c[16], 500, "7800 µs sits in bin 16 (centred on 8000 µs)");
+        assert_eq!(c[17], 500, "8300 µs sits in bin 17 (8250..8750 µs), never the tail");
+        assert_eq!(c[63], 0);
+        // 2T (16000 µs) and 3T (24000 µs) land in bins 32 and 48, not bin 63.
+        h.record(16_000);
+        h.record(24_000);
+        h.record(40_000);
+        let c = h.compact(8000);
+        assert_eq!((c[32], c[48], c[63]), (1, 1, 1));
+        assert_eq!(c.iter().map(|&v| u64::from(v)).sum::<u64>(), h.count());
     }
 }

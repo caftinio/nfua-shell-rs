@@ -28,7 +28,7 @@ from pathlib import Path
 
 LAB_ROOT = Path(__file__).resolve().parent.parent
 PY_RUN = Path(
-    os.environ.get("NFUA_GAMEMODE_PY") or (Path.home() / "src" / "nfua-gamemode" / "run.py")
+    os.environ.get("NFUA_GAMEMODE_PY") or (Path.home() / "Claude" / "nfua-gamemode" / "run.py")
 )
 RS_BIN = LAB_ROOT / "target" / "release" / "nfua-gamemode-rs"
 OUT_DIR = LAB_ROOT / "bench" / "out" / "gamemode_1to1"
@@ -214,7 +214,7 @@ def main() -> int:
         run_json(py_cmd + ["--set", "cpu_mode=auto"], py_env)
         run_json(rs_cmd + ["--set", "cpu_mode=auto"], rs_env)
 
-        # Automation gate parity (no test_root + agent marker -> dry_run=true, ok=false)
+        # Automation gate parity (no test_root + CLAUDECODE=1 -> dry_run=true, ok=false)
         py_gate_env = make_env(tmp / "py_gate", with_test_root=False)
         py_gate_env["CLAUDECODE"] = "1"
         rs_gate_env = make_env(tmp / "rs_gate", with_test_root=False)

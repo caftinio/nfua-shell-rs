@@ -71,6 +71,10 @@ impl IconCache {
         }
     }
 
+    pub fn clear(&mut self) {
+        self.cache.clear();
+    }
+
     pub fn get(&mut self, kind: CleanupIcon, size_px: u32, tint: Rgb) -> &IconPixmap {
         let px = size_px.max(12);
         let key = (kind, px, tint);

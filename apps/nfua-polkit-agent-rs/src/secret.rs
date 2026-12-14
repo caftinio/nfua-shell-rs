@@ -224,40 +224,53 @@ pub fn has_bad_wire_chars(bytes: &[u8]) -> bool {
     bytes.iter().any(|&b| b == b'\n' || b == b'\r' || b == 0)
 }
 
-/// True when test-only overrides are permitted (requires explicit test env + non-`/usr/` binary).
-pub fn is_test_mode() -> bool {
-    if let Ok(exe) = std::env::current_exe() {
-        if exe.starts_with("/usr/") {
+/// True when `disp` names an isolated hidden X11 display (`:100` or higher).
+pub fn is_isolated_display(disp: &str) -> bool {
+    let base = disp.trim().split('.').next().unwrap_or("");
+    base.strip_prefix(':')
+        .and_then(|num_s| num_s.parse::<u32>().ok())
+        .is_some_and(|n| n >= 100)
+}
+
+/// Pure helper backing [`is_test_mode`] so live `:0` / `:1`..`:99` displays can never
+/// activate test-mode overrides even when harness env flags are set.
+pub fn test_mode_allowed(
+    exe_in_usr: bool,
+    polkit_test_env: bool,
+    display: Option<&str>,
+    hidden_display: Option<&str>,
+    in_unit_test: bool,
+) -> bool {
+    if exe_in_usr || !polkit_test_env {
+        return false;
+    }
+    let disp_isolated = display.is_some_and(is_isolated_display);
+    let hidden_isolated = hidden_display.is_some_and(is_isolated_display);
+    // Reject if DISPLAY is explicitly a live/non-isolated screen (< :100), even with harness flags.
+    if let Some(d) = display {
+        if !d.trim().is_empty() && !disp_isolated {
             return false;
         }
     }
-    if std::env::var("NFUA_POLKIT_TEST").as_deref() != Ok("1") {
-        return false;
-    }
-    if std::env::var("NFUA_HARNESS")
-        .map(|v| !v.trim().is_empty())
-        .unwrap_or(false)
-    {
-        return true;
-    }
-    if let Ok(disp) = std::env::var("NFUA_HIDDEN_DISPLAY") {
-        let base = disp.trim().split('.').next().unwrap_or("");
-        if !base.is_empty() && base != ":" && base != ":0" {
-            return true;
-        }
-    }
-    if let Ok(disp) = std::env::var("DISPLAY") {
-        let base = disp.trim().split('.').next().unwrap_or("");
-        if let Some(num_s) = base.strip_prefix(':') {
-            if let Ok(n) = num_s.parse::<u32>() {
-                if n >= 100 {
-                    return true;
-                }
-            }
-        }
-    }
-    // Also allow explicit unit/integration test harness marker
-    std::env::var("NFUA_POLKIT_USE_SESSION_BUS").as_deref() == Ok("1")
+    disp_isolated || hidden_isolated || in_unit_test
+}
+
+/// True when test-only overrides are permitted (requires explicit test env + non-`/usr/` binary
+/// + isolated hidden display `>= :100`, or unit-test binary without a live display).
+pub fn is_test_mode() -> bool {
+    let exe_in_usr = std::env::current_exe()
+        .map(|p| p.starts_with("/usr/"))
+        .unwrap_or(false);
+    let polkit_test_env = std::env::var("NFUA_POLKIT_TEST").as_deref() == Ok("1");
+    let display = std::env::var("DISPLAY").ok();
+    let hidden_display = std::env::var("NFUA_HIDDEN_DISPLAY").ok();
+    test_mode_allowed(
+        exe_in_usr,
+        polkit_test_env,
+        display.as_deref(),
+        hidden_display.as_deref(),
+        cfg!(test),
+    )
 }
 
 const PR_GET_DUMPABLE: libc::c_int = 3;
@@ -462,5 +475,25 @@ mod tests {
         assert_eq!(&*ok, "paїss");
         let bad = zeroized_from_bytes(b"ab\xffcd".to_vec());
         assert_eq!(&*bad, "ab\u{FFFD}cd");
+    }
+
+    #[test]
+    fn test_polkit_test_mode_requires_isolated_display_ge_100() {
+        assert!(!is_isolated_display(":0"));
+        assert!(!is_isolated_display(":1"));
+        assert!(!is_isolated_display(":99"));
+        assert!(is_isolated_display(":100"));
+        assert!(is_isolated_display(":142.0"));
+
+        // Live :0 or :99 MUST NEVER enable test mode even with NFUA_POLKIT_TEST=1.
+        assert!(!test_mode_allowed(false, true, Some(":0"), Some(":100"), false));
+        assert!(!test_mode_allowed(false, true, Some(":99"), None, false));
+        // /usr binary never enables test mode.
+        assert!(!test_mode_allowed(true, true, Some(":100"), None, false));
+        // Isolated :100+ succeeds.
+        assert!(test_mode_allowed(false, true, Some(":100"), None, false));
+        assert!(test_mode_allowed(false, true, None, Some(":105"), false));
+        // Without DISPLAY/hidden_display, non-unit-test runtime fails closed.
+        assert!(!test_mode_allowed(false, true, None, None, false));
     }
 }

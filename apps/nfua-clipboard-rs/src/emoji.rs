@@ -64,6 +64,7 @@ pub enum EmojiHit {
     Tone,
     Cat(usize),
     Cell(usize),
+    Scrollbar,
 }
 
 /// Apply Fitzpatrick skin tone modifier (1..=5) to a tone-supporting base emoji.
@@ -91,6 +92,7 @@ pub struct EmojiPickerState {
     pub filter_focus: bool,
     pub sel: usize,
     pub scroll: i32, // logical px
+    pub sb_drag: Option<(nfua_common_rs::scrollbar::VScrollbar, i32)>,
     pub hover: Option<EmojiHit>,
     pub items: Vec<PickerItem>,
 }
@@ -109,6 +111,7 @@ impl EmojiPickerState {
             filter_focus: false,
             sel: 0,
             scroll: 0,
+            sb_drag: None,
             hover: None,
             items: Vec::new(),
         };
@@ -179,6 +182,7 @@ impl EmojiPickerState {
         self.filter_focus = false;
         self.sel = 0;
         self.scroll = 0;
+        self.sb_drag = None;
         self.hover = None;
         self.tab = 0;
         self.cat[0] = if self.recent.is_empty() { 1 } else { 0 };
@@ -452,6 +456,21 @@ impl EmojiPickerState {
         }
     }
 
+    pub fn scrollbar(&self) -> Option<nfua_common_rs::scrollbar::VScrollbar> {
+        let vr = Self::view_rect();
+        nfua_common_rs::scrollbar::VScrollbar::compute(
+            EMOJI_W - 5,
+            vr.y,
+            3,
+            EMOJI_VIEW_H,
+            EMOJI_VIEW_H,
+            self.content_h(),
+            self.scroll,
+            24,
+            12,
+        )
+    }
+
     pub fn hit_test(&self, px_phys: i32, py_phys: i32, scale: f32) -> Option<EmojiHit> {
         let lx = (px_phys as f32 / scale).round() as i32;
         let ly = (py_phys as f32 / scale).round() as i32;
@@ -483,6 +502,9 @@ impl EmojiPickerState {
         }
         let v = Self::view_rect();
         if v.contains(lx, ly) {
+            if self.scrollbar().is_some_and(|sb| sb.hit_track(lx, ly)) {
+                return Some(EmojiHit::Scrollbar);
+            }
             let idx = if self.tab == 1 {
                 ((ly - v.y + self.scroll) / EMOJI_KAO_H) as usize
             } else {
@@ -647,14 +669,11 @@ pub fn render_emoji_picker(
                 draw_centered_text(surf, eng, cr_p, &txt, sz, scale, FontRole::UiRegular, text_col);
             }
         }
-        // Thin scrollbar when scrollable
-        let max_s = st.max_scroll();
-        if max_s > 0 {
-            let content = st.content_h().max(1);
-            let th = ((EMOJI_VIEW_H * EMOJI_VIEW_H) / content).clamp(24, EMOJI_VIEW_H);
-            let ty = vr_l.y + ((EMOJI_VIEW_H - th) * st.scroll) / max_s;
-            let sb = rect_phys(Rect::new(EMOJI_W - 5, ty, 3, th), scale);
-            surf.fill_rect(sb.x, sb.y, sb.w, sb.h, dim_col);
+        // Interactive thin scrollbar when scrollable
+        if let Some(sb_geom) = st.scrollbar() {
+            let sb = rect_phys(Rect::new(sb_geom.track_x, sb_geom.thumb_y, sb_geom.track_w, sb_geom.thumb_h), scale);
+            let col = if st.sb_drag.is_some() || st.hover == Some(EmojiHit::Scrollbar) { accent } else { dim_col };
+            surf.fill_rect(sb.x, sb.y, sb.w, sb.h, col);
         }
     }
 
@@ -878,6 +897,32 @@ mod tests {
         assert_eq!(st2.recent, vec!["→".to_string(), "🔥".to_string()]);
         assert_eq!(st2.tone, 1);
 
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_emoji_scrollbar_hit_thumb_drag_and_track_jump() {
+        let tmp = std::env::temp_dir().join(format!("nfua-clip-emoji-sb-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let mut st = EmojiPickerState::open(tmp.clone());
+        // Kaomoji tab has 40+ items so it always overflows the viewport
+        st.set_tab(1);
+        let sb = st.scrollbar().expect("scrollable kaomoji list");
+        assert!(sb.max_scroll > 0);
+        // Hit test in physical pixels at 1.5x hits Scrollbar
+        let scale = 1.5f32;
+        assert_eq!(
+            st.hit_test(((sb.track_x + 1) as f32 * scale).round() as i32, ((sb.thumb_y + 4) as f32 * scale).round() as i32, scale),
+            Some(EmojiHit::Scrollbar)
+        );
+        // Thumb drag and clamping
+        let (grab, jumped) = sb.on_press(sb.track_x + 1, sb.thumb_y + 4).expect("thumb press");
+        assert_eq!(jumped, None);
+        assert_eq!(sb.drag_scroll(sb.track_y + sb.track_h + 100, grab), sb.max_scroll);
+        assert_eq!(sb.drag_scroll(sb.track_y - 100, grab), 0);
+        // Track click jump
+        let (_, jumped2) = sb.on_press(sb.hit_x + 1, sb.track_y + sb.track_h - 4).expect("track press");
+        assert!(jumped2.unwrap() > sb.max_scroll / 2);
         let _ = fs::remove_dir_all(&tmp);
     }
 }

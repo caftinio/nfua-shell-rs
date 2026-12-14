@@ -45,7 +45,7 @@ x11rb::atom_manager! {
         _NET_CLIENT_LIST_STACKING, _NET_ACTIVE_WINDOW, _NET_NUMBER_OF_DESKTOPS, _NET_CURRENT_DESKTOP,
         _NET_WORKAREA, _NET_DESKTOP_GEOMETRY, _NET_SHOWING_DESKTOP, _NET_CLOSE_WINDOW,
         _NET_MOVERESIZE_WINDOW, _NET_WM_MOVERESIZE, _NET_FRAME_EXTENTS, _NET_REQUEST_FRAME_EXTENTS,
-        _NET_WM_DESKTOP, _NET_WM_USER_TIME, _NET_WM_STRUT, _NET_WM_STRUT_PARTIAL,
+        _NET_WM_DESKTOP, _NET_WM_PID, _NET_WM_USER_TIME, _NET_WM_STRUT, _NET_WM_STRUT_PARTIAL,
         _NET_WM_WINDOW_TYPE, _NET_WM_WINDOW_TYPE_DESKTOP, _NET_WM_WINDOW_TYPE_DOCK,
         _NET_WM_WINDOW_TYPE_DIALOG, _NET_WM_WINDOW_TYPE_NORMAL, _NET_WM_WINDOW_TYPE_SPLASH,
         _NET_WM_WINDOW_TYPE_NOTIFICATION, _NET_WM_WINDOW_TYPE_TOOLTIP, _NET_WM_WINDOW_TYPE_POPUP_MENU,
@@ -53,7 +53,7 @@ x11rb::atom_manager! {
         _NET_WM_STATE, _NET_WM_STATE_FULLSCREEN, _NET_WM_STATE_MAXIMIZED_HORZ,
         _NET_WM_STATE_MAXIMIZED_VERT, _NET_WM_STATE_HIDDEN, _NET_WM_STATE_ABOVE, _NET_WM_STATE_BELOW,
         _NET_WM_STATE_FOCUSED, _NET_WM_STATE_SKIP_TASKBAR, _NET_WM_STATE_SKIP_PAGER,
-        _NFUA_SHELL_POPUP, _NFUA_WM_SNAP_RECT,
+        _NFUA_CSD_RADIUS, _NFUA_SHELL_POPUP, _NFUA_WM_SNAP_RECT, _NFUA_FULLSCREEN_ACTIVE, _NFUA_FULLSCREEN_PID,
     }
 }
 
@@ -1961,13 +1961,15 @@ fn settings_and_theme_apply_live() {
     fs::write(&theme, r#"{"apps":"light","shell":"dark"}"#).unwrap();
     until("the light title bar", || lab.pixel(900, 304) == 0xffffff);
     fs::write(&theme, r##"{"apps":"dark","ui_style":"modern","accent":"#38bdf8"}"##).unwrap();
-    // Modern: the deep title bar and a strong neutral border; the accent only with accent surfaces.
+    // Modern (Soft): deep title bar, strong neutral border, and continuous rounded corners
+    // (top-left vertex (400, 300) is cut; straight top border at (500, 300) shows border colour).
     until("the deep modern title bar", || lab.pixel(900, 304) == 0x0d1420);
-    assert_eq!(lab.pixel(400, 300), 0x4a5772, "no accent on the border by default");
+    assert_eq!(lab.pixel(400, 300), 0x000000, "modern rounded top-left corner vertex is cut");
+    assert_eq!(lab.pixel(500, 300), 0x4a5772, "no accent on the border by default");
     lab.frames_config(serde_json::json!({"accent_border": true}));
-    until("the neon border", || lab.pixel(400, 300) == 0x38bdf8);
+    until("the neon border", || lab.pixel(500, 300) == 0x38bdf8);
     assert_ne!(lab.pixel(900, 304), 0x0d1420, "a faint accent tint on the active title bar");
-    // Classic again: pixel for pixel what it always was.
+    // Classic again: pixel for pixel crisp 90° square what it always was.
     fs::write(&theme, r#"{"apps":"dark","shell":"dark"}"#).unwrap();
     until("the classic title bar", || lab.pixel(900, 304) == 0x000000);
     assert_eq!(lab.pixel(400, 300), 0x4c4e51);
@@ -2348,6 +2350,17 @@ fn super_z_layout_flyout_snaps_frameless_csd_window_into_three_columns() {
     lab.message(csd, lab.a._NET_ACTIVE_WINDOW, [2, 0, 0, 0, 0]);
     lab.settle();
 
+    let frame = lab.parent(csd);
+    assert!(!lab.bounding_shaped(frame), "Classic starts sharp");
+    let theme = lab.dir.join("config/nfua/shell/theme.json");
+    fs::create_dir_all(theme.parent().unwrap()).unwrap();
+    fs::write(theme, r#"{"ui_style":"modern"}"#).unwrap();
+    assert!(lab.cli(&["--reload"]).status.success());
+    until("floating CSD gets the Modern clip", || lab.rounded(csd) == Some(20));
+    assert_eq!(lab.prop32(csd, lab.a._NFUA_CSD_RADIUS), [20]);
+    assert!(lab.bounding_shaped(frame));
+    assert!(!lab.bounding_shaped(csd), "the WM clips the parent only");
+
     // Press Super+Z -> press '3' (ThreeCol card, slot 0) -> press Return!
     const XK_SUPER_L: u32 = 0xffeb;
     const XK_Z: u32 = 0x7a;
@@ -2367,6 +2380,9 @@ fn super_z_layout_flyout_snaps_frameless_csd_window_into_three_columns() {
 
     let want_w = (3840 * 3333) / 10000;
     assert_eq!(lab.outer(csd), (0, 0, want_w, 2160), "CSD window snapped to ThreeCol slot 0 via Super+Z");
+
+    assert!(!lab.bounding_shaped(frame), "no residual mask when tiled");
+    assert_eq!(lab.prop32(csd, lab.a._NFUA_CSD_RADIUS), [0]);
 
     let mut msg = String::new();
     let deadline = Instant::now() + Duration::from_secs(2);
@@ -2720,4 +2736,265 @@ fn fewer_desktops_take_their_gtk_workareas_along() {
     lab.settle();
     assert_eq!(workareas(1), [0, 0, 3840, 2160]);
     assert!(workareas(2).is_empty() && workareas(3).is_empty(), "no stale workarea of a gone desktop");
+}
+
+#[test]
+fn fullscreen_pid_bridge_writes_atomic_hint_on_transition_and_suspends_redirection() {
+    let lab = Lab::with(
+        "fs-pid-bridge",
+        serde_json::json!({
+            "selective_composite_classes": ["GlassApp"],
+            "selective_composite_auto": false,
+            "selective_composite_backend": "copy"
+        }),
+    );
+
+    // 1. Open a selectively redirected non-fullscreen window first.
+    let glass = lab.conn.generate_id().unwrap();
+    lab.conn
+        .create_window(
+            x11rb::COPY_DEPTH_FROM_PARENT, glass, lab.root, 100, 100, 500, 400, 0,
+            WindowClass::INPUT_OUTPUT, x11rb::COPY_FROM_PARENT,
+            &CreateWindowAux::new().event_mask(EventMask::STRUCTURE_NOTIFY),
+        )
+        .unwrap();
+    lab.conn
+        .change_property8(PropMode::REPLACE, glass, AtomEnum::WM_CLASS, AtomEnum::STRING, b"glass\0GlassApp\0")
+        .unwrap();
+    lab.map_managed(glass);
+    let glass_redirected = || {
+        lab.status()["clients"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["window"].as_u64() == Some(u64::from(glass)))
+            .is_some_and(|c| !c["composite"].is_null())
+    };
+    until("glass window to be selectively redirected", glass_redirected);
+
+    // 2. Open a game window with _NET_WM_PID = 42424 and enter fullscreen.
+    let game = lab.conn.generate_id().unwrap();
+    lab.conn
+        .create_window(
+            x11rb::COPY_DEPTH_FROM_PARENT, game, lab.root, 200, 200, 800, 600, 0,
+            WindowClass::INPUT_OUTPUT, x11rb::COPY_FROM_PARENT,
+            &CreateWindowAux::new().event_mask(EventMask::STRUCTURE_NOTIFY),
+        )
+        .unwrap();
+    lab.conn
+        .change_property32(PropMode::REPLACE, game, lab.a._NET_WM_PID, AtomEnum::CARDINAL, &[42424])
+        .unwrap();
+    lab.map_managed(game);
+    assert_eq!(lab.prop32(lab.root, lab.a._NFUA_FULLSCREEN_PID), [0]);
+
+    let hint_path = lab.dir.join("run/nfua/wm-fullscreen.json");
+    lab.change_state(game, 1, lab.a._NET_WM_STATE_FULLSCREEN, 0);
+    until("fullscreen PID published", || lab.prop32(lab.root, lab.a._NFUA_FULLSCREEN_PID) == [42424]);
+    assert_eq!(lab.prop32(lab.root, lab.a._NFUA_FULLSCREEN_ACTIVE), [1]);
+    until("glass redirection suspended during fullscreen", || !glass_redirected());
+
+    let raw1 = fs::read_to_string(&hint_path).expect("wm-fullscreen.json written");
+    let v1: Value = serde_json::from_str(&raw1).expect("valid json");
+    assert_eq!(v1["active"], true);
+    assert_eq!(v1["pid"], 42424);
+    let seq1 = v1["seq"].as_u64().expect("seq");
+    assert!(seq1 >= 1);
+
+    // 3. Steady-state activity while fullscreen must NOT rewrite wm-fullscreen.json (seq unchanged).
+    lab.conn
+        .change_property8(PropMode::REPLACE, game, AtomEnum::WM_NAME, AtomEnum::STRING, b"Game Tick\0")
+        .unwrap();
+    lab.settle();
+    let v_steady: Value = serde_json::from_str(&fs::read_to_string(&hint_path).unwrap()).unwrap();
+    assert_eq!(v_steady["seq"].as_u64(), Some(seq1), "no rewrite without state/PID transition");
+
+    // 4. Exit fullscreen -> _NFUA_FULLSCREEN_PID cleared to 0, hint updated atomically, glass resumes.
+    lab.change_state(game, 0, lab.a._NET_WM_STATE_FULLSCREEN, 0);
+    until("fullscreen PID cleared", || lab.prop32(lab.root, lab.a._NFUA_FULLSCREEN_PID) == [0]);
+    assert_eq!(lab.prop32(lab.root, lab.a._NFUA_FULLSCREEN_ACTIVE), [0]);
+    let v2: Value = serde_json::from_str(&fs::read_to_string(&hint_path).unwrap()).unwrap();
+    assert_eq!(v2["active"], false);
+    assert_eq!(v2["pid"], 0);
+    assert!(v2["seq"].as_u64().unwrap() > seq1);
+    until("glass redirection restored after fullscreen", glass_redirected);
+}
+
+#[test]
+fn glass_backdrop_gen_bumps_on_restack_and_skips_during_fullscreen_suspend() {
+    let lab = Lab::new("glass-gen");
+    let atom_gen = lab
+        .conn
+        .intern_atom(false, b"_NFUA_GLASS_BACKDROP_GEN")
+        .unwrap()
+        .reply()
+        .unwrap()
+        .atom;
+
+    // 1. Glass OFF by default -> mapping/restacking windows does NOT publish _NFUA_GLASS_BACKDROP_GEN.
+    let w1 = lab.normal(100, 100, 500, 400);
+    let w2 = lab.normal(240, 180, 500, 400);
+    lab.settle();
+    assert!(
+        lab.prop32(lab.root, atom_gen).is_empty(),
+        "glass OFF must not publish _NFUA_GLASS_BACKDROP_GEN"
+    );
+
+    // 2. Enable glass in theme.json & reload WM -> _NFUA_GLASS_BACKDROP_GEN starts bumping on restack!
+    let theme_path = lab.dir.join("config/nfua/shell/theme.json");
+    fs::write(
+        &theme_path,
+        r##"{"apps":"dark","shell":"dark","glass_enabled":true,"glass_strength":"balanced"}"##,
+    )
+    .unwrap();
+    assert!(lab.cli(&["--reload"]).status.success());
+    until("initial glass backdrop gen", || !lab.prop32(lab.root, atom_gen).is_empty());
+    let g0 = lab.prop32(lab.root, atom_gen)[0];
+    assert!(g0 >= 1);
+
+    // Restacking w1 above w2 bumps _NFUA_GLASS_BACKDROP_GEN.
+    lab.message(w1, lab.a._NET_ACTIVE_WINDOW, [2, 0, 0, 0, 0]);
+    until("restack bumps glass gen", || {
+        lab.prop32(lab.root, atom_gen).first().copied().unwrap_or(0) > g0
+    });
+    let g1 = lab.prop32(lab.root, atom_gen)[0];
+
+    // 3. Enter fullscreen on w2 -> fullscreen_suspend == true -> ALL glass refresh work skipped!
+    lab.change_state(w2, 1, lab.a._NET_WM_STATE_FULLSCREEN, 0);
+    until("fullscreen active", || lab.prop32(lab.root, lab.a._NFUA_FULLSCREEN_ACTIVE) == [1]);
+    lab.settle();
+    let g_fs = lab.prop32(lab.root, atom_gen)[0];
+
+    // Move/restack w1 behind fullscreen game -> _NFUA_GLASS_BACKDROP_GEN MUST stay frozen (0.00 ns tax!).
+    lab.conn
+        .configure_window(w1, &ConfigureWindowAux::new().x(160).y(140))
+        .unwrap();
+    lab.conn.flush().unwrap();
+    lab.settle();
+    assert_eq!(
+        lab.prop32(lab.root, atom_gen)[0],
+        g_fs,
+        "fullscreen_suspend must block all _NFUA_GLASS_BACKDROP_GEN writes"
+    );
+
+    // 4. Exit fullscreen -> glass refresh immediately resumes and bumps gen!
+    lab.change_state(w2, 0, lab.a._NET_WM_STATE_FULLSCREEN, 0);
+    until("fullscreen cleared and glass gen resumed", || {
+        lab.prop32(lab.root, lab.a._NFUA_FULLSCREEN_ACTIVE) == [0]
+            && lab.prop32(lab.root, atom_gen)[0] > g_fs
+    });
+    assert!(lab.prop32(lab.root, atom_gen)[0] > g1);
+}
+
+#[test]
+fn modern_soft_corners_blend_8bit_aa_drag_shape_and_clear_on_classic_or_fullscreen() {
+    let mut lab = Lab::bare("modern-aa");
+    let theme_path = lab.dir.join("config/nfua/shell/theme.json");
+    fs::create_dir_all(theme_path.parent().unwrap()).unwrap();
+    fs::write(
+        &theme_path,
+        r##"{"apps":"dark","shell":"dark","ui_style":"modern","accent":"#38bdf8"}"##,
+    )
+    .unwrap();
+
+    // Paint a vivid orange root backdrop (`0xf04818`) so any 8-bit AA blend against the dark
+    // Titanium Neon border (`#263852` / `#38bdf8`) produces unmistakable intermediate RGB values.
+    let backdrop_rgb: u32 = 0xf04818;
+    lab.conn
+        .change_window_attributes(lab.root, &ChangeWindowAttributesAux::new().background_pixel(backdrop_rgb))
+        .unwrap();
+    lab.conn.clear_area(false, lab.root, 0, 0, 0, 0).unwrap();
+    lab.conn.flush().unwrap();
+
+    lab.start_wm(&[]);
+    let win = lab.normal(400, 300, 800, 600);
+    lab.settle();
+
+    let corner_phase = |lab: &Lab, w: Window| -> String {
+        let st = lab.status();
+        st["clients"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["window"] == w)
+            .and_then(|c| c["corner_phase"].as_str())
+            .unwrap_or("")
+            .to_string()
+    };
+
+    // 1. Modern (Soft) default: 10 lpx @ 200% = 20 px, settled in silky 8-bit AA mode.
+    assert_eq!(lab.rounded(win), Some(20));
+    assert_eq!(corner_phase(&lab, win), "modern_settled_aa");
+    let (ox, oy, fw, fh) = lab.outer(win);
+    assert_eq!(lab.pixel(ox, oy), backdrop_rgb, "outer vertex cut transparently to backdrop");
+    assert_eq!(lab.pixel(ox + fw - 1, oy), backdrop_rgb);
+    assert_eq!(lab.pixel(ox, oy + fh - 1), backdrop_rgb);
+    assert_eq!(lab.pixel(ox + fw - 1, oy + fh - 1), backdrop_rgb);
+
+    // Scan the full G2 22x22 top-left corner patch on screen: MUST contain true 8-bit intermediate
+    // AA pixels (NOT binary backdrop_rgb / border_rgb) AND ease smoothly along y=0 up to x=R=20!
+    let border_px = lab.pixel(ox + fw / 2, oy);
+    let title_px = lab.pixel(ox + 100, oy + 10);
+    let mut aa_pixels = std::collections::HashSet::new();
+    for dy in 0..22 {
+        for dx in 0..22 {
+            let p = lab.pixel(ox + dx, oy + dy);
+            if p != backdrop_rgb && p != border_px && p != title_px {
+                aa_pixels.insert(p);
+            }
+        }
+    }
+    assert!(
+        aa_pixels.len() >= 12,
+        "expected >= 12 distinct 8-bit anti-aliased RGB levels in G2 top-left corner, got {} (border={border_px:#08x}, title={title_px:#08x})",
+        aa_pixels.len()
+    );
+    // The n=3.10 superellipse joins the straight edge at x=R.
+    let rim = lab.pixel(ox + 12, oy);
+    assert!(rim != backdrop_rgb && rim != border_px, "fractional coverage near the tangent");
+    for dx in 19..=22 {
+        assert_eq!(lab.pixel(ox + dx, oy), border_px, "seamless join at {dx}");
+    }
+
+    // 2. Drag the window: transitions through ModernDragShape during drag, then re-settles to
+    // `modern_settled_aa` ~80 ms after drag ends.
+    lab.drag((ox + 200, oy + 20), (ox + 340, oy + 120));
+    until("corner re-settles to modern_settled_aa after drag", || {
+        corner_phase(&lab, win) == "modern_settled_aa"
+    });
+    let (nx, ny, _, _) = lab.outer(win);
+    assert!(nx > ox && ny > oy, "window moved during drag");
+    assert_eq!(lab.pixel(nx, ny), backdrop_rgb, "cut corner stays clean after drag");
+
+    // 3. Maximized clears rounding immediately; restoring returns to Modern AA.
+    let (h, v) = (lab.a._NET_WM_STATE_MAXIMIZED_HORZ, lab.a._NET_WM_STATE_MAXIMIZED_VERT);
+    lab.change_state(win, 1, h, v);
+    lab.settle();
+    assert_eq!(lab.rounded(win), None);
+    assert_eq!(corner_phase(&lab, win), "none");
+    lab.change_state(win, 0, h, v);
+    until("restored to modern_settled_aa", || corner_phase(&lab, win) == "modern_settled_aa");
+
+    // 4. Fullscreen clears rounding immediately (`0.00 ns` esports tax); exiting restores it.
+    lab.change_state(win, 1, lab.a._NET_WM_STATE_FULLSCREEN, 0);
+    lab.settle();
+    assert_eq!(lab.rounded(win), None);
+    assert_eq!(corner_phase(&lab, win), "none");
+    lab.change_state(win, 0, lab.a._NET_WM_STATE_FULLSCREEN, 0);
+    until("exited fullscreen back to modern_settled_aa", || {
+        corner_phase(&lab, win) == "modern_settled_aa"
+    });
+
+    // 5. Switching to Classic mode live restores crisp 90° sharp square frames (`0 px`).
+    fs::write(
+        &theme_path,
+        r##"{"apps":"dark","shell":"dark","ui_style":"classic","accent":"#0078d7"}"##,
+    )
+    .unwrap();
+    assert!(lab.cli(&["--reload"]).status.success());
+    until("classic mode clears rounding to 90 deg square", || {
+        lab.rounded(win).is_none() && corner_phase(&lab, win) == "none"
+    });
+    let frame = lab.parent(win);
+    let (_, _, cfw, cfh) = lab.outer(win);
+    assert_eq!(lab.bounding(frame), [(0, 0, cfw, cfh)], "classic frame is crisp 90° square");
 }

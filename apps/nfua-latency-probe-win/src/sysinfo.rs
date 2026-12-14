@@ -89,16 +89,17 @@ fn reg_dword(sub: &str, value: &str) -> Option<u32> {
     (r == 0).then_some(v)
 }
 
-/// The first hardware adapter's name.
+/// The first hardware adapter's name, falling back to a software adapter / `"Basic Display Adapter"`.
 pub fn gpu_name() -> Option<String> {
     // SAFETY: COM calls on interfaces this function owns and releases.
     unsafe {
         let mut f: *mut c_void = null_mut();
         if CreateDXGIFactory1(&IID_IDXGIFACTORY1, &mut f) < 0 || f.is_null() {
-            return None;
+            return Some("Basic Display Adapter".into());
         }
         let enum1: unsafe extern "system" fn(*mut c_void, u32, *mut *mut c_void) -> HRESULT = std::mem::transmute(vfn(f, slot::ENUM_ADAPTERS1));
         let mut found = None;
+        let mut soft_fallback = None;
         for i in 0..16 {
             let mut a: *mut c_void = null_mut();
             if enum1(f, i, &mut a) < 0 || a.is_null() {
@@ -108,14 +109,18 @@ pub fn gpu_name() -> Option<String> {
             let mut d: DXGI_ADAPTER_DESC1 = std::mem::zeroed();
             let ok = desc1(a, &mut d) >= 0;
             release(a);
-            // Software adapters and the Basic Render Driver (vendor 0x1414) are not the GPU.
-            if ok && d.Flags & DXGI_ADAPTER_FLAG_SOFTWARE == 0 && d.VendorId != 0x1414 {
-                found = Some(from_wide(&d.Description).trim().to_string());
-                break;
+            if ok {
+                let name = from_wide(&d.Description).trim().to_string();
+                if d.Flags & DXGI_ADAPTER_FLAG_SOFTWARE == 0 && d.VendorId != 0x1414 && !name.is_empty() {
+                    found = Some(name);
+                    break;
+                } else if soft_fallback.is_none() && !name.is_empty() {
+                    soft_fallback = Some(name);
+                }
             }
         }
         release(f);
-        found
+        Some(names::ascii_or_fallback(found.or(soft_fallback).as_deref().unwrap_or(""), "Basic Display Adapter"))
     }
 }
 
@@ -140,12 +145,27 @@ fn power_plan() -> Option<String> {
     }
 }
 
-/// `(width, height, Hz)` of the primary display's current mode.
-pub fn display_mode() -> (u32, u32, u32) {
+/// `(width, height, Hz)` of the monitor `hwnd` sits on (falling back to the primary display).
+pub fn display_mode(hwnd: HWND) -> (u32, u32, u32) {
     let mut dm = DEVMODEW::new();
-    // SAFETY: a DEVMODEW of the SDK's size and alignment with dmSize set.
-    if unsafe { EnumDisplaySettingsW(null(), ENUM_CURRENT_SETTINGS, (&mut dm as *mut DEVMODEW).cast()) } == 0 {
-        return (0, 0, 0);
+    // SAFETY: `MONITORINFOEXW` starts with `MONITORINFO` and has `cbSize` set; `DEVMODEW` has
+    // the SDK's size, alignment, and `dmSize` set.
+    unsafe {
+        if !hwnd.is_null() {
+            let mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+            if !mon.is_null() {
+                let mut mi = MONITORINFOEXW::default();
+                if GetMonitorInfoW(mon, (&mut mi as *mut MONITORINFOEXW).cast()) != 0
+                    && mi.szDevice[0] != 0
+                    && EnumDisplaySettingsW(mi.szDevice.as_ptr(), ENUM_CURRENT_SETTINGS, (&mut dm as *mut DEVMODEW).cast()) != 0
+                {
+                    return (dm.u32_at(172), dm.u32_at(176), dm.u32_at(184));
+                }
+            }
+        }
+        if EnumDisplaySettingsW(null(), ENUM_CURRENT_SETTINGS, (&mut dm as *mut DEVMODEW).cast()) == 0 {
+            return (0, 0, 0);
+        }
     }
     // dmPelsWidth, dmPelsHeight, dmDisplayFrequency.
     (dm.u32_at(172), dm.u32_at(176), dm.u32_at(184))
@@ -164,7 +184,7 @@ pub fn timer_resolution() -> Option<(u32, u32, u32)> {
     (st >= 0 && cur > 0).then_some((cur, min, max))
 }
 
-pub fn collect() -> SysInfo {
+pub fn collect(hwnd: HWND) -> SysInfo {
     let mut v: RTL_OSVERSIONINFOW = unsafe { std::mem::zeroed() };
     v.dwOSVersionInfoSize = std::mem::size_of::<RTL_OSVERSIONINFOW>() as u32;
     // SAFETY: a sized out-structure.
@@ -178,7 +198,7 @@ pub fn collect() -> SysInfo {
     unsafe { GetSystemInfo(&mut si) };
     // SAFETY: ALL_PROCESSOR_GROUPS.
     let cores = unsafe { GetActiveProcessorCount(0xffff) }.max(si.dwNumberOfProcessors);
-    let (width, height, refresh_hz) = display_mode();
+    let (width, height, refresh_hz) = display_mode(hwnd);
     SysInfo {
         os: names::os_label(&product, &display, v.dwBuildNumber),
         kernel: format!("{}.{}.{}", v.dwMajorVersion, v.dwMinorVersion, v.dwBuildNumber),
@@ -189,7 +209,7 @@ pub fn collect() -> SysInfo {
         timer: timer_resolution(),
         dwm: dwm_composited(),
         cpu: reg_sz("HARDWARE\\DESCRIPTION\\System\\CentralProcessor\\0", "ProcessorNameString").unwrap_or_default(),
-        gpu: gpu_name().unwrap_or_default(),
+        gpu: gpu_name().unwrap_or_else(|| "Basic Display Adapter".into()),
         cores,
         power_plan: power_plan().unwrap_or_default(),
         width,

@@ -1064,7 +1064,7 @@ pub fn fmt_mtime(ts: i64) -> String {
 pub struct DriveInfo {
     pub key: String,
     pub label: String,
-    pub name: String, // e.g. "system_nvme (C:)" or "Photos (\\nas) (X:)"
+    pub name: String, // e.g. "kubuntu_nvme (C:)" or "CAMERA (\\192) (X:)"
     pub letter: Option<String>,
     pub mount_point: Option<PathBuf>,
     pub dev: String,
@@ -7658,10 +7658,10 @@ mod tests {
     fn test_uuid_drive_letter_persistence_and_drive_names() {
         let mut letters = HashMap::new();
         letters.insert("/".into(), "C".into());
-        letters.insert("11111111-2222-4333-8444-555555555552".into(), "D".into());
-        letters.insert("0123456789ABCDEF".into(), "E".into());
-        letters.insert("11111111-2222-4333-8444-555555555551".into(), "F".into());
-        letters.insert("11111111-2222-4333-8444-555555555553".into(), "G".into());
+        letters.insert("97fa1131-18df-4921-bbac-50875a25d2eb".into(), "D".into());
+        letters.insert("01DD6EA39D51C7D0".into(), "E".into());
+        letters.insert("09bb05e6-976c-4f9c-ada8-ce119da19ba7".into(), "F".into());
+        letters.insert("9e4e833b-6524-427a-8b6a-780b91cc16b3".into(), "G".into());
         letters.insert("F482-B136".into(), "M".into());
         letters.insert("//10.0.0.50/CAMERA".into(), "X".into());
         letters.insert("//10.0.0.50/Torrent".into(), "Y".into());
@@ -7709,12 +7709,12 @@ mod tests {
         };
 
         let mut local = vec![
-            mk_local("11111111-2222-4333-8444-555555555553", "Torrent", "fixed", "/run/media/u/Torrent"),
-            mk_local("11111111-2222-4333-8444-555555555552", "Storage2", "fixed", "/run/media/u/Storage2"),
-            mk_local("0123456789abcdef", "OPTANE", "fixed", "/run/media/u/OPTANE"), // lowercase UUID test!
-            mk_local("11111111-2222-4333-8444-555555555551", "backup_ssd", "fixed", "/run/media/u/backup_ssd"),
+            mk_local("9e4e833b-6524-427a-8b6a-780b91cc16b3", "Torrent", "fixed", "/run/media/u/Torrent"),
+            mk_local("97fa1131-18df-4921-bbac-50875a25d2eb", "Dawn7", "fixed", "/run/media/u/Dawn7"),
+            mk_local("01dd6ea39d51c7d0", "OPTANE", "fixed", "/run/media/u/OPTANE"), // lowercase UUID test!
+            mk_local("09bb05e6-976c-4f9c-ada8-ce119da19ba7", "kubuntu_qvo", "fixed", "/run/media/u/kubuntu_qvo"),
             mk_local("F482-B136", "Ventoy", "usb", "/run/media/u/Ventoy"),
-            mk_local("/", "system_nvme", "os", "/"),
+            mk_local("/", "kubuntu_nvme", "os", "/"),
         ];
         let mut net = vec![
             mk_net("//10.0.0.50/16TB Share", "16TB Share", "FILESERVER"),
@@ -7726,7 +7726,7 @@ mod tests {
 
         let mut names = HashMap::new();
         names.insert("/".into(), "Disk".into());
-        names.insert("0123456789ABCDEF".into(), "Archive Drive".into());
+        names.insert("01DD6EA39D51C7D0".into(), "Archive Drive".into());
         apply_drive_names(&mut local, &mut net, &names);
 
         let local_summary: Vec<String> = local.iter().map(|d| d.name.clone()).collect();
@@ -7734,9 +7734,9 @@ mod tests {
             local_summary,
             vec![
                 "Disk (C:)",
-                "Storage2 (D:)",
+                "Dawn7 (D:)",
                 "Archive Drive (E:)",
-                "backup_ssd (F:)",
+                "kubuntu_qvo (F:)",
                 "Torrent (G:)",
                 "Ventoy (M:)",
             ]

@@ -26,8 +26,8 @@ from PIL import Image, ImageDraw, ImageFont
 
 LAB_ROOT = Path(__file__).resolve().parent.parent
 RUST_BIN = LAB_ROOT / "target" / "release" / "nfua-desktop-rs"
-PY_DESKTOP = Path.home() / "src" / "nfua-desktop" / "desktop.py"
-WALLPAPER_4K = Path.home() / "src" / "nfua-backgrounds" / "artwork" / "nfua-midnight-silk-4k.png"
+PY_DESKTOP = Path.home() / "Claude" / "nfua-desktop" / "desktop.py"
+WALLPAPER_4K = Path.home() / "Claude" / "nfua-backgrounds" / "artwork" / "nfua-midnight-silk-4k.png"
 OUT_DIR = LAB_ROOT / "bench" / "out" / "desktop_1to1"
 
 

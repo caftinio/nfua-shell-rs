@@ -957,6 +957,8 @@ pub struct HotkeyEngine {
     last_release: Option<(u8, u16, u32)>,
     /// Keys down in the raw event stream: a raw press of a key that is down already is a repeat.
     raw_down: KeySet,
+    /// True after a lone Super press with no other modifier held, cleared on any other key or click.
+    super_tap_armed: bool,
     /// Keycode and time of the last raw release (a repeat can come as a release and a press).
     last_raw_release: Option<(u8, u32)>,
     raw: RawKeys,
@@ -977,6 +979,7 @@ impl HotkeyEngine {
             held: HashSet::new(),
             last_release: None,
             raw_down: KeySet::default(),
+            super_tap_armed: false,
             last_raw_release: None,
             raw: RawKeys::default(),
             retry_at: None,
@@ -1226,6 +1229,12 @@ impl HotkeyEngine {
     fn raw_press(&mut self, code: u8, time: u32, repeat: bool) -> Option<u16> {
         let state = self.held_mods;
         let was_down = self.raw_down.insert(code);
+        let is_super = (self.mod_bits[usize::from(code)] & u16::from(ModMask::M4)) != 0;
+        if !repeat && !was_down {
+            self.super_tap_armed = is_super && state == 0;
+        } else if !is_super {
+            self.super_tap_armed = false;
+        }
         self.note_mod_press(code);
         if !self.raw_candidate(code, state) {
             return None;
@@ -1244,12 +1253,32 @@ impl HotkeyEngine {
     }
 
     /// A raw key release: keeps the held modifier keycode set in sync.
-    pub fn on_raw_release(&mut self, code: u32, time: u32) {
+    /// Returns `true` when a lone Super key tap completed on release.
+    pub fn on_raw_release(&mut self, code: u32, time: u32) -> bool {
         if let Ok(code) = u8::try_from(code) {
             self.raw_down.remove(code);
             self.last_raw_release = Some((code, time));
+            let is_super = (self.mod_bits[usize::from(code)] & u16::from(ModMask::M4)) != 0;
+            let tap = is_super && std::mem::take(&mut self.super_tap_armed);
             self.note_mod_release(code);
+            return tap;
         }
+        false
+    }
+
+    /// Any mouse button press cancels a pending lone-Super tap (Super+click).
+    pub fn on_raw_button(&mut self) {
+        self.super_tap_armed = false;
+    }
+
+    /// True while a lone Super press is armed and button presses must be observed to cancel it.
+    pub fn super_tap_armed(&self) -> bool {
+        self.super_tap_armed
+    }
+
+    /// True when XI2 raw events are currently selected on root.
+    pub fn raw_selected(&self) -> bool {
+        self.raw.selected()
     }
 
     /// The binding of the next press that only came as a raw event, once the event queue is empty.
@@ -1281,6 +1310,7 @@ impl HotkeyEngine {
     /// The binding a key press belongs to. Auto-repeat (a release and a press at the
     /// same time with the same modifiers) only counts for volume and brightness keys.
     pub fn on_press(&mut self, ev: &KeyPressEvent) -> Option<&Binding> {
+        self.super_tap_armed = false;
         self.note_mod_press(ev.detail);
         if !self.raw.ordinary(ev.detail, ev.time) {
             return None;
@@ -1301,6 +1331,11 @@ impl HotkeyEngine {
         }
         let _ = conn.flush();
         self.raw.switching() == on
+    }
+
+    /// Arm or disarm `XIEventMask::RAW_BUTTON_PRESS` on the shared XI2 raw selection.
+    pub fn set_raw_button_armed(&mut self, conn: &RustConnection, armed: bool) {
+        self.raw.set_button_armed(conn, self.root, armed);
     }
 
     /// `--status` section.
@@ -1934,5 +1969,41 @@ mod tests {
         let b = Binding::new(h, false);
         assert!(b.error.is_none() && b.raw, "raw by default");
         assert!(!accel("<Alt>Pause").repeats(), "held down it never opens a second countdown");
+    }
+
+    #[test]
+    fn lone_super_tap_tracks_arming_and_cancels_on_chord_or_click() {
+        let mut eng = HotkeyEngine::new(0);
+        eng.mod_bits[50] = u16::from(ModMask::SHIFT);
+        eng.mod_bits[133] = u16::from(ModMask::M4);
+
+        // Plain Super press -> release fires once.
+        eng.raw_press(133, 10, false);
+        assert!(eng.super_tap_armed());
+        assert!(eng.on_raw_release(133, 20));
+        assert!(!eng.super_tap_armed());
+        assert!(!eng.on_raw_release(133, 25));
+
+        // Super + another key cancels the tap.
+        eng.raw_press(133, 30, false);
+        assert!(eng.super_tap_armed());
+        eng.raw_press(39, 35, false);
+        assert!(!eng.super_tap_armed());
+        assert!(!eng.on_raw_release(39, 40));
+        assert!(!eng.on_raw_release(133, 45));
+
+        // Super + mouse click cancels the tap.
+        eng.raw_press(133, 50, false);
+        assert!(eng.super_tap_armed());
+        eng.on_raw_button();
+        assert!(!eng.super_tap_armed());
+        assert!(!eng.on_raw_release(133, 55));
+
+        // Shift + Super never arms.
+        eng.raw_press(50, 60, false);
+        eng.raw_press(133, 65, false);
+        assert!(!eng.super_tap_armed());
+        assert!(!eng.on_raw_release(133, 70));
+        assert!(!eng.on_raw_release(50, 75));
     }
 }

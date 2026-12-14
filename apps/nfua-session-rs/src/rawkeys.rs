@@ -8,6 +8,7 @@
 
 use std::collections::VecDeque;
 
+use x11rb::connection::Connection as _;
 use x11rb::protocol::xinput::{self, XIEventMask};
 use x11rb::protocol::xproto::{ConnectionExt as _, KeyPressEvent, Window, KEY_PRESS_EVENT};
 use x11rb::rust_connection::RustConnection;
@@ -18,8 +19,12 @@ const XI_ALL_MASTER_DEVICES: u16 = 1;
 pub struct RawKeys {
     /// Raw presses are wanted by a hotkey.
     watching: bool,
-    /// Raw presses, releases and button presses are wanted by the layout switcher.
+    /// Raw presses and releases are wanted by the layout switcher.
     switching: bool,
+    /// Raw button presses are wanted right now (only while a switch trigger or Super is held).
+    button_armed: bool,
+    /// XInput 2.1+ has already been negotiated with the server.
+    xi_ready: bool,
     /// The mask the server has now.
     selected: XIEventMask,
     /// Raw presses whose ordinary event may still be queued behind them.
@@ -32,40 +37,71 @@ impl RawKeys {
     /// Start or stop watching raw key presses for hotkeys. Nothing is watched without a hotkey that needs
     /// it (or the layout switcher).
     pub fn watch(&mut self, conn: &RustConnection, root: Window, on: bool) {
-        self.select(conn, root, on, self.switching);
+        self.select(conn, root, on, self.switching, self.button_armed, true);
     }
 
     /// Start or stop the raw events of the layout switcher.
     pub fn watch_switch(&mut self, conn: &RustConnection, root: Window, on: bool) {
-        self.select(conn, root, self.watching, on);
+        let armed = on && self.button_armed;
+        self.select(conn, root, self.watching, on, armed, true);
     }
 
-    /// The one XI2 selection both users share.
-    pub fn mask_for(hotkeys: bool, switch: bool) -> XIEventMask {
+    /// Arm or disarm `XIEventMask::RAW_BUTTON_PRESS` dynamically (only while a trigger key is held
+    /// so gameplay mouse clicks and scroll ticks never wake the session daemon).
+    pub fn set_button_armed(&mut self, conn: &RustConnection, root: Window, armed: bool) {
+        if armed == self.button_armed {
+            return;
+        }
+        self.select(conn, root, self.watching, self.switching, armed, false);
+    }
+
+    /// The one XI2 selection both users share. `RAW_BUTTON_PRESS` is only selected when
+    /// `button_armed` is true.
+    pub fn mask_for(hotkeys: bool, switch: bool, button_armed: bool) -> XIEventMask {
         let mut mask = XIEventMask::default();
         if hotkeys || switch {
             mask |= XIEventMask::RAW_KEY_PRESS | XIEventMask::RAW_KEY_RELEASE;
         }
-        if switch {
+        if button_armed {
             mask |= XIEventMask::RAW_BUTTON_PRESS;
         }
         mask
     }
 
-    fn select(&mut self, conn: &RustConnection, root: Window, hotkeys: bool, switch: bool) {
-        let mask = Self::mask_for(hotkeys, switch);
+    fn select(
+        &mut self,
+        conn: &RustConnection,
+        root: Window,
+        hotkeys: bool,
+        switch: bool,
+        button_armed: bool,
+        checked: bool,
+    ) {
+        let mask = Self::mask_for(hotkeys, switch, button_armed);
         if mask == self.selected {
-            (self.watching, self.switching) = (hotkeys, switch);
+            (self.watching, self.switching, self.button_armed) = (hotkeys, switch, button_armed);
             return;
         }
-        // Before XInput 2.1 grabs hide raw events too.
-        let version = xinput::xi_query_version(conn, 2, 2).ok().and_then(|c| c.reply().ok());
-        if version.is_none_or(|v| (v.major_version, v.minor_version) < (2, 1)) {
-            return;
+        if !self.xi_ready {
+            // Before XInput 2.1 grabs hide raw events too.
+            let version = xinput::xi_query_version(conn, 2, 2).ok().and_then(|c| c.reply().ok());
+            if version.is_none_or(|v| (v.major_version, v.minor_version) < (2, 1)) {
+                return;
+            }
+            self.xi_ready = true;
         }
         let sel = xinput::EventMask { deviceid: XI_ALL_MASTER_DEVICES, mask: vec![mask] };
-        if xinput::xi_select_events(conn, root, &[sel]).is_ok_and(|c| c.check().is_ok()) {
-            (self.watching, self.switching, self.selected) = (hotkeys, switch, mask);
+        let ok = if checked {
+            xinput::xi_select_events(conn, root, &[sel]).is_ok_and(|c| c.check().is_ok())
+        } else {
+            xinput::xi_select_events(conn, root, &[sel]).is_ok()
+        };
+        if ok {
+            (self.watching, self.switching, self.button_armed, self.selected) =
+                (hotkeys, switch, button_armed, mask);
+            if !checked {
+                let _ = conn.flush();
+            }
         }
     }
 
@@ -157,13 +193,21 @@ mod tests {
 
     #[test]
     fn one_selection_serves_hotkeys_and_the_layout_switcher() {
-        assert_eq!(RawKeys::mask_for(false, false), XIEventMask::default());
+        assert_eq!(RawKeys::mask_for(false, false, false), XIEventMask::default());
+        let keys_only = XIEventMask::RAW_KEY_PRESS | XIEventMask::RAW_KEY_RELEASE;
+        assert_eq!(RawKeys::mask_for(true, false, false), keys_only);
         assert_eq!(
-            RawKeys::mask_for(true, false),
-            XIEventMask::RAW_KEY_PRESS | XIEventMask::RAW_KEY_RELEASE
+            RawKeys::mask_for(false, true, false),
+            keys_only,
+            "idle layout switcher must not select RAW_BUTTON_PRESS"
         );
-        let all = XIEventMask::RAW_KEY_PRESS | XIEventMask::RAW_KEY_RELEASE | XIEventMask::RAW_BUTTON_PRESS;
-        assert_eq!(RawKeys::mask_for(false, true), all);
-        assert_eq!(RawKeys::mask_for(true, true), all, "the switcher never drops the hotkeys' presses");
+        assert_eq!(
+            RawKeys::mask_for(true, true, false),
+            keys_only,
+            "the switcher never drops the hotkeys' presses and keeps buttons disarmed at idle"
+        );
+        let all = keys_only | XIEventMask::RAW_BUTTON_PRESS;
+        assert_eq!(RawKeys::mask_for(false, true, true), all);
+        assert_eq!(RawKeys::mask_for(true, true, true), all);
     }
 }

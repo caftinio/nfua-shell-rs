@@ -18,6 +18,7 @@ use nfua_common_rs::shm_surface::{
     ShmSurface, XK_DOWN, XK_END, XK_ESCAPE, XK_HOME, XK_RETURN, XK_UP,
 };
 use nfua_common_rs::text::{FontRole, TextEngine};
+use nfua_common_rs::monitor_scale::WindowScale;
 use nfua_common_rs::window_geom::{self, ZeroFlickerWindow};
 use nfua_common_rs::xcursor::CursorKind;
 use serde_json::{json, Value};
@@ -98,6 +99,8 @@ pub struct ViewerLayout {
 pub struct FontViewerWin {
     pub win: ZeroFlickerWindow,
     pub surf: ShmSurface,
+    pub scale: f32,
+    pub win_scale: WindowScale,
     pub width: u32,
     pub height: u32,
     pub path: PathBuf,
@@ -156,6 +159,7 @@ impl FontViewerWin {
             conn, screen_num, x, y, w, h, min_w, min_h, None, event_mask,
         )?;
         window_geom::set_wm_class(conn, win.window, "nfua-fontmgr", "nfua-fontmgr");
+        let win_scale = WindowScale::attach(conn, win.root, win.window, scale);
 
         let faces = fontdb::scan_file(&path);
         let face_idx = faces
@@ -167,6 +171,8 @@ impl FontViewerWin {
         let mut viewer = Self {
             win,
             surf,
+            scale,
+            win_scale,
             width: w,
             height: h,
             path,

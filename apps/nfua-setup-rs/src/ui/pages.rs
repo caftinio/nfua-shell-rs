@@ -133,12 +133,38 @@ pub fn click_x_to_char_idx(
     total_chars
 }
 
+/// Rendered vertical scrollbar geometry in logical coordinates for mouse thumb-drag & track-jump.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ScrollbarGeom {
+    pub target: Scroll,
+    pub sb: nfua_common_rs::scrollbar::VScrollbar,
+    /// When true (`Scroll::Log`), state scroll counts UP from the bottom (`state = max - off`).
+    pub inverted: bool,
+}
+
+impl ScrollbarGeom {
+    fn offset_to_scroll(&self, off: i32) -> usize {
+        let off = off.clamp(0, self.sb.max_scroll);
+        if self.inverted {
+            (self.sb.max_scroll - off) as usize
+        } else {
+            off as usize
+        }
+    }
+
+    pub fn drag_to_scroll(&self, y: f32, grab: i32) -> usize {
+        self.offset_to_scroll(self.sb.drag_scroll(y.round() as i32, grab))
+    }
+}
+
 /// The clickable and scrollable places of one frame.
 #[derive(Debug)]
 pub struct Frame {
     pub hits: Vec<(Rect, Action)>,
     /// (area, target, largest offset).
     pub scrolls: Vec<(Rect, Scroll, usize)>,
+    /// Interactive vertical scrollbars rendered this frame (last drawn wins on overlap).
+    pub scrollbars: Vec<ScrollbarGeom>,
     /// Rendered text-input geometries for exact mouse caret/drag placement.
     pub inputs: Vec<InputGeom>,
     /// Rows the open list shows at once.
@@ -154,6 +180,7 @@ impl Default for Frame {
         Frame {
             hits: Vec::new(),
             scrolls: Vec::new(),
+            scrollbars: Vec::new(),
             inputs: Vec::new(),
             dd_rows: 0,
             tz_rows: 10,
@@ -176,9 +203,62 @@ impl Frame {
         self.scrolls.iter().rev().find(|(r, _, _)| r.contains(x, y)).map(|(_, s, m)| (*s, *m))
     }
 
+    pub fn scrollbar_press(&self, x: f32, y: f32) -> Option<(ScrollbarGeom, i32, Option<usize>)> {
+        let (mx, my) = (x.round() as i32, y.round() as i32);
+        for &g in self.scrollbars.iter().rev() {
+            if let Some((grab, jumped)) = g.sb.on_press(mx, my) {
+                return Some((g, grab, jumped.map(|off| g.offset_to_scroll(off))));
+            }
+        }
+        None
+    }
+
     pub fn input_geom(&self, field: Field) -> Option<InputGeom> {
         self.inputs.iter().rev().find(|g| g.field == field).copied()
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_vscrollbar(
+    p: &mut Painter,
+    f: &mut Frame,
+    target: Scroll,
+    track_x: i32,
+    track_y: i32,
+    track_h: i32,
+    vis_span: i32,
+    total_span: i32,
+    off: usize,
+    max: usize,
+    min_thumb: i32,
+    inverted: bool,
+) {
+    if max == 0 || track_h <= 0 {
+        return;
+    }
+    let track_w = 3;
+    let max_i = max as i32;
+    let thumb_h = ((track_h as f64) * (vis_span.max(1) as f64 / total_span.max(1) as f64))
+        .round()
+        .clamp(min_thumb.min(track_h).max(1) as f64, track_h as f64) as i32;
+    let travel = (track_h - thumb_h).max(0);
+    let frac = (off.min(max) as f64) / (max_i as f64);
+    let thumb_y = track_y + ((travel as f64) * frac).round() as i32;
+    let hit_w = 14;
+    let hit_x = track_x + track_w - hit_w;
+    let sb = nfua_common_rs::scrollbar::VScrollbar {
+        track_x,
+        track_y,
+        track_w,
+        track_h,
+        hit_x,
+        hit_w,
+        thumb_y,
+        thumb_h,
+        max_scroll: max_i,
+    };
+    p.rfill(Rect::new(sb.track_x, sb.thumb_y, sb.track_w, sb.thumb_h), 2, p.pal.border_strong);
+    f.scrollbars.push(ScrollbarGeom { target, sb, inverted });
 }
 
 /// `ext4 · 150 GB · NFUA_ARENA`: file system, size and name (label, else partition name).
@@ -572,10 +652,7 @@ fn dropdown_overlay(w: &Wizard, p: &mut Painter, f: &mut Frame, d: Dropdown, a: 
         f.hit(rr, Action::Pick(d, i));
     }
     if max > 0 {
-        let track = h - 12;
-        let th = (track * rows as i32 / items.len() as i32).max(24);
-        let ty = y + 6 + (track - th) * off as i32 / max as i32;
-        p.rfill(Rect::new(x + width - 7, ty, 3, th), 2, pal.border_strong);
+        draw_vscrollbar(p, f, Scroll::Dropdown, x + width - 7, y + 6, h - 12, rows as i32, items.len() as i32, off, max, 24, false);
     }
 }
 
@@ -798,10 +875,7 @@ fn page_welcome(w: &Wizard, p: &mut Painter, f: &mut Frame, _anchor: &mut Option
         f.hit(rr, Action::SetLocale(m.code));
     }
     if max > 0 {
-        let track = list.h - 12;
-        let th = (track * vis as i32 / langs.len() as i32).max(24);
-        let ty = list.y + 6 + (track - th) * off as i32 / max as i32;
-        p.rfill(Rect::new(list.x + list.w - 7, ty, 3, th), 2, pal.border_strong);
+        draw_vscrollbar(p, f, Scroll::Lang, list.x + list.w - 7, list.y + 6, list.h - 12, vis as i32, langs.len() as i32, off, max, 24, false);
     }
 
     if let Some(pack) = extra_pack {
@@ -1006,10 +1080,7 @@ fn page_region(w: &Wizard, p: &mut Painter, f: &mut Frame, anchor: &mut Option<R
         f.hit(rr, Action::SetTz(z.to_string()));
     }
     if max > 0 {
-        let track = list.h - 12;
-        let th = (track * vis as i32 / zones.len() as i32).max(24);
-        let ty = list.y + 6 + (track - th) * off as i32 / max as i32;
-        p.rfill(Rect::new(list.x + list.w - 7, ty, 3, th), 2, pal.border_strong);
+        draw_vscrollbar(p, f, Scroll::Tz, list.x + list.w - 7, list.y + 6, list.h - 12, vis as i32, zones.len() as i32, off, max, 24, false);
     }
     // ---- keyboard (right)
     let rx = CX + lw + 26;
@@ -1347,10 +1418,7 @@ fn page_disk(w: &Wizard, p: &mut Painter, f: &mut Frame, anchor: &mut Option<Rec
                 f.hit(r, Action::SelectReplace(q.path.clone()));
             }
             if max_scroll > 0 {
-                let track = list_h.max(24);
-                let th = (track * vis as i32 / cands.len() as i32).max(20);
-                let ty = list_rect.y + (track - th) * off as i32 / max_scroll as i32;
-                p.rfill(Rect::new(CX + CW - 5, ty, 3, th), 2, pal.border_strong);
+                draw_vscrollbar(p, f, Scroll::Replace, CX + CW - 5, list_rect.y, list_h.max(24), vis as i32, cands.len() as i32, off, max_scroll, 20, false);
             }
             let ey = oy + 13 + visible_count as i32 * (row + 3) + 4;
             esp_note(w, p, f, anchor, ey);
@@ -2156,11 +2224,8 @@ fn page_review(w: &Wizard, p: &mut Painter, f: &mut Frame) {
                 ry += 4;
             }
             if max_off > 0 {
-                let track = (list.h - 16).max(24);
                 let total_h: i32 = step_heights.iter().sum::<i32>().max(1);
-                let th = (track * avail_h / total_h).clamp(24, track);
-                let ty = list.y + 8 + (track - th) * off as i32 / max_off as i32;
-                p.rfill(Rect::new(list.x + list.w - 7, ty, 3, th), 2, pal.border_strong);
+                draw_vscrollbar(p, f, Scroll::Review, list.x + list.w - 7, list.y + 8, (list.h - 16).max(24), avail_h, total_h, off, max_off, 24, false);
             }
             // the confirmation (wraps cleanly to 2 lines or steps down to 11.5 pt for long locales)
             let t = if !destructive.is_empty() {
@@ -2393,10 +2458,7 @@ fn log_view(p: &mut Painter, f: &mut Frame, log: &[String], scroll: usize, area:
         p.mono((area.x + 12) as f32, (area.y + 10 + row / 2 + i as i32 * row) as f32, l, 11.5, c, text_w);
     }
     if max > 0 {
-        let track = (area.h - 16).max(24);
-        let th = (track * vis as i32 / visual.len() as i32).clamp(24, track);
-        let ty = area.y + 8 + (track - th) * off as i32 / max as i32;
-        p.rfill(Rect::new(area.x + area.w - 7, ty, 3, th), 2, pal.border_strong);
+        draw_vscrollbar(p, f, Scroll::Log, area.x + area.w - 7, area.y + 8, (area.h - 16).max(24), vis as i32, visual.len() as i32, off, max, 24, true);
     }
     if visual.is_empty() {
         p.text_center(area, "No output yet", 13.0, false, pal.faint);
@@ -3285,5 +3347,59 @@ mod tests {
         assert!(pg.masked, "Password should be masked by default");
         let fn_g = f.input_geom(Field::FullName).expect("FullName InputGeom recorded");
         assert!(!fn_g.masked);
+    }
+
+    #[test]
+    fn installer_scrollbars_support_thumb_drag_and_track_jump() {
+        let Some(mut text) = TextEngine::new(None) else { return };
+        let mut surf = ShmSurface::new_offscreen(WIN_W as u32, WIN_H as u32);
+        let mut render_f = |w: &Wizard| -> Frame {
+            let mut p = Painter {
+                surf: &mut surf,
+                text: &mut text,
+                s: 1.0,
+                pal: Palette::new(false),
+                modern: true,
+                pointer: None,
+                pressed: None,
+                clip_y: None,
+            };
+            render(w, &mut p)
+        };
+
+        // 1. Language list scrollbar (step 0)
+        let mut w = demo();
+        w.step = STEP_WELCOME;
+        let f = render_f(&w);
+        let lang_g = f.scrollbars.iter().find(|g| g.target == Scroll::Lang).copied().expect("Lang scrollbar");
+        let (g, grab, jumped) = f.scrollbar_press(lang_g.sb.track_x as f32 + 1.0, lang_g.sb.thumb_y as f32 + 2.0).expect("Lang thumb press");
+        assert_eq!(g.target, Scroll::Lang);
+        assert_eq!(jumped, None);
+        assert_eq!(g.drag_to_scroll((lang_g.sb.track_y + lang_g.sb.track_h + 50) as f32, grab), lang_g.sb.max_scroll as usize);
+        let (_, _, jumped2) = f.scrollbar_press(lang_g.sb.hit_x as f32 + 1.0, (lang_g.sb.track_y + lang_g.sb.track_h - 2) as f32).expect("Lang track press");
+        assert!(jumped2.unwrap() > 0);
+
+        // 2. Timezone list + Dropdown scrollbars (step 1)
+        w.step = STEP_REGION;
+        w.dropdown = Some(Dropdown::KbMain);
+        let f = render_f(&w);
+        assert!(f.scrollbars.iter().any(|g| g.target == Scroll::Tz), "Tz scrollbar");
+        let dd_g = f.scrollbars.iter().find(|g| g.target == Scroll::Dropdown).copied().expect("Dropdown scrollbar");
+        let (g, grab, _) = f.scrollbar_press(dd_g.sb.track_x as f32 + 1.0, dd_g.sb.thumb_y as f32 + 2.0).expect("Dropdown thumb press");
+        assert_eq!(g.target, Scroll::Dropdown);
+        assert_eq!(g.drag_to_scroll((dd_g.sb.track_y + dd_g.sb.track_h) as f32, grab), dd_g.sb.max_scroll as usize);
+
+        // 3. Log scrollbar is inverted (drag to top = oldest = max_scroll, bottom = newest = 0)
+        w.dropdown = None;
+        w.step = STEP_INSTALL;
+        w.install.phase = Phase::Running;
+        w.install.show_log = true;
+        w.install.log = (0..60).map(|i| format!("step log line {i}")).collect();
+        let f = render_f(&w);
+        let log_g = f.scrollbars.iter().find(|g| g.target == Scroll::Log).copied().expect("Log scrollbar");
+        assert!(log_g.inverted);
+        let (_, grab, _) = f.scrollbar_press(log_g.sb.track_x as f32 + 1.0, log_g.sb.thumb_y as f32 + 2.0).expect("Log thumb press");
+        assert_eq!(log_g.drag_to_scroll(log_g.sb.track_y as f32 - 50.0, grab), log_g.sb.max_scroll as usize);
+        assert_eq!(log_g.drag_to_scroll((log_g.sb.track_y + log_g.sb.track_h + 50) as f32, grab), 0);
     }
 }

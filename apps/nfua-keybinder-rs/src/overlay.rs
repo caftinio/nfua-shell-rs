@@ -292,7 +292,11 @@ pub fn run_overlay() -> i32 {
         height: screen.height_in_pixels as i32,
     };
     let (mon, _) = x11::primary_monitor(&conn, screen.root, fallback_rect);
-    let scale = shm_surface::detect_scale_strict(Some(&conn), screen_num);
+    let scale = nfua_common_rs::monitor_scale::WindowScale::guess(
+        &conn,
+        screen_num,
+        Some((mon.x + mon.width / 2, mon.y + mon.height / 2)),
+    );
     let compositor = x11::compositor_running(&conn, screen_num);
 
     let win_w = ((mon.width as f32) * 0.72).round().max(480.0) as u32;

@@ -38,11 +38,16 @@ use nfua_common_rs::cli::{self, KeyTable};
 use nfua_common_rs::clipboard::ClipboardManager;
 use nfua_common_rs::config;
 use nfua_common_rs::context_menu::{self, MenuItem};
+use nfua_common_rs::glass::{
+    self, PopupGlassCache, WallpaperBlurReader, ATOM_FULLSCREEN_ACTIVE, ATOM_GLASS_BACKDROP_GEN,
+    ATOM_WALLPAPER_BLUR_SEQ,
+};
 use nfua_common_rs::i18n::{self, MsgKey};
 use nfua_common_rs::inotify::FileWatcher;
 use nfua_common_rs::ipc::{self, AskResult, InstanceLock, LineServer};
 use nfua_common_rs::lockwatch;
 use nfua_common_rs::modern_ui::ModernTokens;
+use nfua_common_rs::monitor_scale;
 use nfua_common_rs::paths::{self, XdgKind};
 use nfua_common_rs::scrollbar::VScrollbar;
 use nfua_common_rs::session;
@@ -58,7 +63,8 @@ use nfua_common_rs::xdnd::{XdndEvent, XdndTarget};
 use serde_json::{json, Map, Value};
 use x11rb::connection::Connection;
 use x11rb::protocol::xproto::{
-    ConfigureWindowAux, ConnectionExt, EventMask, InputFocus, StackMode, Window,
+    ChangeWindowAttributesAux, ConfigureWindowAux, ConnectionExt, EventMask, InputFocus, StackMode,
+    Window,
 };
 use x11rb::protocol::Event;
 use x11rb::rust_connection::RustConnection;
@@ -79,11 +85,11 @@ use crate::flyout::{
 };
 use crate::gfx::{apply_rounded_shape_mask, search_char_index_at_x, SearchTextMetrics};
 use crate::render_classic::{
-    paint_classic_with_tokens, ClassicDragVisual, HitAction, HitBox, HitCursor, ListRowKind,
+    paint_classic_with_glass, ClassicDragVisual, HitAction, HitBox, HitCursor, ListRowKind,
     PageMode,
 };
 use crate::render_modern::{
-    modern_footer_top, paint_modern_with_tokens, resolve_shell_theme_tokens, ModernDragVisual,
+    modern_footer_top, paint_modern_with_glass, resolve_shell_theme_tokens, ModernDragVisual,
 };
 use crate::settings::{
     add_to_folder, classic_preset_spec, compute_window_rect, config_path,
@@ -1546,8 +1552,14 @@ struct GridDragState {
 struct StartMenuDaemon {
     conn: RustConnection,
     screen_num: usize,
+    root_win: Window,
     depth: u8,
+    base_scale: f32,
     scale: f32,
+    atom_glass_gen: u32,
+    atom_blur_seq: u32,
+    atom_fs_active: u32,
+    fullscreen_active: bool,
     table: KeyTable,
     raw_cfg: Map<String, Value>,
     cfg: MenuSettings,
@@ -1617,6 +1629,9 @@ struct StartMenuDaemon {
     gc: Option<u32>,
     win_rect: [i32; 4],
     surface: ShmSurface,
+    card_surface: Option<ShmSurface>,
+    glass_cache: PopupGlassCache,
+    blur_reader: WallpaperBlurReader,
     last_open_ms: f64,
     last_action: String,
     power_confirm: PowerConfirmGuard,
@@ -1631,8 +1646,24 @@ impl StartMenuDaemon {
         shm_surface::configure_glibc_allocator();
         let (conn, screen_num) = RustConnection::connect(None).map_err(|e| format!("X11: {e}"))?;
         let screen = &conn.setup().roots[screen_num];
+        let root_win = screen.root;
         let depth = screen.root_depth;
-        let scale = detect_scale_strict(Some(&conn), screen_num);
+        let base_scale = detect_scale_strict(Some(&conn), screen_num);
+        let scale = base_scale;
+        let _ = conn.change_window_attributes(
+            root_win,
+            &ChangeWindowAttributesAux::new().event_mask(EventMask::PROPERTY_CHANGE),
+        );
+        let intern_atom = |name: &[u8]| -> u32 {
+            conn.intern_atom(false, name)
+                .ok()
+                .and_then(|c| c.reply().ok())
+                .map_or(0, |r| r.atom)
+        };
+        let atom_glass_gen = intern_atom(ATOM_GLASS_BACKDROP_GEN);
+        let atom_blur_seq = intern_atom(ATOM_WALLPAPER_BLUR_SEQ);
+        let atom_fs_active = intern_atom(ATOM_FULLSCREEN_ACTIVE);
+        let fullscreen_active = glass::is_fullscreen_active(&conn, root_win);
 
         let raw_cfg = config::read(&config_path());
         let cfg = MenuSettings::from_raw(&raw_cfg, &table);
@@ -1712,8 +1743,14 @@ impl StartMenuDaemon {
         let mut daemon = Self {
             conn,
             screen_num,
+            root_win,
             depth,
+            base_scale,
             scale,
+            atom_glass_gen,
+            atom_blur_seq,
+            atom_fs_active,
+            fullscreen_active,
             table,
             raw_cfg,
             cfg,
@@ -1778,6 +1815,9 @@ impl StartMenuDaemon {
             gc: None,
             win_rect: [0, 0, 0, 0],
             surface,
+            card_surface: None,
+            glass_cache: PopupGlassCache::new(),
+            blur_reader: WallpaperBlurReader::new(),
             last_open_ms: 0.0,
             last_action: String::new(),
             power_confirm: PowerConfirmGuard::default(),
@@ -2083,6 +2123,21 @@ impl StartMenuDaemon {
                 FontSmoothing::On => TextMode::Smooth,
             });
         }
+        // Per-monitor DPI: pick native scale of the monitor the Start Menu opens on.
+        let anchor = monitor_scale::query_pointer_root(&self.conn, self.screen_num).unwrap_or((0, 0));
+        let next_scale = monitor_scale::resolve_surface_scale(
+            &self.conn,
+            self.screen_num,
+            anchor,
+            self.base_scale,
+        );
+        if (next_scale - self.scale).abs() > 0.001 {
+            self.scale = next_scale;
+            if let Some(ref mut cm) = self.cursors {
+                cm.release(&self.conn);
+            }
+            self.cursors = Some(CursorManager::new(&self.conn, self.screen_num, self.scale));
+        }
         if self.cursors.is_none() {
             self.cursors = Some(CursorManager::new(&self.conn, self.screen_num, self.scale));
         }
@@ -2120,15 +2175,45 @@ impl StartMenuDaemon {
 
         let rect = self.compute_rect();
         self.win_rect = rect;
+        let modern_style = self.ui_style.is_modern();
+        let glass_cfg = glass::current_config();
+        let glass_corner_r = if modern_style {
+            glass::popup_corner_radius(true, rect[2], rect[3], self.scale)
+        } else if self.cfg.layout == MenuLayout::Modern {
+            (self.cfg.corner_radius as f32 * self.scale).round() as i32
+        } else {
+            0
+        };
+
+        // Tier 1 Pre-Map MIT-SHM root backdrop capture with smooth Modern (Soft) outer shadow pad
+        // (strict 90° sharp corners + 0 pad in Classic style; skipped during fullscreen_suspend).
+        let padded = self.glass_cache.capture_card_with_pad(
+            &self.conn,
+            self.screen_num,
+            rect[0],
+            rect[1],
+            rect[2].max(1) as u32,
+            rect[3].max(1) as u32,
+            modern_style,
+            glass_corner_r,
+            self.scale,
+            self.theme_mode == ThemeMode::Light,
+            glass_cfg,
+        );
+        let (wx, wy, ww, wh) = match padded {
+            Some(pr) => (pr.win_x, pr.win_y, pr.win_w, pr.win_h),
+            None => (rect[0], rect[1], rect[2].max(1) as u32, rect[3].max(1) as u32),
+        };
+
         let win = match self.win {
             Some(w) => {
                 let _ = self.conn.configure_window(
                     w,
                     &ConfigureWindowAux::new()
-                        .x(rect[0])
-                        .y(rect[1])
-                        .width(rect[2] as u32)
-                        .height(rect[3] as u32)
+                        .x(wx)
+                        .y(wy)
+                        .width(ww)
+                        .height(wh)
                         .stack_mode(StackMode::ABOVE),
                 );
                 w
@@ -2143,10 +2228,10 @@ impl StartMenuDaemon {
                 match create_popup_window(
                     &self.conn,
                     self.screen_num,
-                    rect[0] as i16,
-                    rect[1] as i16,
-                    rect[2] as u16,
-                    rect[3] as u16,
+                    wx as i16,
+                    wy as i16,
+                    ww as u16,
+                    wh as u16,
                     mask,
                 ) {
                     Ok((w, gc)) => {
@@ -2164,18 +2249,19 @@ impl StartMenuDaemon {
             }
         };
 
-        // Apply crisp X11 SHAPE rounded corner mask in Modern layout (square in Classic)
-        let shape_r = match self.cfg.layout {
-            MenuLayout::Modern => {
-                if self.ui_style.is_modern() {
-                    ModernTokens::radius_px(14, rect[2], rect[3], self.scale)
-                } else {
-                    (self.cfg.corner_radius as f32 * self.scale).round() as i32
-                }
+        // When Glass is active, remove the 1-bit X11 SHAPE mask so smooth anti-aliased rounded
+        // corners & soft Gaussian outer drop shadow composite cleanly with zero stair-stepping!
+        let shape_r = if self.glass_cache.is_active() {
+            0
+        } else if modern_style {
+            glass::popup_corner_radius(true, rect[2], rect[3], self.scale)
+        } else {
+            match self.cfg.layout {
+                MenuLayout::Modern => (self.cfg.corner_radius as f32 * self.scale).round() as i32,
+                MenuLayout::Classic => 0,
             }
-            MenuLayout::Classic => 0,
         };
-        apply_rounded_shape_mask(&self.conn, win, rect[2], rect[3], shape_r);
+        apply_rounded_shape_mask(&self.conn, win, ww as i32, wh as i32, shape_r);
 
         // Paint into MIT-SHM BEFORE map_window -> zero uncomposited flash!
         self.visible = true;
@@ -2255,6 +2341,8 @@ impl StartMenuDaemon {
         // Release SHM buffer & idle sleep/search workers immediately to keep hidden RSS low!
         self.sleep_lock = None;
         self.search_worker = None;
+        self.glass_cache.clear();
+        self.card_surface = None;
         self.surface.release(&self.conn);
         self.hit_boxes.clear();
         if !self.standalone {
@@ -2296,6 +2384,7 @@ impl StartMenuDaemon {
 
     fn reposition_and_paint(&mut self) {
         self.close_flyout();
+        self.glass_cache.clear();
         let rect = self.compute_rect();
         self.win_rect = rect;
         if let Some(w) = self.win {
@@ -2308,15 +2397,13 @@ impl StartMenuDaemon {
                     .height(rect[3] as u32)
                     .stack_mode(StackMode::ABOVE),
             );
-            let shape_r = match self.cfg.layout {
-                MenuLayout::Modern => {
-                    if self.ui_style.is_modern() {
-                        ModernTokens::radius_px(14, rect[2], rect[3], self.scale)
-                    } else {
-                        (self.cfg.corner_radius as f32 * self.scale).round() as i32
-                    }
+            let shape_r = if self.ui_style.is_modern() {
+                glass::popup_corner_radius(true, rect[2], rect[3], self.scale)
+            } else {
+                match self.cfg.layout {
+                    MenuLayout::Modern => (self.cfg.corner_radius as f32 * self.scale).round() as i32,
+                    MenuLayout::Classic => 0,
                 }
-                MenuLayout::Classic => 0,
             };
             apply_rounded_shape_mask(&self.conn, w, rect[2], rect[3], shape_r);
         }
@@ -2324,11 +2411,28 @@ impl StartMenuDaemon {
     }
 
     fn render_frame_only(&mut self) {
-        let pw = self.win_rect[2].max(1) as u32;
-        let ph = self.win_rect[3].max(1) as u32;
-        self.surface.ensure_size(&self.conn, pw, ph);
+        let card_w = self.win_rect[2].max(1) as u32;
+        let card_h = self.win_rect[3].max(1) as u32;
+        let use_glass_composite = self.glass_cache.is_active()
+            && self.glass_cache.card_size() == (card_w, card_h);
+        let (win_w, win_h) = if use_glass_composite {
+            self.glass_cache.window_size()
+        } else {
+            (card_w, card_h)
+        };
+        self.surface.ensure_size(&self.conn, win_w, win_h);
         let _ = self.surface.sync_before_draw(&self.conn);
         self.hit_boxes.clear();
+
+        if use_glass_composite {
+            let need_new = self
+                .card_surface
+                .as_ref()
+                .is_none_or(|s| s.width() != card_w || s.height() != card_h);
+            if need_new {
+                self.card_surface = Some(ShmSurface::new_offscreen(card_w, card_h));
+            }
+        }
 
         match self.cfg.layout {
             MenuLayout::Classic => {
@@ -2339,12 +2443,18 @@ impl StartMenuDaemon {
                 let power_confirm_armed = self.power_confirm.armed_key(Instant::now())
                     == Some(self.cfg.power_button.as_str());
                 self.scrollbar = None;
-                paint_classic_with_tokens(
-                    &mut self.surface,
+                let target_surf: &mut ShmSurface = if use_glass_composite {
+                    self.card_surface.as_mut().unwrap()
+                } else {
+                    &mut self.surface
+                };
+                paint_classic_with_glass(
+                    target_surf,
                     &mut self.text_engine,
                     &mut self.icons,
                     &self.cfg,
                     self.theme_mode,
+                    self.ui_style,
                     self.accent,
                     self.theme_tokens.as_ref(),
                     self.scale,
@@ -2368,6 +2478,7 @@ impl StartMenuDaemon {
                     &mut self.hit_boxes,
                     &mut self.search_metrics,
                     &mut self.scrollbar,
+                    use_glass_composite.then_some(&self.glass_cache),
                 );
             }
             MenuLayout::Modern => {
@@ -2405,8 +2516,13 @@ impl StartMenuDaemon {
                     .as_ref()
                     .map(|(idx, txt)| (*idx, txt.as_str()));
                 self.scrollbar = None;
-                paint_modern_with_tokens(
-                    &mut self.surface,
+                let target_surf: &mut ShmSurface = if use_glass_composite {
+                    self.card_surface.as_mut().unwrap()
+                } else {
+                    &mut self.surface
+                };
+                paint_modern_with_glass(
+                    target_surf,
                     &mut self.text_engine,
                     &mut self.icons,
                     &self.cfg,
@@ -2439,7 +2555,14 @@ impl StartMenuDaemon {
                     &mut self.hit_boxes,
                     &mut self.search_metrics,
                     &mut self.scrollbar,
+                    use_glass_composite.then_some(&self.glass_cache),
                 );
+            }
+        }
+
+        if use_glass_composite {
+            if let Some(ref card_surf) = self.card_surface {
+                self.glass_cache.composite_card_into(card_surf, &mut self.surface);
             }
         }
     }
@@ -5073,6 +5196,27 @@ impl StartMenuDaemon {
                 // Never dismiss on FocusOut (especially during the 200 ms launch grace window
                 // or grab/submenu transitions): override-redirect Start Menu dismisses on Esc,
                 // app launch, or click outside bounds after the grace window.
+                Event::PropertyNotify(pn) if pn.window == self.root_win => {
+                    if pn.atom == self.atom_fs_active && self.atom_fs_active != 0 {
+                        self.fullscreen_active =
+                            glass::is_fullscreen_active(&self.conn, self.root_win);
+                    } else if (pn.atom == self.atom_glass_gen || pn.atom == self.atom_blur_seq)
+                        && self.visible
+                        && self.glass_cache.is_active()
+                    {
+                        let gcfg = glass::current_config();
+                        if glass::should_refresh_glass(gcfg.glass_enabled, self.fullscreen_active)
+                            && self.glass_cache.refresh_from_wallpaper_shm(
+                                &mut self.blur_reader,
+                                self.win_rect[0],
+                                self.win_rect[1],
+                                gcfg,
+                            )
+                        {
+                            self.paint();
+                        }
+                    }
+                }
                 Event::FocusOut(_) => {}
                 Event::LeaveNotify(ln) if self.visible => {
                     let rx = ln.root_x as i32;

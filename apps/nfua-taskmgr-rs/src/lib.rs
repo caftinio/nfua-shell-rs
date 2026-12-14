@@ -31,6 +31,7 @@ use nfua_common_rs::context_menu::{
 use nfua_common_rs::i18n::{self, t, MsgKey};
 use nfua_common_rs::icon_loader::IconLoader;
 use nfua_common_rs::ipc::{self, AskResult, InstanceLock, LineServer};
+use nfua_common_rs::monitor_scale::WindowScale;
 use nfua_common_rs::paths;
 use nfua_common_rs::protected;
 use nfua_common_rs::session;
@@ -329,6 +330,7 @@ struct XUi {
     icons: IconLoader,
     cursors: CursorManager,
     scale: f32,
+    win_scale: WindowScale,
     width: u32,
     height: u32,
     mapped: bool,
@@ -344,11 +346,14 @@ impl XUi {
         fewer: bool,
         always_on_top: bool,
         // The saved geometry for the scale the window opens at (see `saved_normal_geom`).
-        saved_geom: impl FnOnce(f32) -> Option<(i32, i32, u32, u32)>,
+        saved_geom: impl Fn(f32) -> Option<(i32, i32, u32, u32)>,
         font_family: &str,
     ) -> Option<Self> {
         let (conn, screen_num) = RustConnection::connect(None).ok()?;
-        let scale = detect_scale_strict(Some(&conn), screen_num);
+        let fallback_scale = detect_scale_strict(Some(&conn), screen_num);
+        let place_hint = saved_geom(fallback_scale)
+            .map(|(gx, gy, gw, gh)| (gx + gw as i32 / 2, gy + gh as i32 / 2));
+        let scale = WindowScale::guess(&conn, screen_num, place_hint);
         let screen = &conn.setup().roots[screen_num];
         let root = screen.root;
         let depth = screen.root_depth;
@@ -404,6 +409,7 @@ impl XUi {
         )
         .ok()?;
         conn.create_gc(gc, win, &CreateGCAux::new()).ok()?;
+        let win_scale = WindowScale::attach(&conn, root, win, scale);
 
         let title = i18n::tr("Task Manager");
         let _ = conn.change_property8(
@@ -474,6 +480,7 @@ impl XUi {
             icons,
             cursors,
             scale,
+            win_scale,
             width: w,
             height: h,
             mapped: false,
@@ -783,6 +790,40 @@ impl XUi {
         self.iconic = false;
         self.paint(tel, cfg, ui);
         self.raise_and_activate(cfg.always_on_top);
+    }
+
+    fn apply_scale_change(&mut self, new_scale: f32, ui: &mut UiState) {
+        self.scale = new_scale;
+        self.icons.clear();
+        self.cursors.release(&self.conn);
+        self.cursors = CursorManager::new(&self.conn, self.screen_num, new_scale);
+        let min_w = (160.0 * new_scale).round() as u32;
+        let min_h = (110.0 * new_scale).round() as u32;
+        let mut hints = [0u32; 18];
+        hints[0] = 1 << 4; // PMinSize
+        hints[5] = min_w;
+        hints[6] = min_h;
+        let _ = self.conn.change_property32(
+            PropMode::REPLACE,
+            self.win,
+            AtomEnum::WM_NORMAL_HINTS,
+            AtomEnum::WM_SIZE_HINTS,
+            &hints,
+        );
+        ui.hover_xy = (-1, -1);
+        ui.last_hover_target = None;
+        ui.hover_col_divider = None;
+        ui.hover_perf_divider = false;
+        ui.dragging_scroll = false;
+        ui.dragging_hscroll = false;
+        ui.dragging_perf_scroll = false;
+        ui.search_dragging = false;
+        ui.active_col_drag = None;
+        ui.active_perf_div_drag = false;
+        ui.drag_side_insert = None;
+        ui.drag_gpu_slot = None;
+        ui.drag_gpu_target = None;
+        ui.active_top_menu = None;
     }
 
     fn paint(&mut self, tel: &Telemetry, cfg: &TaskMgrConfig, ui: &mut UiState) {
@@ -4355,6 +4396,15 @@ fn run_daemon(opts: LaunchOpts) -> i32 {
                     pending_xevents.push_back(ev);
                 }
                 while let Some(ev) = pending_xevents.pop_front() {
+                    if let Some(ch) = x.win_scale.on_event(&x.conn, &ev) {
+                        x.apply_scale_change(ch.new, &mut ui);
+                        drag_side = None;
+                        drag_gpu = None;
+                        col_drag = None;
+                        perf_div_drag = None;
+                        pressed_action = None;
+                        dirty = true;
+                    }
                     match ev {
                         Event::Expose(_) => {
                             dirty = true;
@@ -7010,12 +7060,12 @@ Memory Device
         let reg = crate::telemetry::DesktopRegistry::default();
         assert_eq!(
             crate::telemetry::derive_friendly_name_and_icon(
-                "nfua-cockpit",
-                "/home/u/.local/bin/nfua-cockpit",
-                "/src/nfua-cockpit/target/release/nfua-cockpit",
+                "nfua-dictate",
+                "/usr/bin/nfua-dictate",
+                "/usr/bin/nfua-dictate",
                 &reg,
             ),
-            ("NFUA Cockpit".to_string(), "nfua-cockpit".to_string())
+            ("Dictation".to_string(), "nfua-dictate".to_string())
         );
         assert_eq!(
             crate::telemetry::derive_friendly_name_and_icon(
@@ -7149,6 +7199,162 @@ Memory Device
             ("Custom Explorer".to_string(), "nfua-explorer".to_string())
         );
         let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn test_t108_truncated_comm_and_deleted_multicall_nfua_daemons() {
+        let reg = crate::telemetry::DesktopRegistry::default();
+        // 1. Bare 15-char truncated comm with empty exe/cmdline -> Action Center + valid icon
+        assert_eq!(
+            crate::telemetry::derive_friendly_name_and_icon("nfua-actioncent", "", "", &reg),
+            ("Action Center".to_string(), "nfua-actioncenter".to_string())
+        );
+        // 2. Live in-place-upgraded multicall daemon with ` (deleted)` suffix on /proc/<pid>/exe
+        assert_eq!(
+            crate::telemetry::derive_friendly_name_and_icon(
+                "nfua-actioncent",
+                "nfua-actioncenter --daemon",
+                "/home/user/.local/libexec/nfua/nfua-shell-bin (deleted)",
+                &reg,
+            ),
+            ("Action Center".to_string(), "nfua-actioncenter".to_string())
+        );
+        // 3. Other 15-char truncated comm prefixes + Beta 10 daemons
+        let cases: &[(&str, &str, &str, &str)] = &[
+            ("nfua-polkit-age", "", "Authentication Agent", "nfua-accounts"),
+            ("nfua-input-guar", "", "Input Guard", "nfua-keybinder"),
+            ("nfua-network-ag", "", "Network Agent", "nfua-network"),
+            ("nfua-scroll-wat", "", "Scroll Watch", "nfua-settings"),
+            ("nfua-hud-settin", "", "HUD Settings", "nfua-hud-settings"),
+            ("nfua-window-mem", "", "Window Memory", "nfua-settings"),
+            ("nfua-capture-ct", "", "Capture Control", "nfua-recorder"),
+            ("nfua-latency-pr", "", "Latency Probe", "nfua-bench"),
+            ("nfua-lockscreen", "", "Lock Screen", "nfua-lockscreen"),
+            ("nfua-lockscreend", "", "Lock Screen Service", "nfua-lockscreen"),
+            ("nfua-portal", "", "Portal", "applications-system-symbolic"),
+            ("nfua-sched", "", "Esports Scheduler", "nfua-gamemode"),
+            ("nfua-dm", "", "Display Manager", "nfua-greeter"),
+            ("nfua-sessiond", "", "Session Manager", "nfua-settings"),
+            ("nfua-helperd", "", "System Helper Service", "nfua-services"),
+            ("nfua-capture-d", "", "Capture Service", "nfua-recorder"),
+            ("nfua-snapshot", "", "System Snapshot", "nfua-restore"),
+            ("nfua-bootctl", "", "Boot Manager", "nfua-settings"),
+            ("nfua-splash", "", "Boot Splash", "nfua-settings"),
+            ("nfua-wm", "", "Window Manager", "nfua-settings"),
+        ];
+        for &(comm, cmd, exp_name, exp_icon) in cases {
+            assert_eq!(
+                crate::telemetry::derive_friendly_name_and_icon(comm, cmd, "", &reg),
+                (exp_name.to_string(), exp_icon.to_string()),
+                "failed for comm={comm}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_t108_monochrome_icon_contrast_guard_light_and_dark() {
+        use nfua_common_rs::icon_loader::{IconLoader, IconPixmap};
+
+        let avg_visible_luma = |ic: &IconPixmap| -> f32 {
+            let mut sum = 0.0f64;
+            let mut cnt = 0u64;
+            for px in ic.rgba.as_chunks::<4>().0 {
+                if px[3] > 40 {
+                    sum += 0.299 * px[0] as f64 + 0.587 * px[1] as f64 + 0.114 * px[2] as f64;
+                    cnt += 1;
+                }
+            }
+            assert!(cnt > 0, "icon must have visible pixels");
+            (sum / cnt as f64) as f32
+        };
+
+        let light_bg = (0xFF, 0xFF, 0xFF);
+        let dark_bg = (0x20, 0x20, 0x20);
+
+        // 1. Synthetic white symbolic icon (#FCFCFC, like breeze-dark system-lock-screen / portal)
+        let mut white_rgba = vec![0u8; 16 * 16 * 4];
+        for y in 4..12 {
+            for x in 4..12 {
+                let o = (y * 16 + x) * 4;
+                white_rgba[o] = 0xFC;
+                white_rgba[o + 1] = 0xFC;
+                white_rgba[o + 2] = 0xFC;
+                white_rgba[o + 3] = if x == 4 { 128 } else { 255 };
+            }
+        }
+        let white_ic = IconPixmap { w: 16, h: 16, rgba: white_rgba };
+        let light_tinted = crate::render::contrast_guard_icon(&white_ic, light_bg)
+            .expect("white monochrome icon must be re-tinted on Light row");
+        assert!(avg_visible_luma(&light_tinted) <= 110.0);
+        // Alpha must be preserved identically (including anti-aliased edge pixel)
+        assert_eq!(light_tinted.rgba[(4 * 16 + 4) * 4 + 3], 128);
+        assert_eq!(light_tinted.rgba[(5 * 16 + 5) * 4 + 3], 255);
+        // On Dark row, white symbolic icon already has crisp contrast -> untouched
+        assert!(crate::render::contrast_guard_icon(&white_ic, dark_bg).is_none());
+
+        // 2. Synthetic dark symbolic icon (#232629, like breeze light theme)
+        let mut dark_rgba = vec![0u8; 16 * 16 * 4];
+        for y in 4..12 {
+            for x in 4..12 {
+                let o = (y * 16 + x) * 4;
+                dark_rgba[o] = 0x23;
+                dark_rgba[o + 1] = 0x26;
+                dark_rgba[o + 2] = 0x29;
+                dark_rgba[o + 3] = 255;
+            }
+        }
+        let dark_ic = IconPixmap { w: 16, h: 16, rgba: dark_rgba };
+        let dark_tinted = crate::render::contrast_guard_icon(&dark_ic, dark_bg)
+            .expect("dark monochrome icon must be re-tinted on Dark row");
+        assert!(avg_visible_luma(&dark_tinted) >= 200.0);
+        // On Light row, dark symbolic icon already has crisp contrast -> untouched
+        assert!(crate::render::contrast_guard_icon(&dark_ic, light_bg).is_none());
+
+        // 3. Real system icons for Lock Screen & Portal (when installed on host)
+        let mut loader = IconLoader::new();
+        for key in ["nfua-lockscreen", "applications-system-symbolic"] {
+            if let Some(ic) = loader.load(key, 32) {
+                let light_eff = crate::render::contrast_guard_icon(ic, light_bg);
+                let light_pix = light_eff.as_ref().unwrap_or(ic);
+                assert!(
+                    avg_visible_luma(light_pix) <= 110.0,
+                    "{key} on Light row must have dark contrast (got {})",
+                    avg_visible_luma(light_pix)
+                );
+                let dark_eff = crate::render::contrast_guard_icon(ic, dark_bg);
+                let dark_pix = dark_eff.as_ref().unwrap_or(ic);
+                assert!(
+                    avg_visible_luma(dark_pix) >= 150.0,
+                    "{key} on Dark row must have light contrast (got {})",
+                    avg_visible_luma(dark_pix)
+                );
+            }
+        }
+
+        // 4. Full-color icon (synthetic + real `nfua-power` when present) MUST NOT be altered
+        let mut color_rgba = vec![0u8; 16 * 16 * 4];
+        for y in 2..14 {
+            for x in 2..14 {
+                let o = (y * 16 + x) * 4;
+                color_rgba[o] = 0xF5;
+                color_rgba[o + 1] = 0xB8;
+                color_rgba[o + 2] = 0x10;
+                color_rgba[o + 3] = 255;
+            }
+        }
+        let color_ic = IconPixmap { w: 16, h: 16, rgba: color_rgba };
+        assert!(crate::render::contrast_guard_icon(&color_ic, light_bg).is_none());
+        assert!(crate::render::contrast_guard_icon(&color_ic, dark_bg).is_none());
+        if let Some(power_ic) = loader.load("nfua-power", 32) {
+            assert!(
+                crate::render::contrast_guard_icon(power_ic, light_bg).is_none(),
+                "full-color nfua-power icon must not be modified on Light row"
+            );
+            assert!(
+                crate::render::contrast_guard_icon(power_ic, dark_bg).is_none(),
+                "full-color nfua-power icon must not be modified on Dark row"
+            );
+        }
     }
 
     #[test]
@@ -8270,20 +8476,43 @@ Memory Device
                     if pw_log >= 700 {
                         assert!(l.show_pairs, "{ctx}: details table hidden");
                     }
+                    // From that width up it is the third column and costs the graphs nothing.
+                    if pw_log >= 751 {
+                        assert!(!l.stacked, "{ctx}: table below the tiles");
+                        assert_eq!(l.block_h, s(148), "{ctx}");
+                    }
                     if !l.show_pairs {
                         continue;
                     }
                     let vx = l.pairs_x + l.val_dx;
-                    for (k, v) in &pairs {
+                    let mut lines = 0;
+                    for (i, (k, v)) in pairs.iter().enumerate() {
                         let kw = text.measure_width(k, GPU_PAIR_PT, px, FontRole::UiRegular);
                         let vw = text.measure_width(v, GPU_PAIR_PT, px, FontRole::UiRegular);
-                        assert!(l.pairs_x + kw <= vx - s(4), "{ctx}: key {k:?} overlaps value");
-                        assert!(vx + vw <= rx + rw, "{ctx}: value {v:?} clipped ({} > {})", vx + vw, rx + rw);
+                        if l.split & (1 << i) != 0 {
+                            assert!(l.pairs_x + kw <= rx + rw, "{ctx}: key {k:?} clipped");
+                            for word in v.split_whitespace() {
+                                let ww = text.measure_width(word, GPU_PAIR_PT, px, FontRole::UiRegular);
+                                assert!(l.pairs_x + ww <= rx + rw, "{ctx}: word {word:?} clipped");
+                            }
+                            // Label line plus at most two value lines at these widths.
+                            lines += 3;
+                        } else {
+                            assert!(l.pairs_x + kw <= vx - s(4), "{ctx}: key {k:?} overlaps value");
+                            assert!(vx + vw <= rx + rw, "{ctx}: value {v:?} clipped ({} > {})", vx + vw, rx + rw);
+                            lines += 1;
+                        }
+                    }
+                    // Only the long shared-memory sentence may ever need splitting.
+                    if pw_log >= 751 {
+                        assert_eq!(l.split & !0b10, 0, "{ctx}");
+                        assert!(lines * s(19) <= s(120) + s(19), "{ctx}: taller than the tiles");
                     }
                     if l.stacked {
                         assert_eq!(l.pairs_x, rx, "{ctx}");
                         assert!(l.pairs_dy >= s(120), "{ctx}: table overlaps the third tile row");
-                        assert!(l.block_h >= l.pairs_dy + 4 * s(19), "{ctx}: no room reserved");
+                        let rows = 4 + l.split.count_ones() as i32;
+                        assert!(l.block_h >= l.pairs_dy + rows * s(19), "{ctx}: no room reserved");
                     } else {
                         assert_eq!((l.pairs_x, l.pairs_dy, l.block_h), (l.col3, 0, s(148)), "{ctx}");
                     }
@@ -8292,7 +8521,7 @@ Memory Device
                 if loc == "en" {
                     let rx = s(272);
                     let l = gpu_stats_layout(&mut text, scale, rx, s(1060) - rx - s(14), labels, &pairs);
-                    assert!(l.show_pairs && !l.stacked, "{scale}: {l:?}");
+                    assert!(l.show_pairs && !l.stacked && l.split == 0, "{scale}: {l:?}");
                 }
             }
         }
@@ -8762,5 +8991,38 @@ mod trim_x11_tests {
         }
         assert_eq!(asked, [polite]);
         drop(x);
+    }
+
+    #[test]
+    fn scale_change_renders_crisp_across_scales_and_preserves_tab_state() {
+        use nfua_common_rs::monitor_scale::WindowScaleValue;
+        let tel = Telemetry::new();
+        let cfg = TaskMgrConfig::default();
+        let mut ui = UiState {
+            tab: MainTab::Performance,
+            search_text: "nfua".into(),
+            ..Default::default()
+        };
+        let mut text = TextEngine::new(None).expect("TextEngine");
+        let mut icons = IconLoader::new();
+        let pal = TmPalette::current(false);
+        let mut ws = WindowScale::detached(21, 2.0);
+        for &(pct, want) in &[(100u16, 1.0f32), (150, 1.5), (200, 2.0)] {
+            let ch = ws.apply(WindowScaleValue { pct, gen: 1, monitor: 1 }).expect("scale change");
+            assert!((ch.new - want).abs() < 1e-4);
+            icons.clear();
+            let w = (980.0 * ch.new).round() as u32;
+            let h = (640.0 * ch.new).round() as u32;
+            let mut surf = ShmSurface::new_offscreen(w, h);
+            let mut hits = Vec::new();
+            render_frame_into(&mut surf, &mut text, &mut icons, &tel, &cfg, &mut ui, &pal, ch.new, &mut hits);
+            assert!(!hits.is_empty());
+            assert_eq!(ui.tab, MainTab::Performance);
+            assert_eq!(ui.search_text, "nfua");
+        }
+        let src = include_str!("lib.rs");
+        let code = src.split("\n#[cfg(test)]\nmod tests").next().unwrap();
+        assert!(code.contains("WindowScale::attach(&conn, root, win, scale)"));
+        assert!(code.contains("x.win_scale.on_event(&x.conn, &ev)"));
     }
 }

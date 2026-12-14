@@ -28,6 +28,7 @@ use nfua_common_rs::context_menu::{MenuItem, MenuMark, MenuOutcome};
 use nfua_common_rs::i18n;
 use nfua_common_rs::icon_loader::IconLoader;
 use nfua_common_rs::ipc::{self, LineServer};
+use nfua_common_rs::monitor_scale::WindowScale;
 use nfua_common_rs::paths;
 use nfua_common_rs::shm_surface::{
     self, PhysicalKeys, ShmSurface, XK_DOWN, XK_END, XK_ESCAPE, XK_HOME, XK_LEFT, XK_RETURN,
@@ -40,10 +41,11 @@ use nfua_common_rs::xcursor::{CursorKind, CursorManager};
 use serde_json::{json, Map, Value};
 use x11rb::connection::Connection;
 use x11rb::protocol::xproto::{
-    ConfigureWindowAux, ConnectionExt, EventMask, KeyButMask, Window,
+    AtomEnum, ConfigureWindowAux, ConnectionExt, EventMask, KeyButMask, PropMode, Window,
 };
 use x11rb::protocol::Event;
 use x11rb::rust_connection::RustConnection;
+use x11rb::wrapper::ConnectionExt as WrapperConnectionExt;
 
 use crate::cli_hooks::{LaunchOpts, APP_NAME, SERVER_APP};
 use crate::journal::{
@@ -1537,7 +1539,18 @@ fn run_gui(opts: LaunchOpts) -> Result<(), String> {
     install_signal_handlers();
 
     let (conn, screen_num) = RustConnection::connect(None).map_err(|e| format!("X11 connect: {e}"))?;
-    let scale = shm_surface::detect_scale_strict(Some(&conn), screen_num);
+    let embedded = opts.embed_into.is_some();
+    let geom_store = WindowGeomStore::for_app(APP_NAME).ok();
+    let fallback_scale = shm_surface::detect_scale_strict(Some(&conn), screen_num);
+    let place_hint = if !embedded {
+        geom_store
+            .as_ref()
+            .and_then(|st| st.load("main", fallback_scale))
+            .map(|g| (g.x + g.w as i32 / 2, g.y + g.h as i32 / 2))
+    } else {
+        None
+    };
+    let mut scale = WindowScale::guess(&conn, screen_num, place_hint);
     let th = theme::current_theme();
     let light = th.mode(ThemeTarget::Apps) == ThemeMode::Light;
     let mut text = TextEngine::new(None).ok_or_else(|| "TextEngine init failed".to_string())?;
@@ -1547,9 +1560,6 @@ fn run_gui(opts: LaunchOpts) -> Result<(), String> {
     let mut clip = ClipboardManager::new(&conn)?;
     let pkeys = PhysicalKeys::from_connection(&conn);
     typing::enable_group_reporting(&conn);
-
-    let embedded = opts.embed_into.is_some();
-    let geom_store = WindowGeomStore::for_app(APP_NAME).ok();
 
     let (init_x, init_y, init_w, init_h) = if let Some(host_xid) = opts.embed_into {
         let geom = conn
@@ -1593,6 +1603,7 @@ fn run_gui(opts: LaunchOpts) -> Result<(), String> {
     )?;
     window_geom::set_window_title(&conn, win.window, i18n::tr("Event Viewer"));
     window_geom::set_wm_class(&conn, win.window, "nfua-eventviewer", "nfua-eventviewer");
+    let mut win_scale = WindowScale::attach(&conn, win.root, win.window, scale);
 
     if let Some(host_xid) = opts.embed_into {
         conn.reparent_window(win.window, host_xid, 0, 0)
@@ -1831,6 +1842,38 @@ fn run_gui(opts: LaunchOpts) -> Result<(), String> {
         // 7. Drain all pending X11 events (coalescing MotionNotify to avoid drag lag!)
         let mut last_motion: Option<(i32, i32)> = None;
         while let Ok(Some(ev)) = conn.poll_for_event() {
+            if let Some(ch) = win_scale.on_event(&conn, &ev) {
+                let ratio = if ch.old > 0.0 { ch.new / ch.old } else { 1.0 };
+                scale = ch.new;
+                state.scale = scale;
+                icons_loader.clear();
+                cursors.release(&conn);
+                cursors = CursorManager::new(&conn, screen_num, scale);
+                if !embedded {
+                    let min_w = (680.0 * scale).round() as u32;
+                    let min_h = (420.0 * scale).round() as u32;
+                    let mut hints = [0u32; 18];
+                    hints[0] = 1 << 4; // PMinSize
+                    hints[5] = min_w;
+                    hints[6] = min_h;
+                    let _ = conn.change_property32(
+                        PropMode::REPLACE,
+                        win.window,
+                        AtomEnum::WM_NORMAL_HINTS,
+                        AtomEnum::WM_SIZE_HINTS,
+                        &hints,
+                    );
+                }
+                state.tree_scroll = ((state.tree_scroll as f32) * ratio).round().max(0.0) as i32;
+                state.table_scroll = ((state.table_scroll as f32) * ratio).round().max(0.0) as i32;
+                state.msg_scroll = ((state.msg_scroll as f32) * ratio).round().max(0.0) as i32;
+                state.details_scroll =
+                    ((state.details_scroll as f32) * ratio).round().max(0.0) as i32;
+                state.clamp_table_scroll();
+                state.drag = None;
+                state.hover = None;
+                need_paint = true;
+            }
             match ev {
                 Event::Expose(e) if e.window == win.window => {
                     if e.count == 0 {
@@ -3406,5 +3449,37 @@ mod tests {
         } else {
             env::remove_var("NFUA_HARNESS");
         }
+    }
+
+    #[test]
+    fn scale_change_renders_crisp_and_preserves_state() {
+        use nfua_common_rs::monitor_scale::{WindowScale, WindowScaleValue};
+        let mut text = TextEngine::new(None).expect("TextEngine init");
+        let mut st = AppState::new(false, 2800, 1720, 2.0, true, "#0078d7".into());
+        for i in 0..5 {
+            st.store.push_raw(qa_event(i, "nfua-host", &format!("Message {i}")));
+        }
+        st.recompute_view();
+        st.selected_view_row = Some(2);
+        st.details_tab = DetailsTab::Details;
+        let mut ws = WindowScale::detached(1, 2.0);
+        for &(pct, want) in &[(100u16, 1.0f32), (150, 1.5), (200, 2.0)] {
+            let ch = ws
+                .apply(WindowScaleValue { pct, gen: 1, monitor: 1 })
+                .expect("scale change");
+            assert!((ch.new - want).abs() < 1e-4);
+            st.scale = ch.new;
+            st.width = (1400.0 * ch.new).round() as u32;
+            st.height = (860.0 * ch.new).round() as u32;
+            let mut surf = ShmSurface::new_offscreen(st.width, st.height);
+            ui::render_app(&mut st, &mut surf, &mut text);
+            assert!(surf.pixels().iter().any(|&b| b != 0));
+            assert_eq!(st.selected_view_row, Some(2));
+            assert_eq!(st.details_tab, DetailsTab::Details);
+        }
+        let src = include_str!("lib.rs");
+        let code = src.split("#[cfg(test)]").next().unwrap();
+        assert!(code.contains("WindowScale::attach(&conn, win.root, win.window, scale)"));
+        assert!(code.contains("win_scale.on_event(&conn, &ev)"));
     }
 }

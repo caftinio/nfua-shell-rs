@@ -11,6 +11,7 @@ mod i18n;
 mod privacy;
 mod processes;
 mod safety;
+mod security_baseline;
 mod settings;
 mod shell_report;
 mod storage_mem;
@@ -52,6 +53,8 @@ System Check (`nfua-syscheck`, M-55): on-demand OS health diagnostics, hardware 
     nfua-syscheck --eac [--json]           8-point Anti-Cheat Readiness (Kernel & Boot Security) checklist
     nfua-syscheck --eac-json               same as --eac --json
     nfua-syscheck --esports-grade [--json] Esports Latency Grade (S+..C) 6-point low-latency audit
+    nfua-syscheck --security-baseline [--json] [--no-write]
+                                           privacy-scrubbed security posture snapshot & JSONL history
     nfua-syscheck --scan [--json]          run read-only diagnostics across tabs
     nfua-syscheck --watchdog [--dry-run]   run periodic background check (skips fullscreen games)
     nfua-syscheck --status | --get KEY | --set KEY=VALUE | --keys [--json]
@@ -133,6 +136,17 @@ fn run_cli(args: &[String]) -> i32 {
             dump_json(&res);
         } else {
             println!("{}", esports_grade::text_lines(&res).join("\n"));
+        }
+        return 0;
+    }
+
+    if args.iter().any(|a| a == "--security-baseline") {
+        let no_write = args.iter().any(|a| a == "--no-write");
+        let res = security_baseline::run_baseline(no_write);
+        if args.iter().any(|a| a == "--json") {
+            dump_json(&res);
+        } else {
+            println!("{}", security_baseline::text_lines(&res).join("\n"));
         }
         return 0;
     }

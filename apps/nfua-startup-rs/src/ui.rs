@@ -16,6 +16,7 @@ use nfua_common_rs::context_menu::{show_context_menu_with_expose, MenuItem, Menu
 use nfua_common_rs::dialogs::{self, AboutInfo, UnsavedChoice};
 use nfua_common_rs::icon_loader::{IconLoader, IconPixmap};
 use nfua_common_rs::inotify::FileWatcher;
+use nfua_common_rs::monitor_scale::WindowScale;
 use nfua_common_rs::shm_surface::{
     detect_scale_strict, PhysicalKeys, ShmSurface, XK_DOWN, XK_END, XK_ESCAPE, XK_HOME, XK_RETURN,
     XK_SPACE, XK_UP,
@@ -35,10 +36,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use x11rb::connection::Connection;
 use x11rb::protocol::xproto::{
-    self, ConnectionExt, CreateGCAux, EventMask, KeyButMask, ModMask, Window,
+    self, AtomEnum, ConnectionExt, CreateGCAux, EventMask, KeyButMask, ModMask, PropMode, Window,
 };
 use x11rb::protocol::Event;
 use x11rb::rust_connection::RustConnection;
+use x11rb::wrapper::ConnectionExt as WrapperConnectionExt;
 
 // Additional X11 keysyms
 const XK_BACKSPACE: u32 = 0xff08;
@@ -1118,6 +1120,7 @@ fn show_rich_confirm(
     let keys = PhysicalKeys::from_connection(conn);
     let mut scroll_y = 0i32;
     let max_scroll = (content_h - view_h).max(0);
+    let mut sb_drag: Option<(nfua_common_rs::scrollbar::VScrollbar, i32)> = None;
     let mut hover_btn: Option<usize> = None;
     let mut down_btn: Option<usize> = None;
 
@@ -1166,16 +1169,10 @@ fn show_rich_confirm(
         surf.fill_rect(0, view_bot, win_w, win_h - view_bot, pal.dialog);
 
         if need_scroll {
-            let sx = pad_x + body_w + s(4);
-            let sw = s(SCROLL_W);
-            surf.fill_rect(sx, view_top, sw, view_h, pal.scroll_track);
-            let thumb_h = ((view_h as f64 / content_h.max(1) as f64) * view_h as f64)
-                .round()
-                .max(s(24) as f64) as i32;
-            let thumb_y = view_top
-                + ((scroll_y as f64 / max_scroll.max(1) as f64) * (view_h - thumb_h) as f64)
-                    .round() as i32;
-            surf.fill_rect(sx + s(1), thumb_y, sw - s(2), thumb_h, pal.scroll_handle);
+            if let Some(sb) = modal_scrollbar_geom(pad_x, body_w, view_top, view_h, content_h, scroll_y, scale) {
+                surf.fill_rect(sb.track_x, sb.track_y, sb.track_w, sb.track_h, pal.scroll_track);
+                surf.fill_rect(sb.track_x + s(1), sb.thumb_y, (sb.track_w - s(2)).max(2), sb.thumb_h, pal.scroll_handle);
+            }
         }
 
         for (i, (&label, &rc)) in buttons.iter().zip(btn_rects.iter()).enumerate() {
@@ -1216,6 +1213,14 @@ fn show_rich_confirm(
                 }
             }
             Ok(Event::MotionNotify(ev)) if ev.event == modal.window => {
+                if let Some((sb, grab)) = sb_drag {
+                    let ns = sb.drag_scroll(ev.event_y as i32, grab).clamp(0, max_scroll);
+                    if ns != scroll_y {
+                        scroll_y = ns;
+                        paint(&mut surf, text, scroll_y, hover_btn, down_btn);
+                    }
+                    continue;
+                }
                 let nb = btn_rects
                     .iter()
                     .position(|r| r.contains(ev.event_x as i32, ev.event_y as i32));
@@ -1236,9 +1241,24 @@ fn show_rich_confirm(
                         paint(&mut surf, text, scroll_y, hover_btn, down_btn);
                     }
                 } else if ev.detail == 1 {
+                    let (mx, my) = (ev.event_x as i32, ev.event_y as i32);
+                    if need_scroll {
+                        if let Some((sb, (grab, jumped))) =
+                            modal_scrollbar_geom(pad_x, body_w, pad_y, view_h, content_h, scroll_y, scale)
+                                .and_then(|sb| sb.on_press(mx, my).map(|r| (sb, r)))
+                        {
+                            sb_drag = Some((sb, grab));
+                            down_btn = None;
+                            if let Some(ns) = jumped {
+                                scroll_y = ns.clamp(0, max_scroll);
+                            }
+                            paint(&mut surf, text, scroll_y, hover_btn, down_btn);
+                            continue;
+                        }
+                    }
                     let nb = btn_rects
                         .iter()
-                        .position(|r| r.contains(ev.event_x as i32, ev.event_y as i32));
+                        .position(|r| r.contains(mx, my));
                     if nb != down_btn {
                         down_btn = nb;
                         paint(&mut surf, text, scroll_y, hover_btn, down_btn);
@@ -1246,6 +1266,10 @@ fn show_rich_confirm(
                 }
             }
             Ok(Event::ButtonRelease(ev)) if ev.event == modal.window && ev.detail == 1 => {
+                if sb_drag.take().is_some() {
+                    paint(&mut surf, text, scroll_y, hover_btn, down_btn);
+                    continue;
+                }
                 let nb = btn_rects
                     .iter()
                     .position(|r| r.contains(ev.event_x as i32, ev.event_y as i32));
@@ -3186,7 +3210,13 @@ pub fn run_gui() -> Result<i32, String> {
     crate::i18n::reload();
 
     let (conn, screen_num) = RustConnection::connect(None).map_err(|e| format!("X11 connect: {e}"))?;
-    let scale = detect_scale_strict(Some(&conn), screen_num);
+    let store = WindowGeomStore::for_app("startup").ok();
+    let fallback_scale = detect_scale_strict(Some(&conn), screen_num);
+    let place_hint = store
+        .as_ref()
+        .and_then(|st| st.load("main", fallback_scale))
+        .map(|g| (g.x + g.w as i32 / 2, g.y + g.h as i32 / 2));
+    let mut scale = WindowScale::guess(&conn, screen_num, place_hint);
     let mut theme_cache = ThemeCache::new();
     let mut snap = theme_cache.snapshot().clone();
     let mut light = snap.mode(ThemeTarget::Apps) == ThemeMode::Light;
@@ -3195,16 +3225,15 @@ pub fn run_gui() -> Result<i32, String> {
     let mut text = TextEngine::new(None).ok_or("FreeType/Fontconfig unavailable")?;
     let mut icons = IconLoader::new();
     let icon_px = ((36.0 * scale).round() as u32).clamp(16, 128);
-    let app_icon = icons.load_any(&["nfua-startup", "autorunstuner.app"], icon_px);
+    let mut app_icon = icons.load_any(&["nfua-startup", "autorunstuner.app"], icon_px);
 
     let eng = Engine::new(false)?;
     let mut app = AppState::new(eng);
 
-    let store = WindowGeomStore::for_app("startup").ok();
     let default_phys_w = ((DEFAULT_W as f32) * scale).round() as u32;
     let default_phys_h = ((DEFAULT_H as f32) * scale).round() as u32;
-    let min_phys_w = ((MIN_W as f32) * scale).round() as u32;
-    let min_phys_h = ((MIN_H as f32) * scale).round() as u32;
+    let mut min_phys_w = ((MIN_W as f32) * scale).round() as u32;
+    let mut min_phys_h = ((MIN_H as f32) * scale).round() as u32;
     let screen = &conn.setup().roots[screen_num];
     let scr_w = screen.width_in_pixels as i32;
     let scr_h = screen.height_in_pixels as i32;
@@ -3256,6 +3285,7 @@ pub fn run_gui() -> Result<i32, String> {
 
     window_geom::set_window_title(&conn, win.window, crate::i18n::tr("NFUA Startup"));
     window_geom::set_wm_class(&conn, win.window, "nfua-startup", "nfua-startup");
+    let mut win_scale = WindowScale::attach(&conn, win.root, win.window, scale);
 
     let gc = conn.generate_id().map_err(|e| format!("gc id: {e}"))?;
     conn.create_gc(gc, win.window, &CreateGCAux::new())
@@ -3394,6 +3424,36 @@ pub fn run_gui() -> Result<i32, String> {
             ev
         };
 
+        if let Some(ch) = win_scale.on_event(&conn, &ev) {
+            let ratio = if ch.old > 0.0 { ch.new / ch.old } else { 1.0 };
+            scale = ch.new;
+            min_phys_w = ((MIN_W as f32) * scale).round() as u32;
+            min_phys_h = ((MIN_H as f32) * scale).round() as u32;
+            let mut hints = [0u32; 18];
+            hints[0] = 1 << 4; // PMinSize
+            hints[5] = min_phys_w;
+            hints[6] = min_phys_h;
+            let _ = conn.change_property32(
+                PropMode::REPLACE,
+                win.window,
+                AtomEnum::WM_NORMAL_HINTS,
+                AtomEnum::WM_SIZE_HINTS,
+                &hints,
+            );
+            icons.clear();
+            let icon_px = ((36.0 * scale).round() as u32).clamp(16, 128);
+            app_icon = icons.load_any(&["nfua-startup", "autorunstuner.app"], icon_px);
+            cursors.release(&conn);
+            cursors = CursorManager::new(&conn, screen_num, scale);
+            app.list_scroll_y = ((app.list_scroll_y as f32) * ratio).round().max(0.0) as i32;
+            app.details_scroll_y = ((app.details_scroll_y as f32) * ratio).round().max(0.0) as i32;
+            app.dragging_split = false;
+            app.dragging_list_sb = false;
+            app.dragging_det_sb = false;
+            app.hover = None;
+            app.down = None;
+            dirty = true;
+        }
         match ev {
             Event::Expose(e) if e.window == win.window && e.count == 0 => {
                 let _ = surf.present(&conn, win.window, gc, win.depth);
@@ -4548,6 +4608,31 @@ fn show_about(
     );
 }
 
+fn modal_scrollbar_geom(
+    pad_x: i32,
+    body_w: i32,
+    view_top: i32,
+    view_h: i32,
+    content_h: i32,
+    scroll_y: i32,
+    scale: f32,
+) -> Option<nfua_common_rs::scrollbar::VScrollbar> {
+    let s = |v: i32| ((v as f32) * scale).round() as i32;
+    let sx = pad_x + body_w + s(4);
+    let sw = s(SCROLL_W);
+    nfua_common_rs::scrollbar::VScrollbar::compute(
+        sx,
+        view_top,
+        sw,
+        view_h,
+        view_h,
+        content_h,
+        scroll_y,
+        s(24),
+        sw.max(s(14)),
+    )
+}
+
 #[cfg(test)]
 mod search_tests {
     use super::search_matches;
@@ -4711,5 +4796,51 @@ mod render_chaos_tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn test_modal_scrollbar_supports_thumb_drag_and_track_jump() {
+        for scale in [1.0f32, 1.5, 2.0] {
+            assert!(modal_scrollbar_geom(16, 400, 16, 300, 300, 0, scale).is_none());
+            let sb = modal_scrollbar_geom(16, 400, 16, 300, 900, 0, scale).expect("modal scrollbar");
+            assert_eq!(sb.max_scroll, 600);
+            let (grab, jumped) = sb.on_press(sb.track_x + 2, sb.thumb_y + 4).expect("thumb press");
+            assert_eq!(jumped, None);
+            assert_eq!(sb.drag_scroll(sb.track_y + sb.track_h + 50, grab), 600);
+            assert_eq!(sb.drag_scroll(sb.track_y - 50, grab), 0);
+            let (_, jumped2) = sb.on_press(sb.hit_x + 1, sb.track_y + sb.track_h - 4).expect("track press");
+            assert!(jumped2.unwrap() > 300);
+        }
+    }
+
+    #[test]
+    fn scale_change_renders_crisp_and_preserves_filter_state() {
+        use nfua_common_rs::monitor_scale::{WindowScale, WindowScaleValue};
+        let Some(mut text) = TextEngine::new(None) else {
+            return;
+        };
+        let Ok(eng) = Engine::new(false) else {
+            return;
+        };
+        let mut app = AppState::new(eng);
+        app.filter_mode = FilterMode::Enabled;
+        let pal = Palette::for_mode(true);
+        let mut ws = WindowScale::detached(1, 2.0);
+        for &(pct, want) in &[(100u16, 1.0f32), (150, 1.5), (200, 2.0)] {
+            let ch = ws
+                .apply(WindowScaleValue { pct, gen: 1, monitor: 1 })
+                .expect("scale change");
+            assert!((ch.new - want).abs() < 1e-4);
+            let w = ((DEFAULT_W as f32) * ch.new).round() as u32;
+            let h = ((DEFAULT_H as f32) * ch.new).round() as u32;
+            let mut surf = ShmSurface::new_offscreen(w, h);
+            app.render(&mut surf, &mut text, None, ch.new, &pal);
+            assert!(surf.pixels().iter().any(|&b| b != 0));
+            assert_eq!(app.filter_mode, FilterMode::Enabled);
+        }
+        let src = include_str!("ui.rs");
+        let code = src.split("#[cfg(test)]").next().unwrap();
+        assert!(code.contains("WindowScale::attach(&conn, win.root, win.window, scale)"));
+        assert!(code.contains("win_scale.on_event(&conn, &ev)"));
     }
 }

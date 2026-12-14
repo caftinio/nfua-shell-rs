@@ -31,7 +31,7 @@ use std::time::{Duration, Instant};
 use serde_json::{json, Map, Value};
 use x11rb::connection::Connection;
 use x11rb::protocol::xproto::{
-    ConfigureWindowAux, ConnectionExt, EventMask, InputFocus, Mapping, PropMode, Window,
+    AtomEnum, ConfigureWindowAux, ConnectionExt, EventMask, InputFocus, Mapping, PropMode, Window,
 };
 use x11rb::protocol::Event;
 use x11rb::rust_connection::RustConnection;
@@ -46,6 +46,7 @@ use nfua_common_rs::i18n;
 use nfua_common_rs::icon_loader::IconLoader;
 use nfua_common_rs::inotify::FileWatcher;
 use nfua_common_rs::ipc::{self, AskResult, InstanceLock, LineServer};
+use nfua_common_rs::monitor_scale::WindowScale;
 use nfua_common_rs::paths;
 use nfua_common_rs::shm_surface::{
     self, PhysicalKeys, ShmSurface, XK_DOWN, XK_END, XK_ESCAPE, XK_HOME, XK_LEFT, XK_RETURN,
@@ -706,7 +707,17 @@ fn run_gui(cli: CliArgs, sock_path: PathBuf, keys: KeyTable) -> Result<(), Strin
     i18n::reload_active_locale();
     let (conn, screen_num) =
         x11rb::connect(None).map_err(|e| format!("X11 connect failed: {e}"))?;
-    let scale = shm_surface::detect_scale_strict(Some(&conn), screen_num).max(1.0);
+    let geom_store = WindowGeomStore::for_app(APP).ok();
+    let fallback_scale = shm_surface::detect_scale_strict(Some(&conn), screen_num).max(1.0);
+    let place_hint = if cli.embed_into.is_none() {
+        geom_store
+            .as_ref()
+            .and_then(|s| s.load("main", fallback_scale))
+            .map(|g| (g.x + g.w as i32 / 2, g.y + g.h as i32 / 2))
+    } else {
+        None
+    };
+    let mut scale = WindowScale::guess(&conn, screen_num, place_hint).max(1.0);
     let mut theme_cache = ThemeCache::new();
     let snap = theme_cache.snapshot().clone();
     let mut pal = Palette::for_mode(snap.mode(ThemeTarget::Apps), &snap.accent);
@@ -740,7 +751,6 @@ fn run_gui(cli: CliArgs, sock_path: PathBuf, keys: KeyTable) -> Result<(), Strin
     ui.rebuild_rows(&scan, false);
 
     // Geometry restore (zero drift, zero flash!)
-    let geom_store = WindowGeomStore::for_app(APP).ok();
     let def_w = (920.0 * scale).round() as u32;
     let def_h = (580.0 * scale).round() as u32;
     let min_w = (460.0 * scale).round() as u32;
@@ -770,6 +780,7 @@ fn run_gui(cli: CliArgs, sock_path: PathBuf, keys: KeyTable) -> Result<(), Strin
     )?;
     window_geom::set_window_title(&conn, zw.window, i18n::tr(TITLE));
     window_geom::set_wm_class(&conn, zw.window, APP, APP);
+    let mut win_scale = WindowScale::attach(&conn, zw.root, zw.window, scale);
 
     if let Some(slot) = cli.embed_into {
         let (ew, eh) = attach_xembed(&conn, zw.window, slot)?;
@@ -896,6 +907,33 @@ fn run_gui(cli: CliArgs, sock_path: PathBuf, keys: KeyTable) -> Result<(), Strin
                     }
                 },
             };
+            if let Some(ch) = win_scale.on_event(&conn, &ev) {
+                let ratio = if ch.old > 0.0 { ch.new / ch.old } else { 1.0 };
+                scale = ch.new.max(1.0);
+                icons.clear();
+                sys_icons.clear();
+                cursors.release(&conn);
+                cursors = CursorManager::new(&conn, screen_num, scale);
+                if cli.embed_into.is_none() {
+                    let min_w = (460.0 * scale).round() as u32;
+                    let min_h = (320.0 * scale).round() as u32;
+                    let mut hints = [0u32; 18];
+                    hints[0] = 1 << 4; // PMinSize
+                    hints[5] = min_w;
+                    hints[6] = min_h;
+                    let _ = conn.change_property32(
+                        PropMode::REPLACE,
+                        zw.window,
+                        AtomEnum::WM_NORMAL_HINTS,
+                        AtomEnum::WM_SIZE_HINTS,
+                        &hints,
+                    );
+                }
+                ui.drivers_scroll = ((ui.drivers_scroll as f32) * ratio).round().max(0.0) as i32;
+                ui.dragging_scroll = false;
+                ui.update_hover(None);
+                dirty = true;
+            }
             match ev {
                 Event::SelectionRequest(req) => {
                     clip.handle_selection_request(&conn, &req);
@@ -3748,6 +3786,42 @@ driver   : nvidia-driver-595-server-open - distro non-free
             env::remove_var("NFUA_HARNESS");
         }
 
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn scale_change_renders_crisp_and_preserves_state() {
+        use nfua_common_rs::monitor_scale::{WindowScale, WindowScaleValue};
+        let Some(mut text) = TextEngine::new(None) else {
+            return;
+        };
+        let root = make_mock_machine("scale-change");
+        let scan = Scan::run(Source::new(root.clone()));
+        let mut ui = AppUi::new(ViewMode::Type, false);
+        ui.rebuild_rows(&scan, false);
+        let want_sel = 2.min(ui.rows.len().saturating_sub(1));
+        ui.selected = want_sel;
+        let pal = Palette::for_mode(nfua_common_rs::theme::ThemeMode::Light, "#0067c0");
+        let mut icons = IconCache::new();
+        let mut ws = WindowScale::detached(1, 2.0);
+        for &(pct, want) in &[(100u16, 1.0f32), (150, 1.5), (200, 2.0)] {
+            let ch = ws
+                .apply(WindowScaleValue { pct, gen: 1, monitor: 1 })
+                .expect("scale change");
+            assert!((ch.new - want).abs() < 1e-4);
+            icons.clear();
+            let w = (920.0 * ch.new).round() as u32;
+            let h = (580.0 * ch.new).round() as u32;
+            let mut surf = ShmSurface::new_offscreen(w, h);
+            ui.render(&mut surf, &mut text, &mut icons, &pal, ch.new, &scan, Some(true), None);
+            assert!(surf.pixels().iter().any(|&b| b != 0));
+            assert_eq!(ui.view, ViewMode::Type);
+            assert_eq!(ui.selected, want_sel);
+        }
+        let src = include_str!("lib.rs");
+        let code = src.split("#[cfg(test)]").next().unwrap();
+        assert!(code.contains("WindowScale::attach(&conn, zw.root, zw.window, scale)"));
+        assert!(code.contains("win_scale.on_event(&conn, &ev)"));
         let _ = fs::remove_dir_all(&root);
     }
 }

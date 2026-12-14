@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "crates/nfua-common-rs",
+    "crates/nfua-cap",
     "crates/nfua-ui",
     "crates/nfua-bootlogo",
     "crates/nfua-btrfs-rs",

@@ -190,6 +190,14 @@ impl Default for InputNumbers {
     }
 }
 
+impl InputNumbers {
+    /// The `duration_s` to submit: a completed benchmark's elapsed time, else the sustained
+    /// motion time.
+    pub fn duration_s(&self) -> f64 {
+        self.run_s.filter(|v| v.is_finite() && *v > 0.0).unwrap_or(self.sustained_s)
+    }
+}
+
 /// The frame-pacing proof.
 #[derive(Debug, Clone, PartialEq)]
 pub struct FrameSummary {
@@ -254,7 +262,7 @@ impl ProbeSummary {
     /// The `duration_s` to submit: a completed benchmark's elapsed time, else the sustained
     /// motion time.
     pub fn duration_s(&self) -> f64 {
-        self.input.run_s.filter(|v| v.is_finite() && *v > 0.0).unwrap_or(self.input.sustained_s)
+        self.input.duration_s()
     }
 }
 

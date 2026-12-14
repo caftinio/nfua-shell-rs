@@ -527,6 +527,23 @@ pub fn apply_normal_hints<C: Connection>(
     );
 }
 
+/// Update only `PMinSize | PWinGravity(NorthWest)` in `WM_NORMAL_HINTS` on a live mapped window
+/// (e.g. after a per-monitor `WindowScale` DPI transition, without clobbering position hints).
+pub fn apply_min_size_hints<C: Connection>(conn: &C, win: Window, min_w: u32, min_h: u32) {
+    let mut hints = [0u32; 18];
+    hints[0] = P_MIN_SIZE | P_WIN_GRAVITY;
+    hints[5] = min_w.max(1);
+    hints[6] = min_h.max(1);
+    hints[17] = u32::from(Gravity::NORTH_WEST);
+    let _ = conn.change_property32(
+        PropMode::REPLACE,
+        win,
+        AtomEnum::WM_NORMAL_HINTS,
+        AtomEnum::WM_SIZE_HINTS,
+        &hints,
+    );
+}
+
 /// Toggle `_NET_WM_STATE_ABOVE` (always-on-top) both via `_NET_WM_STATE` property (pre-map)
 /// and via EWMH `ClientMessage` to `root` (post-map).
 pub fn set_always_on_top<C: Connection>(conn: &C, root: Window, win: Window, on: bool) {

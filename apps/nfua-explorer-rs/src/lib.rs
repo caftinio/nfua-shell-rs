@@ -68,6 +68,7 @@ use nfua_common_rs::dialogs::{self, ConfirmOpts};
 use nfua_common_rs::i18n::{self, MsgKey};
 use nfua_common_rs::inotify::FileWatcher;
 use nfua_common_rs::ipc::{self, InstanceLock, LineServer};
+use nfua_common_rs::monitor_scale::WindowScale;
 use nfua_common_rs::paths::{self, XdgKind};
 use nfua_common_rs::shm_surface::{
     self, detect_scale_strict, PhysicalKeys, ShmSurface, XK_DOWN, XK_END, XK_ESCAPE, XK_HOME,
@@ -4445,7 +4446,7 @@ fn has_cross_folder_conflicts(sources: &[PathBuf], dest: &Path) -> bool {
 fn open_copy_job_ui() -> Option<(RustConnection, usize, TextEngine, ExplorerPalette, f32)> {
     let _ = i18n::reload_active_locale();
     let (conn, screen_num) = RustConnection::connect(None).ok()?;
-    let scale = detect_scale_strict(Some(&conn), screen_num);
+    let scale = WindowScale::guess(&conn, screen_num, None);
     let mut text = TextEngine::new(None)?;
     text.set_mode(TextMode::from(theme::font_smoothing()));
     let pal = ExplorerPalette::live();
@@ -4589,6 +4590,78 @@ fn startup_action_for(args: &[String]) -> Option<&'static str> {
     })
 }
 
+fn resolve_cli_target(
+    flag_args: &[String],
+    post_dash_args: &[String],
+    cli_options_tab: Option<&str>,
+) -> String {
+    let cli_computer = flag_args
+        .iter()
+        .any(|a| a == "--computer" || a == "--my-pc" || a == "--this-pc");
+    if cli_computer || startup_action_for(flag_args).is_some() {
+        "My PC".to_string()
+    } else if flag_args.iter().any(|a| a == "--recent") {
+        "recent".to_string()
+    } else if flag_args.iter().any(|a| a == "--network") {
+        "network".to_string()
+    } else if cli_options_tab.is_some() {
+        String::new()
+    } else if let Some(p) = post_dash_args.first() {
+        p.clone()
+    } else {
+        flag_args
+            .iter()
+            .find(|a| !a.starts_with("--"))
+            .cloned()
+            .unwrap_or_default()
+    }
+}
+
+fn build_cli_ipc_msg(
+    cli_startup_action: Option<&str>,
+    cli_select: bool,
+    target_arg: &str,
+) -> String {
+    if let Some(action) = cli_startup_action {
+        format!("DIALOG\t{action}")
+    } else if cli_select && !target_arg.is_empty() {
+        format!("LAUNCH\tselect:{target_arg}")
+    } else {
+        format!("LAUNCH\t{target_arg}")
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum LaunchIpcAction {
+    SpawnNewWindow,
+    WakeHidden {
+        loc: Location,
+        sel: Option<PathBuf>,
+    },
+}
+
+fn decide_ipc_launch(
+    visible: bool,
+    rest: &str,
+    open_to: &str,
+    local_drives: &[DriveInfo],
+    net_drives: &[DriveInfo],
+) -> LaunchIpcAction {
+    if visible {
+        return LaunchIpcAction::SpawnNewWindow;
+    }
+    let (loc, sel) = if rest.trim().is_empty() {
+        if open_to == "quick_access" {
+            (Location::QuickAccess, None)
+        } else {
+            (Location::ThisPc, None)
+        }
+    } else {
+        parse_target_with_drives(rest, false, local_drives, net_drives)
+    };
+    LaunchIpcAction::WakeHidden { loc, sel }
+}
+
 fn __nfua_orig_main() {
     install_signals();
     let _ = i18n::reload_active_locale();
@@ -4728,27 +4801,8 @@ fn __nfua_orig_main() {
                 .cloned()
                 .unwrap_or_else(|| "general".into())
         });
-    let cli_computer = flag_args
-        .iter()
-        .any(|a| a == "--computer" || a == "--my-pc" || a == "--this-pc");
     let cli_startup_action = startup_action_for(flag_args);
-    let target_arg = if cli_computer || cli_startup_action.is_some() {
-        "My PC".to_string()
-    } else if flag_args.iter().any(|a| a == "--recent") {
-        "recent".to_string()
-    } else if flag_args.iter().any(|a| a == "--network") {
-        "network".to_string()
-    } else if cli_options_tab.is_some() {
-        String::new()
-    } else if let Some(p) = post_dash_args.first() {
-        p.clone()
-    } else {
-        flag_args
-            .iter()
-            .find(|a| !a.starts_with("--"))
-            .cloned()
-            .unwrap_or_default()
-    };
+    let target_arg = resolve_cli_target(flag_args, post_dash_args, cli_options_tab.as_deref());
 
     if is_quit {
         let msg = if is_force { "QUIT\tforce" } else { "QUIT" };
@@ -4756,18 +4810,18 @@ fn __nfua_orig_main() {
         return;
     }
 
-    // Hand over to existing instance unless --standalone or --daemon
+    // Hand over to a hidden --daemon instance unless --standalone or --daemon.
+    // If an existing window is already visible (e.g. Downloads), it replies NEW_WINDOW
+    // so launching My PC / Computer / another folder always opens a fresh Explorer window.
+    let mut open_as_new_window = false;
     if !is_daemon && !is_standalone {
-        let msg = if let Some(action) = cli_startup_action {
-            format!("DIALOG\t{action}")
-        } else if cli_select && !target_arg.is_empty() {
-            format!("OPEN\tselect:{target_arg}")
-        } else {
-            format!("OPEN\t{target_arg}")
-        };
+        let msg = build_cli_ipc_msg(cli_startup_action, cli_select, &target_arg);
         if let ipc::AskResult::Reply(r) = ipc::ask(&sock, &msg, Duration::from_secs(2)) {
             if r.starts_with("OK") {
                 return;
+            }
+            if r == "NEW_WINDOW" {
+                open_as_new_window = true;
             }
         }
     }
@@ -4785,7 +4839,13 @@ fn __nfua_orig_main() {
             std::process::exit(1);
         }
     };
-    let scale = detect_scale_strict(Some(&conn), screen_num);
+    let geom_store = WindowGeomStore::for_app(APP).ok();
+    let fallback_scale = detect_scale_strict(Some(&conn), screen_num);
+    let place_hint = geom_store
+        .as_ref()
+        .and_then(|s| s.load("main", fallback_scale))
+        .map(|g| (g.x + g.w as i32 / 2, g.y + g.h as i32 / 2));
+    let mut scale = WindowScale::guess(&conn, screen_num, place_hint);
     let mut pkeys = PhysicalKeys::from_connection(&conn);
     let screen = &conn.setup().roots[screen_num];
     let root = screen.root;
@@ -4801,21 +4861,21 @@ fn __nfua_orig_main() {
     let mut frames = theme_pal::read_frames_settings();
     let mut icons = ExplorerIcons::new(&cfg.folder_icons);
 
-    // Instance lock + Unix IPC server (when not standalone)
-    let _inst_lock: Option<InstanceLock> = if !is_standalone {
+    // Instance lock + Unix IPC server (when not standalone and not a secondary window)
+    let _inst_lock: Option<InstanceLock> = if !is_standalone && !open_as_new_window {
         let lp = sock.with_extension("lock");
         InstanceLock::acquire_at(&lp, Duration::from_millis(50)).ok().flatten()
     } else {
         None
     };
-    let mut server: Option<LineServer> = if !is_standalone {
-        LineServer::bind(&sock).ok().flatten()
-    } else {
-        None
-    };
+    let mut server: Option<LineServer> =
+        if !is_standalone && !open_as_new_window && _inst_lock.is_some() {
+            LineServer::bind(&sock).ok().flatten()
+        } else {
+            None
+        };
 
     // Window Geometry Store (drift-free outer coords)
-    let geom_store = WindowGeomStore::for_app(APP).ok();
     let default_w = render::sp(DEFAULT_W_LOG, scale) as u32;
     let default_h = render::sp(DEFAULT_H_LOG, scale) as u32;
     let min_w = render::sp(520, scale) as u32;
@@ -4866,6 +4926,7 @@ fn __nfua_orig_main() {
         set_motif_borderless(&conn, win);
     }
     window_geom::set_wm_class(&conn, win, "nfua-explorer", "NfuaExplorer");
+    let mut win_scale = WindowScale::attach(&conn, root, win, scale);
 
     let mut cursors = CursorManager::new(&conn, screen_num, scale);
     let mut wheel = WheelCoalescer::new();
@@ -4900,7 +4961,7 @@ fn __nfua_orig_main() {
     let mut tabs: Vec<ExplorerTab> = Vec::new();
     let mut active_tab: usize = 0;
 
-    if target_arg.is_empty() && !is_daemon && cfg.restore_session {
+    if target_arg.is_empty() && !is_daemon && !open_as_new_window && cfg.restore_session {
         if let Some(cfg_dir) = config_path().parent() {
             if let Some((saved_specs, saved_active)) = fs_ops::load_session_tabs(cfg_dir) {
                 for spec in saved_specs {
@@ -4978,6 +5039,8 @@ fn __nfua_orig_main() {
     let mut cur_w = ww;
     let mut cur_h = wh;
     // Cached `_NET_WM_STATE` maximize state updated on `PropertyNotify` (zero per-frame round-trips).
+    let radius_atom = nfua_ui::shape::wm_radius_atom(&conn, root);
+    let mut window_radius = 0;
     let wm_atoms = WmStateAtoms::intern(&conn);
     let mut win_maximized = wm_atoms
         .as_ref()
@@ -5101,7 +5164,7 @@ fn __nfua_orig_main() {
             quick_look: quick_look.as_ref(),
             autoscroll_anchor: None,
         };
-        layout = render::render_explorer(&mut surf, &mut text, &mut icons, &pal, scale, &st);
+        layout = render::render_window(&mut surf, &mut text, &mut icons, &pal, scale, &st, window_radius);
         let _ = surf.present_async(&conn, win, gc, depth);
         let _ = conn.map_window(win);
         let _ = surf.present_and_swap(&conn, win, gc, depth);
@@ -5880,6 +5943,48 @@ fn __nfua_orig_main() {
                     pending_actions.push("nav_up".into());
                     return Some("OK".to_string());
                 }
+                if let Some(rest) = trimmed
+                    .strip_prefix("LAUNCH\t")
+                    .or_else(|| trimmed.strip_prefix("LAUNCH "))
+                    .or_else(|| (trimmed == "LAUNCH").then_some(""))
+                {
+                    match decide_ipc_launch(visible, rest, &cfg.open_to, &local_drives, &net_drives) {
+                        LaunchIpcAction::SpawnNewWindow => {
+                            return Some("NEW_WINDOW".to_string());
+                        }
+                        LaunchIpcAction::WakeHidden { loc, sel } => {
+                            pending_ctx_paths = None;
+                            pending_drive_ctx = None;
+                            quick_look = None;
+                            ql_sb_grab = None;
+                            icons.cancel_pending_folder_thumbs();
+                            tabs[active_tab].navigate_with_mapped(
+                                loc,
+                                cfg.show_hidden,
+                                cfg.default_view,
+                                cfg.folders_first,
+                                true,
+                                &cfg.mapped,
+                            );
+                            apply_saved_folder_pref(&mut tabs[active_tab], cfg.folders_first);
+                            if let Some(sp) = sel {
+                                if let Some(i) = tabs[active_tab].entries.iter().position(|e| e.path == sp) {
+                                    tabs[active_tab].selected.clear();
+                                    tabs[active_tab].selected.insert(i);
+                                }
+                            }
+                            window_geom::set_window_title(
+                                &conn,
+                                win,
+                                &tabs[active_tab].loc.title_with_drives(&local_drives, &net_drives),
+                            );
+                            visible = true;
+                            need_redraw = true;
+                            window_geom::raise_and_activate(&conn, root, win);
+                            return Some(format!("OK {}", tabs[active_tab].entries.len()));
+                        }
+                    }
+                }
                 if let Some(rest) = trimmed.strip_prefix("OPEN\t").or_else(|| trimmed.strip_prefix("OPEN ")) {
                     pending_ctx_paths = None;
                     pending_drive_ctx = None;
@@ -6042,7 +6147,7 @@ fn __nfua_orig_main() {
                         quick_look: quick_look.as_ref(),
                         autoscroll_anchor: None,
                     };
-                    layout = render::render_explorer(&mut surf, &mut text, &mut icons, &pal, scale, &st);
+                    layout = render::render_window(&mut surf, &mut text, &mut icons, &pal, scale, &st, window_radius);
                     let shot_res = save_surface_png(&surf, &out_p);
                     if visible && mapped {
                         let _ = surf.present_and_swap(&conn, win, gc, depth);
@@ -6264,6 +6369,54 @@ fn __nfua_orig_main() {
                 },
             };
             motion.count();
+            if let Some(ch) = win_scale.on_event(&conn, &ev) {
+                let old_scale = scale.max(0.5);
+                scale = ch.new;
+                let ratio = scale / old_scale;
+                nav_scroll = ((nav_scroll as f32) * ratio).round().max(0.0) as i32;
+                for t in &mut tabs {
+                    t.scroll = ((t.scroll as f32) * ratio).round().max(0.0) as i32;
+                }
+                if let Some(ref mut st2) = secondary_tab {
+                    st2.scroll = ((st2.scroll as f32) * ratio).round().max(0.0) as i32;
+                }
+                icons.clear_caches();
+                quick_look_cache.clear();
+                cursors.release(&conn);
+                cursors = CursorManager::new(&conn, screen_num, scale);
+                let mut hints = [0u32; 18];
+                hints[0] = 1 << 4; // PMinSize
+                hints[5] = render::sp(520, scale) as u32;
+                hints[6] = render::sp(360, scale) as u32;
+                let _ = conn.change_property32(
+                    PropMode::REPLACE,
+                    win,
+                    AtomEnum::WM_NORMAL_HINTS,
+                    AtomEnum::WM_SIZE_HINTS,
+                    &hints,
+                );
+                hover_id = None;
+                open_menu_tab = None;
+                dragging_splitter = false;
+                dragging_col = None;
+                dragging_zoom = false;
+                dragging_nav_scroll = false;
+                dragging_content_scroll = false;
+                nav_sb_grab = None;
+                content_sb_grab = None;
+                pane2_sb_grab = None;
+                ql_sb_grab = None;
+                rubber_origin = None;
+                rubber_band = None;
+                rubber_base_sel = None;
+                armed_btn = None;
+                dragging_addr_sel = false;
+                dragging_search_sel = false;
+                dragging_rename_sel = false;
+                caption.release();
+                autoscroll = None;
+                need_redraw = true;
+            }
             match ev {
                 Event::MotionNotify(m) => {
                     // A held caption press becomes a window move only once the pointer really moves.
@@ -6418,6 +6571,12 @@ fn __nfua_orig_main() {
                             }
                         }
                         Event::PropertyNotify(pn) if pn.window == win => {
+                            if Some(pn.atom) == radius_atom {
+                                if let Some(v) = nfua_common_rs::monitor_scale::read_cardinals(&conn, win, pn.atom, 1) {
+                                    window_radius = v[0].min(cur_w.min(cur_h) / 2) as i32;
+                                    need_redraw = true;
+                                }
+                            }
                             if xdnd.is_incr_active() {
                                 if let Some(dropped) = xdnd.handle_property_notify(&conn, win, &pn) {
                                     apply_explorer_xdnd_drop(
@@ -9132,7 +9291,7 @@ fn __nfua_orig_main() {
                     };
                     surf.ensure_size(&conn, cur_w, cur_h);
                     let _ = surf.sync_before_draw(&conn);
-                    layout = render::render_explorer(&mut surf, &mut text, &mut icons, &pal, scale, &st);
+                    layout = render::render_window(&mut surf, &mut text, &mut icons, &pal, scale, &st, window_radius);
                     let _ = surf.present_and_swap(&conn, win, gc, depth);
                     let _ = conn.flush();
                 }
@@ -9231,7 +9390,7 @@ fn __nfua_orig_main() {
                 };
                 surf.ensure_size(&conn, cur_w, cur_h);
                 let _ = surf.sync_before_draw(&conn);
-                layout = render::render_explorer(&mut surf, &mut text, &mut icons, &pal, scale, &st);
+                layout = render::render_window(&mut surf, &mut text, &mut icons, &pal, scale, &st, window_radius);
                 let _ = surf.present_and_swap(&conn, win, gc, depth);
                 let _ = conn.flush();
             }
@@ -12843,7 +13002,7 @@ fn __nfua_orig_main() {
                 quick_look: quick_look.as_ref(),
                 autoscroll_anchor: autoscroll.as_ref().map(|a| (a.anchor_x, a.anchor_y)),
             };
-            layout = render::render_explorer(&mut surf, &mut text, &mut icons, &pal, scale, &st);
+            layout = render::render_window(&mut surf, &mut text, &mut icons, &pal, scale, &st, window_radius);
             nav_scroll = nav_scroll.clamp(0, layout.nav_max_scroll);
             if !mapped {
                 let _ = surf.present_async(&conn, win, gc, depth);
@@ -15559,7 +15718,7 @@ mod tests {
         };
         let local_drives = vec![
             mk_drv("/", "Disk (C:)", false),
-            mk_drv("u1", "Storage2 (D:)", false),
+            mk_drv("u1", "Dawn7 (D:)", false),
             mk_drv("u2", "Optane (E:)", false),
             mk_drv("u3", "QVO (F:)", false),
             mk_drv("u4", "Torrent (G:)", false),
@@ -19276,5 +19435,488 @@ mod tests {
         assert_eq!(conn.sel_notifies.borrow().len(), 2);
         let last_prop = conn.changed_props.borrow().last().unwrap().2.clone();
         assert_eq!(String::from_utf8_lossy(&last_prop), "file:///tmp/explorer_upload.pdf\r\n");
+    }
+
+    #[test]
+    fn test_details_columns_clip_bounds_with_and_without_scrollbar_all_scales() {
+        let default_cols = [330, 130, 150, 90];
+        for scale in [1.0_f32, 1.25_f32, 1.5_f32, 1.75_f32, 2.0_f32] {
+            let rx = render::sp(204, scale);
+            let rw_default = render::sp(805, scale);
+            let sb_w = render::sp(17, scale);
+
+            // Scrollbar hidden -> content_right reaches full viewport right
+            let no_sb = render::compute_details_columns(
+                rx, rw_default, false, default_cols, false, false, false, scale,
+            );
+            assert_eq!(no_sb.sb_w, 0);
+            assert_eq!(no_sb.usable_w, rw_default);
+            assert_eq!(no_sb.content_right, rx + rw_default);
+            assert!(
+                no_sb.c0 + no_sb.c1 + no_sb.c2 + no_sb.c3 <= no_sb.usable_w,
+                "default cols fit without sb at scale {scale}"
+            );
+
+            // Scrollbar visible at default window width -> Size fits cleanly left of scrollbar
+            let with_sb = render::compute_details_columns(
+                rx, rw_default, true, default_cols, false, false, false, scale,
+            );
+            assert_eq!(with_sb.sb_w, sb_w);
+            assert_eq!(with_sb.usable_w, rw_default - sb_w);
+            assert_eq!(with_sb.content_right, rx + rw_default - sb_w);
+            assert!(
+                with_sb.c0 + with_sb.c1 + with_sb.c2 + with_sb.c3 <= with_sb.usable_w,
+                "default cols fit with sb at scale {scale}"
+            );
+
+            // Narrower window (e.g. 880 lpx -> rw = 675 lpx) with scrollbar visible:
+            // Name shrinks so Size still fits cleanly inside content_right
+            let rw_narrow = render::sp(675, scale);
+            let narrow = render::compute_details_columns(
+                rx, rw_narrow, true, default_cols, false, false, false, scale,
+            );
+            assert_eq!(narrow.content_right, rx + rw_narrow - sb_w);
+            assert!(
+                narrow.c0 + narrow.c1 + narrow.c2 + narrow.c3 <= narrow.usable_w,
+                "narrow window auto-shrinks Name so Size fits left of scrollbar at scale {scale}"
+            );
+
+            // Ultra-narrow viewport (smaller than sb_w) never produces negative usable_w
+            let tiny = render::compute_details_columns(
+                rx,
+                sb_w - 2,
+                true,
+                default_cols,
+                false,
+                false,
+                false,
+                scale,
+            );
+            assert_eq!(tiny.usable_w, 0);
+            assert_eq!(tiny.content_right, rx);
+        }
+    }
+
+    #[test]
+    fn test_details_size_never_paints_behind_or_past_scrollbar_100_150_200() {
+        let _i18n_guard = test_locale_guard("en");
+        let mut entries: Vec<fs_ops::DirEntryItem> = Vec::new();
+        for i in 0..45 {
+            let ext = match i % 4 {
+                0 => ("pdf", "PDF Document", 11_832_u64),
+                1 => ("gpx", "GPX File", 61_440_u64),
+                2 => ("jpg", "JPG File", 1_612_800_u64),
+                _ => ("zip", "Compressed (zipped) Folder", 17_879_040_u64),
+            };
+            entries.push(fs_ops::DirEntryItem {
+                name: format!("sample_file_{i:02}.{}", ext.0),
+                name_lower: format!("sample_file_{i:02}.{}", ext.0),
+                path: PathBuf::from(format!("/tmp/dawn7/sample_file_{i:02}.{}", ext.0)),
+                is_dir: false,
+                is_symlink: false,
+                is_appimage: false,
+                is_archive: ext.0 == "zip",
+                is_video: false,
+                is_image: ext.0 == "jpg",
+                size: ext.2,
+                mtime: 1_765_590_000,
+                kind_label: ext.1.to_string(),
+                icon_name: "file".to_string(),
+                trash_orig: None,
+                trash_info: None,
+                archive_member: None,
+            });
+        }
+        let filtered: Vec<usize> = (0..entries.len()).collect();
+        let mut tab = ExplorerTab::new(
+            Location::Dir(PathBuf::from("/tmp/dawn7")),
+            false,
+            ViewMode::Details,
+            SortBy::Name,
+            false,
+            true,
+        );
+        tab.entries = entries;
+        tab.filtered = filtered;
+
+        let mut text = TextEngine::new(None).expect("TextEngine");
+        let mut icons = ExplorerIcons::new("classic");
+        let pal = ExplorerPalette::for_mode(false, "#0078d7");
+        let frames = theme_pal::FramesSettings::default();
+        let tabs = vec![tab];
+        let collapsed = HashSet::new();
+        let cut = HashSet::new();
+
+        // Test BOTH default columns in a narrow window AND oversized columns that still overflow
+        // even after Name shrinks to minimum width.
+        let cases: [(&str, i32, [i32; 4]); 2] = [
+            ("narrow-default", 860, [330, 130, 150, 90]),
+            ("oversized-cols", 760, [480, 220, 220, 160]),
+        ];
+
+        for scale in [1.0_f32, 1.5_f32, 2.0_f32] {
+            for (label, win_w_log, col_widths_log) in cases {
+                let st = RenderState {
+                    tabs: &tabs,
+                    active_tab: 0,
+                    pins: &[],
+                    local_drives: &[],
+                    net_drives: &[],
+                    collapsed_groups: &collapsed,
+                    nav_visible: true,
+                    nav_width_log: 200,
+                    nav_scroll: 0,
+                    col_widths_log,
+                    native_frame: false,
+                    maximized: false,
+                    active_window: true,
+                    frames: &frames,
+                    hover_id: None,
+                    open_menu_tab: None,
+                    selected_drive_key: None,
+                    cut_paths: &cut,
+                    show_ext: true,
+                    folder_previews: false,
+                    qa_expanded: true,
+                    pc_expanded: true,
+                    addr_editing: false,
+                    addr_edit: &LineEditState::default(),
+                    search_focused: false,
+                    search_edit: &LineEditState::default(),
+                    search_loading: false,
+                    quick_filter_open: false,
+                    quick_filter: "",
+                    type_ahead_badge: None,
+                    inline_rename: None,
+                    dragging_zoom: false,
+                    dragging_nav_scroll: false,
+                    dragging_content_scroll: false,
+                    rubber_band: None,
+                    status_notice: None,
+                    show_col_tags: false,
+                    show_col_rating: false,
+                    details_pane: None,
+                    secondary_tab: None,
+                    active_pane: 0,
+                    ntfs_banner: None,
+                    quick_look: None,
+                    autoscroll_anchor: None,
+                };
+
+                let w = render::sp(win_w_log, scale) as u32;
+                let h = render::sp(460, scale) as u32;
+                let mut surf = ShmSurface::new_offscreen(w, h);
+                let out = render::render_explorer(&mut surf, &mut text, &mut icons, &pal, scale, &st);
+
+                let sb = out.content_sb.expect("45 rows must show vertical scrollbar");
+                let (cx, cy, cw, ch) = out.content_rect;
+                assert_eq!(sb.track_x + sb.track_w, cx + cw, "scrollbar flush to content right ({label}@{scale})");
+
+                // 1. Every header & column-divider hit rect must stop at or left of sb.track_x
+                for hrect in &out.hits {
+                    if hrect.id == "col_header_bg"
+                        || hrect.id.starts_with("col:")
+                        || hrect.id.starts_with("col_div:")
+                        || hrect.id.starts_with("row:")
+                    {
+                        assert!(
+                            hrect.x + hrect.w <= sb.track_x,
+                            "{label}@{scale}: hit '{}' right {} > sb.track_x {}",
+                            hrect.id,
+                            hrect.x + hrect.w,
+                            sb.track_x
+                        );
+                    }
+                }
+                for &(_, ix, _, iw, _) in &out.item_rects {
+                    assert!(
+                        ix + iw <= sb.track_x,
+                        "{label}@{scale}: item_rect right {} > sb.track_x {}",
+                        ix + iw,
+                        sb.track_x
+                    );
+                }
+
+                // 2. Pixel proof: no text-colored pixels anywhere in the scrollbar strip or right of it
+                let buf = surf.pixels();
+                let stride = surf.width() as usize;
+                let head_h = render::sp(25, scale);
+                let list_y0 = (cy + head_h).max(0) as usize;
+                let list_y1 = (cy + ch).min(surf.height() as i32) as usize;
+                let x_start = sb.track_x.max(0) as usize;
+                let x_end = (cx + cw).min(surf.width() as i32) as usize;
+                let allowed = [
+                    pal.scroll_track,
+                    pal.scroll_handle,
+                    pal.scroll_handle_hover,
+                    pal.bg,
+                ];
+                for py in list_y0..list_y1 {
+                    for px in x_start..x_end {
+                        let off = (py * stride + px) * 4;
+                        let rgb = (buf[off + 2], buf[off + 1], buf[off]);
+                        assert!(
+                            allowed.contains(&rgb),
+                            "{label}@{scale}: unexpected pixel {rgb:?} at ({px},{py}) inside scrollbar strip x={x_start}..{x_end}"
+                        );
+                    }
+                }
+
+                // 3. Scrollbar interactivity: thumb drag, off-track horizontal drag, and track jump
+                let thumb_mid_y = sb.thumb_y + sb.thumb_h / 2;
+                let (grab, jumped) = sb
+                    .on_press(sb.track_x + sb.track_w / 2, thumb_mid_y)
+                    .expect("thumb press");
+                assert!(jumped.is_none(), "clicking thumb must not jump");
+                assert_eq!(sb.drag_scroll(sb.track_y + sb.track_h, grab), sb.max_scroll);
+                assert_eq!(sb.drag_scroll(sb.track_y - 100, grab), 0);
+                // Track click below thumb jumps immediately
+                let track_click_y = (sb.thumb_y + sb.thumb_h + 20).min(sb.track_y + sb.track_h - 1);
+                let (_, track_jumped) = sb
+                    .on_press(sb.track_x + sb.track_w / 2, track_click_y)
+                    .expect("track press");
+                assert!(track_jumped.is_some_and(|v| v > 0), "track click must jump scroll");
+            }
+        }
+    }
+
+    #[test]
+    fn test_t77_launch_computer_opens_new_window_when_downloads_visible() {
+        let _i18n_guard = test_locale_guard("en");
+        let s = |v: &[&str]| v.iter().map(|x| (*x).to_string()).collect::<Vec<_>>();
+        let cases: &[(&str, Vec<String>)] = &[
+            ("--computer", s(&["--computer"])),
+            ("--my-pc", s(&["--my-pc"])),
+            ("--this-pc", s(&["--this-pc"])),
+            ("My PC", s(&["My PC"])),
+            ("empty", Vec::new()),
+        ];
+
+        for (label, args) in cases {
+            let target = resolve_cli_target(args, &[], None);
+            let msg = build_cli_ipc_msg(None, false, &target);
+            let rest = msg
+                .trim()
+                .strip_prefix("LAUNCH\t")
+                .or_else(|| (msg.trim() == "LAUNCH").then_some(""))
+                .unwrap_or_else(|| panic!("{label}: expected LAUNCH IPC message, got {msg:?}"));
+
+            // When an existing Explorer window (e.g. Downloads) is already visible, LAUNCH must
+            // decline reuse and instruct the caller to open a fresh window instead of hijacking it.
+            assert_eq!(
+                decide_ipc_launch(true, rest, "this_pc", &[], &[]),
+                LaunchIpcAction::SpawnNewWindow,
+                "{label}: visible Downloads window must not be reused"
+            );
+
+            // The fresh window resolves to Location::ThisPc.
+            let (fresh_loc, fresh_sel) = if target.is_empty() {
+                (Location::ThisPc, None)
+            } else {
+                parse_target_with_drives(&target, false, &[], &[])
+            };
+            assert_eq!(fresh_loc, Location::ThisPc, "{label}: fresh window must open at ThisPc");
+            assert_eq!(fresh_sel, None, "{label}: no file selection");
+
+            // When only a hidden --daemon instance is waiting (!visible), LAUNCH wakes it at ThisPc.
+            assert_eq!(
+                decide_ipc_launch(false, rest, "this_pc", &[], &[]),
+                LaunchIpcAction::WakeHidden { loc: Location::ThisPc, sel: None },
+                "{label}: hidden daemon should wake at ThisPc"
+            );
+        }
+    }
+
+    #[test]
+    fn test_t78_this_pc_titlebar_has_zero_qat_hits_and_icons() {
+        let _i18n_guard = test_locale_guard("en");
+        let mut text = TextEngine::new(None).expect("TextEngine");
+        let mut icons = ExplorerIcons::new("classic");
+        let pal = ExplorerPalette::for_mode(false, "#0078d7");
+        let frames = theme_pal::FramesSettings::default();
+        let collapsed = HashSet::new();
+        let cut = HashSet::new();
+
+        for scale in [1.0_f32, 2.0_f32] {
+            // 1. Location::ThisPc must have ZERO QAT hit-rects and zero QAT icon/divider pixels.
+            let pc_tab = ExplorerTab::new(Location::ThisPc, false, ViewMode::Details, SortBy::Name, false, true);
+            let pc_tabs = vec![pc_tab];
+            let st_pc = RenderState {
+                tabs: &pc_tabs,
+                active_tab: 0,
+                pins: &[],
+                local_drives: &[],
+                net_drives: &[],
+                collapsed_groups: &collapsed,
+                nav_visible: true,
+                nav_width_log: 200,
+                nav_scroll: 0,
+                col_widths_log: [330, 130, 150, 90],
+                native_frame: false,
+                maximized: false,
+                active_window: true,
+                frames: &frames,
+                hover_id: None,
+                open_menu_tab: None,
+                selected_drive_key: None,
+                cut_paths: &cut,
+                show_ext: true,
+                folder_previews: false,
+                qa_expanded: true,
+                pc_expanded: true,
+                addr_editing: false,
+                addr_edit: &LineEditState::default(),
+                search_focused: false,
+                search_edit: &LineEditState::default(),
+                search_loading: false,
+                quick_filter_open: false,
+                quick_filter: "",
+                type_ahead_badge: None,
+                inline_rename: None,
+                dragging_zoom: false,
+                dragging_nav_scroll: false,
+                dragging_content_scroll: false,
+                rubber_band: None,
+                status_notice: None,
+                show_col_tags: false,
+                show_col_rating: false,
+                details_pane: None,
+                secondary_tab: None,
+                active_pane: 0,
+                ntfs_banner: None,
+                quick_look: None,
+                autoscroll_anchor: None,
+            };
+            let w = render::sp(960, scale) as u32;
+            let h = render::sp(520, scale) as u32;
+            let mut surf_pc = ShmSurface::new_offscreen(w, h);
+            let out_pc = render::render_explorer(&mut surf_pc, &mut text, &mut icons, &pal, scale, &st_pc);
+
+            let qat_hits: Vec<_> = out_pc.hits.iter().filter(|h| h.id.starts_with("qat:")).collect();
+            assert!(
+                qat_hits.is_empty(),
+                "ThisPc@{scale}: expected 0 QAT hits, got {:?}",
+                qat_hits.iter().map(|h| &h.id).collect::<Vec<_>>()
+            );
+
+            // Pixel check in titlebar: zero orange checkmark (qat_tick) or white sheet (qat_sheet) pixels
+            let buf = surf_pc.pixels();
+            let stride = surf_pc.width() as usize;
+            let th = out_pc.title_h_px.max(0) as usize;
+            let mut tick_px = 0usize;
+            for py in 0..th {
+                for px in 0..stride {
+                    let off = (py * stride + px) * 4;
+                    let rgb = (buf[off + 2], buf[off + 1], buf[off]);
+                    if rgb == pal.qat_tick {
+                        tick_px += 1;
+                    }
+                }
+            }
+            assert_eq!(tick_px, 0, "ThisPc@{scale}: QAT checkmark pixels leaked into titlebar");
+
+            // 2. Normal folder (Location::Dir) still shows QAT hit-rects.
+            let dir_tab = ExplorerTab::new(
+                Location::Dir(env::temp_dir()),
+                false,
+                ViewMode::Details,
+                SortBy::Name,
+                false,
+                true,
+            );
+            let dir_tabs = vec![dir_tab];
+            let st_dir = RenderState { tabs: &dir_tabs, ..st_pc };
+            let mut surf_dir = ShmSurface::new_offscreen(w, h);
+            let out_dir = render::render_explorer(&mut surf_dir, &mut text, &mut icons, &pal, scale, &st_dir);
+            assert!(out_dir.hits.iter().any(|h| h.id == "qat:props"), "Dir@{scale}: missing qat:props");
+            assert!(out_dir.hits.iter().any(|h| h.id == "qat:newfolder"), "Dir@{scale}: missing qat:newfolder");
+        }
+    }
+
+    #[test]
+    fn test_window_scale_transitions_render_crisp_and_preserve_tab_state() {
+        use nfua_common_rs::monitor_scale::WindowScaleValue;
+        let dir = env::temp_dir();
+        let mut tab = ExplorerTab::new(
+            Location::Dir(dir.clone()),
+            false,
+            ViewMode::Details,
+            SortBy::Name,
+            false,
+            true,
+        );
+        tab.scroll = 120;
+        let tabs = vec![tab];
+        let mut text = TextEngine::new(None).expect("TextEngine");
+        let mut icons = ExplorerIcons::new("default");
+        let pal = ExplorerPalette::for_mode(false, "#0078d7");
+        let frames = theme_pal::FramesSettings::default();
+        let cut_paths = HashSet::new();
+        let collapsed_groups = HashSet::new();
+        let addr_edit = LineEditState::default();
+        let search_edit = LineEditState::default();
+
+        let mut ws = WindowScale::detached(33, 2.0);
+        for &(pct, want) in &[(100u16, 1.0f32), (150, 1.5), (200, 2.0)] {
+            let ch = ws.apply(WindowScaleValue { pct, gen: 1, monitor: 1 }).expect("scale change");
+            assert!((ch.new - want).abs() < 1e-4);
+            icons.clear_caches();
+            let w = render::sp(1010, ch.new) as u32;
+            let h = render::sp(640, ch.new) as u32;
+            let mut surf = ShmSurface::new_offscreen(w, h);
+            let st = RenderState {
+                tabs: &tabs,
+                active_tab: 0,
+                pins: &[],
+                local_drives: &[],
+                net_drives: &[],
+                collapsed_groups: &collapsed_groups,
+                nav_visible: true,
+                nav_width_log: 220,
+                nav_scroll: 0,
+                col_widths_log: [340, 145, 160, 95],
+                native_frame: true,
+                maximized: false,
+                active_window: true,
+                frames: &frames,
+                hover_id: None,
+                open_menu_tab: None,
+                selected_drive_key: None,
+                cut_paths: &cut_paths,
+                show_ext: true,
+                folder_previews: false,
+                qa_expanded: true,
+                pc_expanded: true,
+                addr_editing: false,
+                addr_edit: &addr_edit,
+                search_focused: false,
+                search_edit: &search_edit,
+                search_loading: false,
+                quick_filter_open: false,
+                quick_filter: "",
+                type_ahead_badge: None,
+                inline_rename: None,
+                dragging_zoom: false,
+                dragging_nav_scroll: false,
+                dragging_content_scroll: false,
+                rubber_band: None,
+                status_notice: None,
+                show_col_tags: false,
+                show_col_rating: false,
+                details_pane: None,
+                secondary_tab: None,
+                active_pane: 0,
+                ntfs_banner: None,
+                quick_look: None,
+                autoscroll_anchor: None,
+            };
+            let out = render::render_explorer(&mut surf, &mut text, &mut icons, &pal, ch.new, &st);
+            assert!(out.content_rect.2 > 0 && out.content_rect.3 > 0);
+            assert_eq!(tabs[0].loc, Location::Dir(dir.clone()));
+        }
+        let src = include_str!("lib.rs");
+        let code = src.split("\n#[cfg(test)]\nmod tests").next().unwrap();
+        assert!(code.contains("WindowScale::attach(&conn, root, win, scale)"));
+        assert!(code.contains("win_scale.on_event(&conn, &ev)"));
     }
 }

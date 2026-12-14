@@ -10,6 +10,7 @@ use std::process::{Command, Stdio};
 
 use nfua_common_rs::cli::{KeySpec, KeyTable};
 use nfua_common_rs::config;
+use nfua_common_rs::glass::{self, GlassConfig};
 use nfua_common_rs::modern_ui::{current_palette_id, ModernPaletteId};
 use nfua_common_rs::paths::{self, XdgKind};
 use nfua_common_rs::theme::{self, UiStyle};
@@ -62,6 +63,29 @@ pub fn own_key_table() -> KeyTable {
                 "high_sep_graphite",
             ],
             "Modern UI dark color palette: titanium_neon, oled_obsidian, midnight_cobalt, carbon_pitch, velvet_abyss, or high_sep_graphite",
+        ),
+    );
+    t.insert(
+        "glass_enabled",
+        KeySpec::bool(
+            false,
+            "enable optional uncomposited glass transparency across taskbar, menus, and shell flyouts",
+        ),
+    );
+    t.insert(
+        "glass_strength",
+        KeySpec::word(
+            "balanced",
+            &["subtle", "balanced", "frosted"],
+            "uncomposited glass blur strength: subtle, balanced, or frosted",
+        ),
+    );
+    t.insert(
+        "glass_live_wallpaper",
+        KeySpec::word(
+            "live144hz",
+            &["live144hz", "static_snapshot"],
+            "live wallpaper glass mode: live144hz (tracks live wallpapers, auto-pauses in fullscreen) or static_snapshot",
         ),
     );
     t
@@ -543,6 +567,30 @@ pub fn write_modern_palette(palette: ModernPaletteId) -> Result<(), String> {
     )
     .map_err(|e| e.to_string())?;
     notify_frames();
+    Ok(())
+}
+
+/// Read current uncomposited glass transparency config from `~/.config/nfua/shell/theme.json`.
+pub fn read_glass_config() -> GlassConfig {
+    glass::current_config()
+}
+
+/// Atomically persist glass transparency config into `~/.config/nfua/shell/theme.json` while
+/// preserving all sibling keys, and live-reload running shell daemons outside test sandboxes.
+pub fn write_glass_config(cfg: GlassConfig) -> Result<(), String> {
+    glass::write_config_to(&theme::theme_file(), cfg)?;
+    if !is_sandboxed() {
+        notify_frames();
+        for daemon in [
+            "nfua-desktop",
+            "nfua-taskbar",
+            "nfua-startmenu",
+            "nfua-actioncenter",
+            "nfua-search-ui",
+        ] {
+            run_detached(daemon, &["--reload"]);
+        }
+    }
     Ok(())
 }
 

@@ -18,9 +18,10 @@ use nfua_common_rs::context_menu::{show_context_menu_with_expose, MenuItem, Menu
 use nfua_common_rs::i18n;
 use nfua_common_rs::icon_loader::IconLoader;
 use nfua_common_rs::inotify::FileWatcher;
+use nfua_common_rs::monitor_scale::WindowScale;
 use nfua_common_rs::paths;
 use nfua_common_rs::shm_surface::{
-    self, PhysicalKeys, ShmSurface, XK_ESCAPE, XK_RETURN, XK_SPACE, XK_TAB,
+    PhysicalKeys, ShmSurface, XK_ESCAPE, XK_RETURN, XK_SPACE, XK_TAB,
 };
 use nfua_common_rs::text::{FontRole, TextEngine};
 use nfua_common_rs::theme::{self, ThemeCache, ThemeMode};
@@ -359,7 +360,7 @@ impl UiCtx {
         let scale = shares::env_opt("SCALE")
             .and_then(|s| s.parse::<f32>().ok())
             .filter(|s| s.is_finite() && (0.5..=4.0).contains(s))
-            .unwrap_or_else(|| shm_surface::detect_scale_strict(Some(conn), screen_num));
+            .unwrap_or_else(|| WindowScale::guess(conn, screen_num, None));
         let cfg = nfua_common_rs::config::read(&shares::settings_path());
         let theme_setting = cfg
             .get("theme")
@@ -600,6 +601,7 @@ fn open_dialog_window(
     window_geom::set_window_title(conn, win.window, title);
     window_geom::set_wm_class(conn, win.window, shares::APP, "NfuaSharing");
     icons::set_window_icon(conn, win.window, icons_ld);
+    let _ = WindowScale::attach(conn, win.root, win.window, scale);
     Ok((
         DlgWin {
             window: win.window,

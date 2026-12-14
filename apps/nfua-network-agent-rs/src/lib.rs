@@ -55,6 +55,30 @@ use crate::secret_modal::{ModalOutcome, SecretModalView};
 use crate::state::{NetState, SecretReply, SecretReq};
 
 const APP: &str = "nfua-network-agent";
+const MODAL_GRAB_TIMEOUT: Duration = Duration::from_secs(5);
+const MODAL_GRAB_WAITING_MSG: &str = "Waiting for secure keyboard focus…";
+
+/// Gate password modal keyboard input: never accept typed secret characters unless either
+/// running in standalone preview mode, holding an exclusive X11 keyboard grab, or cancelling
+/// via Escape.
+pub(crate) fn should_accept_modal_key(standalone: bool, has_kb_grab: bool, ks: u32) -> bool {
+    standalone || has_kb_grab || ks == nfua_common_rs::shm_surface::XK_ESCAPE
+}
+
+fn acquire_modal_keyboard_grab<'a>(
+    conn: &'a RustConnection,
+    win: u32,
+) -> Option<KeyboardGrabGuard<'a, RustConnection>> {
+    for attempt in 0..5 {
+        if let Ok(Some(g)) = KeyboardGrabGuard::acquire(conn, win, true) {
+            return Some(g);
+        }
+        if attempt < 4 {
+            std::thread::sleep(Duration::from_millis(15));
+        }
+    }
+    None
+}
 
 static STOP: AtomicBool = AtomicBool::new(false);
 static WAKE_W_FD: AtomicI32 = AtomicI32::new(-1);
@@ -380,6 +404,7 @@ fn run_loop(opts: RuntimeOpts) -> i32 {
         }
     });
     let mut modal: Option<SecretModalView> = None;
+    let mut modal_grab_deadline: Option<Instant> = None;
     let mut active_view = ActiveView::Hidden;
     let mut win_x = 0i32;
     let mut win_y = 0i32;
@@ -569,7 +594,18 @@ fn run_loop(opts: RuntimeOpts) -> i32 {
         if standalone {
             None
         } else {
-            KeyboardGrabGuard::acquire(&conn, win, true).ok().flatten()
+            let grab = acquire_modal_keyboard_grab(&conn, win);
+            if grab.is_none() {
+                modal.error_msg = MODAL_GRAB_WAITING_MSG.to_string();
+                let (mw2, mh2) = modal.measure(te, scale);
+                surface.ensure_size(&conn, mw2, mh2);
+                modal.render(surface, te, scale, theme_override);
+                let _ = surface.present(&conn, win, gc, depth);
+                let _ = conn.flush();
+            } else if modal.error_msg == MODAL_GRAB_WAITING_MSG {
+                modal.error_msg.clear();
+            }
+            grab
         }
     };
 
@@ -1030,6 +1066,9 @@ fn run_loop(opts: RuntimeOpts) -> i32 {
                             }
                         }
                         ActiveView::SecretModal => {
+                            if !should_accept_modal_key(opts.standalone, kb_grab.is_some(), ks) {
+                                continue;
+                            }
                             if let Some(ref mut mv) = modal {
                                 match mv.handle_key_text(ks, latin, ctrl) {
                                     ModalOutcome::Repaint => need_relayout = true,
@@ -1390,10 +1429,46 @@ fn run_loop(opts: RuntimeOpts) -> i32 {
                 }
                 ActiveView::SecretModal => {
                     if kb_grab.is_none() {
+                        let deadline = *modal_grab_deadline
+                            .get_or_insert_with(|| Instant::now() + MODAL_GRAB_TIMEOUT);
                         kb_grab = KeyboardGrabGuard::acquire(&conn, win, true).ok().flatten();
+                        if kb_grab.is_some() {
+                            modal_grab_deadline = None;
+                            if let Some(ref mut mv) = modal {
+                                if mv.error_msg == MODAL_GRAB_WAITING_MSG {
+                                    mv.error_msg.clear();
+                                    ensure_text_engine(&mut text_engine);
+                                    if let Some(ref mut te) = text_engine {
+                                        let (mw2, mh2) = mv.measure(te, scale);
+                                        surface.ensure_size(&conn, mw2, mh2);
+                                        mv.render(&mut surface, te, scale, theme_override);
+                                        let _ = surface.present(&conn, win, gc, depth);
+                                        let _ = conn.flush();
+                                    }
+                                }
+                            }
+                        } else if Instant::now() >= deadline {
+                            modal_grab_deadline = None;
+                            hide_all(
+                                &conn,
+                                &mut surface,
+                                &mut kb_grab,
+                                &mut ptr_grab,
+                                &mut cursors,
+                                &mut flyout,
+                                &mut modal,
+                                &mut active_view,
+                                Some(SecretReply::AgentCanceled),
+                                &queue,
+                            );
+                        }
+                    } else {
+                        modal_grab_deadline = None;
                     }
                 }
-                ActiveView::Hidden => {}
+                ActiveView::Hidden => {
+                    modal_grab_deadline = None;
+                }
             }
         }
 
@@ -1723,5 +1798,18 @@ mod tests {
             }
             _ => panic!("expected Values"),
         }
+    }
+
+    #[test]
+    fn test_secret_modal_blocks_typing_without_keyboard_grab() {
+        let esc = nfua_common_rs::shm_surface::XK_ESCAPE;
+        // Normal daemon mode without keyboard grab: block secret characters, allow Escape.
+        assert!(!should_accept_modal_key(false, false, 'a' as u32));
+        assert!(!should_accept_modal_key(false, false, 0xff0d));
+        assert!(should_accept_modal_key(false, false, esc));
+        // With keyboard grab acquired: allow all typing.
+        assert!(should_accept_modal_key(false, true, 'a' as u32));
+        // Standalone preview mode: allow typing.
+        assert!(should_accept_modal_key(true, false, 'a' as u32));
     }
 }

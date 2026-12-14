@@ -10,7 +10,7 @@ use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-const SEATS: &[&str] = &["Seat:*", "SeatDefaults"];
+const SEATS: &[&str] = &["Seat:*", "SeatDefaults", "Seat:seat0"];
 
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct EffectiveAutologin {
@@ -70,7 +70,23 @@ fn read_seat_items(path: &Path) -> Vec<(String, String)> {
         .collect()
 }
 
-pub fn files() -> Vec<PathBuf> {
+pub fn nfua_dm_dir() -> Option<PathBuf> {
+    if let Ok(v) = env::var("NFUA_ACCOUNTS_NFUA_DM_DIR") {
+        if !v.is_empty() {
+            return Some(PathBuf::from(v));
+        }
+    }
+    // Keep LightDM-only unit tests isolated from the host's `/etc/nfua-dm`.
+    if env::var("NFUA_ACCOUNTS_LIGHTDM_DIR")
+        .ok()
+        .is_some_and(|s| !s.is_empty())
+    {
+        return None;
+    }
+    Some(PathBuf::from("/etc/nfua-dm"))
+}
+
+fn lightdm_files() -> Vec<PathBuf> {
     let d = lightdm_dir();
     let conf_d = d.join("lightdm.conf.d");
     let mut conf_files = Vec::new();
@@ -85,6 +101,34 @@ pub fn files() -> Vec<PathBuf> {
     conf_files.sort();
     conf_files.push(d.join("lightdm.conf"));
     conf_files
+}
+
+fn nfua_dm_files() -> Vec<PathBuf> {
+    let Some(d) = nfua_dm_dir() else {
+        return Vec::new();
+    };
+    let mut out = vec![d.join("nfua-dm.conf")];
+    let conf_d = d.join("nfua-dm.conf.d");
+    let mut dropins = Vec::new();
+    if let Ok(rd) = fs::read_dir(&conf_d) {
+        for entry in rd.flatten() {
+            let p = entry.path();
+            if p.extension().and_then(|e| e.to_str()) == Some("conf") {
+                dropins.push(p);
+            }
+        }
+    }
+    dropins.sort();
+    out.extend(dropins);
+    out
+}
+
+pub fn files() -> Vec<PathBuf> {
+    // Authoritative precedence matching `nfua-dm-rs/src/config.rs`:
+    // LightDM first, then `/etc/nfua-dm/nfua-dm.conf`, then `/etc/nfua-dm/nfua-dm.conf.d/*.conf`.
+    let mut out = lightdm_files();
+    out.extend(nfua_dm_files());
+    out
 }
 
 pub fn effective() -> EffectiveAutologin {
@@ -103,11 +147,11 @@ pub fn effective() -> EffectiveAutologin {
 }
 
 pub fn blockers() -> Vec<String> {
-    let all = files();
-    let (conf_d_only, main_conf) = if all.len() > 1 {
-        (&all[..all.len() - 1], all.last())
+    let ldm = lightdm_files();
+    let (conf_d_only, main_conf) = if ldm.len() > 1 {
+        (&ldm[..ldm.len() - 1], ldm.last())
     } else {
-        (&[][..], all.last())
+        (&[][..], ldm.last())
     };
     let mut out = Vec::new();
     for path in conf_d_only {
@@ -127,6 +171,16 @@ pub fn blockers() -> Vec<String> {
             .any(|(sec, k, v)| sec == "Seat:*" && k == "autologin-user" && !v.is_empty())
         {
             out.push(main_path.to_string_lossy().into_owned());
+        }
+    }
+    // AccountsService does not edit `/etc/nfua-dm/nfua-dm.conf*`, so any non-empty
+    // `autologin-user` in nfua-dm config overrides AccountsService and is a blocker.
+    for path in nfua_dm_files() {
+        if read_seat_items(&path)
+            .iter()
+            .any(|(k, v)| k == "autologin-user" && !v.is_empty())
+        {
+            out.push(path.to_string_lossy().into_owned());
         }
     }
     out
@@ -250,6 +304,25 @@ mod tests {
         assert!(has_plaintext_login_keyring(&dir.join("home")));
         fs::write(kdir.join("login.keyring"), b"GnomeKeyring\n\r\0\n\x00\x00").unwrap();
         assert!(!has_plaintext_login_keyring(&dir.join("home")));
+
+        // nfua-dm.conf* takes precedence over LightDM and is reported as a blocker.
+        let nfua_dm = dir.join("nfua-dm");
+        let nfua_d = nfua_dm.join("nfua-dm.conf.d");
+        fs::create_dir_all(&nfua_d).unwrap();
+        fs::write(
+            nfua_dm.join("nfua-dm.conf"),
+            "[Seat:*]\nautologin-user=carol\nautologin-session=nfua-rust\n",
+        )
+        .unwrap();
+        env::set_var("NFUA_ACCOUNTS_NFUA_DM_DIR", &nfua_dm);
+        let eff_dm = effective();
+        assert_eq!(eff_dm.user, "carol");
+        assert_eq!(eff_dm.session, "nfua-rust");
+        assert!(blockers().iter().any(|b| b.ends_with("nfua-dm.conf")));
+        // Drop-in overrides nfua-dm.conf (matching nfua-dm-rs/src/config.rs).
+        fs::write(nfua_d.join("99-override.conf"), "[Seat:*]\nautologin-user=dave\n").unwrap();
+        assert_eq!(effective().user, "dave");
+        env::remove_var("NFUA_ACCOUNTS_NFUA_DM_DIR");
 
         env::remove_var("NFUA_ACCOUNTS_LIGHTDM_DIR");
         let _ = fs::remove_dir_all(&dir);

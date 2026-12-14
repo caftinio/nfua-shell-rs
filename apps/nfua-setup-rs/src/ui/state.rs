@@ -2087,11 +2087,11 @@ pub(crate) mod tests {
         SystemProbe {
             uefi: true,
             disks: vec![
-                disk("/dev/sdd", vec![part("/dev/sdd3", "vfat", G / 2, "EFI_SSD2", "EFI_SSD2", true), part("/dev/sdd4", "ext4", 100 * G, "", "SSD2_DATA", false)]),
+                disk("/dev/sdd", vec![part("/dev/sdd3", "vfat", G / 2, "EFI_QVO", "EFI_QVO", true), part("/dev/sdd4", "ext4", 100 * G, "", "QVO_DATA", false)]),
                 disk(
                     "/dev/sdb",
                     vec![
-                        part("/dev/sdb2", "vfat", G / 2, "EFI_USB", "EFI_USB", true),
+                        part("/dev/sdb2", "vfat", G / 2, "EFI_ARENA", "EFI_ARENA", true),
                         part("/dev/sdb3", "ext4", 150 * G, "", "NFUA_ARENA", false),
                         part("/dev/sdb4", "ext4", 150 * G, "", "CACHY_ARENA", false),
                     ],
@@ -2116,7 +2116,7 @@ pub(crate) mod tests {
         // 2+ ESPs: the replace EFI dropdown lets the user override
         let items = crate::ui::pages::dropdown_items(&w, Dropdown::ReplaceEfi);
         assert_eq!(items.len(), 2);
-        assert!(items.iter().any(|(p, d, sel)| p == "/dev/sdb2" && d.contains("EFI_USB") && *sel));
+        assert!(items.iter().any(|(p, d, sel)| p == "/dev/sdb2" && d.contains("EFI_ARENA") && *sel));
         crate::ui::pages::pick_dropdown(&mut w, Dropdown::ReplaceEfi, items.iter().position(|i| i.0 == "/dev/sdd3").unwrap());
         assert_eq!(w.efi_part.as_deref(), Some("/dev/sdd3"));
         assert_eq!(w.target_mode(), Some(TargetMode::ReplacePartition { root_part: "/dev/sdb3".into(), efi_part: Some("/dev/sdd3".into()) }));

@@ -337,6 +337,8 @@ pub struct GreeterModel {
     pub lang_filter: String,
     pub lang_scroll: usize,
     pub lang_highlight: usize,
+    pub lang_scrollbar: Option<nfua_common_rs::scrollbar::VScrollbar>,
+    pub lang_sb_drag: Option<(nfua_common_rs::scrollbar::VScrollbar, i32)>,
 
     pub state: ViewState,
     pub slide: f32, // 0.0 = clock curtain down, 1.0 = sign-in visible
@@ -395,6 +397,8 @@ impl GreeterModel {
             lang_filter: String::new(),
             lang_scroll: 0,
             lang_highlight: 0,
+            lang_scrollbar: None,
+            lang_sb_drag: None,
             state: ViewState::Lock,
             slide: 0.0,
             users: Vec::new(),
@@ -429,6 +433,38 @@ impl GreeterModel {
             fixed_time: None,
             rects: HashMap::new(),
         }
+    }
+
+    pub fn lang_sb_press(&mut self, mx: i32, my: i32) -> bool {
+        let Some(sb) = self.lang_scrollbar else {
+            return false;
+        };
+        let Some((grab, jumped)) = sb.on_press(mx, my) else {
+            return false;
+        };
+        self.lang_sb_drag = Some((sb, grab));
+        if let Some(ns) = jumped {
+            self.lang_scroll = ns as usize;
+        }
+        true
+    }
+
+    pub fn lang_sb_drag(&mut self, my: i32) -> bool {
+        if self.open_menu != OpenMenu::Language {
+            self.lang_sb_drag = None;
+            return false;
+        }
+        let Some((sb, grab)) = self.lang_sb_drag else {
+            return false;
+        };
+        let ns = sb.drag_scroll(my, grab) as usize;
+        let changed = ns != self.lang_scroll;
+        self.lang_scroll = ns;
+        changed
+    }
+
+    pub fn lang_sb_release(&mut self) -> bool {
+        self.lang_sb_drag.take().is_some()
     }
 
     /// Text of the Wrong / Notice view: the notice, the PAM message, or the localized
@@ -588,6 +624,10 @@ impl GreeterModel {
     /// Recompute all interactive hit rectangles for the current layout (independent of band).
     pub fn recompute_rects(&mut self, text: &mut TextEngine) {
         self.rects.clear();
+        self.lang_scrollbar = None;
+        if self.open_menu != OpenMenu::Language {
+            self.lang_sb_drag = None;
+        }
         if self.slide <= 0.0 {
             return;
         }
@@ -766,6 +806,29 @@ impl GreeterModel {
                         self.rects.insert(format!("lang:{}", meta.code), ir);
                     }
                     if need_scroll {
+                        let track_x = mr.right() - self.px(10.0);
+                        let track_y = list_top + self.px(4.0);
+                        let track_w = self.px(4.0).max(3);
+                        let track_h = (vis as i32 * row_h - self.px(8.0)).max(20);
+                        let min_thumb = ((track_h as f32 * 0.12).round() as i32).max(12);
+                        let sb = nfua_common_rs::scrollbar::VScrollbar::from_counts(
+                            track_x,
+                            track_y,
+                            track_w,
+                            track_h,
+                            vis as i32,
+                            filtered.len() as i32,
+                            scroll as i32,
+                            min_thumb,
+                            self.px(14.0).max(track_w),
+                        );
+                        self.lang_scrollbar = sb;
+                        if let Some(sb) = sb {
+                            self.rects.insert(
+                                "langmenu_sb".to_string(),
+                                RectI::new(sb.hit_x, sb.track_y, sb.hit_w, sb.track_h),
+                            );
+                        }
                         let fy = mr.bottom() - ftr_h;
                         let half = mr.w / 2;
                         self.rects.insert(
@@ -2483,18 +2546,12 @@ fn paint_language_menu_band(
     // Visual scrollbar thumb + optional Up/Down footer buttons when > vis items
     let need_scroll = filtered.len() > vis;
     if need_scroll {
-        let track_x = mr.right() - model.px(10.0);
-        let track_y = mr.y + pad + hdr_h + model.px(4.0);
-        let row_h = model.px(34.0);
-        let track_h = (vis as i32 * row_h - model.px(8.0)).max(20);
-        let track = RectI::new(track_x, track_y, model.px(4.0).max(3), track_h);
-        band_fill_box(surf, track, band_y, 2, model.theme.border, 0.85);
-        let frac = (vis as f32 / filtered.len().max(1) as f32).clamp(0.12, 1.0);
-        let th = ((track_h as f32) * frac).round().max(12.0) as i32;
-        let max_s = filtered.len().saturating_sub(vis).max(1);
-        let ty = track_y + (((track_h - th) as f32) * (model.lang_scroll as f32 / max_s as f32)).round() as i32;
-        let thumb = RectI::new(track_x, ty, track.w, th);
-        band_fill_box(surf, thumb, band_y, 2, model.theme.accent, 0.95);
+        if let Some(sb) = model.lang_scrollbar {
+            let track = RectI::new(sb.track_x, sb.track_y, sb.track_w, sb.track_h);
+            band_fill_box(surf, track, band_y, 2, model.theme.border, 0.85);
+            let thumb = RectI::new(sb.track_x, sb.thumb_y, sb.track_w, sb.thumb_h);
+            band_fill_box(surf, thumb, band_y, 2, model.theme.accent, 0.95);
+        }
 
         let (ba, bd, _) = text.line_metrics(12.0, fscale, FontRole::UiBold);
         for (btn_key, glyph) in [("langmenu_up", "▲"), ("langmenu_down", "▼")] {
@@ -2958,4 +3015,40 @@ pub fn parse_fixed_time(raw: &str) -> Option<(u32, u32, u32, u32, u32)> {
     let wday = ((y_adj + y_adj / 4 - y_adj / 100 + y_adj / 400 + T[(m - 1) as usize] + d as i32)
         .rem_euclid(7)) as u32;
     Some((hh, mm, wday, m, d))
+}
+
+#[cfg(test)]
+mod scrollbar_tests {
+    use super::*;
+
+    #[test]
+    fn lang_picker_scrollbar_supports_thumb_drag_and_track_jump() {
+        let Some(mut text) = TextEngine::new(None) else {
+            return;
+        };
+        let mut model = GreeterModel::new(1920, 1080, 1.5, GreeterConfig::default());
+        model.state = ViewState::Signin;
+        model.slide = 1.0;
+        model.open_menu = OpenMenu::Language;
+        model.recompute_rects(&mut text);
+        let sb = model.lang_scrollbar.expect("language menu scrollbar");
+        assert!(sb.max_scroll > 0);
+        assert_eq!(model.hit(sb.track_x + 1, sb.thumb_y + 2).as_deref(), Some("langmenu_sb"));
+
+        // Press on thumb: no jump, smooth drag to end and back to top (even horizontally off-track)
+        assert!(model.lang_sb_press(sb.track_x + 1, sb.thumb_y + 2));
+        assert_eq!(model.lang_scroll, 0);
+        assert!(model.lang_sb_drag(sb.track_y + sb.track_h + 40));
+        assert_eq!(model.lang_scroll, sb.max_scroll as usize);
+        assert!(model.lang_sb_drag(sb.track_y - 40));
+        assert_eq!(model.lang_scroll, 0);
+        assert!(model.lang_sb_release());
+
+        // Press on lower track jumps immediately
+        model.recompute_rects(&mut text);
+        let sb2 = model.lang_scrollbar.expect("language menu scrollbar after reset");
+        assert!(model.lang_sb_press(sb2.hit_x + 1, sb2.track_y + sb2.track_h - 2));
+        assert!(model.lang_scroll > 0);
+        assert!(model.lang_sb_release());
+    }
 }

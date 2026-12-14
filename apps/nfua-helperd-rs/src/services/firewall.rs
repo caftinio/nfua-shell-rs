@@ -2102,23 +2102,89 @@ impl Firewall {
         Ok(id)
     }
 
-    fn add(&self, s: &mut State, cfg: &FwConfig, r: &Rule) -> Result<String> {
+    fn add(&self, s: &mut State, cfg: &FwConfig, r: &Rule, elevated: bool, risky_confirmed: bool) -> Result<String> {
+        self.check_target(r)?;
+        let profiles = self.profiles();
+        let now_risky = self.risky_rule(r);
+        let loopback = r.is_app_guard() && r.loopback;
+        let now_switch = rule_is_policy_weakening(r, &profiles) || now_risky || loopback;
+        if (!elevated && now_switch) || (!risky_confirmed && now_risky) {
+            return Err(HelperError::new(
+                crate::error::Kind::Refused,
+                "firewall policy changed during authorization: administrator confirmation is required",
+            ));
+        }
         let id = self.insert_rule(s, r)?;
         self.sync_nft(s, cfg, false)?;
         Ok(id)
     }
 
-    fn update(&self, s: &mut State, cfg: &FwConfig, id: &str, r: &Rule) -> Result<String> {
+    fn update(
+        &self,
+        s: &mut State,
+        cfg: &FwConfig,
+        id: &str,
+        r: &Rule,
+        elevated: bool,
+        risky_confirmed: bool,
+    ) -> Result<String> {
+        self.check_target(r)?;
         self.known_app(r)?;
         let id = self.resolve(s, id)?;
+        let profiles = self.profiles();
+        let now_risky = self.risky_rule(r);
+        let weakens = rule_is_policy_weakening(r, &profiles) || now_risky || (r.is_app_guard() && r.loopback);
+        let touches_blocking = s.rules.get(&id).is_some_and(|old| matches!(old.action.as_str(), "deny" | "reject"));
+        if (!elevated && (weakens || touches_blocking)) || (!risky_confirmed && now_risky) {
+            return Err(HelperError::new(
+                crate::error::Kind::Refused,
+                "firewall policy changed during authorization: administrator confirmation is required",
+            ));
+        }
         self.check_alias(s, r)?;
         s.rules.insert(id.clone(), r.clone());
         self.sync_nft(s, cfg, false)?;
         Ok(id)
     }
 
-    fn switch_rules(&self, s: &mut State, cfg: &FwConfig, ids: &[String], on: bool) -> Result<()> {
+    fn switch_rules(
+        &self,
+        s: &mut State,
+        cfg: &FwConfig,
+        ids: &[String],
+        on: bool,
+        elevated: bool,
+        risky_confirmed: bool,
+    ) -> Result<()> {
         let resolved: Vec<String> = ids.iter().map(|id| self.resolve(s, id)).collect::<Result<Vec<_>>>()?;
+        let profiles = self.profiles();
+        let now_risky = on
+            && resolved.iter().any(|id| {
+                s.rules
+                    .get(id)
+                    .is_some_and(|r| self.risky_rule(&Rule { enabled: true, ..r.clone() }))
+            });
+        let now_switch = now_risky
+            || resolved.iter().any(|id| {
+                let Some(r) = s.rules.get(id) else { return false };
+                if !on && matches!(r.action.as_str(), "deny" | "reject") {
+                    return true;
+                }
+                if on {
+                    let mut enabled_r = r.clone();
+                    enabled_r.enabled = true;
+                    if rule_is_policy_weakening(&enabled_r, &profiles) {
+                        return true;
+                    }
+                }
+                false
+            });
+        if (!elevated && now_switch) || (!risky_confirmed && now_risky) {
+            return Err(HelperError::new(
+                crate::error::Kind::Refused,
+                "firewall policy changed during authorization: administrator confirmation is required",
+            ));
+        }
         for id in &resolved {
             if on {
                 self.check_alias(s, &s.rules[id].clone())?;
@@ -2130,9 +2196,19 @@ impl Firewall {
         self.sync_nft(s, cfg, false)
     }
 
-    fn delete(&self, s: &mut State, cfg: &FwConfig, ids: &[String]) -> Result<()> {
+    fn delete(&self, s: &mut State, cfg: &FwConfig, ids: &[String], elevated: bool) -> Result<()> {
         // Look all of them up first: an unknown id deletes nothing.
         let found = ids.iter().map(|i| self.resolve(s, i)).collect::<Result<Vec<_>>>()?;
+        if !elevated
+            && found
+                .iter()
+                .any(|id| s.rules.get(id).is_some_and(|r| matches!(r.action.as_str(), "deny" | "reject")))
+        {
+            return Err(HelperError::new(
+                crate::error::Kind::Refused,
+                "firewall policy changed during authorization: administrator confirmation is required",
+            ));
+        }
         for id in found {
             s.rules.remove(&id);
             s.order.retain(|i| *i != id);
@@ -2224,12 +2300,47 @@ impl Firewall {
         self.sync_nft(s, cfg, false)
     }
 
-    fn allowed(&self, s: &mut State, cfg: &FwConfig, key: &str, profiles: &[String]) -> Result<()> {
+    fn allowed(&self, s: &mut State, cfg: &FwConfig, key: &str, profiles: &[String], elevated: bool) -> Result<()> {
+        let public = profiles.iter().any(|p| p == "public");
+        let private = profiles.iter().any(|p| p == "private");
         match key.split_once(':') {
-            Some(("app", name)) => self.allow_app(s, cfg, name, profiles),
+            Some(("app", name)) => {
+                if !elevated {
+                    let now_switch = public || (private && {
+                        let app_profs = self.profiles();
+                        app_profs.iter().find(|p| p.name == name).is_none_or(|p| {
+                            let ports = p.get("ports", "");
+                            ports.trim().is_empty() || is_wide_profile_ports(ports)
+                        })
+                    });
+                    if now_switch {
+                        return Err(HelperError::new(
+                            crate::error::Kind::Refused,
+                            "firewall policy changed during authorization: administrator confirmation is required",
+                        ));
+                    }
+                }
+                self.allow_app(s, cfg, name, profiles)
+            }
             Some(("rule", id)) => {
                 let id = self.resolve(s, id)?;
                 let mut r = s.rules[&id].clone();
+                if !elevated {
+                    let now_switch = public
+                        || matches!(r.action.as_str(), "deny" | "reject")
+                        || (private && {
+                            let mut sim = r.clone();
+                            sim.enabled = true;
+                            sim.profiles = profiles.to_vec();
+                            rule_is_policy_weakening(&sim, &self.profiles())
+                        });
+                    if now_switch {
+                        return Err(HelperError::new(
+                            crate::error::Kind::Refused,
+                            "firewall policy changed during authorization: administrator confirmation is required",
+                        ));
+                    }
+                }
                 r.enabled = !profiles.is_empty();
                 if r.enabled {
                     r.profiles = profiles.to_vec();
@@ -2347,32 +2458,25 @@ impl Firewall {
         self.reconcile_rules(s, cfg)
     }
 
-    /// Best-effort conntrack flush on real hosts when Kill Switch activates so pre-existing
+    /// Best-effort conntrack flush when Kill Switch activates so pre-existing
     /// non-VPN flows cannot bypass `chain output` via `ct state established,related accept`.
+    /// Routed through `self.runner` (`Tool::Conntrack`) for path pinning and test fencing.
     /// Returns `true` iff `conntrack -F` executed and exited 0.
     fn flush_conntrack_best_effort(&self) -> bool {
-        if self.cfg.root != std::path::Path::new("/") {
-            return false;
-        }
-        for bin in ["/usr/sbin/conntrack", "/sbin/conntrack"] {
-            if std::path::Path::new(bin).is_file() {
-                let ok = std::process::Command::new(bin)
-                    .arg("-F")
-                    .env_clear()
-                    .env("PATH", "/usr/sbin:/usr/bin:/sbin:/bin")
-                    .stdin(std::process::Stdio::null())
-                    .stdout(std::process::Stdio::null())
-                    .stderr(std::process::Stdio::null())
-                    .status()
-                    .is_ok_and(|st| st.success());
-                if !ok {
-                    eprintln!("nfua-helperd: firewall: {bin} -F failed; existing connections may persist");
-                }
-                return ok;
+        match self.runner.run(Tool::Conntrack, &["-F"]) {
+            Ok(out) if out.ok => true,
+            Ok(_) => {
+                eprintln!(
+                    "nfua-helperd: firewall: {} -F failed; existing connections may persist",
+                    Tool::Conntrack.path()
+                );
+                false
+            }
+            Err(_) => {
+                eprintln!("nfua-helperd: firewall: conntrack binary not found; existing connections may persist");
+                false
             }
         }
-        eprintln!("nfua-helperd: firewall: conntrack binary not found; existing connections may persist");
-        false
     }
 
     fn clear_kill_switch_state(s: &mut State) -> Option<Value> {
@@ -2825,20 +2929,19 @@ impl Service for Firewall {
             "GetVpnKillSwitch" => read(Box::new(move || self.live_kill_switch().map(|v| Reply::Text(v.to_string())))),
             "AddRule" => {
                 let rule = check_rule(&plain(args::<(Fields,)>(body)?.0))?;
-                self.check_target(&rule)?;
                 let profiles = self.profiles();
                 let risky = self.risky_rule(&rule);
                 let loopback = rule.is_app_guard() && rule.loopback;
-                let action = if rule_is_policy_weakening(&rule, &profiles) || risky || loopback { SWITCH } else { CHANGE };
+                let elevated = rule_is_policy_weakening(&rule, &profiles) || risky || loopback;
+                let action = if elevated { SWITCH } else { CHANGE };
                 Prepared::new(Access::Change(action), shown(&rule), move |_| {
-                    let work = |s: &mut State, cfg: &mut FwConfig| self.add(s, cfg, &rule);
+                    let work = |s: &mut State, cfg: &mut FwConfig| self.add(s, cfg, &rule, elevated, risky);
                     if risky { self.risky_change(work) } else { self.change(work) }.map(Reply::Text)
                 })
             }
             "UpdateRule" => {
                 let (id, raw): (String, Fields) = args(body)?;
                 let rule = check_rule(&plain(raw))?;
-                self.check_target(&rule)?;
                 let profiles = self.profiles();
                 let risky = self.risky_rule(&rule);
                 let weakens = rule_is_policy_weakening(&rule, &profiles) || risky || (rule.is_app_guard() && rule.loopback);
@@ -2846,9 +2949,10 @@ impl Service for Firewall {
                     Ok(s) => s.rules.get(&id).is_some_and(|old| matches!(old.action.as_str(), "deny" | "reject")),
                     Err(_) => true,
                 };
-                let action = if weakens || touches_blocking { SWITCH } else { CHANGE };
+                let elevated = weakens || touches_blocking;
+                let action = if elevated { SWITCH } else { CHANGE };
                 Prepared::new(Access::Change(action), json!({"id": brief(&id), "new": shown(&rule)}), move |_| {
-                    let work = |s: &mut State, cfg: &mut FwConfig| self.update(s, cfg, &id, &rule);
+                    let work = |s: &mut State, cfg: &mut FwConfig| self.update(s, cfg, &id, &rule, elevated, risky);
                     if risky { self.risky_change(work) } else { self.change(work) }.map(Reply::Text)
                 })
             }
@@ -2877,10 +2981,11 @@ impl Service for Firewall {
                     }),
                     Err(_) => true,
                 };
-                let action = if needs_switch { SWITCH } else { CHANGE };
+                let elevated = needs_switch;
+                let action = if elevated { SWITCH } else { CHANGE };
                 let log = json!({"ids": ids.iter().map(|i| brief(i)).collect::<Vec<_>>(), "enabled": on});
                 Prepared::new(Access::Change(action), log, move |_| {
-                    let work = |s: &mut State, cfg: &mut FwConfig| self.switch_rules(s, cfg, &ids, on);
+                    let work = |s: &mut State, cfg: &mut FwConfig| self.switch_rules(s, cfg, &ids, on, elevated, risky);
                     if risky { self.risky_change(work) } else { self.change(work) }.map(empty)
                 })
             }
@@ -2893,9 +2998,12 @@ impl Service for Firewall {
                     }),
                     Err(_) => true,
                 };
-                let action = if touches_blocking { SWITCH } else { CHANGE };
+                let elevated = touches_blocking;
+                let action = if elevated { SWITCH } else { CHANGE };
                 let log = json!({"ids": ids.iter().map(|i| brief(i)).collect::<Vec<_>>()});
-                Prepared::new(Access::Change(action), log, move |_| self.change(|s, cfg| self.delete(s, cfg, &ids)).map(empty))
+                Prepared::new(Access::Change(action), log, move |_| {
+                    self.change(|s, cfg| self.delete(s, cfg, &ids, elevated)).map(empty)
+                })
             }
             "SetAllowedApp" => {
                 let (key, private, public): (String, bool, bool) = args(body)?;
@@ -2931,10 +3039,11 @@ impl Service for Firewall {
                         _ => false,
                     }
                 };
-                let action = if needs_switch { SWITCH } else { CHANGE };
+                let elevated = needs_switch;
+                let action = if elevated { SWITCH } else { CHANGE };
                 let log = json!({"key": key.chars().take(100).collect::<String>(), "profiles": profiles});
                 Prepared::new(Access::Change(action), log, move |_| {
-                    self.change(|s, cfg| self.allowed(s, cfg, &key, &profiles)).map(empty)
+                    self.change(|s, cfg| self.allowed(s, cfg, &key, &profiles, elevated)).map(empty)
                 })
             }
             "SetFileSharing" => {
@@ -3080,7 +3189,9 @@ impl Service for Firewall {
             "ListAppGuardHistory" => read(Box::new(move || Ok(Reply::Text(json!(self.history().list()).to_string())))),
             "IdentifyProgram" => {
                 let (path,): (String,) = args(body)?;
-                read(Box::new(move || self.identify(&path).map(|v| Reply::Text(v.to_string()))))
+                Prepared::new(Access::Read(READ), json!({}), move |caller| {
+                    self.identify(caller, &path).map(|v| Reply::Text(v.to_string()))
+                })
             }
             "MonitorOpen" => {
                 let (raw,): (Fields,) = args(body)?;
@@ -3138,13 +3249,15 @@ impl Service for Firewall {
                 .map(|(k, x)| (k.to_string(), x))
                 .collect();
                 let probe_rule = check_rule(&probe)?;
-                self.check_target(&probe_rule)?;
                 let critical = self.critical_target(&v.path, &v.matcher).is_some();
                 let risky = v.verdict == "block" && critical;
-                let action = if risky || v.loopback { SWITCH } else { CHANGE };
+                let elevated = risky || v.loopback;
+                let action = if elevated { SWITCH } else { CHANGE };
                 let log = json!({"path": brief(&v.path), "verdict": v.verdict, "match": v.matcher, "loopback": v.loopback});
                 Prepared::new(Access::Change(action), log, move |_| {
-                    let work = |s: &mut State, cfg: &mut FwConfig| self.set_app_verdict(s, cfg, &v);
+                    let work = |s: &mut State, cfg: &mut FwConfig| {
+                        self.set_app_verdict(s, cfg, &v, &probe_rule, elevated, risky)
+                    };
                     if risky { self.risky_change(work) } else { self.change(work) }.map(Reply::Text)
                 })
             }
@@ -3161,11 +3274,13 @@ impl Service for Firewall {
                     f.insert("name".into(), json!(format!("App: {}", appguard::ident::display_name(&path))));
                 }
                 let rule = check_rule(&f)?;
-                self.check_target(&rule)?;
                 let risky = self.risky_rule(&rule);
-                let action = if rule.loopback || risky { SWITCH } else { CHANGE };
+                let elevated = rule.loopback || risky;
+                let action = if elevated { SWITCH } else { CHANGE };
                 Prepared::new(Access::Change(action), shown(&rule), move |_| {
-                    let work = |s: &mut State, cfg: &mut FwConfig| self.add_app_net_rule(s, cfg, &rule);
+                    let work = |s: &mut State, cfg: &mut FwConfig| {
+                        self.add_app_net_rule(s, cfg, &rule, elevated, risky)
+                    };
                     if risky { self.risky_change(work) } else { self.change(work) }.map(Reply::Text)
                 })
             }
@@ -3290,6 +3405,9 @@ mod fx2_tests {
             self.calls.lock().unwrap().push(format!("{tool:?} {}", args.join(" ")));
             if tool == Tool::Ip {
                 return ok(&self.ip_json.lock().unwrap());
+            }
+            if tool == Tool::Conntrack {
+                return Err("conntrack not installed in fake runner".into());
             }
             assert_eq!(tool, Tool::Nft);
             match args {

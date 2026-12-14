@@ -22,8 +22,8 @@ serde_json.workspace = true
 # Validate online: rustls on ring with Mozilla's roots built in (no libssl, same on every distro).
 ureq = { version = "3.6", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
-# `present` for the frame proof (it does not compile without `dri3` and `sync`).
-x11rb = { workspace = true, features = ["present", "dri3", "sync"] }
+# `present` for the frame proof (it does not compile without `dri3` and `sync`); `xinerama` for `_NET_WM_FULLSCREEN_MONITORS`.
+x11rb = { workspace = true, features = ["present", "dri3", "sync", "xinerama"] }
 
 [dev-dependencies]
 png.workspace = true

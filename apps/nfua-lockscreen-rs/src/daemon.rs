@@ -168,10 +168,55 @@ struct ScreenSaverInhibitor {
     _reason: String,
 }
 
-enum ProbeSlot {
+const PROBE_RETRY_BASE_MS: u64 = 250;
+const PROBE_RETRY_MAX_MS: u64 = 2_000;
+
+enum ProbeSlot<P = XGrabProbe> {
     Uninit,
-    Available(Box<XGrabProbe>),
-    Unavailable,
+    Available(Box<P>),
+    RetryAfter { next_try: Instant, attempts: u32 },
+}
+
+impl<P> ProbeSlot<P> {
+    /// Fail-closed grab verification with bounded-backoff retry on transient probe open failures.
+    fn verify_with(
+        &mut self,
+        now: Instant,
+        open_fn: impl FnOnce() -> Option<P>,
+        held_fn: impl FnOnce(&P) -> (bool, bool),
+    ) -> bool {
+        let should_open = match *self {
+            ProbeSlot::Uninit => true,
+            ProbeSlot::RetryAfter { next_try, .. } => now >= next_try,
+            ProbeSlot::Available(_) => false,
+        };
+        if should_open {
+            let prev_attempts = match *self {
+                ProbeSlot::RetryAfter { attempts, .. } => attempts,
+                _ => 0,
+            };
+            match open_fn() {
+                Some(p) => *self = ProbeSlot::Available(Box::new(p)),
+                None => {
+                    let attempts = prev_attempts.saturating_add(1);
+                    let shift = attempts.saturating_sub(1).min(4);
+                    let backoff_ms = (PROBE_RETRY_BASE_MS << shift).min(PROBE_RETRY_MAX_MS);
+                    *self = ProbeSlot::RetryAfter {
+                        next_try: now + Duration::from_millis(backoff_ms),
+                        attempts,
+                    };
+                    return false;
+                }
+            }
+        }
+        match self {
+            ProbeSlot::Available(probe) => {
+                let (kbd, ptr) = held_fn(probe);
+                kbd && ptr
+            }
+            ProbeSlot::Uninit | ProbeSlot::RetryAfter { .. } => false,
+        }
+    }
 }
 
 struct LockCoordinator {
@@ -289,16 +334,7 @@ impl LockCoordinator {
         let want_probe = !test_mode || settings::lock_env_var("PROBE_GRABS").as_deref() == Some("1");
         if want_probe {
             let mut slot = self.probe.lock().unwrap_or_else(|e| e.into_inner());
-            if matches!(*slot, ProbeSlot::Uninit) {
-                *slot = match XGrabProbe::open(None) {
-                    Some(p) => ProbeSlot::Available(Box::new(p)),
-                    None => ProbeSlot::Unavailable,
-                };
-            }
-            if let ProbeSlot::Available(ref probe) = *slot {
-                let (kbd, ptr) = probe.held();
-                return kbd && ptr;
-            }
+            return slot.verify_with(Instant::now(), || XGrabProbe::open(None), |p| p.held());
         }
         true
     }
@@ -1736,5 +1772,38 @@ mod tests {
         assert!(got_active_false, "expected ScreenSaver.ActiveChanged(false) signal");
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_probe_slot_fails_closed_and_recovers_after_backoff() {
+        let mut slot: ProbeSlot<(bool, bool)> = ProbeSlot::Uninit;
+        let t0 = Instant::now();
+        // Transient open failure must fail closed (false), NOT latch open.
+        assert!(!slot.verify_with(t0, || None, |p| *p));
+        // During backoff window it stays fail-closed without calling open_fn.
+        let mut called = false;
+        assert!(!slot.verify_with(
+            t0 + Duration::from_millis(50),
+            || {
+                called = true;
+                Some((true, true))
+            },
+            |p| *p,
+        ));
+        assert!(!called, "should respect retry backoff");
+        // After backoff elapses, probe recovers and enforces both keyboard & pointer grabs.
+        assert!(!slot.verify_with(
+            t0 + Duration::from_millis(300),
+            || Some((true, false)),
+            |p| *p,
+        ));
+        // Once opened with both grabs held, returns true.
+        let mut slot2: ProbeSlot<(bool, bool)> = ProbeSlot::Uninit;
+        assert!(!slot2.verify_with(t0, || None, |p| *p));
+        assert!(slot2.verify_with(
+            t0 + Duration::from_millis(300),
+            || Some((true, true)),
+            |p| *p,
+        ));
     }
 }

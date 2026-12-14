@@ -503,7 +503,16 @@ pub fn is_sensitive_start_folder(path: &Path) -> bool {
     }
     let home = paths::home_dir();
     let home_canon = fs::canonicalize(&home).unwrap_or(home);
-    for rel in [".ssh", ".gnupg", ".config/autostart", ".local/share/systemd"] {
+    for rel in [
+        ".ssh",
+        ".gnupg",
+        ".config/autostart",
+        ".config/nfua",
+        ".local/share/systemd",
+        ".local/share/keyrings",
+        ".aws",
+        ".kube",
+    ] {
         let base = home_canon.join(rel);
         let base_canon = fs::canonicalize(&base).unwrap_or(base);
         if resolved.starts_with(&base_canon) {
@@ -1720,5 +1729,26 @@ mod tests {
         assert_eq!(st.saved_size(), (DEFAULT_W, DEFAULT_H));
         assert_eq!(st.idle_minutes(), 1440);
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn sensitive_start_folder_blocks_keyrings_nfua_and_cloud_creds() {
+        let home = paths::home_dir();
+        for rel in [
+            ".ssh",
+            ".gnupg",
+            ".config/nfua",
+            ".config/nfua/phonelink",
+            ".local/share/keyrings",
+            ".aws",
+            ".kube",
+        ] {
+            assert!(
+                is_sensitive_start_folder(&home.join(rel)),
+                "expected sensitive folder: {rel}"
+            );
+        }
+        assert!(is_sensitive_start_folder(Path::new("/etc/shadow")));
+        assert!(!is_sensitive_start_folder(&home.join("Documents")));
     }
 }

@@ -7,6 +7,8 @@
 use crate::glyphs;
 use crate::media::MediaPlayer;
 use nfua_common_rs::assets;
+use nfua_common_rs::glass;
+use nfua_common_rs::shm_surface::ShmSurface;
 use nfua_common_rs::theme::{self, FontSmoothing, ThemeMode, ThemeSnapshot};
 use std::fs;
 use std::path::PathBuf;
@@ -609,12 +611,71 @@ pub fn render_panel_with_report(
     let c = look_for(theme_snap);
     let smooth = theme_snap.font_smoothing == FontSmoothing::On;
 
-    // Background + 1 device-px border
-    pixmap.fill(c.bg);
-    fill_solid_rect(&mut pixmap, 0, 0, w as i32, 1, c.border);
-    fill_solid_rect(&mut pixmap, 0, h as i32 - 1, w as i32, 1, c.border);
-    fill_solid_rect(&mut pixmap, 0, 0, 1, h as i32, c.border);
-    fill_solid_rect(&mut pixmap, w as i32 - 1, 0, 1, h as i32, c.border);
+    // Background + 1 device-px border (Tier 1 blurred glass when enabled and backdrop captured)
+    let glass_cfg = glass::current_config();
+    let expected = (w as usize) * (h as usize) * 4;
+    let glass_painted = if glass_cfg.glass_enabled {
+        if let Some(bg) = backdrop_rgba.filter(|b| b.len() == expected) {
+            let mut bgra = vec![0u8; expected];
+            for (s, d) in bg
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .zip(bgra.as_chunks_mut::<4>().0.iter_mut())
+            {
+                d[0] = s[2];
+                d[1] = s[1];
+                d[2] = s[0];
+                d[3] = 255;
+            }
+            let mut tmp = ShmSurface::new_offscreen(w, h);
+            let light = theme_snap.shell_mode == ThemeMode::Light;
+            let modern = theme::ui_style().is_modern();
+            let corner_r = glass::popup_corner_radius(modern, w as i32, h as i32, state.scale as f32);
+            if glass::render_glass_backdrop_into(
+                &mut tmp,
+                &bgra,
+                w,
+                h,
+                0,
+                0,
+                w as i32,
+                h as i32,
+                corner_r,
+                state.scale as f32,
+                light,
+                glass_cfg.glass_strength,
+            ) {
+                let dst = pixmap.data_mut();
+                for (s, d) in tmp
+                    .pixels()
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .zip(dst.as_chunks_mut::<4>().0.iter_mut())
+                {
+                    d[0] = s[2];
+                    d[1] = s[1];
+                    d[2] = s[0];
+                    d[3] = 255;
+                }
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        }
+    } else {
+        false
+    };
+    if !glass_painted {
+        pixmap.fill(c.bg);
+        fill_solid_rect(&mut pixmap, 0, 0, w as i32, 1, c.border);
+        fill_solid_rect(&mut pixmap, 0, h as i32 - 1, w as i32, 1, c.border);
+        fill_solid_rect(&mut pixmap, 0, 0, 1, h as i32, c.border);
+        fill_solid_rect(&mut pixmap, w as i32 - 1, 0, 1, h as i32, c.border);
+    }
 
     match state.kind {
         OsdKind::Text => {

@@ -22,10 +22,26 @@ pub fn split(url: &str) -> Option<Target> {
     if hostport.is_empty() || hostport.contains('@') || hostport.contains(char::is_whitespace) {
         return None;
     }
-    let (host, port) = match hostport.rsplit_once(':') {
-        Some((h, p)) if !h.ends_with(']') || hostport.starts_with('[') => (h, p.parse().ok()?),
-        _ => (hostport, if secure { 443 } else { 80 }),
+    let default_port = if secure { 443 } else { 80 };
+    let (host, port) = if let Some(rest) = hostport.strip_prefix('[') {
+        let end = rest.find(']')?;
+        let host = &hostport[..=end + 1];
+        let after = &rest[end + 1..];
+        if after.is_empty() {
+            (host, default_port)
+        } else {
+            let p = after.strip_prefix(':')?;
+            (host, p.parse().ok()?)
+        }
+    } else {
+        match hostport.rsplit_once(':') {
+            Some((h, p)) => (h, p.parse().ok()?),
+            None => (hostport, default_port),
+        }
     };
+    if host.is_empty() || host == "[]" {
+        return None;
+    }
     Some(Target { secure, host: host.to_string(), port, path: path.to_string() })
 }
 
@@ -57,6 +73,14 @@ mod tests {
         assert_eq!(split("ftp://a/b"), None);
         assert_eq!(split("https://u@evil/x"), None);
         assert_eq!(split("https://a:notaport/"), None);
+        assert_eq!(split("http://[::1]/api"), Some(Target { secure: false, host: "[::1]".into(), port: 80, path: "/api".into() }));
+        assert_eq!(split("https://[::1]/api"), Some(Target { secure: true, host: "[::1]".into(), port: 443, path: "/api".into() }));
+        assert_eq!(split("http://[::1]:8080/api"), Some(Target { secure: false, host: "[::1]".into(), port: 8080, path: "/api".into() }));
+        assert!(allowed(&split("http://[::1]/api").unwrap()));
+        assert_eq!(split("http://[::1/api"), None);
+        assert_eq!(split("http://[]/api"), None);
+        assert_eq!(split("http://[::1]junk/api"), None);
+        assert_eq!(split("http://:80/api"), None);
     }
 
     #[test]

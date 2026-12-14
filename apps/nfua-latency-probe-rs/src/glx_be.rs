@@ -250,33 +250,72 @@ unsafe fn choose_config(l: &Libs, dpy: Ptr, screen: c_int, root_visual: u32) -> 
     }
 }
 
-/// One `(count, t_ns)` per VBlank while the proof runs.
+/// Unwraps a 32-bit `GLX_SGI_video_sync` counter monotonically into 64-bit MSC across `u32::MAX → 0`.
+#[derive(Debug, Default, Clone, Copy)]
+struct MscUnwrap {
+    last_raw: Option<u32>,
+    acc: u64,
+}
+
+impl MscUnwrap {
+    fn unwrap(&mut self, raw: u32) -> u64 {
+        match self.last_raw {
+            None => {
+                self.last_raw = Some(raw);
+                self.acc = u64::from(raw);
+                self.acc
+            }
+            Some(prev) => {
+                let delta = raw.wrapping_sub(prev);
+                if delta < 0x8000_0000 {
+                    self.acc = self.acc.saturating_add(u64::from(delta));
+                    self.last_raw = Some(raw);
+                }
+                self.acc
+            }
+        }
+    }
+}
+
+/// One `(raw_u32, unwrapped_msc, t_ns)` per VBlank while the proof runs.
 #[derive(Default)]
 struct Ticks {
-    ring: Mutex<std::collections::VecDeque<(u64, u64)>>,
+    ring: Mutex<std::collections::VecDeque<(u32, u64, u64)>>,
 }
 
 impl Ticks {
-    fn push(&self, count: u64, t: u64) {
+    fn push(&self, raw: u32, count: u64, t: u64) {
         let mut r = self.ring.lock().unwrap_or_else(|e| e.into_inner());
         if r.len() >= 512 {
             r.pop_front();
         }
-        r.push_back((count, t));
+        r.push_back((raw, count, t));
     }
-    /// The last VBlank at or before `t`.
-    fn at_or_before(&self, t: u64) -> Option<(u64, u64)> {
+
+    /// Timestamp of a tick matching `raw` within `max_diff` ns of `t`.
+    fn ust_for_raw(&self, raw: u32, t: u64, max_diff: u64) -> Option<u64> {
         let r = self.ring.lock().unwrap_or_else(|e| e.into_inner());
-        r.iter().rev().find(|&&(_, ts)| ts <= t).copied()
+        r.iter().rev().find(|&&(rw, _, ts)| rw == raw && ts.abs_diff(t) <= max_diff).map(|&(_, _, ts)| ts)
+    }
+
+    /// Nearest VBlank tick within `±max_diff` of `t` (avoids the dual-thread race where the
+    /// ticker wakes microseconds after `glFinish` returned).
+    fn nearest(&self, t: u64, max_diff: u64) -> Option<(u64, u64)> {
+        let r = self.ring.lock().unwrap_or_else(|e| e.into_inner());
+        r.iter()
+            .rev()
+            .filter(|&&(_, _, ts)| ts.abs_diff(t) <= max_diff)
+            .min_by_key(|&&(_, _, ts)| ts.abs_diff(t))
+            .map(|&(_, msc, ts)| (msc, ts))
     }
 }
 
-/// The ticker: its own display and context on the same X window.
-fn ticker(win: u32, root_visual: u32, stop: Arc<AtomicBool>, ticks: Arc<Ticks>) {
+/// The ticker: its own display and context on the same X window, screen and visual.
+fn ticker(win: u32, screen: c_int, visual: u32, stop: Arc<AtomicBool>, ticks: Arc<Ticks>) {
     let Some(l) = load() else { return };
     let Some(d) = Display::open(l) else { return };
     // SAFETY: `d` is open.
-    let Some((cfg, _)) = (unsafe { choose_config(l, d.dpy, 0, root_visual) }) else { return };
+    let Some((cfg, _)) = (unsafe { choose_config(l, d.dpy, screen, visual) }) else { return };
     let mut gc = GlContext::new(&d, cfg, 0);
     if !gc.make_current(Some(Xid::from(win))) {
         return;
@@ -289,12 +328,15 @@ fn ticker(win: u32, root_visual: u32, stop: Arc<AtomicBool>, ticks: Arc<Ticks>) 
         let get = address(c"glXGetVideoSyncSGI").map(|p| std::mem::transmute::<std::ptr::NonNull<libc::c_void>, GetVideoSync>(p));
         if let (Some(wait), Some(get)) = (wait, get) {
             let mut c: c_uint = 0;
+            let mut unwrap = MscUnwrap::default();
             if get(&mut c) == 0 {
+                let _ = unwrap.unwrap(c);
                 while !stop.load(Ordering::Relaxed) {
                     if wait(1, 0, &mut c) != 0 {
                         break;
                     }
-                    ticks.push(u64::from(c), mono_ns());
+                    let msc = unwrap.unwrap(c);
+                    ticks.push(c, msc, mono_ns());
                 }
             }
         }
@@ -310,6 +352,7 @@ pub fn run(
 ) -> Result<ProofOutcome, String> {
     let crtcs = proof::crtc_list(conn, screen);
     let crtc = proof::pick_crtc(&crtcs, cfg.monitor).ok_or("no active monitor")?;
+    let display_stack = Some(crate::display_stack::detect(conn, screen));
     let mut warnings = proof::preflight_warnings(conn, screen, BACKEND_IS_NVIDIA);
     let l = load().ok_or("OpenGL (libGL.so.1) is not available")?;
     let root_visual = conn.setup().roots[screen].root_visual;
@@ -343,7 +386,7 @@ pub fn run(
     conn.sync().map_err(|e| e.to_string())?;
     let map_deadline = mono_ns() + 1_000_000_000;
     while let Some(ev) = proof::wait_event(conn, Some(map_deadline))? {
-        if matches!(ev, Event::MapNotify(_) | Event::Expose(_)) {
+        if matches!(ev, Event::MapNotify(m) if m.window == win) || matches!(ev, Event::Expose(e) if e.window == win) {
             break;
         }
     }
@@ -381,17 +424,31 @@ pub fn run(
         }
     }
     let has_sync = listed(&exts, "GLX_SGI_video_sync");
+    // B01: Query glXGetVideoSyncSGI on the proof thread directly after glFinish() so we never
+    // lose a race against the ticker thread waking microseconds later.
+    let get_sync: Option<GetVideoSync> = if has_sync {
+        // SAFETY: the context is current; GLX_SGI_video_sync is advertised.
+        unsafe {
+            std::ptr::NonNull::new((l.gl.proc_address)(c"glXGetVideoSyncSGI".as_ptr()))
+                .map(|p| std::mem::transmute::<std::ptr::NonNull<libc::c_void>, GetVideoSync>(p))
+        }
+    } else {
+        None
+    };
     let ticks = Arc::new(Ticks::default());
     let stop = Arc::new(AtomicBool::new(false));
     let _ticker = TickerThread {
         handle: has_sync
             .then(|| {
                 let (s, t) = (Arc::clone(&stop), Arc::clone(&ticks));
-                std::thread::Builder::new().name("probe-vsync".into()).spawn(move || ticker(win, root_visual, s, t)).ok()
+                let scr = screen as c_int;
+                std::thread::Builder::new().name("probe-vsync".into()).spawn(move || ticker(win, scr, visual, s, t)).ok()
             })
             .flatten(),
         stop,
     };
+    let mut proof_unwrap = MscUnwrap::default();
+    let wm_delete = pw.wm_delete_window;
     let _slack = TightTimerSlack::on();
 
     let period = crtc.period_ns;
@@ -436,11 +493,15 @@ pub fn run(
         let mut stop_now = false;
         while let Some(ev) = conn.poll_for_event().map_err(|e| e.to_string())? {
             match &ev {
-                Event::KeyPress(_) if proof::is_escape(conn, &ev) => {
+                Event::KeyPress(k) if k.event == win && proof::is_escape(conn, &ev) => {
                     ended = EndReason::Escape;
                     stop_now = true;
                 }
-                Event::ClientMessage(_) | Event::DestroyNotify(_) => {
+                Event::DestroyNotify(d) if d.window == win => {
+                    ended = EndReason::Closed;
+                    stop_now = true;
+                }
+                _ if proof::is_wm_delete(&ev, win, wm_delete) => {
                     ended = EndReason::Closed;
                     stop_now = true;
                 }
@@ -490,7 +551,17 @@ pub fn run(
             }
         }
         prev_done = Some(mono_ns());
-        match ticks.at_or_before(done) {
+        let half_t = if period > 0 { period / 2 } else { 8_000_000 };
+        let direct_sync = get_sync.and_then(|get| {
+            let mut raw: c_uint = 0;
+            // SAFETY: context is current on this thread.
+            (unsafe { get(&mut raw) } == 0).then(|| {
+                let msc = proof_unwrap.unwrap(raw);
+                let ust = ticks.ust_for_raw(raw, done, half_t).unwrap_or(done);
+                (msc, ust)
+            })
+        });
+        match direct_sync.or_else(|| ticks.nearest(done, half_t)) {
             Some((msc, ust)) => {
                 if !hw_vblank {
                     hw_vblank = true;
@@ -544,6 +615,7 @@ pub fn run(
         ended,
         warnings,
         wall_ns: wall,
+        display_stack,
     })
 }
 
@@ -572,5 +644,31 @@ mod tests {
         });
         drop(TickerThread { stop: Arc::clone(&stop), handle: Some(handle) });
         assert!(stop.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn msc_unwrap_handles_32bit_wrap_and_ticks_nearest_avoids_race() {
+        // B01: 32-bit MSC wrap u32::MAX -> 0 -> 1 must stay monotonic and never trip zero_msc.
+        let mut u = MscUnwrap::default();
+        assert_eq!(u.unwrap(u32::MAX - 1), u64::from(u32::MAX) - 1);
+        assert_eq!(u.unwrap(u32::MAX), u64::from(u32::MAX));
+        assert_eq!(u.unwrap(0), u64::from(u32::MAX) + 1);
+        assert_eq!(u.unwrap(1), u64::from(u32::MAX) + 2);
+        // Backwards 1-step jitter does not jump by 2^32.
+        assert_eq!(u.unwrap(0), u64::from(u32::MAX) + 2);
+
+        // Stuck-at-0 counter stays 0 so zero_msc still triggers.
+        let mut z = MscUnwrap::default();
+        assert_eq!(z.unwrap(0), 0);
+        assert_eq!(z.unwrap(0), 0);
+
+        // Dual-thread race: ticker stamps VBlank N 5 µs AFTER glFinish's `done`.
+        let period = 6_944_444u64;
+        let ticks = Ticks::default();
+        ticks.push(99, 99, 1_000_000_000);
+        ticks.push(100, 100, 1_000_000_000 + period + 5_000);
+        let done = 1_000_000_000 + period;
+        assert_eq!(ticks.nearest(done, period / 2), Some((100, done + 5_000)));
+        assert_eq!(ticks.ust_for_raw(100, done, period / 2), Some(done + 5_000));
     }
 }

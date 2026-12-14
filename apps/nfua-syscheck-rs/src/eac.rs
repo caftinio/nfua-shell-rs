@@ -133,13 +133,29 @@ fn secure_boot_var(root: &Path) -> Option<u8> {
         .find_map(|e| fs::read(e.path()).ok()?.last().copied())
 }
 
+/// Last byte of the `MokSBStateRT-<guid>` variable: non-zero means shim disabled Secure Boot validation.
+fn mok_sb_validation_disabled(root: &Path) -> bool {
+    let Ok(dir) = fs::read_dir(at(root, "/sys/firmware/efi/efivars")) else {
+        return false;
+    };
+    dir.flatten()
+        .filter(|e| e.file_name().to_string_lossy().starts_with("MokSBStateRT-"))
+        .find_map(|e| fs::read(e.path()).ok()?.get(4).copied())
+        .is_some_and(|b| b != 0)
+}
+
 /// Parse `mokutil --sb-state`; `None` when the output states neither.
+/// Checks `"validation is disabled"` BEFORE `"secureboot enabled"` because mokutil prints both
+/// lines when shim validation is disabled.
 fn parse_mokutil(text: &str) -> Option<bool> {
     let low = text.to_ascii_lowercase();
-    if low.contains("secureboot enabled") {
-        Some(true)
-    } else if low.contains("secureboot disabled") || low.contains("doesn't support secure boot") {
+    if low.contains("validation is disabled")
+        || low.contains("secureboot disabled")
+        || low.contains("doesn't support secure boot")
+    {
         Some(false)
+    } else if low.contains("secureboot enabled") {
+        Some(true)
     } else {
         None
     }
@@ -166,10 +182,14 @@ fn setup_mode_var(root: &Path) -> Option<bool> {
 
 fn check_secure_boot(root: &Path, allow_tools: bool) -> Verdict {
     if let Some(value) = secure_boot_var(root) {
+        if setup_mode_var(root) == Some(true) {
+            return fail("Secure Boot is not enforcing: the firmware is in Setup Mode (no platform key enrolled). Restore the factory keys in the firmware setup.");
+        }
+        if mok_sb_validation_disabled(root) {
+            return fail("Secure Boot validation is disabled in shim (MokSBStateRT=1).");
+        }
         return if value == 1 {
             pass("Secure Boot is enabled.")
-        } else if setup_mode_var(root) == Some(true) {
-            fail("Secure Boot is turned off: the firmware is in Setup Mode (no platform key enrolled). Restore the factory keys in the firmware setup.")
         } else {
             fail("Secure Boot is turned off.")
         };
@@ -984,5 +1004,24 @@ snd_hda_intel 61440 3 - Live 0x0000000000000000
         let s = r.scan();
         assert_eq!(s.kernel.setup_mode, Some(true));
         assert!(s.gates[0].detail.contains("Setup Mode"), "{}", s.gates[0].detail);
+
+        // P1-16: SetupMode==1 MUST fail even when SecureBoot==1, and MokSBStateRT==1 MUST fail.
+        r.write(SB_VAR, &[6, 0, 0, 0, 1]);
+        assert_eq!(check_secure_boot(&r.0, false).0, "fail");
+        r.write(
+            "/sys/firmware/efi/efivars/SetupMode-8be4df61-93ca-11d2-aa0d-00e098032b8c",
+            &[6, 0, 0, 0, 0],
+        );
+        r.write(
+            "/sys/firmware/efi/efivars/MokSBStateRT-605dab50-e046-4300-abb6-3dd810dd8b23",
+            &[6, 0, 0, 0, 1],
+        );
+        assert_eq!(check_secure_boot(&r.0, false).0, "fail");
+        // parse_mokutil must check "validation is disabled" BEFORE "secureboot enabled".
+        assert_eq!(
+            parse_mokutil("SecureBoot enabled\nSecureBoot validation is disabled in shim\n"),
+            Some(false)
+        );
+        assert_eq!(parse_mokutil("SecureBoot enabled\n"), Some(true));
     }
 }

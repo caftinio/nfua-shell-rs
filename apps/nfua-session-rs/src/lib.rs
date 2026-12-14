@@ -186,6 +186,11 @@ struct Daemon {
     watching_devices: bool,
     mime_lock: MimeLock,
     wm_check: u32,
+    /// Selection `_NFUA_SESSION_RAW_HOOKS` owned while XI2 raw hooks are active, plus
+    /// root property `_NFUA_WM_RAW_SUPER_DELEGATED` set by `nfua-wm` when it suspends raw keys.
+    raw_hooks_sel: u32,
+    raw_super_delegated: u32,
+    raw_hooks_win: Option<u32>,
     /// Root PropertyNotify is selected so `_NET_SUPPORTING_WM_CHECK` wakes the loop at once.
     watching_root: bool,
     /// `dbus-update-activation-environment`, running beside the window manager's start.
@@ -465,6 +470,76 @@ impl Daemon {
                 self.switcher.set_mode(None);
             }
         }
+        self.sync_raw_button_mask();
+    }
+
+    fn sync_raw_button_mask(&mut self) {
+        let armed = self.switcher.trigger_held()
+            || self.keys.as_ref().is_some_and(HotkeyEngine::super_tap_armed);
+        if let Some(e) = &mut self.keys {
+            e.set_raw_button_armed(&self.conn, armed);
+        }
+        self.sync_raw_hooks_selection();
+    }
+
+    /// Claim `_NFUA_SESSION_RAW_HOOKS` while XI2 raw keys are selected so `nfua-wm` can suspend
+    /// its duplicate raw key watcher during fullscreen games without losing Super or Ctrl+Alt+Del.
+    fn sync_raw_hooks_selection(&mut self) {
+        if self.mode != Mode::Session || self.x_gone {
+            return;
+        }
+        let want = self.keys.as_ref().is_some_and(HotkeyEngine::raw_selected);
+        match (want, self.raw_hooks_win) {
+            (true, None) => {
+                if let Ok(win) = self.conn.generate_id() {
+                    let aux = x11rb::protocol::xproto::CreateWindowAux::new();
+                    if self
+                        .conn
+                        .create_window(
+                            0,
+                            win,
+                            self.root,
+                            -10,
+                            -10,
+                            1,
+                            1,
+                            0,
+                            x11rb::protocol::xproto::WindowClass::INPUT_ONLY,
+                            0,
+                            &aux,
+                        )
+                        .is_ok()
+                        && self.conn.set_selection_owner(win, self.raw_hooks_sel, x11rb::CURRENT_TIME).is_ok()
+                    {
+                        let _ = self.conn.flush();
+                        self.raw_hooks_win = Some(win);
+                    }
+                }
+            }
+            (false, Some(win)) => {
+                let _ = self.conn.set_selection_owner(x11rb::NONE, self.raw_hooks_sel, x11rb::CURRENT_TIME);
+                let _ = self.conn.destroy_window(win);
+                let _ = self.conn.flush();
+                self.raw_hooks_win = None;
+            }
+            _ => {}
+        }
+    }
+
+    fn wm_delegated_super_tap(&self) -> bool {
+        self.conn
+            .get_property(
+                false,
+                self.root,
+                self.raw_super_delegated,
+                x11rb::protocol::xproto::AtomEnum::CARDINAL,
+                0,
+                1,
+            )
+            .ok()
+            .and_then(|c| c.reply().ok())
+            .and_then(|r| r.value32()?.next())
+            == Some(1)
     }
 
     fn reload_keyboard(&mut self) -> Result<String, String> {
@@ -553,8 +628,10 @@ impl Daemon {
         engine
             .set_hotkeys(&self.conn, &list)
             .map_err(|e| e.to_string())?;
+        let count = engine.bindings().len();
         self.hotkeys_live = !list.is_empty();
-        Ok(engine.bindings().len())
+        self.sync_raw_hooks_selection();
+        Ok(count)
     }
 
     fn reload_all(&mut self) -> Result<(), String> {
@@ -624,6 +701,7 @@ impl Daemon {
                         self.switcher.on_press(&self.conn, u32::from(k.detail), k.time);
                         let job = self.keys.as_mut().and_then(|e| e.on_press(&k)).map(Binding::job);
                         self.run_hotkey(job);
+                        self.sync_raw_button_mask();
                     }
                     Event::XinputRawKeyPress(k) => {
                         self.switcher.on_press(&self.conn, k.detail, k.time);
@@ -631,16 +709,28 @@ impl Daemon {
                             let repeat = u32::from(k.flags) & u32::from(KeyEventFlags::KEY_REPEAT) != 0;
                             e.on_raw(&self.conn, k.detail, k.time, repeat);
                         }
+                        self.sync_raw_button_mask();
                     }
                     Event::XinputRawKeyRelease(k) => {
                         if let Err(e) = self.switcher.on_release(k.detail) {
                             log(&format!("layout switch: {e}"));
                         }
-                        if let Some(e) = &mut self.keys {
-                            e.on_raw_release(k.detail, k.time);
+                        let super_tap = self.keys.as_mut().is_some_and(|e| e.on_raw_release(k.detail, k.time));
+                        self.sync_raw_button_mask();
+                        if super_tap && self.wm_delegated_super_tap() {
+                            self.run_hotkey(Some((
+                                "Super".into(),
+                                vec!["nfua-startmenu".into(), "--toggle".into()],
+                            )));
                         }
                     }
-                    Event::XinputRawButtonPress(_) => self.switcher.on_button(),
+                    Event::XinputRawButtonPress(_) => {
+                        self.switcher.on_button();
+                        if let Some(e) = &mut self.keys {
+                            e.on_raw_button();
+                        }
+                        self.sync_raw_button_mask();
+                    }
                     Event::KeyRelease(k) => {
                         if let Err(e) = self.switcher.on_release(u32::from(k.detail)) {
                             log(&format!("layout switch: {e}"));
@@ -648,6 +738,7 @@ impl Daemon {
                         if let Some(e) = &mut self.keys {
                             e.on_release(&k);
                         }
+                        self.sync_raw_button_mask();
                     }
                     Event::XinputHierarchy(h) => {
                         plugged |= inputprefs::device_added(&h);
@@ -1076,7 +1167,7 @@ impl Daemon {
         let ipc_start = pfds.len();
         if let Some(s) = server {
             pfds.push(libc::pollfd { fd: s.listener_fd(), events: libc::POLLIN, revents: 0 });
-            for cfd in s.client_fds() {
+            for cfd in s.client_fds_iter() {
                 pfds.push(libc::pollfd { fd: cfd, events: libc::POLLIN, revents: 0 });
             }
         }
@@ -1350,10 +1441,12 @@ fn run_daemon(mode: Mode, replace: bool) -> Result<i32, AnyError> {
 
     let (conn, screen) = x11rb::connect(None)?;
     let root = conn.setup().roots[screen].root;
-    let wm_check = conn
-        .intern_atom(false, b"_NET_SUPPORTING_WM_CHECK")?
-        .reply()?
-        .atom;
+    let wm_check_c = conn.intern_atom(false, b"_NET_SUPPORTING_WM_CHECK")?;
+    let raw_hooks_sel_c = conn.intern_atom(false, b"_NFUA_SESSION_RAW_HOOKS")?;
+    let raw_super_delegated_c = conn.intern_atom(false, b"_NFUA_WM_RAW_SUPER_DELEGATED")?;
+    let wm_check = wm_check_c.reply()?.atom;
+    let raw_hooks_sel = raw_hooks_sel_c.reply()?.atom;
+    let raw_super_delegated = raw_super_delegated_c.reply()?.atom;
     let xs = if mode == Mode::XSettingsOnly || cfg.flag("xsettings") {
         match XSettingsServer::acquire(&conn, screen, replace, &cfg) {
             Ok(x) => Some(x),
@@ -1389,6 +1482,9 @@ fn run_daemon(mode: Mode, replace: bool) -> Result<i32, AnyError> {
         watching_devices: false,
         mime_lock: MimeLock::default(),
         wm_check,
+        raw_hooks_sel,
+        raw_super_delegated,
+        raw_hooks_win: None,
         watching_root: false,
         activation,
         ending: None,

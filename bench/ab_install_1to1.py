@@ -22,7 +22,7 @@ from PIL import Image, ImageDraw, ImageFont
 
 ROOT = Path(__file__).resolve().parent.parent
 RUST_BIN = ROOT / "target/release/nfua-install-rs"
-PY_REPO = Path.home() / "src" / "nfua-install"
+PY_REPO = Path.home() / "Claude" / "nfua-install"
 OUT_DIR = ROOT / "bench/out/install_1to1"
 DISPLAY_RANGE = range(285, 290)
 

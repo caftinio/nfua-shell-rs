@@ -11,6 +11,7 @@ libc.workspace = true
 nfua-probe-core = { path = "../nfua-probe-core" }
 png.workspace = true
 resvg.workspace = true
+serde.workspace = true
 serde_json.workspace = true
 tiny-skia.workspace = true
 # `xkb`: typed XKB events for `xkb::is_keymap_change_event` (shell-bin unifies it on anyway).

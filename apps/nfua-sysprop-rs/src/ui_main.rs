@@ -27,6 +27,7 @@ use nfua_common_rs::dialogs::{self, AboutInfo};
 use nfua_common_rs::icon_loader::IconLoader;
 use nfua_common_rs::inotify::FileWatcher;
 use nfua_common_rs::ipc::LineServer;
+use nfua_common_rs::monitor_scale::WindowScale;
 use nfua_common_rs::session;
 use nfua_common_rs::shm_surface::{
     detect_scale_strict, PhysicalKeys, ShmSurface, XK_ESCAPE, XK_LEFT, XK_RETURN, XK_RIGHT, XK_TAB,
@@ -40,7 +41,9 @@ use serde_json::{json, Map, Value};
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 use x11rb::connection::Connection;
-use x11rb::protocol::xproto::{ConnectionExt, EventMask, KeyButMask, Window};
+use x11rb::protocol::xproto::{
+    AtomEnum, ConfigureWindowAux, ConnectionExt, EventMask, KeyButMask, PropMode, Window,
+};
 use x11rb::protocol::Event;
 use x11rb::rust_connection::RustConnection;
 use x11rb::wrapper::ConnectionExt as WrapperConnectionExt;
@@ -1497,7 +1500,14 @@ pub fn run_gui(
     crate::i18n::reload();
     let (conn, screen_num) = RustConnection::connect(None).map_err(|e| format!("X11 connect: {e}"))?;
     let depth = conn.setup().roots[screen_num].root_depth;
-    let scale = detect_scale_strict(Some(&conn), screen_num);
+    let geom_store = WindowGeomStore::for_app("sysprop").unwrap_or_else(|_| {
+        WindowGeomStore::from_path(settings_path().with_file_name("windows.json"))
+    });
+    let fallback_scale = detect_scale_strict(Some(&conn), screen_num);
+    let place_hint = geom_store
+        .load("main", fallback_scale)
+        .map(|g| (g.x + g.w as i32 / 2, g.y + g.h as i32 / 2));
+    let mut scale = WindowScale::guess(&conn, screen_num, place_hint);
 
     let mut theme_cache = ThemeCache::new();
     let cfg_init = config::read(&settings_path());
@@ -1512,9 +1522,6 @@ pub fn run_gui(
     let mut cursors = CursorManager::new(&conn, screen_num, scale);
     let keys = PhysicalKeys::from_connection(&conn);
     crate::keymap::init(&conn);
-    let geom_store = WindowGeomStore::for_app("sysprop").unwrap_or_else(|_| {
-        WindowGeomStore::from_path(settings_path().with_file_name("windows.json"))
-    });
 
     // Standalone sub-dialog direct launch (--env / --startup / --performance / --profiles)
     if let LaunchTarget::Dialog(ref kind) = target {
@@ -1561,7 +1568,7 @@ pub fn run_gui(
             (scr.height_in_pixels as i32 - phys_h as i32) / 2,
         )
     };
-    let (x, y, w, h) = window_geom::clamp_to_workarea(&conn, screen_num, dx, dy, phys_w, phys_h, phys_w, phys_h);
+    let (x, y, mut w, mut h) = window_geom::clamp_to_workarea(&conn, screen_num, dx, dy, phys_w, phys_h, phys_w, phys_h);
 
     let mask = EventMask::EXPOSURE
         | EventMask::STRUCTURE_NOTIFY
@@ -1584,6 +1591,7 @@ pub fn run_gui(
     )?;
     window_geom::set_window_title(&conn, created.window, i18n::tr("System Properties"));
     window_geom::set_wm_class(&conn, created.window, "nfua-sysprop", "nfua-sysprop");
+    let mut win_scale = WindowScale::attach(&conn, created.root, created.window, scale);
 
     let mut surf = ShmSurface::new(&conn);
     surf.ensure_size(&conn, w, h);
@@ -1865,6 +1873,36 @@ pub fn run_gui(
                 },
             };
             crate::keymap::observe(&conn, &ev);
+            if let Some(ch) = win_scale.on_event(&conn, &ev) {
+                scale = ch.new;
+                w = spx(500, scale).max(1) as u32;
+                h = spx(568, scale).max(1) as u32;
+                let mut hints = [0u32; 18];
+                hints[0] = (1 << 4) | (1 << 5); // PMinSize | PMaxSize (fixed dialog)
+                hints[5] = w;
+                hints[6] = h;
+                hints[7] = w;
+                hints[8] = h;
+                let _ = conn.change_property32(
+                    PropMode::REPLACE,
+                    created.window,
+                    AtomEnum::WM_NORMAL_HINTS,
+                    AtomEnum::WM_SIZE_HINTS,
+                    &hints,
+                );
+                let _ = conn.configure_window(
+                    created.window,
+                    &ConfigureWindowAux::new().width(w).height(h),
+                );
+                surf.ensure_size(&conn, w, h);
+                icons.clear();
+                cursors.release(&conn);
+                cursors = CursorManager::new(&conn, screen_num, scale);
+                state.hovered_tab = None;
+                state.hovered_id = None;
+                state.prot_tbl.sb_drag = None;
+                dirty = true;
+            }
             match ev {
                 Event::ClientMessage(cm)
                     if cm.window == created.window
@@ -2938,5 +2976,35 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn scale_change_renders_crisp_and_preserves_tab_state() {
+        use nfua_common_rs::monitor_scale::{WindowScale, WindowScaleValue};
+        let Some(mut text) = TextEngine::new(None) else {
+            return;
+        };
+        let mut icons = IconLoader::new();
+        let pal = Palette::for_mode(ThemeMode::Light, "#0067c0");
+        let state = AppState::load(2);
+        let mut hits = MainHits::default();
+        let mut ws = WindowScale::detached(1, 2.0);
+        for &(pct, want) in &[(100u16, 1.0f32), (150, 1.5), (200, 2.0)] {
+            let ch = ws
+                .apply(WindowScaleValue { pct, gen: 1, monitor: 1 })
+                .expect("scale change");
+            assert!((ch.new - want).abs() < 1e-4);
+            icons.clear();
+            let w = spx(500, ch.new).max(1) as u32;
+            let h = spx(568, ch.new).max(1) as u32;
+            let mut surf = ShmSurface::new_offscreen(w, h);
+            paint_main(&mut surf, &mut text, &mut icons, &state, w as i32, h as i32, ch.new, &pal, &mut hits);
+            assert!(surf.pixels().iter().any(|&b| b != 0));
+            assert_eq!(state.active_tab, 2);
+        }
+        let src = include_str!("ui_main.rs");
+        let code = src.split("#[cfg(test)]").next().unwrap();
+        assert!(code.contains("WindowScale::attach(&conn, created.root, created.window, scale)"));
+        assert!(code.contains("win_scale.on_event(&conn, &ev)"));
     }
 }

@@ -20,6 +20,7 @@ use nfua_common_rs::shm_surface::{
     ShmSurface, XK_DOWN, XK_END, XK_ESCAPE, XK_HOME, XK_LEFT, XK_RETURN, XK_RIGHT, XK_UP,
 };
 use nfua_common_rs::text::{FontRole, TextEngine};
+use nfua_common_rs::monitor_scale::WindowScale;
 use nfua_common_rs::window_geom::{self, ZeroFlickerWindow};
 use nfua_common_rs::xcursor::CursorKind;
 use serde_json::{json, Value};
@@ -221,6 +222,8 @@ struct FolderLayout {
 pub struct FontsFolderWin {
     pub win: ZeroFlickerWindow,
     pub surf: ShmSurface,
+    pub scale: f32,
+    pub win_scale: WindowScale,
     pub width: u32,
     pub height: u32,
     pub active: bool,
@@ -287,11 +290,14 @@ impl FontsFolderWin {
         )?;
         window_geom::set_window_title(conn, win.window, i18n::tr("Fonts"));
         window_geom::set_wm_class(conn, win.window, "nfua-fontmgr", "nfua-fontmgr");
+        let win_scale = WindowScale::attach(conn, win.root, win.window, scale);
 
         let surf = ShmSurface::new(conn);
         let mut folder = Self {
             win,
             surf,
+            scale,
+            win_scale,
             width: w,
             height: h,
             active: true,

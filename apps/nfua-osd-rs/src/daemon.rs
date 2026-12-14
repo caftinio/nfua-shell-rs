@@ -183,6 +183,7 @@ struct OsdDaemon {
     screen_num: usize,
     root: Window,
     depth: u8,
+    base_scale: f64,
     window: Window,
     gc: u32,
     atom_opacity: Atom,
@@ -370,6 +371,7 @@ impl OsdDaemon {
             screen_num,
             root,
             depth,
+            base_scale: scale,
             window,
             gc,
             atom_opacity,
@@ -422,7 +424,6 @@ impl OsdDaemon {
     }
 
     fn place_window(&mut self) {
-        let (w, h) = self.render_state.panel_size();
         let fallback_screen = self.root_rect();
         let (mon_rect, mon_name) = x11::primary_monitor(&self.conn, self.root, fallback_screen);
         self.screen_name = mon_name;
@@ -435,6 +436,17 @@ impl OsdDaemon {
             .unwrap_or_else(|| {
                 bar::monitor_workarea(x11::workarea(&self.conn, self.root, mon_rect), mon_rect)
             });
+
+        // Per-monitor DPI: resolve native scale of the monitor OSD opens on from `_NFUA_MONITOR_SCALES`.
+        let anchor = (area.x + area.width / 2, area.y + area.height / 2);
+        let mon_scale = nfua_common_rs::monitor_scale::resolve_surface_scale(
+            &self.conn,
+            self.screen_num,
+            anchor,
+            self.base_scale as f32,
+        );
+        self.render_state.scale = f64::from(mon_scale).clamp(1.0, 4.0);
+        let (w, h) = self.render_state.panel_size();
 
         let mx = self.render_state.px(MARGIN_X);
         let my = self.render_state.px(MARGIN_Y);
@@ -530,7 +542,11 @@ impl OsdDaemon {
         }
         self.theme_cache.refresh();
         let snap = self.theme_cache.snapshot().clone();
-        let bg_ref = if self.render_state.alpha < 1.0 && self.fade_how == "blend" {
+        let glass_on = nfua_common_rs::glass::should_refresh_glass(
+            self.theme_cache.glass().glass_enabled,
+            nfua_common_rs::glass::is_fullscreen_active(&self.conn, self.root),
+        );
+        let bg_ref = if glass_on || (self.render_state.alpha < 1.0 && self.fade_how == "blend") {
             self.backdrop_rgba.as_deref()
         } else {
             None

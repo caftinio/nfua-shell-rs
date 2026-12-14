@@ -37,6 +37,16 @@ impl RectF {
             h: (self.h - dy0 + dy1).max(0.0),
         }
     }
+
+    /// Edge-snapped `(x0, y0, w, h)` in physical pixels so adjacent fractional-scale
+    /// rectangles share exact pixel edges with zero 1 px seams.
+    pub fn snap_edges(self) -> (i32, i32, i32, i32) {
+        let x0 = self.x.round() as i32;
+        let y0 = self.y.round() as i32;
+        let x1 = self.right().round() as i32;
+        let y1 = self.bottom().round() as i32;
+        (x0, y0, (x1 - x0).max(0), (y1 - y0).max(0))
+    }
 }
 
 #[inline]

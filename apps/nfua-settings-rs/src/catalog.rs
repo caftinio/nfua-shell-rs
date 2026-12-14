@@ -127,6 +127,7 @@ pub enum NoteTone {
 pub enum CustomKind {
     ColourModePreview,
     UiStyleSelector,
+    GlassTransparency,
     ModernPalettePicker,
     AccentPalette,
     LiveWallpapers,
@@ -404,7 +405,7 @@ pub const PAGES: &[PageDef] = &[
     // --- Personalisation (10) ---
     PageDef { id: "background", cat_id: "personalisation", title: "Background", icon: "page-background", aliases: &["personalisation", "personalization", "personalization-background", "wallpaper", "live-wallpapers"], keywords: "wallpaper live wallpapers aurora silk polyhedra kepler geometry video loop desktop picture colour color ambient hue shift", hidden_in_nav: false },
     PageDef { id: "desktop-icons", cat_id: "personalisation", title: "Desktop icons", icon: "page-desktop-icons", aliases: &["desktopicons", "desktop"], keywords: "desktop icons this pc recycle bin show icons grid", hidden_in_nav: false },
-    PageDef { id: "colours", cat_id: "personalisation", title: "Colours", icon: "page-colours", aliases: &["colors", "personalization-colors"], keywords: "dark light mode theme color colour accent palette custom swatches icon style home layout ui style shell menu style classic modern soft rounded floating modern palette modern color palette titanium neon oled obsidian midnight cobalt carbon pitch velvet abyss high-sep graphite nfua studio", hidden_in_nav: false },
+    PageDef { id: "colours", cat_id: "personalisation", title: "Colours", icon: "page-colours", aliases: &["colors", "personalization-colors"], keywords: "dark light mode theme color colour accent palette custom swatches icon style home layout ui style shell menu style classic modern soft rounded floating modern palette modern color palette titanium neon oled obsidian midnight cobalt carbon pitch velvet abyss high-sep graphite nfua studio glass transparency uncomposited blur frosted smoked subtle balanced live wallpaper 144hz static snapshot", hidden_in_nav: false },
     PageDef { id: "taskbar", cat_id: "personalisation", title: "Taskbar", icon: "page-taskbar", aliases: &[], keywords: "taskbar style classic modern alignment tray pinned buttons badges peek clock", hidden_in_nav: false },
     PageDef { id: "start", cat_id: "personalisation", title: "Start menu", icon: "page-start", aliases: &["personalization-start"], keywords: "start menu layout classic modern grid recent size compact normal large power button", hidden_in_nav: false },
     PageDef { id: "themes-icons", cat_id: "personalisation", title: "Themes & icons (NFUA Studio)", icon: "settings-personalisation", aliases: &["nfua-studio", "icons"], keywords: "themes icons icon pack nfua studio presets ui style shell menu style classic modern soft rounded floating modern palette modern color palette titanium neon oled obsidian midnight cobalt carbon pitch velvet abyss high-sep graphite", hidden_in_nav: false },
@@ -758,6 +759,14 @@ pub fn build_page_items(page_id: &str, hw: &crate::sysdata::HardwareInfo) -> Vec
             .desc("Switch between sharp Classic flyouts & menus and Modern (Soft) rounded floating surfaces.")
             .stored("~/.config/nfua/shell/theme.json → ui_style", "all running shell daemons switch live")
             .kw("ui style shell menu style classic modern soft rounded floating cards flyouts search action center context menus"),
+            PageItem::base(
+                "shell.glass",
+                "Glass Transparency (Uncomposited Blur)",
+                ItemKind::Custom { kind: CustomKind::GlassTransparency },
+            )
+            .desc("Translucent blurred taskbar, menus, and flyouts with zero compositor overhead. Auto-pauses in fullscreen games.")
+            .stored("~/.config/nfua/shell/theme.json → glass_*", "all running shell daemons switch live")
+            .kw("glass transparency uncomposited blur frosted smoked subtle balanced live wallpaper 144hz static snapshot taskbar start menu action center search context menu"),
             PageItem::base(
                 "shell.modern_palette",
                 "Modern Color Palette",

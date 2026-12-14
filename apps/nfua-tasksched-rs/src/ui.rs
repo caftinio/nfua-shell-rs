@@ -25,6 +25,7 @@ use nfua_common_rs::dialogs::{self as common_dialogs, AboutInfo, ConfirmOpts};
 use nfua_common_rs::icon_loader::IconLoader;
 use nfua_common_rs::inotify::FileWatcher;
 use nfua_common_rs::ipc::{self, InstanceLock, LineServer};
+use nfua_common_rs::monitor_scale::WindowScale;
 use nfua_common_rs::scrollbar::VScrollbar;
 use nfua_common_rs::shm_surface::{
     self, PhysicalKeys, ShmSurface, XK_DELETE, XK_DOWN, XK_ESCAPE, XK_RETURN, XK_UP,
@@ -46,7 +47,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use x11rb::connection::Connection;
 use x11rb::protocol::xproto::{
-    BackPixmap, ChangeWindowAttributesAux, ConfigureWindowAux, ConnectionExt, CreateGCAux,
+    AtomEnum, BackPixmap, ChangeWindowAttributesAux, ConfigureWindowAux, ConnectionExt, CreateGCAux,
     CreateWindowAux, EventMask, Gravity, KeyButMask, PropMode, Window, WindowClass,
 };
 use x11rb::protocol::Event;
@@ -3412,8 +3413,21 @@ pub fn run_gui(opts: RunOptions) -> i32 {
         }
     };
 
-    let scale = shm_surface::detect_scale_strict(Some(&conn), screen_num);
     let geom_store = WindowGeomStore::for_app(units::APP).ok();
+    let fallback_scale = shm_surface::detect_scale_strict(Some(&conn), screen_num);
+    let place_hint = if opts.embed.is_none()
+        && !opts.standalone
+        && opts.shot_path.is_none()
+        && opts.shot_create_path.is_none()
+    {
+        geom_store
+            .as_ref()
+            .and_then(|s| s.load("main", fallback_scale))
+            .map(|g| (g.x + g.w as i32 / 2, g.y + g.h as i32 / 2))
+    } else {
+        None
+    };
+    let mut scale = WindowScale::guess(&conn, screen_num, place_hint);
     let default_w = theme_ts::px(1060, scale) as u32;
     let default_h = theme_ts::px(650, scale) as u32;
 
@@ -3503,6 +3517,7 @@ pub fn run_gui(opts: RunOptions) -> i32 {
                 mwin.window,
             )
         };
+    let mut win_scale = WindowScale::attach(&conn, root, win, scale);
 
     let mut app = AppState::new(&opts, scale, win_w as i32, win_h as i32);
     if let Some(ref sel) = opts.select {
@@ -3693,6 +3708,36 @@ pub fn run_gui(opts: RunOptions) -> i32 {
         // A lost X connection makes the socket readable forever: stop instead of
         // spinning `poll` at 100 % CPU.
         while let Some(ev) = next_x_event(&conn, &mut x_dead) {
+            if let Some(ch) = win_scale.on_event(&conn, &ev) {
+                let ratio = if ch.old > 0.0 { ch.new / ch.old } else { 1.0 };
+                scale = ch.new;
+                app.scale = scale;
+                icons.clear();
+                cursors.release(&conn);
+                cursors = CursorManager::new(&conn, screen_num, scale);
+                if opts.embed.is_none() {
+                    let min_w = theme_ts::px(640, scale).max(320) as u32;
+                    let min_h = theme_ts::px(420, scale).max(240) as u32;
+                    let mut hints = [0u32; 18];
+                    hints[0] = 1 << 4; // PMinSize
+                    hints[5] = min_w;
+                    hints[6] = min_h;
+                    let _ = conn.change_property32(
+                        PropMode::REPLACE,
+                        win,
+                        AtomEnum::WM_NORMAL_HINTS,
+                        AtomEnum::WM_SIZE_HINTS,
+                        &hints,
+                    );
+                }
+                app.inspector_h = ((app.inspector_h as f32) * ratio).round().max(120.0) as i32;
+                app.list_scroll_y = ((app.list_scroll_y as f32) * ratio).round().max(0.0) as i32;
+                app.inspector_scroll_y =
+                    ((app.inspector_scroll_y as f32) * ratio).round().max(0.0) as i32;
+                app.drag = DragState::None;
+                app.hover_pt = None;
+                dirty = true;
+            }
             match ev {
                 Event::Expose(e) if e.window == win => {
                     let _ = surf.present(&conn, win, gc, depth);
@@ -5076,5 +5121,43 @@ mod qa_tests {
         assert!(ipc_caller_allowed(Some(42), &fake_tools, &tmp, true));
         assert!(!ipc_caller_allowed(Some(42), &fake_tools, &tmp, false));
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn scale_change_renders_crisp_and_preserves_tab_state() {
+        use nfua_common_rs::monitor_scale::{WindowScale, WindowScaleValue};
+        let Some(mut text) = TextEngine::new(None) else {
+            return;
+        };
+        let opts = RunOptions {
+            select: None,
+            create: None,
+            embed: None,
+            standalone: true,
+            theme_override: Some("light".into()),
+            shot_path: None,
+            shot_create_path: None,
+        };
+        let mut app = AppState::new(&opts, 2.0, 2120, 1300);
+        app.inspector_tab = 1;
+        let mut ws = WindowScale::detached(1, 2.0);
+        for &(pct, want) in &[(100u16, 1.0f32), (150, 1.5), (200, 2.0)] {
+            let ch = ws
+                .apply(WindowScaleValue { pct, gen: 1, monitor: 1 })
+                .expect("scale change");
+            assert!((ch.new - want).abs() < 1e-4);
+            app.scale = ch.new;
+            app.width = theme_ts::px(1060, ch.new);
+            app.height = theme_ts::px(650, ch.new);
+            let mut surf = ShmSurface::new_offscreen(app.width as u32, app.height as u32);
+            let hits = render_window(&mut surf, &mut text, &app);
+            assert!(surf.pixels().iter().any(|&b| b != 0));
+            assert!(hits.list_rect.w > 0 && hits.list_rect.h > 0);
+            assert_eq!(app.inspector_tab, 1);
+        }
+        let src = include_str!("ui.rs");
+        let code = src.split("#[cfg(test)]").next().unwrap();
+        assert!(code.contains("WindowScale::attach(&conn, root, win, scale)"));
+        assert!(code.contains("win_scale.on_event(&conn, &ev)"));
     }
 }

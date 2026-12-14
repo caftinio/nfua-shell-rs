@@ -2753,7 +2753,7 @@ impl Telemetry {
                     | "sshd"
                     | "sddm"
                     | "gdm"
-            ) || (p.group_key.starts_with("nfua-") && !owns_children(p))
+            ) || p.group_key.starts_with("nfua-")
                 || matches!(
                     p.group_key.as_str(),
                     "Terminal"
@@ -3941,27 +3941,38 @@ pub fn read_process_details(pid: u32, procs: &[ProcEntry], logical_cpus: usize) 
     })
 }
 
+/// Strip Linux's ` (deleted)` suffix appended to `/proc/<pid>/exe` when an executable is
+/// replaced on disk while processes are still running (e.g., `nfua-shell-bin (deleted)`).
+#[inline]
+fn strip_deleted_suffix(name: &str) -> &str {
+    name.strip_suffix(" (deleted)").unwrap_or(name)
+}
+
 /// Resolve the effective executable/applet basename for a process.
 ///
 /// For the unified BusyBox multi-call binary (`nfua-shell-bin`), `/proc/<pid>/exe` resolves to
-/// `nfua-shell-bin` regardless of which symlink or applet was invoked. In that case we extract
-/// the true applet name from `argv[0]` basename (or first non-flag `argv[1..]` basename when
-/// invoked directly as `nfua-shell-bin <applet> ...`), falling back to `comm`.
+/// `nfua-shell-bin` (or `nfua-shell-bin (deleted)` after an in-place upgrade) regardless of which
+/// symlink or applet was invoked. In that case we extract the true applet name from `argv[0]`
+/// basename (or first non-flag `argv[1..]` basename when invoked directly as
+/// `nfua-shell-bin <applet> ...`), falling back to `comm`.
 fn resolve_effective_binary(comm: &str, cmdline: &str, exe_path: &str) -> String {
-    let exe_base = Path::new(exe_path)
+    let exe_base_raw = Path::new(exe_path)
         .file_name()
         .and_then(|s| s.to_str())
         .unwrap_or("");
+    let exe_base = strip_deleted_suffix(exe_base_raw);
     let low_exe = exe_base.to_ascii_lowercase();
     if low_exe == "nfua-shell-bin" || low_exe.is_empty() {
         let mut tokens = cmdline.split_whitespace();
         if let Some(arg0) = tokens.next() {
             let clean0 = arg0.trim_matches('"').trim_matches('\'');
-            let b0 = Path::new(clean0)
-                .file_name()
-                .and_then(|s| s.to_str())
-                .unwrap_or("")
-                .to_ascii_lowercase();
+            let b0 = strip_deleted_suffix(
+                Path::new(clean0)
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or(""),
+            )
+            .to_ascii_lowercase();
             if !b0.is_empty() && b0 != "nfua-shell-bin" {
                 return b0;
             }
@@ -3970,11 +3981,13 @@ fn resolve_effective_binary(comm: &str, cmdline: &str, exe_path: &str) -> String
                 if clean.is_empty() || clean.starts_with('-') {
                     continue;
                 }
-                let b = Path::new(clean)
-                    .file_name()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or("")
-                    .to_ascii_lowercase();
+                let b = strip_deleted_suffix(
+                    Path::new(clean)
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or(""),
+                )
+                .to_ascii_lowercase();
                 if !b.is_empty() && b != "nfua-shell-bin" {
                     return b;
                 }
@@ -3985,98 +3998,151 @@ fn resolve_effective_binary(comm: &str, cmdline: &str, exe_path: &str) -> String
     low_exe
 }
 
+/// Complete built-in table of `(canonical_binary, display_name, icon_key)` for all NFUA OS apps,
+/// applets, and background daemons. Entries longer than 15 bytes also automatically match their
+/// Linux 15-character `/proc/<pid>/comm` truncation prefix.
+const NFUA_FALLBACK_TABLE: &[(&str, &str, &str)] = &[
+    ("nfua-taskmgr", "Task Manager", "nfua-taskmgr"),
+    ("nfua-explorer", "File Explorer", "nfua-explorer"),
+    ("nfua-copydialog", "File Operations", "nfua-explorer"),
+    ("nfua-settings", "Settings", "nfua-settings"),
+    ("nfua-notepad", "Notepad", "nfua-notepad"),
+    ("nfua-calc", "Calculator", "nfua-calc"),
+    ("nfua-paint", "Paint", "nfua-paint"),
+    ("nfua-terminal", "Terminal", "nfua-terminal"),
+    ("nfua-commander", "Twin Commander", "nfua-commander"),
+    ("nfua-install", "App Store", "nfua-install"),
+    ("nfua-studio", "Appearance Studio", "nfua-studio"),
+    ("nfua-diskmgmt", "Disk Management", "nfua-diskmgmt"),
+    ("nfua-usbwriter", "USB Image Writer", "nfua-diskmgmt"),
+    ("nfua-devmgr", "Device Manager", "nfua-devmgr"),
+    ("nfua-services", "Services", "nfua-services"),
+    ("nfua-eventviewer", "Event Viewer", "nfua-eventviewer"),
+    ("nfua-tasksched", "Task Scheduler", "nfua-tasksched"),
+    ("nfua-firewall", "Firewall", "nfua-firewall"),
+    ("nfua-programs", "Programs and Features", "nfua-programs"),
+    ("nfua-accounts", "User Accounts", "nfua-accounts"),
+    ("nfua-regedit", "Registry Editor", "nfua-regedit"),
+    ("nfua-resmon", "Resource Monitor", "nfua-resmon"),
+    ("nfua-msinfo", "System Information", "nfua-msinfo"),
+    ("nfua-compmgmt", "Computer Management", "nfua-compmgmt"),
+    ("nfua-sharing", "Folder Sharing", "nfua-sharing"),
+    ("nfua-sysprop", "System Properties", "nfua-sysprop"),
+    ("nfua-power", "Power Options", "nfua-power"),
+    ("nfua-sound", "Sound", "nfua-sound"),
+    ("nfua-clock", "Clock", "nfua-clock"),
+    ("nfua-photoviewer", "Photo Viewer", "nfua-photoviewer"),
+    ("nfua-pdf", "PDF Viewer", "nfua-pdf"),
+    ("nfua-archive", "Archive Manager", "nfua-archive"),
+    ("nfua-arcworker", "Archive Worker", "nfua-archive"),
+    ("nfua-recorder", "Screen Recorder", "nfua-recorder"),
+    ("nfua-fontmgr", "Fonts", "nfua-fontmgr"),
+    ("nfua-fontview", "Font Viewer", "nfua-fontmgr"),
+    ("nfua-backup", "Backup", "nfua-backup"),
+    ("nfua-restore", "System Restore", "nfua-restore"),
+    ("nfua-snapshot", "System Snapshot", "nfua-restore"),
+    ("nfua-security", "Security", "nfua-security"),
+    ("nfua-network", "Network & Internet", "nfua-network"),
+    ("nfua-netflyout", "Network Flyout", "nfua-network"),
+    ("nfua-actioncenter", "Action Center", "nfua-actioncenter"),
+    ("nfua-clipboard", "Clipboard", "nfua-clipboard"),
+    ("nfua-alttab", "Task Switcher", "nfua-alttab"),
+    ("nfua-cad", "Ctrl+Alt+Del", "nfua-cad"),
+    ("nfua-osd", "On-Screen Display", "nfua-osd"),
+    ("nfua-snip", "Snipping Tool", "nfua-snip"),
+    ("nfua-overlay", "Game Overlay", "nfua-overlay"),
+    ("nfua-gamelib", "Game Library", "nfua-gamelib"),
+    ("nfua-games", "Game Library", "nfua-games"),
+    ("nfua-gamemode", "Game Mode", "nfua-gamemode"),
+    ("nfua-potato", "Potato Mode", "nfua-gamemode"),
+    ("nfua-presets", "Presets", "nfua-presets"),
+    ("nfua-macros", "Macros", "nfua-macros"),
+    ("nfua-keybinder", "Key Binder", "nfua-keybinder"),
+    ("nfua-devices", "Devices and Printers", "nfua-devices"),
+    ("nfua-phonelink", "Phone Link", "nfua-phonelink"),
+    ("nfua-import", "Import Photos", "nfua-import"),
+    ("nfua-welcome", "Welcome to NFUA OS", "nfua-welcome"),
+    ("nfua-filedialog", "File Dialog", "nfua-explorer"),
+    ("nfua-polkit-agent", "Authentication Agent", "nfua-accounts"),
+    ("nfua-portal", "Portal", "applications-system-symbolic"),
+    ("nfua-search-ui", "Search", "nfua-search"),
+    ("nfua-search", "Search", "nfua-search"),
+    ("nfua-searchd", "Search Indexer", "nfua-search"),
+    ("nfua-search-daemon", "Search Indexer", "nfua-search"),
+    ("nfua-run", "Run", "nfua-run"),
+    ("nfua-project", "Project Display", "nfua-settings"),
+    ("nfua-lockscreen", "Lock Screen", "nfua-lockscreen"),
+    ("nfua-greeter", "Login Screen", "nfua-greeter"),
+    ("nfua-dm", "Display Manager", "nfua-greeter"),
+    ("nfua-cleanup", "Disk Cleanup", "nfua-cleanup"),
+    ("nfua-bench", "NFUA Index", "nfua-bench"),
+    ("nfua-latency-probe", "Latency Probe", "nfua-bench"),
+    ("nfua-syscheck", "System Health", "nfua-syscheck"),
+    ("nfua-startup", "Startup", "nfua-startup"),
+    ("nfua-hwsetup", "Hardware Setup", "nfua-hwsetup"),
+    ("nfua-setup", "NFUA OS Setup", "nfua-install"),
+    ("nfua-dictate", "Dictation", "nfua-dictate"),
+    ("nfua-voice", "Voice Commands", "nfua-voice"),
+    ("nfua-taskbar", "Taskbar", "nfua-taskbar"),
+    ("nfua-tray", "System Tray", "nfua-tray"),
+    ("nfua-desktop", "Desktop", "nfua-desktop"),
+    ("nfua-startmenu", "Start Menu", "nfua-startmenu"),
+    ("nfua-edge-grab", "Edge Snap", "nfua-settings"),
+    ("nfua-wm", "Window Manager", "nfua-settings"),
+    ("nfua-window-memory", "Window Memory", "nfua-settings"),
+    ("nfua-evtwatch", "Event Watcher", "nfua-eventviewer"),
+    ("nfua-fmproxy", "File Manager Proxy", "nfua-explorer"),
+    ("nfua-devicesd", "Device Watcher", "nfua-devmgr"),
+    ("nfua-steamwatch", "Steam Watcher", "nfua-gamelib"),
+    ("nfua-powerd", "Power Service", "nfua-power"),
+    ("nfua-lockscreend", "Lock Screen Service", "nfua-lockscreen"),
+    ("nfua-network-agent", "Network Agent", "nfua-network"),
+    ("nfua-sticky", "Sticky Notes", "nfua-notepad"),
+    ("nfua-shell", "NFUA Shell", "nfua-settings"),
+    ("nfua-theme", "Theme Service", "nfua-studio"),
+    ("nfua-fonts", "Font Configuration", "nfua-fontmgr"),
+    ("nfua-sessiond", "Session Manager", "nfua-settings"),
+    ("nfua-session", "Session Manager", "nfua-settings"),
+    ("nfua-helperd", "System Helper Service", "nfua-services"),
+    ("nfua-sched", "Esports Scheduler", "nfua-gamemode"),
+    ("nfua-capture-d", "Capture Service", "nfua-recorder"),
+    ("nfua-capture-ctl", "Capture Control", "nfua-recorder"),
+    ("nfua-cap", "Capture Control", "nfua-recorder"),
+    ("nfua-hud", "Performance HUD", "nfua-overlay"),
+    ("nfua-hud-ctl", "Performance HUD", "nfua-overlay"),
+    ("nfua-hud-settings", "HUD Settings", "nfua-hud-settings"),
+    ("nfua-bootctl", "Boot Manager", "nfua-settings"),
+    ("nfua-splash", "Boot Splash", "nfua-settings"),
+    ("nfua-input-guard", "Input Guard", "nfua-keybinder"),
+    ("nfua-scroll-watch", "Scroll Watch", "nfua-settings"),
+    ("nfua-mouse-config", "Mouse Settings", "nfua-mouse-config"),
+    ("nfua-dispatcher", "NFUA Dispatcher", "nfua-settings"),
+    ("nfua-watchers", "System Watchers", "nfua-services"),
+    ("nfua-remote", "Remote Desktop", "nfua-network"),
+    ("nfua-klondike", "Klondike Solitaire", "nfua-klondike"),
+    ("nfua-freecell", "FreeCell", "nfua-freecell"),
+    ("nfua-spider", "Spider Solitaire", "nfua-spider"),
+    ("nfua-mariage", "Mariage", "nfua-mariage"),
+    ("nfua-tysiacha", "Tysiacha", "nfua-tysiacha"),
+    ("nfua-mahjong", "Mahjong", "nfua-mahjong"),
+    ("nfua-minesweeper", "Minesweeper", "nfua-minesweeper"),
+];
+
 /// Built-in friendly display name + icon key fallback table for all NFUA OS apps & daemons.
+/// Supports both full binary/applet names and 15-char Linux `/proc/<pid>/comm` truncations.
 fn nfua_fallback_name_and_icon(canonical: &str) -> Option<(&'static str, &'static str)> {
-    Some(match canonical {
-        "nfua-taskmgr" => ("Task Manager", "nfua-taskmgr"),
-        "nfua-explorer" => ("File Explorer", "nfua-explorer"),
-        "nfua-copydialog" => ("File Operations", "nfua-explorer"),
-        "nfua-settings" => ("Settings", "nfua-settings"),
-        "nfua-notepad" => ("Notepad", "nfua-notepad"),
-        "nfua-calc" => ("Calculator", "nfua-calc"),
-        "nfua-paint" => ("Paint", "nfua-paint"),
-        "nfua-terminal" => ("Terminal", "nfua-terminal"),
-        "nfua-commander" => ("Twin Commander", "nfua-commander"),
-        "nfua-install" => ("App Store", "nfua-install"),
-        "nfua-studio" => ("Appearance Studio", "nfua-studio"),
-        "nfua-diskmgmt" => ("Disk Management", "nfua-diskmgmt"),
-        "nfua-usbwriter" => ("USB Image Writer", "nfua-diskmgmt"),
-        "nfua-devmgr" => ("Device Manager", "nfua-devmgr"),
-        "nfua-services" => ("Services", "nfua-services"),
-        "nfua-eventviewer" => ("Event Viewer", "nfua-eventviewer"),
-        "nfua-tasksched" => ("Task Scheduler", "nfua-tasksched"),
-        "nfua-firewall" => ("Firewall", "nfua-firewall"),
-        "nfua-programs" => ("Programs and Features", "nfua-programs"),
-        "nfua-accounts" => ("User Accounts", "nfua-accounts"),
-        "nfua-regedit" => ("Registry Editor", "nfua-regedit"),
-        "nfua-resmon" => ("Resource Monitor", "nfua-resmon"),
-        "nfua-msinfo" => ("System Information", "nfua-msinfo"),
-        "nfua-compmgmt" => ("Computer Management", "nfua-compmgmt"),
-        "nfua-sharing" => ("Folder Sharing", "nfua-sharing"),
-        "nfua-sysprop" => ("System Properties", "nfua-sysprop"),
-        "nfua-power" => ("Power Options", "nfua-power"),
-        "nfua-sound" => ("Sound", "nfua-sound"),
-        "nfua-clock" => ("Clock", "nfua-clock"),
-        "nfua-photoviewer" => ("Photo Viewer", "nfua-photoviewer"),
-        "nfua-fontmgr" => ("Fonts", "nfua-fontmgr"),
-        "nfua-fontview" => ("Font Viewer", "nfua-fontmgr"),
-        "nfua-backup" => ("Backup", "nfua-backup"),
-        "nfua-restore" => ("System Restore", "nfua-restore"),
-        "nfua-security" => ("Security", "nfua-security"),
-        "nfua-network" => ("Network & Internet", "nfua-network"),
-        "nfua-netflyout" => ("Network Flyout", "nfua-network"),
-        "nfua-actioncenter" => ("Action Center", "nfua-actioncenter"),
-        "nfua-clipboard" => ("Clipboard", "nfua-clipboard"),
-        "nfua-alttab" => ("Task Switcher", "nfua-alttab"),
-        "nfua-cad" => ("Ctrl+Alt+Del", "nfua-cad"),
-        "nfua-osd" => ("On-Screen Display", "nfua-osd"),
-        "nfua-snip" => ("Snipping Tool", "nfua-snip"),
-        "nfua-overlay" => ("Game Overlay", "nfua-overlay"),
-        "nfua-gamelib" => ("Game Library", "nfua-gamelib"),
-        "nfua-games" => ("Game Library", "nfua-games"),
-        "nfua-gamemode" => ("Game Mode", "nfua-gamemode"),
-        "nfua-presets" => ("Presets", "nfua-presets"),
-        "nfua-macros" => ("Macros", "nfua-macros"),
-        "nfua-keybinder" => ("Key Binder", "nfua-keybinder"),
-        "nfua-devices" => ("Devices and Printers", "nfua-devices"),
-        "nfua-phonelink" => ("Phone Link", "nfua-phonelink"),
-        "nfua-import" => ("Import Photos", "nfua-import"),
-        "nfua-welcome" => ("Welcome to NFUA OS", "nfua-welcome"),
-        "nfua-filedialog" => ("File Dialog", "nfua-explorer"),
-        "nfua-polkit-agent" => ("Authentication Agent", "nfua-accounts"),
-        "nfua-search-ui" | "nfua-search" => ("Search", "nfua-search"),
-        "nfua-searchd" | "nfua-search-daemon" => ("Search Indexer", "nfua-search"),
-        "nfua-run" => ("Run", "nfua-run"),
-        "nfua-project" => ("Project Display", "nfua-settings"),
-        "nfua-lockscreen" => ("Lock Screen", "nfua-lockscreen"),
-        "nfua-greeter" => ("Login Screen", "nfua-greeter"),
-        "nfua-cleanup" => ("Disk Cleanup", "nfua-cleanup"),
-        "nfua-bench" => ("NFUA Index", "nfua-bench"),
-        "nfua-syscheck" => ("System Health", "nfua-syscheck"),
-        "nfua-startup" => ("Startup", "nfua-startup"),
-        "nfua-hwsetup" => ("Hardware Setup", "nfua-hwsetup"),
-        "nfua-dictate" => ("Dictation", "nfua-dictate"),
-        "nfua-voice" => ("Voice Commands", "nfua-voice"),
-        "nfua-taskbar" => ("Taskbar", "nfua-taskbar"),
-        "nfua-tray" => ("System Tray", "nfua-tray"),
-        "nfua-desktop" => ("Desktop", "nfua-desktop"),
-        "nfua-startmenu" => ("Start Menu", "nfua-startmenu"),
-        "nfua-edge-grab" => ("Edge Snap", "nfua-settings"),
-        "nfua-wm" | "nfua-window-memory" => ("Window Memory", "nfua-settings"),
-        "nfua-evtwatch" => ("Event Watcher", "nfua-eventviewer"),
-        "nfua-fmproxy" => ("File Manager Proxy", "nfua-explorer"),
-        "nfua-devicesd" => ("Device Watcher", "nfua-devmgr"),
-        "nfua-steamwatch" => ("Steam Watcher", "nfua-gamelib"),
-        "nfua-powerd" => ("Power Service", "nfua-power"),
-        "nfua-lockscreend" => ("Lock Screen Service", "nfua-lockscreen"),
-        "nfua-network-agent" => ("Network Agent", "nfua-network"),
-        "nfua-sticky" => ("Sticky Notes", "nfua-notepad"),
-        "nfua-shell" => ("NFUA Shell", "nfua-settings"),
-        "nfua-theme" => ("Theme Service", "nfua-studio"),
-        "nfua-fonts" => ("Font Configuration", "nfua-fontmgr"),
-        "nfua-cockpit" => ("NFUA Cockpit", "nfua-cockpit"),
-        _ => return None,
-    })
+    if let Some(&(_, name, icon)) = NFUA_FALLBACK_TABLE.iter().find(|&&(k, _, _)| k == canonical) {
+        return Some((name, icon));
+    }
+    if canonical.len() == 15 && canonical.starts_with("nfua-") {
+        if let Some(&(_, name, icon)) = NFUA_FALLBACK_TABLE
+            .iter()
+            .find(|&&(k, _, _)| k.len() > 15 && k.starts_with(canonical))
+        {
+            return Some((name, icon));
+        }
+    }
+    None
 }
 
 impl Telemetry {
@@ -4087,23 +4153,17 @@ impl Telemetry {
     }
 }
 
-/// NFUA apps whose child processes are part of the app (AI CLIs a command center runs),
-/// so they fold under it like a browser's helpers instead of splitting off as launches.
-pub(crate) fn owns_children(p: &ProcEntry) -> bool {
-    matches!(p.group_key.as_str(), "NFUA Cockpit" | "nfua-cockpit")
-        || p.name == "nfua-cockpit"
-}
-
 pub(crate) fn derive_friendly_name_and_icon(
     comm: &str,
     cmdline: &str,
     exe_path: &str,
     reg: &DesktopRegistry,
 ) -> (String, String) {
-    let exe_base = Path::new(exe_path)
+    let exe_base_raw = Path::new(exe_path)
         .file_name()
         .and_then(|s| s.to_str())
         .unwrap_or("");
+    let exe_base = strip_deleted_suffix(exe_base_raw);
     let low_comm = comm.to_ascii_lowercase();
     let low_exe = exe_base.to_ascii_lowercase();
     let is_multicall = low_exe == "nfua-shell-bin";

@@ -27,12 +27,17 @@ use nfua_common_rs::cli::{self, KeySpec, KeyTable};
 use nfua_common_rs::clipboard::ClipboardManager;
 use nfua_common_rs::config as common_cfg;
 use nfua_common_rs::context_menu::{show_context_menu_with_expose, MenuItem, MenuMark};
+use nfua_common_rs::glass::{
+    self, PopupGlassCache, WallpaperBlurReader, ATOM_FULLSCREEN_ACTIVE, ATOM_GLASS_BACKDROP_GEN,
+    ATOM_WALLPAPER_BLUR_SEQ,
+};
 use nfua_common_rs::i18n;
 use nfua_common_rs::inotify::FileWatcher;
 use nfua_common_rs::icon_loader::IconLoader;
 use nfua_common_rs::ipc::{self, AskResult, InstanceLock, LineServer};
 use nfua_common_rs::lockwatch;
 use nfua_common_rs::modern_ui::ModernTokens;
+use nfua_common_rs::monitor_scale;
 use nfua_common_rs::paths::{self, XdgKind};
 use nfua_common_rs::scrollbar::VScrollbar;
 use nfua_common_rs::shm_surface::{self, create_popup_window, detect_scale_strict, ShmSurface};
@@ -45,8 +50,8 @@ use serde_json::{json, Map, Value};
 use x11rb::connection::Connection;
 use x11rb::protocol::shape::{self, SK, SO};
 use x11rb::protocol::xproto::{
-    ClipOrdering, ConfigureWindowAux, ConnectionExt, EventMask, InputFocus, Rectangle, StackMode,
-    Window,
+    ChangeWindowAttributesAux, ClipOrdering, ConfigureWindowAux, ConnectionExt, EventMask,
+    InputFocus, Rectangle, StackMode, Window,
 };
 use x11rb::protocol::Event;
 use x11rb::rust_connection::RustConnection;
@@ -69,7 +74,7 @@ use crate::placement::{
 };
 use crate::protocol::{flyout_socket_path, SearchReply, SearchdLink};
 use crate::render::{
-    box_char_index_at, compute_panel_regions, pill_char_index_at, render_flyout,
+    box_char_index_at, compute_panel_regions, pill_char_index_at, render_flyout_with_glass,
     render_pill_overlay, slice_chars, PanelRegions, PillRenderCtx, RenderCtx,
 };
 
@@ -384,6 +389,8 @@ struct FlyoutApp {
 
     // Subsystems
     theme_cache: ThemeCache,
+    glass_cache: PopupGlassCache,
+    card_surface: Option<ShmSurface>,
     theme_file_sig: Option<common_cfg::FileSig>,
     locale_file_sig: Option<common_cfg::FileSig>,
     custom_colors: Map<String, Value>,
@@ -461,6 +468,8 @@ impl FlyoutApp {
             show_ms: 0.0,
             query_ms: 0.0,
             theme_cache: ThemeCache::new(),
+            glass_cache: PopupGlassCache::new(),
+            card_surface: None,
             theme_file_sig: common_cfg::signature(&theme::theme_file()),
             locale_file_sig: common_cfg::signature(&i18n::locale_file()),
             custom_colors: read_theme_custom_colors(),
@@ -1560,10 +1569,27 @@ fn run_event_loop(standalone: Option<StandaloneOpts>) -> i32 {
         }
     };
     let screen = &conn.setup().roots[screen_num];
+    let root_win = screen.root;
     let depth = screen.root_depth;
     let scr_w = screen.width_in_pixels as i32;
     let scr_h = screen.height_in_pixels as i32;
-    let scale = detect_scale_strict(Some(&conn), screen_num);
+    let base_scale = detect_scale_strict(Some(&conn), screen_num);
+    let scale = base_scale;
+    let _ = conn.change_window_attributes(
+        root_win,
+        &ChangeWindowAttributesAux::new().event_mask(EventMask::PROPERTY_CHANGE),
+    );
+    let intern_atom = |name: &[u8]| -> u32 {
+        conn.intern_atom(false, name)
+            .ok()
+            .and_then(|c| c.reply().ok())
+            .map_or(0, |r| r.atom)
+    };
+    let atom_glass_gen = intern_atom(ATOM_GLASS_BACKDROP_GEN);
+    let atom_blur_seq = intern_atom(ATOM_WALLPAPER_BLUR_SEQ);
+    let atom_fs_active = intern_atom(ATOM_FULLSCREEN_ACTIVE);
+    let mut fullscreen_active = glass::is_fullscreen_active(&conn, root_win);
+    let mut blur_reader = WallpaperBlurReader::new();
     let xkb_event = nfua_common_rs::xkb::enable_xkb_text_input(&conn);
     let mut keymap = MultiGroupKeymap::from_connection(&conn);
 
@@ -1659,7 +1685,14 @@ fn run_event_loop(standalone: Option<StandaloneOpts>) -> i32 {
             eng.set_mode(mode);
             let pw = app.phys_w();
             let ph = app.phys_h();
-            surface.ensure_size(conn, pw, ph);
+            let use_glass_composite = app.glass_cache.is_active()
+                && app.glass_cache.card_size() == (pw, ph);
+            let (win_w, win_h) = if use_glass_composite {
+                app.glass_cache.window_size()
+            } else {
+                (pw, ph)
+            };
+            surface.ensure_size(conn, win_w, win_h);
             let sel_item = app.selected_item();
             let ui_style = app.ui_style();
             let (hits, overflow) = {
@@ -1698,7 +1731,28 @@ fn run_event_loop(standalone: Option<StandaloneOpts>) -> i32 {
                     theme: app.theme_cache.snapshot(),
                     custom_colors: Some(&app.custom_colors),
                 };
-                render_flyout(surface, eng, icons, thumbs, &ctx)
+                if use_glass_composite {
+                    let need_new = app
+                        .card_surface
+                        .as_ref()
+                        .is_none_or(|s| s.width() != pw || s.height() != ph);
+                    if need_new {
+                        app.card_surface = Some(ShmSurface::new_offscreen(pw, ph));
+                    }
+                    let card_s = app.card_surface.as_mut().unwrap();
+                    let res = render_flyout_with_glass(
+                        card_s,
+                        eng,
+                        icons,
+                        thumbs,
+                        &ctx,
+                        Some(&app.glass_cache),
+                    );
+                    app.glass_cache.composite_card_into(card_s, surface);
+                    res
+                } else {
+                    render_flyout_with_glass(surface, eng, icons, thumbs, &ctx, None)
+                }
             };
             app.hits = hits;
             app.overflow_tabs = overflow;
@@ -1801,6 +1855,8 @@ fn run_event_loop(standalone: Option<StandaloneOpts>) -> i32 {
             let _ = conn.flush();
         }
         app.reset_on_hide();
+        app.glass_cache.clear();
+        app.card_surface = None;
         surface.release(conn);
         pill_surface.release(conn);
         icons.clear();
@@ -1839,6 +1895,18 @@ fn run_event_loop(standalone: Option<StandaloneOpts>) -> i32 {
             app.anchor = Some(0);
             app.cur = app.query.chars().count();
         }
+        // Per-monitor DPI: resolve exact native scale of the monitor Search UI opens on.
+        let anchor = pill_rect
+            .map(|(px, py, pw, ph)| (px + pw as i32 / 2, py + ph as i32 / 2))
+            .or_else(|| monitor_scale::query_pointer_root(conn, screen_num))
+            .unwrap_or((0, 0));
+        let next_scale =
+            monitor_scale::resolve_surface_scale(conn, screen_num, anchor, base_scale);
+        if (next_scale - app.scale).abs() > 0.001 {
+            app.scale = next_scale;
+            cursors.release(conn);
+            *cursors = CursorManager::new(conn, screen_num, app.scale);
+        }
         app.expanded = false;
         let layout_changed = app.choose_layout_and_place();
         if layout_changed || app.res.is_none() {
@@ -1855,16 +1923,54 @@ fn run_event_loop(standalone: Option<StandaloneOpts>) -> i32 {
         }
         let pw = app.phys_w();
         let ph = app.phys_h();
+        // Tier 1 Pre-Map MIT-SHM root backdrop capture with Modern (Soft) smooth rounded corners
+        // + Gaussian outer drop shadow (strict 90° sharp in Classic; skipped in fullscreen_suspend).
+        let (wx, wy, ww, wh) = if !app.visible {
+            let gcfg = glass::current_config();
+            let is_light = app
+                .light_override
+                .unwrap_or(app.theme_cache.snapshot().shell_mode == ThemeMode::Light);
+            let g_modern = app.ui_style().is_modern();
+            let g_r = glass::popup_corner_radius(g_modern, pw as i32, ph as i32, app.scale);
+            match app.glass_cache.capture_card_with_pad(
+                conn,
+                screen_num,
+                app.win_x,
+                app.win_y,
+                pw,
+                ph,
+                g_modern,
+                g_r,
+                app.scale,
+                is_light,
+                gcfg,
+            ) {
+                Some(pr) => (pr.win_x, pr.win_y, pr.win_w, pr.win_h),
+                None => (app.win_x, app.win_y, pw, ph),
+            }
+        } else if app.glass_cache.is_active() && app.glass_cache.card_size() == (pw, ph) {
+            let (gox, goy) = app.glass_cache.card_offset();
+            let (ww, wh) = app.glass_cache.window_size();
+            (app.win_x - gox, app.win_y - goy, ww, wh)
+        } else {
+            app.glass_cache.clear();
+            (app.win_x, app.win_y, pw, ph)
+        };
         let _ = conn.configure_window(
             win,
             &ConfigureWindowAux::new()
-                .x(app.win_x)
-                .y(app.win_y)
-                .width(pw)
-                .height(ph)
+                .x(wx)
+                .y(wy)
+                .width(ww)
+                .height(wh)
                 .stack_mode(StackMode::ABOVE),
         );
-        apply_window_shape(conn, win, pw as i32, ph as i32, app.window_shape_radius_px());
+        let shape_r = if app.glass_cache.is_active() {
+            0
+        } else {
+            app.window_shape_radius_px()
+        };
+        apply_window_shape(conn, win, ww as i32, wh as i32, shape_r);
         // Render full frame BEFORE mapping, then map + single atomic ShmPutImage (zero flash, < 10 ms!)
         render_into_surface(conn, surface, text_engine, icons, thumbs, app);
         if !app.visible {
@@ -2037,6 +2143,26 @@ fn run_event_loop(standalone: Option<StandaloneOpts>) -> i32 {
                 ref ev if nfua_common_rs::xkb::is_keymap_change_event(ev, xkb_event) => {
                     keymap = MultiGroupKeymap::from_connection(&conn);
                 }
+                Event::PropertyNotify(pn) if pn.window == root_win => {
+                    if pn.atom == atom_fs_active && atom_fs_active != 0 {
+                        fullscreen_active = glass::is_fullscreen_active(&conn, root_win);
+                    } else if (pn.atom == atom_glass_gen || pn.atom == atom_blur_seq)
+                        && app.visible
+                        && app.glass_cache.is_active()
+                    {
+                        let gcfg = glass::current_config();
+                        if glass::should_refresh_glass(gcfg.glass_enabled, fullscreen_active)
+                            && app.glass_cache.refresh_from_wallpaper_shm(
+                                &mut blur_reader,
+                                app.win_x,
+                                app.win_y,
+                                gcfg,
+                            )
+                        {
+                            need_repaint = true;
+                        }
+                    }
+                }
                 Event::Expose(e) if app.visible => {
                     if e.window == win {
                         let _ = surface.present(&conn, win, gc, depth);
@@ -2071,8 +2197,9 @@ fn run_event_loop(standalone: Option<StandaloneOpts>) -> i32 {
                         }
                         let armed = app.press.take();
                         if armed.is_some() {
-                            let ex = br.event_x as i32;
-                            let ey = br.event_y as i32;
+                            let (gox, goy) = app.glass_cache.card_offset();
+                            let ex = br.event_x as i32 - gox;
+                            let ey = br.event_y as i32 - goy;
                             let released = if br.event == win
                                 && ex >= 0
                                 && ey >= 0
@@ -2161,8 +2288,9 @@ fn run_event_loop(standalone: Option<StandaloneOpts>) -> i32 {
 
                     let pw = app.phys_w() as i32;
                     let ph = app.phys_h() as i32;
-                    let ex = bp.event_x as i32;
-                    let ey = bp.event_y as i32;
+                    let (gox, goy) = app.glass_cache.card_offset();
+                    let ex = bp.event_x as i32 - gox;
+                    let ey = bp.event_y as i32 - goy;
 
                     // Mouse wheel (Button4/5) — preserve natural per-event scroll steps
                     if let Some(dir) = WheelCoalescer::dir_from_button(bp.detail) {
@@ -2915,7 +3043,8 @@ fn run_event_loop(standalone: Option<StandaloneOpts>) -> i32 {
                                 app.ui_style(),
                             )
                         } else {
-                            let lx = (mx as f32 / app.scale).round() as i32;
+                            let (gox, _) = app.glass_cache.card_offset();
+                            let lx = ((mx as i32 - gox) as f32 / app.scale).round() as i32;
                             box_char_index_at(
                                 eng,
                                 &app.query,
@@ -2939,8 +3068,9 @@ fn run_event_loop(standalone: Option<StandaloneOpts>) -> i32 {
                         need_repaint = true;
                     }
                 } else if ev_win == win {
-                    let lx = (mx as f32 / app.scale).round() as i32;
-                    let ly = (my as f32 / app.scale).round() as i32;
+                    let (gox, goy) = app.glass_cache.card_offset();
+                    let lx = ((mx as i32 - gox) as f32 / app.scale).round() as i32;
+                    let ly = ((my as i32 - goy) as f32 / app.scale).round() as i32;
                     let hit = app.hit_at(lx, ly);
                     cursors.set(&conn, win, FlyoutApp::cursor_for_hit(hit));
                     if hit != app.hover {
@@ -3183,6 +3313,18 @@ fn run_event_loop(standalone: Option<StandaloneOpts>) -> i32 {
                         app.pill_rect = None;
                         pill_surface.release(&conn);
                         app.refresh_theme_state();
+                        let box_anchor = (rect[0] + rect[2] / 2, rect[1] + rect[3] / 2);
+                        let next_scale = monitor_scale::resolve_surface_scale(
+                            &conn,
+                            screen_num,
+                            box_anchor,
+                            base_scale,
+                        );
+                        if (next_scale - app.scale).abs() > 0.001 {
+                            app.scale = next_scale;
+                            cursors.release(&conn);
+                            cursors = CursorManager::new(&conn, screen_num, app.scale);
+                        }
                         app.box_state = Some(BoxState { rect, edge, monitor: mon });
                         app.query.clear();
                         app.cur = 0;
@@ -3193,21 +3335,53 @@ fn run_event_loop(standalone: Option<StandaloneOpts>) -> i32 {
                         app.link.send_status();
                         let pw = app.phys_w();
                         let ph = app.phys_h();
+                        let (wx, wy, ww, wh) = if !app.visible {
+                            let gcfg = glass::current_config();
+                            let is_light = app
+                                .light_override
+                                .unwrap_or(app.theme_cache.snapshot().shell_mode == ThemeMode::Light);
+                            let g_modern = app.ui_style().is_modern();
+                            let g_r = glass::popup_corner_radius(g_modern, pw as i32, ph as i32, app.scale);
+                            match app.glass_cache.capture_card_with_pad(
+                                &conn,
+                                screen_num,
+                                app.win_x,
+                                app.win_y,
+                                pw,
+                                ph,
+                                g_modern,
+                                g_r,
+                                app.scale,
+                                is_light,
+                                gcfg,
+                            ) {
+                                Some(pr) => (pr.win_x, pr.win_y, pr.win_w, pr.win_h),
+                                None => (app.win_x, app.win_y, pw, ph),
+                            }
+                        } else {
+                            app.glass_cache.clear();
+                            (app.win_x, app.win_y, pw, ph)
+                        };
                         let _ = conn.configure_window(
                             win,
                             &ConfigureWindowAux::new()
-                                .x(app.win_x)
-                                .y(app.win_y)
-                                .width(pw)
-                                .height(ph)
+                                .x(wx)
+                                .y(wy)
+                                .width(ww)
+                                .height(wh)
                                 .stack_mode(StackMode::ABOVE),
                         );
+                        let shape_r = if app.glass_cache.is_active() {
+                            0
+                        } else {
+                            app.window_shape_radius_px()
+                        };
                         apply_window_shape(
                             &conn,
                             win,
-                            pw as i32,
-                            ph as i32,
-                            app.window_shape_radius_px(),
+                            ww as i32,
+                            wh as i32,
+                            shape_r,
                         );
                         render_into_surface(
                             &conn,
@@ -3447,6 +3621,7 @@ fn run_event_loop(standalone: Option<StandaloneOpts>) -> i32 {
         if need_resize_win && app.visible {
             let pw = app.phys_w();
             let ph = app.phys_h();
+            app.glass_cache.clear();
             let _ = conn.configure_window(
                 win,
                 &ConfigureWindowAux::new()

@@ -155,17 +155,27 @@ impl ThreadRow {
     /// [`Self::line`] with its three words (`wait`, `µs/wake`, `allowed`) given, for the window
     /// in another language. Field names of the kernel (`tid`, `CPU`, policy, `ctxsw`) stay.
     pub fn line_with(&self, words: [&str; 3]) -> String {
+        self.line_with_ctxsw(words, None)
+    }
+
+    /// Like [`Self::line_with`], with an optional localized `ctxsw_unit` (e.g. `"перем./с"` in
+    /// Ukrainian so `ctxsw 812/s` renders as `812 перем./с`).
+    pub fn line_with_ctxsw(&self, words: [&str; 3], ctxsw_unit: Option<&str>) -> String {
         let [wait_w, per_wake, allowed_w] = words;
         let ccd = self.ccd.map(|c| format!(" (CCD{c})")).unwrap_or_default();
         let wait = self.wait_us_per_wake.map_or("—".to_string(), |w| format!("{w:.1}"));
         let cs = self.ctxsw_per_s.map_or("—".to_string(), |c| format!("{c:.0}"));
+        let cs_field = match ctxsw_unit {
+            Some(unit) => format!("{cs} {unit}"),
+            None => format!("ctxsw {cs}/s"),
+        };
         let prio = if self.stat.rt_priority > 0 {
             format!("rtprio {}", self.stat.rt_priority)
         } else {
             format!("nice {}", self.stat.nice)
         };
         format!(
-            "{} tid {} CPU {}{} {} {} {wait_w} {} {per_wake} ctxsw {}/s {allowed_w} {}",
+            "{} tid {} CPU {}{} {} {} {wait_w} {} {per_wake} {cs_field} {allowed_w} {}",
             self.comm,
             self.tid,
             self.stat.cpu,
@@ -173,7 +183,6 @@ impl ThreadRow {
             policy_name(self.stat.policy),
             prio,
             wait,
-            cs,
             self.allowed
         )
     }
@@ -359,6 +368,10 @@ mod tests {
         assert!((it.wait_us_per_wake.unwrap() - 4.1).abs() < 1e-9);
         assert!((it.ctxsw_per_s.unwrap() - 812.0).abs() < 1e-9);
         assert_eq!(it.line(), "InputThread tid 902 CPU 3 (CCD0) SCHED_FIFO rtprio 2 wait 4.1 µs/wake ctxsw 812/s allowed 0-7");
+        assert_eq!(
+            it.line_with_ctxsw(["очікування", "мкс/пробудження", "дозволено"], Some("перем./с")),
+            "InputThread tid 902 CPU 3 (CCD0) SCHED_FIFO rtprio 2 очікування 4.1 мкс/пробудження 812 перем./с дозволено 0-7"
+        );
         assert_eq!(rows[0].line(), "Xorg tid 901 CPU 5 (CCD0) SCHED_OTHER nice 0 wait — µs/wake ctxsw 0/s allowed 0-15");
         let _ = fs::remove_dir_all(&root);
     }

@@ -490,6 +490,7 @@ fn status(wm: &Wm) -> Map<String, Value> {
                     "vblank": c.redirect.as_ref().is_some_and(|r| r.vblank()),
                     "responding": c.life != client::Life::Hung,
                     "rounded": c.rounding.applied.map(|(_, _, r)| r),
+                    "corner_phase": c.rounding.phase.as_str(),
                     "gliding": wm.physics.contains(c.win),
                     "scale": c.dpi.scale,
                     "home": c.dpi.home,

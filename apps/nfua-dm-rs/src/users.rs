@@ -122,6 +122,58 @@ fn active_logged_in_users(root: &Path) -> HashSet<String> {
     set
 }
 
+/// Safely check whether `<home>/.face` is a real regular file owned by `expected_uid`,
+/// without ever following symlinks or blocking on FIFOs/FUSE devices as root.
+pub fn safe_user_face_path(home: &str, expected_uid: u32) -> Option<String> {
+    use std::ffi::CString;
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+
+    if !home.starts_with('/') || home.as_bytes().contains(&0) {
+        return None;
+    }
+    let home_c = CString::new(home.as_bytes()).ok()?;
+    // SAFETY: NUL-terminated path; O_PATH | O_DIRECTORY | O_NOFOLLOW avoids traversing symlinks.
+    let raw_dir = unsafe {
+        libc::open(
+            home_c.as_ptr(),
+            libc::O_PATH | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if raw_dir < 0 {
+        return None;
+    }
+    // SAFETY: `raw_dir` is a valid newly-opened file descriptor.
+    let dir_fd = unsafe { OwnedFd::from_raw_fd(raw_dir) };
+
+    let face_c = CString::new(".face").ok()?;
+    // SAFETY: `dir_fd` is valid; O_NOFOLLOW rejects symlinks, O_NONBLOCK prevents FIFO blocking.
+    let raw_face = unsafe {
+        libc::openat(
+            dir_fd.as_raw_fd(),
+            face_c.as_ptr(),
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
+        )
+    };
+    if raw_face < 0 {
+        return None;
+    }
+    // SAFETY: `raw_face` is a valid newly-opened file descriptor.
+    let face_fd = unsafe { OwnedFd::from_raw_fd(raw_face) };
+
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    // SAFETY: valid fd and writable stat struct.
+    if unsafe { libc::fstat(face_fd.as_raw_fd(), &mut st) } != 0 {
+        return None;
+    }
+    if (st.st_mode & libc::S_IFMT) != libc::S_IFREG {
+        return None;
+    }
+    if st.st_uid != expected_uid {
+        return None;
+    }
+    Some(PathBuf::from(home).join(".face").to_string_lossy().into_owned())
+}
+
 /// Parse `/etc/passwd` entries combined with AccountsService metadata.
 pub fn parse_passwd_users(
     passwd_content: &str,
@@ -169,14 +221,7 @@ pub fn parse_passwd_users(
         let image = acct
             .map(|a| a.icon.clone())
             .filter(|i| !i.is_empty())
-            .unwrap_or_else(|| {
-                let face = PathBuf::from(&home).join(".face");
-                if face.is_file() {
-                    face.to_string_lossy().into_owned()
-                } else {
-                    String::new()
-                }
-            });
+            .unwrap_or_else(|| safe_user_face_path(&home, uid).unwrap_or_default());
         let session = acct.map(|a| a.xsession.clone()).unwrap_or_default();
         let login_time = acct.map(|a| a.login_time).unwrap_or(0);
         out.push(DmUser {
@@ -426,6 +471,41 @@ svc:x:1003:1003:Service Account:/home/svc:/bin/bash
         assert_eq!(sessions[0].exec, "/usr/bin/nfua-sessiond --start");
         assert_eq!(sessions[0].desktop_names, "NFUA");
         assert_eq!(sessions[1].key, "other-desktop");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_safe_user_face_path_blocks_symlinks_fifos_and_wrong_owner() {
+        let root = env::temp_dir().join(format!("nfua-dm-face-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let home_ok = root.join("alice");
+        let home_sym = root.join("bob");
+        let home_fifo = root.join("charlie");
+        fs::create_dir_all(&home_ok).unwrap();
+        fs::create_dir_all(&home_sym).unwrap();
+        fs::create_dir_all(&home_fifo).unwrap();
+
+        let my_uid = unsafe { libc::geteuid() };
+        fs::write(home_ok.join(".face"), b"pngdata").unwrap();
+        assert_eq!(
+            safe_user_face_path(home_ok.to_str().unwrap(), my_uid),
+            Some(home_ok.join(".face").to_string_lossy().into_owned())
+        );
+        // Wrong expected UID must be rejected.
+        assert_eq!(safe_user_face_path(home_ok.to_str().unwrap(), my_uid.wrapping_add(1)), None);
+
+        // Symlinked .face must be rejected (no root existence oracle).
+        let secret = root.join("secret");
+        fs::write(&secret, b"topsecret").unwrap();
+        std::os::unix::fs::symlink(&secret, home_sym.join(".face")).unwrap();
+        assert_eq!(safe_user_face_path(home_sym.to_str().unwrap(), my_uid), None);
+
+        // FIFO .face must be rejected immediately without blocking.
+        let fifo = home_fifo.join(".face");
+        let c_fifo = std::ffi::CString::new(fifo.to_string_lossy().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) }, 0);
+        assert_eq!(safe_user_face_path(home_fifo.to_str().unwrap(), my_uid), None);
 
         let _ = fs::remove_dir_all(&root);
     }

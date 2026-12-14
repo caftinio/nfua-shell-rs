@@ -19,6 +19,7 @@ use nfua_common_rs::context_menu::{show_context_menu_with_expose, MenuItem};
 use nfua_common_rs::i18n;
 use nfua_common_rs::icon_loader::IconLoader;
 use nfua_common_rs::ipc::{self, InstanceLock, LineServer};
+use nfua_common_rs::monitor_scale::WindowScale;
 use nfua_common_rs::shm_surface::{
     PhysicalKeys, ShmSurface, XK_DOWN, XK_END, XK_ESCAPE, XK_HOME, XK_UP,
 };
@@ -33,9 +34,10 @@ use std::process::{Command, Stdio};
 use std::sync::mpsc::Receiver;
 use std::time::{Duration, Instant};
 use x11rb::connection::Connection;
-use x11rb::protocol::xproto::{ConnectionExt, EventMask};
+use x11rb::protocol::xproto::{AtomEnum, ConnectionExt, EventMask, PropMode};
 use x11rb::protocol::Event;
 use x11rb::rust_connection::RustConnection;
+use x11rb::wrapper::ConnectionExt as WrapperConnectionExt;
 
 const XK_F1: u32 = 0xffbe;
 const XK_F5: u32 = 0xffc2;
@@ -1721,7 +1723,22 @@ pub fn run_advanced_settings(
     expand: Option<&str>,
     keys_table: &KeyTable,
 ) -> i32 {
-    let scale = ctx.scale;
+    let store = WindowGeomStore::for_app(shares::ID).ok();
+    let fallback_scale = ctx.scale;
+    let place_hint = if ctx.shot_path.is_none() {
+        store
+            .as_ref()
+            .and_then(|s| s.load("main", fallback_scale))
+            .map(|g| (g.x + g.w as i32 / 2, g.y + g.h as i32 / 2))
+    } else {
+        None
+    };
+    let mut scale = if shares::env_opt("SCALE").is_some() {
+        fallback_scale
+    } else {
+        WindowScale::guess(conn, screen_num, place_hint)
+    };
+    ctx.scale = scale;
     let sock_path = ipc::socket_path(shares::APP, false);
     let mut _inst_lock: Option<InstanceLock> = None;
     let mut line_server: Option<LineServer> = None;
@@ -1763,7 +1780,6 @@ pub fn run_advanced_settings(
     let min_w = px(560, scale) as u32;
     let min_h = px(420, scale) as u32;
 
-    let store = WindowGeomStore::for_app(shares::ID).ok();
     let screen = &conn.setup().roots[screen_num];
     let cx = ((screen.width_in_pixels as i32) - (def_w as i32)) / 2;
     let cy = ((screen.height_in_pixels as i32) - (def_h as i32)) / 2;
@@ -1794,6 +1810,7 @@ pub fn run_advanced_settings(
     window_geom::set_window_title(conn, win.window, i18n::tr("Network & Folder Sharing"));
     window_geom::set_wm_class(conn, win.window, shares::APP, "NfuaSharing");
     icons::set_window_icon(conn, win.window, &mut ctx.icons);
+    let mut win_scale = WindowScale::attach(conn, win.root, win.window, scale);
 
     let mut surf = ShmSurface::new(conn);
     let keys = PhysicalKeys::from_connection(conn);
@@ -1994,6 +2011,32 @@ pub fn run_advanced_settings(
 
         // Drain X11 events
         while let Some(ev) = ctx.poll_event(conn) {
+            if let Some(ch) = win_scale.on_event(conn, &ev) {
+                let ratio = if ch.old > 0.0 { ch.new / ch.old } else { 1.0 };
+                scale = ch.new;
+                ctx.scale = scale;
+                ctx.icons.clear();
+                cursors.release(conn);
+                cursors = CursorManager::new(conn, screen_num, scale);
+                let min_w = px(560, scale) as u32;
+                let min_h = px(420, scale) as u32;
+                let mut hints = [0u32; 18];
+                hints[0] = 1 << 4; // PMinSize
+                hints[5] = min_w;
+                hints[6] = min_h;
+                let _ = conn.change_property32(
+                    PropMode::REPLACE,
+                    win.window,
+                    AtomEnum::WM_NORMAL_HINTS,
+                    AtomEnum::WM_SIZE_HINTS,
+                    &hints,
+                );
+                scroll_y = ((scroll_y as f32) * ratio).round().max(0.0) as i32;
+                dragging_sb = false;
+                hover_mx = -1;
+                hover_my = -1;
+                dirty = true;
+            }
             match ev {
                 Event::Expose(e) if e.window == win.window => {
                     let _ = surf.present(conn, win.window, win.gc, win.depth);

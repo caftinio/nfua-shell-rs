@@ -29,8 +29,8 @@ LAB_ROOT = Path(__file__).resolve().parent.parent
 OUT_DIR = LAB_ROOT / "bench" / "out" / "pilot9"
 REL = LAB_ROOT / "target" / "release"
 REAL_ICONS = Path.home() / ".local" / "share" / "icons"
-REF_SETTINGS = Path.home() / "src" / "nfua-settings" / "nfua-settings.py"
-REF_INSTALL = Path.home() / "src" / "nfua-install" / "nfua-install.py"
+REF_SETTINGS = Path.home() / "Claude" / "nfua-settings" / "nfua-settings.py"
+REF_INSTALL = Path.home() / "Claude" / "nfua-install" / "nfua-install.py"
 
 
 def pick_free_display(lo: int = 120, hi: int = 199) -> str:

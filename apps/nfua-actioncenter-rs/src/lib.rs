@@ -37,8 +37,13 @@ use nfua_common_rs::i18n;
 use nfua_common_rs::icon_loader::IconLoader;
 use nfua_common_rs::inotify::FileWatcher;
 use nfua_common_rs::ipc::{self, AskResult, InstanceLock, LineServer};
+use nfua_common_rs::glass::{
+    self, PopupGlassCache, WallpaperBlurReader, ATOM_FULLSCREEN_ACTIVE, ATOM_GLASS_BACKDROP_GEN,
+    ATOM_WALLPAPER_BLUR_SEQ,
+};
 use nfua_common_rs::lockwatch;
 use nfua_common_rs::modern_ui::ModernTokens;
+use nfua_common_rs::monitor_scale;
 use nfua_common_rs::paths::{self, XdgKind};
 use nfua_common_rs::shm_surface::{
     self, create_popup_window, detect_scale_strict, PhysicalKeys, ShmSurface, XK_DELETE, XK_DOWN,
@@ -52,7 +57,8 @@ use nfua_common_rs::xcursor::{CursorKind, CursorManager};
 use serde_json::{json, Map, Value};
 use x11rb::connection::Connection;
 use x11rb::protocol::xproto::{
-    Allow, ConfigureWindowAux, ConnectionExt, EventMask, GrabMode, GrabStatus, StackMode, Window,
+    Allow, ChangeWindowAttributesAux, ConfigureWindowAux, ConnectionExt, EventMask, GrabMode,
+    GrabStatus, StackMode, Window,
 };
 use x11rb::protocol::Event;
 use x11rb::rust_connection::RustConnection;
@@ -61,9 +67,11 @@ use x11rb::wrapper::ConnectionExt as WrapperConnectionExt;
 pub use crate::dbus::read_image_file_bounded;
 use crate::dbus::{DbusHandle, DbusToMain, IncomingNotification, MainToDbus, SharedQueue};
 use crate::look::{panel_look, panel_rect_phys_styled, taskbar_geom_path, toast_look, toast_spots_phys};
+#[cfg(test)]
+use crate::render::render_panel;
 use crate::render::{
-    app_track, compute_panel_layout, compute_toast_layout, fmt_hhmm, render_panel, render_toast,
-    save_surface_png, shape_panel_window, shape_toast_window, PanelHit, PanelLayout,
+    app_track, compute_panel_layout, compute_toast_layout, fmt_hhmm, render_panel_with_glass,
+    render_toast, save_surface_png, shape_panel_window, shape_toast_window, PanelHit, PanelLayout,
     PanelRenderState, RowKind, SubPanel, ToastHit, ToastLayout, DEFAULT_PANEL_W, SL_H,
     SWIPE_DISMISS, SWIPE_START, TOAST_GAP, TOAST_MARGIN, TOAST_MAX_VISIBLE, TOAST_QUEUE_MAX,
     TOAST_WIDTH, WHEEL_STEP,
@@ -962,7 +970,24 @@ fn run_daemon(show_immediately: bool) -> i32 {
         ))
     };
 
-    let scale = detect_scale_strict(Some(&conn), screen_num);
+    let base_scale = detect_scale_strict(Some(&conn), screen_num);
+    let mut scale = base_scale;
+    let scale_cell = std::cell::Cell::new(base_scale);
+    let _ = conn.change_window_attributes(
+        root_win,
+        &ChangeWindowAttributesAux::new().event_mask(EventMask::PROPERTY_CHANGE),
+    );
+    let intern_atom = |name: &[u8]| -> u32 {
+        conn.intern_atom(false, name)
+            .ok()
+            .and_then(|c| c.reply().ok())
+            .map_or(0, |r| r.atom)
+    };
+    let atom_glass_gen = intern_atom(ATOM_GLASS_BACKDROP_GEN);
+    let atom_blur_seq = intern_atom(ATOM_WALLPAPER_BLUR_SEQ);
+    let atom_fs_active = intern_atom(ATOM_FULLSCREEN_ACTIVE);
+    let mut fullscreen_active = glass::is_fullscreen_active(&conn, root_win);
+    let mut blur_reader = WallpaperBlurReader::new();
     let mut active_locale = i18n::reload_active_locale();
     let phys_keys = PhysicalKeys::from_connection(&conn);
     let keys = key_table();
@@ -1034,6 +1059,8 @@ fn run_daemon(show_immediately: bool) -> i32 {
         .to_string();
 
     let mut theme_cache = ThemeCache::new();
+    let mut panel_glass = PopupGlassCache::new();
+    let mut panel_card_surf: Option<ShmSurface> = None;
 
     let (init_px, init_py, mut panel_w_phys, mut panel_h_phys) = panel_rect_phys_styled(
         scr_w,
@@ -1431,6 +1458,7 @@ fn run_daemon(show_immediately: bool) -> i32 {
                                    toast_corner: &str,
                                    theme_cache: &mut ThemeCache| {
         theme_cache.refresh();
+        let scale = scale_cell.get();
         let th = theme_cache.snapshot().clone();
         let ui_style = theme_cache.ui_style();
         let modern = ui_style.is_modern();
@@ -1807,7 +1835,7 @@ fn run_daemon(show_immediately: bool) -> i32 {
                 &items,
                 gx,
                 gy,
-                scale,
+                scale_cell.get(),
                 None,
                 Some(is_light),
                 None,
@@ -1980,26 +2008,59 @@ fn run_daemon(show_immediately: bool) -> i32 {
             let is_light = th.shell_mode == ThemeMode::Light;
             let plook = panel_look(is_light, &th.accent);
             let tok = look::resolve_shell_modern_tokens(is_light, &th.accent);
-            panel_surf.ensure_size(&conn, panel_w_phys, panel_h_phys);
-            render_panel(
-                &mut panel_surf,
-                &store,
-                &state2,
-                &layout,
-                &mut text_engine,
-                &mut icon_loader,
-                &plook,
-                &tok,
-                scale,
-            );
-            let target_r = if ui_style.is_modern() {
+            let use_glass_composite = panel_glass.is_active()
+                && panel_glass.card_size() == (panel_w_phys, panel_h_phys);
+            let (win_w_phys, win_h_phys) = if use_glass_composite {
+                panel_glass.window_size()
+            } else {
+                (panel_w_phys, panel_h_phys)
+            };
+            panel_surf.ensure_size(&conn, win_w_phys, win_h_phys);
+            if use_glass_composite {
+                let need_new = panel_card_surf
+                    .as_ref()
+                    .is_none_or(|s| s.width() != panel_w_phys || s.height() != panel_h_phys);
+                if need_new {
+                    panel_card_surf = Some(ShmSurface::new_offscreen(panel_w_phys, panel_h_phys));
+                }
+                let card_s = panel_card_surf.as_mut().unwrap();
+                render_panel_with_glass(
+                    card_s,
+                    &store,
+                    &state2,
+                    &layout,
+                    &mut text_engine,
+                    &mut icon_loader,
+                    &plook,
+                    &tok,
+                    scale,
+                    Some(&panel_glass),
+                );
+                panel_glass.composite_card_into(card_s, &mut panel_surf);
+            } else {
+                render_panel_with_glass(
+                    &mut panel_surf,
+                    &store,
+                    &state2,
+                    &layout,
+                    &mut text_engine,
+                    &mut icon_loader,
+                    &plook,
+                    &tok,
+                    scale,
+                    None,
+                );
+            }
+            let target_r = if use_glass_composite {
+                0
+            } else if ui_style.is_modern() {
                 ModernTokens::radius_px(tok.r_window, panel_w_phys as i32, panel_h_phys as i32, scale)
             } else {
                 0
             };
-            let want_shape = (panel_w_phys, panel_h_phys, target_r);
+            let want_shape = (win_w_phys, win_h_phys, target_r);
             if panel_shaped_state != want_shape && (target_r > 0 || panel_shaped_state.2 > 0) {
-                shape_panel_window(&conn, panel_win, panel_w_phys as i32, panel_h_phys as i32, target_r);
+                shape_panel_window(&conn, panel_win, win_w_phys as i32, win_h_phys as i32, target_r);
                 panel_shaped_state = want_shape;
             }
             let _ = panel_surf.present(&conn, panel_win, panel_gc, depth);
@@ -2021,6 +2082,19 @@ fn run_daemon(show_immediately: bool) -> i32 {
                     text_mode = new_mode;
                     if let Some(ref mut eng) = text_engine {
                         eng.set_mode(new_mode);
+                    }
+                }
+                // Per-monitor DPI: resolve exact native scale of the monitor Action Center opens on.
+                let anchor = monitor_scale::query_pointer_root(&conn, screen_num)
+                    .unwrap_or((scr_w - 1, scr_h - 1));
+                let next_scale =
+                    monitor_scale::resolve_surface_scale(&conn, screen_num, anchor, base_scale);
+                if (next_scale - scale).abs() > 0.001 {
+                    scale = next_scale;
+                    scale_cell.set(scale);
+                    if let Some(ref mut cm) = cursors {
+                        cm.release(&conn);
+                        *cm = CursorManager::new(&conn, screen_num, scale);
                     }
                 }
                 let (px, py, pw, ph) = panel_rect_phys_styled(
@@ -2078,13 +2152,42 @@ fn run_daemon(show_immediately: bool) -> i32 {
                     }
                 }
 
+                let (wx, wy, ww, wh) = if !panel_open {
+                    let gcfg = glass::current_config();
+                    let g_light = theme_cache.snapshot().shell_mode == ThemeMode::Light;
+                    let g_modern = theme_cache.ui_style().is_modern();
+                    let g_r = glass::popup_corner_radius(g_modern, pw as i32, ph as i32, scale);
+                    match panel_glass.capture_card_with_pad(
+                        &conn,
+                        screen_num,
+                        px,
+                        py,
+                        pw,
+                        ph,
+                        g_modern,
+                        g_r,
+                        scale,
+                        g_light,
+                        gcfg,
+                    ) {
+                        Some(pr) => (pr.win_x, pr.win_y, pr.win_w, pr.win_h),
+                        None => (px, py, pw, ph),
+                    }
+                } else if panel_glass.is_active() && panel_glass.card_size() == (pw, ph) {
+                    let (gox, goy) = panel_glass.card_offset();
+                    let (ww, wh) = panel_glass.window_size();
+                    (px - gox, py - goy, ww, wh)
+                } else {
+                    panel_glass.clear();
+                    (px, py, pw, ph)
+                };
                 let _ = conn.configure_window(
                     panel_win,
                     &ConfigureWindowAux::new()
-                        .x(px)
-                        .y(py)
-                        .width(pw)
-                        .height(ph)
+                        .x(wx)
+                        .y(wy)
+                        .width(ww)
+                        .height(wh)
                         .stack_mode(StackMode::ABOVE),
                 );
                 repaint_panel_now!();
@@ -2123,6 +2226,10 @@ fn run_daemon(show_immediately: bool) -> i32 {
 
     while !STOP_REQUESTED.load(Ordering::Relaxed) {
         let mut need_panel_repaint = false;
+        if !panel_open && panel_glass.is_active() {
+            panel_glass.clear();
+            panel_card_surf = None;
+        }
 
         // 0. Lock screen / sleep fail-closed: close panel, drop X11 grabs, and hide toasts immediately
         let session_locked_now = lock_watch.is_locked_hint() || lockwatch::is_session_locked();
@@ -2666,9 +2773,34 @@ fn run_daemon(show_immediately: bool) -> i32 {
                         );
                     }
                 }
+                Event::PropertyNotify(pn) if pn.window == root_win => {
+                    if pn.atom == atom_fs_active && atom_fs_active != 0 {
+                        fullscreen_active = glass::is_fullscreen_active(&conn, root_win);
+                    } else if (pn.atom == atom_glass_gen || pn.atom == atom_blur_seq)
+                        && panel_open
+                        && panel_glass.is_active()
+                    {
+                        let gcfg = glass::current_config();
+                        if glass::should_refresh_glass(gcfg.glass_enabled, fullscreen_active)
+                            && panel_glass.refresh_from_wallpaper_shm(
+                                &mut blur_reader,
+                                panel_geom.0,
+                                panel_geom.1,
+                                gcfg,
+                            )
+                        {
+                            need_panel_repaint = true;
+                        }
+                    }
+                }
                 Event::MotionNotify(e) => {
-                    let lx = (e.event_x as f32 / scale).round() as i32;
-                    let ly = (e.event_y as f32 / scale).round() as i32;
+                    let (gox, goy) = if e.event == panel_win {
+                        panel_glass.card_offset()
+                    } else {
+                        (0, 0)
+                    };
+                    let lx = ((e.event_x as i32 - gox) as f32 / scale).round() as i32;
+                    let ly = ((e.event_y as i32 - goy) as f32 / scale).round() as i32;
                     if e.event == panel_win && panel_open {
                         // The release can be lost with the grab: never keep dragging without button 1.
                         if u16::from(e.state) & 0x0100 == 0
@@ -2829,8 +2961,13 @@ fn run_daemon(show_immediately: bool) -> i32 {
                     }
                 }
                 Event::ButtonPress(e) => {
-                    let lx = (e.event_x as f32 / scale).round() as i32;
-                    let ly = (e.event_y as f32 / scale).round() as i32;
+                    let (gox, goy) = if e.event == panel_win {
+                        panel_glass.card_offset()
+                    } else {
+                        (0, 0)
+                    };
+                    let lx = ((e.event_x as i32 - gox) as f32 / scale).round() as i32;
+                    let ly = ((e.event_y as i32 - goy) as f32 / scale).round() as i32;
                     // Check toast windows first
                     if let Some(idx) =
                         toast_slots.iter().position(|s| s.win == e.event && s.visible)
@@ -2907,7 +3044,7 @@ fn run_daemon(show_immediately: bool) -> i32 {
                     // Click outside panel bounds closes the panel (just like Qt::Popup), whichever
                     // of our windows the press was reported on.
                     let local = (e.event == panel_win)
-                        .then_some((e.event_x as i32, e.event_y as i32));
+                        .then_some((e.event_x as i32 - gox, e.event_y as i32 - goy));
                     if press_is_outside_panel(
                         panel_geom,
                         (e.root_x as i32, e.root_y as i32),
@@ -3407,8 +3544,13 @@ fn run_daemon(show_immediately: bool) -> i32 {
                     need_panel_repaint = true;
                 }
                 Event::ButtonRelease(e) => {
-                    let lx = (e.event_x as f32 / scale).round() as i32;
-                    let ly = (e.event_y as f32 / scale).round() as i32;
+                    let (gox, goy) = if e.event == panel_win {
+                        panel_glass.card_offset()
+                    } else {
+                        (0, 0)
+                    };
+                    let lx = ((e.event_x as i32 - gox) as f32 / scale).round() as i32;
+                    let ly = ((e.event_y as i32 - goy) as f32 / scale).round() as i32;
 
                     // Toast button release (interactive action buttons + close + body click!)
                     if let Some(idx) =
@@ -4595,6 +4737,21 @@ fn run_daemon(show_immediately: bool) -> i32 {
             quiet_list = parse_source_keys(settings.get("quiet"));
             quiet_apps = parse_string_list(settings.get("quiet_apps"));
             if panel_open {
+                // Per-monitor DPI: resolve exact native scale of the monitor Action Center opens on.
+                let anchor = monitor_scale::query_pointer_root(&conn, screen_num)
+                    .unwrap_or((scr_w - 1, scr_h - 1));
+                let next_scale =
+                    monitor_scale::resolve_surface_scale(&conn, screen_num, anchor, base_scale);
+                let mut scale_changed = false;
+                if (next_scale - scale).abs() > 0.001 {
+                    scale_changed = true;
+                    scale = next_scale;
+                    scale_cell.set(scale);
+                    if let Some(ref mut cm) = cursors {
+                        cm.release(&conn);
+                        *cm = CursorManager::new(&conn, screen_num, scale);
+                    }
+                }
                 let (px, py, pw, ph) = panel_rect_phys_styled(
                     scr_w,
                     scr_h,
@@ -4602,13 +4759,17 @@ fn run_daemon(show_immediately: bool) -> i32 {
                     scale,
                     theme_cache.ui_style().is_modern(),
                 );
+                let geometry_changed = scale_changed || (px, py, pw, ph) != panel_geom;
                 panel_w_phys = pw;
                 panel_h_phys = ph;
                 panel_geom = (px, py, pw, ph);
-                let _ = conn.configure_window(
-                    panel_win,
-                    &ConfigureWindowAux::new().x(px).y(py).width(pw).height(ph),
-                );
+                if should_reset_panel_glass(theme_changed, geometry_changed) {
+                    panel_glass.clear();
+                    let _ = conn.configure_window(
+                        panel_win,
+                        &ConfigureWindowAux::new().x(px).y(py).width(pw).height(ph),
+                    );
+                }
                 need_panel_repaint = true;
             }
             if toast_slots.iter().any(|s| s.visible) {
@@ -4666,6 +4827,21 @@ fn run_daemon(show_immediately: bool) -> i32 {
                 }
             }
             if panel_open {
+                // Per-monitor DPI: resolve exact native scale of the monitor Action Center opens on.
+                let anchor = monitor_scale::query_pointer_root(&conn, screen_num)
+                    .unwrap_or((scr_w - 1, scr_h - 1));
+                let next_scale =
+                    monitor_scale::resolve_surface_scale(&conn, screen_num, anchor, base_scale);
+                let mut scale_changed = false;
+                if (next_scale - scale).abs() > 0.001 {
+                    scale_changed = true;
+                    scale = next_scale;
+                    scale_cell.set(scale);
+                    if let Some(ref mut cm) = cursors {
+                        cm.release(&conn);
+                        *cm = CursorManager::new(&conn, screen_num, scale);
+                    }
+                }
                 let (px, py, pw, ph) = panel_rect_phys_styled(
                     scr_w,
                     scr_h,
@@ -4673,13 +4849,17 @@ fn run_daemon(show_immediately: bool) -> i32 {
                     scale,
                     theme_cache.ui_style().is_modern(),
                 );
+                let geometry_changed = scale_changed || (px, py, pw, ph) != panel_geom;
                 panel_w_phys = pw;
                 panel_h_phys = ph;
                 panel_geom = (px, py, pw, ph);
-                let _ = conn.configure_window(
-                    panel_win,
-                    &ConfigureWindowAux::new().x(px).y(py).width(pw).height(ph),
-                );
+                if should_reset_panel_glass(theme_changed, geometry_changed) {
+                    panel_glass.clear();
+                    let _ = conn.configure_window(
+                        panel_win,
+                        &ConfigureWindowAux::new().x(px).y(py).width(pw).height(ph),
+                    );
+                }
                 need_panel_repaint = true;
             }
             if toast_slots.iter().any(|s| s.visible) {
@@ -5233,6 +5413,11 @@ fn __nfua_orig_main() {
             std::process::exit(2);
         }
     }
+}
+
+#[inline]
+fn should_reset_panel_glass(theme_changed: bool, geometry_changed: bool) -> bool {
+    theme_changed || geometry_changed
 }
 
 #[cfg(test)]
@@ -6741,5 +6926,13 @@ mod tests {
         assert!(anchored.is_some());
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn panel_glass_preserved_on_cfg_save_without_theme_or_geometry_change() {
+        assert!(!should_reset_panel_glass(false, false));
+        assert!(should_reset_panel_glass(true, false));
+        assert!(should_reset_panel_glass(false, true));
+        assert!(should_reset_panel_glass(true, true));
     }
 }

@@ -1659,3 +1659,45 @@ fn test_json_only_shapes_other_commands() {
         assert!(!crate::lists_bindings(&a(cmd)), "{cmd:?}");
     }
 }
+
+#[test]
+fn test_rectf_snap_edges_eliminates_fractional_hidpi_seams() {
+    for scale in [1.0f32, 1.25, 1.5, 1.75, 2.0] {
+        let header = crate::draw::RectF::new(10.0 * scale, 100.0 * scale, 501.0 * scale, 25.0 * scale);
+        let body = crate::draw::RectF::new(
+            header.x,
+            header.bottom(),
+            header.w,
+            151.0 * scale,
+        );
+        let full = crate::draw::RectF::new(header.x, header.y, header.w, header.h + body.h);
+        let (hx, hy, hw, hh) = header.snap_edges();
+        let (bx, by, bw, bh) = body.snap_edges();
+        let (fx, fy, fw, fh) = full.snap_edges();
+        assert_eq!(hx, bx, "scale={scale}");
+        assert_eq!(hw, bw, "scale={scale}");
+        assert_eq!(hy + hh, by, "zero vertical seam between header and body at scale={scale}");
+        assert_eq!((fx, fy, fw, fh), (hx, hy, hw, hh + bh), "scale={scale}");
+        let caret_w = scale.round().max(1.0) as i32;
+        assert!(caret_w >= 1 && (scale < 1.5 || caret_w >= 2), "scale={scale} caret_w={caret_w}");
+    }
+}
+
+#[test]
+fn scale_change_updates_window_scale_and_wiring() {
+    use nfua_common_rs::monitor_scale::{WindowScale, WindowScaleValue};
+    let mut ws = WindowScale::detached(1, 2.0);
+    for &(pct, want) in &[(100u16, 1.0f32), (150, 1.5), (200, 2.0)] {
+        let ch = ws
+            .apply(WindowScaleValue { pct, gen: 1, monitor: 1 })
+            .expect("scale change");
+        assert!((ch.new - want).abs() < 1e-4);
+        let min_w = (960.0 * ch.new).round() as u32;
+        let min_h = (560.0 * ch.new).round() as u32;
+        assert_eq!(min_w, (960.0 * want).round() as u32);
+        assert_eq!(min_h, (560.0 * want).round() as u32);
+    }
+    let src = include_str!("ui.rs");
+    assert!(src.contains("WindowScale::attach(&conn, win.root, win.window, scale)"));
+    assert!(src.contains("win_scale.on_event(&conn, &ev)"));
+}

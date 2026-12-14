@@ -42,6 +42,8 @@ pub enum IrqKind {
     Audio,
     /// USB xHCI controller (only moved with `--pin-usb-irq`).
     Usb,
+    /// Display/3D GPU controller (co-located onto a CCD0 non-prefcore core for L3 locality).
+    Gpu,
 }
 
 impl IrqKind {
@@ -50,6 +52,7 @@ impl IrqKind {
             IrqKind::Network => "network",
             IrqKind::Audio => "audio",
             IrqKind::Usb => "usb",
+            IrqKind::Gpu => "gpu",
         }
     }
 }
@@ -76,6 +79,11 @@ pub fn kind_of_class(class: u32) -> Option<IrqKind> {
 /// USB xHCI controller (`0x0c0330`).
 pub fn is_xhci_class(class: u32) -> bool {
     class >> 8 == 0x0c03 && class & 0xff == 0x30
+}
+
+/// PCI Display/3D GPU controller (`0x0300xx` VGA / `0x0302xx` 3D controller).
+pub fn is_gpu_class(class: u32) -> bool {
+    class >> 16 == 0x03 && matches!((class >> 8) & 0xff, 0x00 | 0x02)
 }
 
 fn read_trim(p: &Path) -> Option<String> {
@@ -109,7 +117,9 @@ fn device_class(dev: &Path) -> Option<u32> {
 
 fn device_class_kind(dev: &Path) -> Option<IrqKind> {
     let class = device_class(dev)?;
-    kind_of_class(class).or_else(|| is_xhci_class(class).then_some(IrqKind::Usb))
+    kind_of_class(class)
+        .or_else(|| is_xhci_class(class).then_some(IrqKind::Usb))
+        .or_else(|| is_gpu_class(class).then_some(IrqKind::Gpu))
 }
 
 fn msi_vectors(dev: &Path) -> BTreeSet<u32> {
@@ -170,15 +180,45 @@ fn device_owns(sys_root: &Path, addr: &str, irq: u32) -> bool {
 /// NIC and audio IRQ lines under `<sys_root>/bus/pci/devices`, sorted by IRQ. Shared legacy
 /// lines are left out: their affinity is not this device's alone.
 pub fn find_lines(sys_root: &Path) -> Vec<IrqLine> {
-    find_lines_of(sys_root, false)
+    find_lines_of(sys_root, |k| matches!(k, IrqKind::Network | IrqKind::Audio))
 }
 
 /// USB xHCI controller lines (same rules).
 pub fn find_usb_lines(sys_root: &Path) -> Vec<IrqLine> {
-    find_lines_of(sys_root, true)
+    find_lines_of(sys_root, |k| k == IrqKind::Usb)
 }
 
-fn find_lines_of(sys_root: &Path, usb: bool) -> Vec<IrqLine> {
+/// GPU MSI/MSI-X (or exclusive legacy) lines. When `silicon_link_irqs` provides `(bdf, irq_vecs)`
+/// from `nvidia_rs`, verifies each vector against sysfs (`device_owns`); falls back to scanning
+/// PCI class `0x0300xx` / `0x0302xx` on stock drivers, AMD, or Intel GPUs.
+pub fn find_gpu_lines(
+    sys_root: &Path,
+    silicon_link_irqs: Option<(&str, &[u32])>,
+) -> Vec<IrqLine> {
+    if let Some((bdf, vecs)) = silicon_link_irqs {
+        if valid_pci_addr(bdf) && !vecs.is_empty() {
+            let dev = pci_dir(sys_root).join(bdf);
+            if device_class_kind(&dev) == Some(IrqKind::Gpu) {
+                let mut verified = BTreeSet::new();
+                for &irq in vecs {
+                    if irq > 0 && device_owns(sys_root, bdf, irq) {
+                        verified.insert(IrqLine {
+                            irq,
+                            device: bdf.to_string(),
+                            kind: IrqKind::Gpu,
+                        });
+                    }
+                }
+                if !verified.is_empty() {
+                    return verified.into_iter().collect();
+                }
+            }
+        }
+    }
+    find_lines_of(sys_root, |k| k == IrqKind::Gpu)
+}
+
+fn find_lines_of(sys_root: &Path, match_kind: impl Fn(IrqKind) -> bool) -> Vec<IrqLine> {
     let mut out = BTreeSet::new();
     let Ok(rd) = fs::read_dir(pci_dir(sys_root)) else {
         return Vec::new();
@@ -189,7 +229,7 @@ fn find_lines_of(sys_root: &Path, usb: bool) -> Vec<IrqLine> {
         let Some(kind) = device_class_kind(&dev) else {
             continue;
         };
-        if (kind == IrqKind::Usb) != usb {
+        if !match_kind(kind) {
             continue;
         }
         let name = e.file_name().to_string_lossy().into_owned();
@@ -246,11 +286,43 @@ pub fn plan_targets(lines: &[IrqLine], cpus: &BTreeSet<u32>, avoid: &BTreeSet<u3
                 c
             }
             IrqKind::Audio => audio_core,
-            IrqKind::Usb => usb_core,
+            IrqKind::Usb | IrqKind::Gpu => usb_core,
         };
         out.push((l.clone(), BTreeSet::from([core])));
     }
     out
+}
+
+/// Co-locate GPU MSI/MSI-X vectors onto non-prefcore core(s) inside `ccd0` so hard-IRQ handlers
+/// share the 32 MiB CCD0 L3 cache with game render threads while leaving at least 4 golden CCD0
+/// cores untouched. Returns empty when `ccd0` has fewer than 5 cores (never starves game cores).
+pub fn plan_gpu_targets(
+    lines: &[IrqLine],
+    ccd0: &BTreeSet<u32>,
+    prefcore_top: &BTreeSet<u32>,
+) -> Vec<(IrqLine, BTreeSet<u32>)> {
+    if lines.is_empty() || ccd0.len() < 5 {
+        return Vec::new();
+    }
+    let max_irq_cores = ccd0.len().saturating_sub(4).min(2);
+    let mut pool: Vec<u32> = ccd0
+        .iter()
+        .rev()
+        .copied()
+        .filter(|c| !prefcore_top.contains(c))
+        .take(max_irq_cores)
+        .collect();
+    if pool.is_empty() {
+        pool = ccd0.iter().rev().copied().take(max_irq_cores).collect();
+    }
+    if pool.is_empty() {
+        return Vec::new();
+    }
+    lines
+        .iter()
+        .enumerate()
+        .map(|(idx, l)| (l.clone(), BTreeSet::from([pool[idx % pool.len()]])))
+        .collect()
 }
 
 /// Result of one [`IrqPinner::apply`] / [`IrqPinner::restore`].
@@ -864,5 +936,61 @@ mod tests {
         let usb = find_usb_lines(&root.sys());
         assert_eq!(usb.len(), 1);
         assert_eq!((usb[0].irq, usb[0].kind), (48, IrqKind::Usb));
+    }
+
+    #[test]
+    fn gpu_lines_pin_to_ccd0_non_prefcore_and_restore_cleanly() {
+        let root = FakeRoot::new("irqpin-gpu");
+        fixture(&root);
+        // Add an RTX GPU with single-MSI IRQ 83 and a second MSI-X vector 84.
+        root.write("sys/bus/pci/devices/0000:2b:00.0/class", "0x030000\n");
+        root.write("sys/bus/pci/devices/0000:2b:00.0/msi_irqs/83", "");
+        root.write("proc/irq/83/smp_affinity_list", "0-15\n");
+        root.write("proc/irq/83/effective_affinity_list", "7\n");
+
+        // Regular find_lines still ignores GPU class 0x030000.
+        assert!(!find_lines(&root.sys()).iter().any(|l| l.kind == IrqKind::Gpu));
+
+        // Silicon Link hint verified against sysfs.
+        let hinted = find_gpu_lines(&root.sys(), Some(("0000:2b:00.0", &[83, 999])));
+        assert_eq!(hinted.len(), 1);
+        assert_eq!((hinted[0].irq, hinted[0].kind), (83, IrqKind::Gpu));
+
+        // Stock fallback discovers all MSI vectors on the GPU (fixture's 80 + our 83).
+        let scanned = find_gpu_lines(&root.sys(), None);
+        assert_eq!(
+            scanned.iter().map(|l| (l.irq, l.kind)).collect::<Vec<_>>(),
+            vec![(80, IrqKind::Gpu), (83, IrqKind::Gpu)]
+        );
+
+        // Dual-CCD 8-core CCD0 with golden prefcore cores {0,1,2,6}:
+        // single-MSI lands on 7; 2-vector MSI-X spreads across non-prefcore cores {7, 5}.
+        let ccd0 = cpus(0..=7);
+        let pref = BTreeSet::from([0, 1, 2, 6]);
+        let gpu_plan = plan_gpu_targets(&hinted, &ccd0, &pref);
+        assert_eq!(gpu_plan.len(), 1);
+        assert_eq!(gpu_plan[0].1, BTreeSet::from([7]));
+        let multi_plan = plan_gpu_targets(&scanned, &ccd0, &pref);
+        assert_eq!(multi_plan.len(), 2);
+        assert_eq!(multi_plan[0].1, BTreeSet::from([7]));
+        assert_eq!(multi_plan[1].1, BTreeSet::from([5]));
+
+        // Tiny 4-core CCD0 skips pinning so >= 4 clean cores remain untouched.
+        assert!(plan_gpu_targets(&hinted, &cpus(0..=3), &BTreeSet::new()).is_empty());
+
+        // Apply + journal + clean restore.
+        let mut p = pinner(&root);
+        let st = p.apply_plan(&gpu_plan);
+        assert_eq!((st.moved, st.unverified), (1, 0));
+        assert_eq!(root.read("proc/irq/83/smp_affinity_list"), "7\n");
+        assert!(root.read("irq-saved.tsv").contains("0000:2b:00.0\t83\t0-15\t7\t-\n"));
+
+        // Crash recovery adopts and restores the GPU IRQ cleanly.
+        let mut after_crash = pinner(&root);
+        assert_eq!(after_crash.recover(), 1);
+        let rst = after_crash.restore();
+        assert_eq!((rst.moved, rst.failed), (1, 0));
+        assert_eq!(root.read("proc/irq/83/smp_affinity_list"), "0-15\n");
+        assert!(!root.exists("irq-saved.tsv"));
     }
 }

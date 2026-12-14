@@ -92,6 +92,113 @@ pub const GOOD: Rgb = (0x3d, 0xd6, 0x8c);
 pub const WARN: Rgb = (0xf5, 0xb7, 0x2e);
 pub const BAD: Rgb = (0xff, 0x4d, 0x4d);
 
+/// Dynamic Dark / Light UI palette resolved from `nfua_common_rs::theme`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Palette {
+    pub bg: Rgb,
+    pub panel: Rgb,
+    pub line: Rgb,
+    pub text: Rgb,
+    pub muted: Rgb,
+    pub accent: Rgb,
+    pub good: Rgb,
+    pub warn: Rgb,
+    pub bad: Rgb,
+    pub btn_on: Rgb,
+    pub cta_bg: Rgb,
+    pub cta_text: Rgb,
+    pub ccd_even: Rgb,
+    pub ccd_odd: Rgb,
+    pub ccd_used: Rgb,
+    pub ccd_active_text: Rgb,
+}
+
+impl Palette {
+    pub const DARK: Self = Self {
+        bg: BG,
+        panel: PANEL,
+        line: LINE,
+        text: TEXT,
+        muted: MUTED,
+        accent: ACCENT,
+        good: GOOD,
+        warn: WARN,
+        bad: BAD,
+        btn_on: (0x1f, 0x4e, 0x66),
+        cta_bg: (0x0e, 0x5a, 0x7a),
+        cta_text: TEXT,
+        ccd_even: (0x1c, 0x30, 0x3a),
+        ccd_odd: (0x30, 0x26, 0x3a),
+        ccd_used: (0x56, 0x63, 0x73),
+        ccd_active_text: TEXT,
+    };
+
+    pub const LIGHT: Self = Self {
+        bg: (0xf5, 0xf6, 0xf8),
+        panel: (0xff, 0xff, 0xff),
+        line: (0xc8, 0xce, 0xd8),
+        text: (0x14, 0x17, 0x1f),
+        muted: (0x52, 0x5c, 0x6b),
+        accent: (0x00, 0x67, 0xc0),
+        good: (0x12, 0x7d, 0x46),
+        warn: (0xb0, 0x67, 0x00),
+        bad: (0xc6, 0x1f, 0x1f),
+        btn_on: (0xd6, 0xea, 0xf8),
+        cta_bg: (0x00, 0x67, 0xc0),
+        cta_text: (0xff, 0xff, 0xff),
+        ccd_even: (0xd8, 0xe8, 0xf2),
+        ccd_odd: (0xe6, 0xde, 0xf0),
+        ccd_used: (0xb5, 0xc0, 0xce),
+        ccd_active_text: (0xff, 0xff, 0xff),
+    };
+
+    pub fn for_mode(mode: nfua_common_rs::theme::ThemeMode) -> Self {
+        match mode {
+            nfua_common_rs::theme::ThemeMode::Dark => Self::DARK,
+            nfua_common_rs::theme::ThemeMode::Light => Self::LIGHT,
+        }
+    }
+
+    pub fn from_theme() -> Self {
+        Self::for_mode(nfua_common_rs::theme::current_theme().apps_mode)
+    }
+
+    pub fn stack_colour(self, d: DisplayStack) -> Rgb {
+        match d {
+            DisplayStack::X11Direct => self.good,
+            DisplayStack::X11Composited => self.warn,
+            DisplayStack::XWayland => self.bad,
+        }
+    }
+
+    pub fn accel_colour(self, a: &MouseAccelState) -> Rgb {
+        match a.tone() {
+            Some(Tone::Good) => self.good,
+            Some(Tone::Warn) => self.warn,
+            Some(Tone::Bad) => self.bad,
+            None => self.muted,
+        }
+    }
+
+    pub fn bench_colour(self, t: BenchTone) -> Rgb {
+        match t {
+            BenchTone::Muted => self.muted,
+            BenchTone::Countdown => self.warn,
+            BenchTone::Recording => self.accent,
+            BenchTone::Locked => self.good,
+            BenchTone::Bad => self.bad,
+        }
+    }
+
+    pub fn tone_colour(self, t: Tone) -> Rgb {
+        match t {
+            Tone::Good => self.good,
+            Tone::Warn => self.warn,
+            Tone::Bad => self.bad,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Tab {
     /// Mouse polling.
@@ -201,6 +308,7 @@ pub enum Action {
     Tab(Tab),
     Reset,
     Export,
+    ExportJson,
     Validate,
     ToggleLog,
     Pointer(Option<u16>),
@@ -503,6 +611,8 @@ pub struct UiState {
     pub accel: Option<MouseAccelState>,
     /// Where `Validate online` submits: nfuaos.org, or a loopback test server.
     pub api_base: String,
+    /// Active Dark/Light colour palette.
+    pub palette: Palette,
 }
 
 impl UiState {
@@ -530,6 +640,7 @@ impl UiState {
             validation_seq: 0,
             accel: None,
             api_base: nfua_probe_core::validate::api_base(),
+            palette: Palette::DARK,
         }
     }
 
@@ -546,6 +657,7 @@ struct Painter<'a> {
     surf: &'a mut ShmSurface,
     text: &'a mut TextEngine,
     s: f32,
+    pal: Palette,
     /// Scroll offset in physical pixels, subtracted from every snapped edge (whole pixels, so the
     /// snapping holds).
     ox: i32,
@@ -558,8 +670,8 @@ struct Painter<'a> {
 }
 
 impl Painter<'_> {
-    fn new<'a>(surf: &'a mut ShmSurface, text: &'a mut TextEngine, s: f32) -> Painter<'a> {
-        Painter { surf, text, s, ox: 0, oy: 0, w: WIN_W, stacked: false, bottom: 0.0 }
+    fn new<'a>(surf: &'a mut ShmSurface, text: &'a mut TextEngine, s: f32, pal: Palette) -> Painter<'a> {
+        Painter { surf, text, s, pal, ox: 0, oy: 0, w: WIN_W, stacked: false, bottom: 0.0 }
     }
 
     /// Window-space rectangle of a logical one.
@@ -617,10 +729,11 @@ impl Painter<'_> {
 
     /// A sharp button; returns its physical rectangle.
     fn button(&mut self, lx: f32, ly: f32, lw: f32, label: &str, on: bool) -> PRect {
-        let r = self.rect(lx, ly, lw, 26.0, if on { (0x1f, 0x4e, 0x66) } else { PANEL });
-        self.frame(lx, ly, lw, 26.0, if on { ACCENT } else { LINE });
+        let pal = self.pal;
+        let r = self.rect(lx, ly, lw, 26.0, if on { pal.btn_on } else { pal.panel });
+        self.frame(lx, ly, lw, 26.0, if on { pal.accent } else { pal.line });
         let tw = self.measure(label, 12.0, false);
-        self.text_clip(lx + ((lw - tw) / 2.0).max(6.0), ly + 5.0, lw - 12.0, label, 12.0, false, TEXT);
+        self.text_clip(lx + ((lw - tw) / 2.0).max(6.0), ly + 5.0, lw - 12.0, label, 12.0, false, pal.text);
         r
     }
 
@@ -635,8 +748,9 @@ impl Painter<'_> {
 
     /// A sharp badge: panel fill, 1 px border and bold 11 pt text in `c`; returns the logical width.
     fn badge(&mut self, lx: f32, ly: f32, label: &str, c: Rgb) -> f32 {
+        let pal = self.pal;
         let bw = self.measure(label, 11.0, true) + 16.0;
-        self.rect(lx, ly, bw, 20.0, PANEL);
+        self.rect(lx, ly, bw, 20.0, pal.panel);
         self.frame(lx, ly, bw, 20.0, c);
         self.text(lx + 8.0, ly + 3.0, label, 11.0, true, c);
         bw
@@ -684,7 +798,7 @@ pub fn headline_with(t: Tr<'_>, src: &SourceStats) -> String {
         tier,
         fdec(src.missing.sustained_ns as f64 / 1e9, 1),
         t("s"),
-        t("Sustained motion").to_lowercase()
+        t("sustained motion")
     )
 }
 
@@ -720,9 +834,34 @@ fn shutter_label(t: Tr<'_>, hz: f64, sh: f64) -> String {
     format!("{} 1/{:.0} {} @ {hz:.0} {} → {} {}", t("Shutter"), 1.0 / sh, t("s"), t("Hz"), fdec(bars, 1), t("bars"))
 }
 
+/// Truncate `text` cleanly with a trailing `…` so `measure(out) <= max_w` (never hard-clipping
+/// mid-glyph on narrow viewports).
+pub fn ellipsize(text: &str, max_w: f32, measure: &mut dyn FnMut(&str) -> f32) -> String {
+    if max_w <= 0.0 || text.is_empty() || measure(text) <= max_w {
+        return text.to_string();
+    }
+    if measure("…") > max_w {
+        return String::new();
+    }
+    let chars: Vec<char> = text.chars().collect();
+    let (mut lo, mut hi) = (0usize, chars.len());
+    while lo < hi {
+        let mid = (lo + hi).div_ceil(2);
+        let cand: String = chars[..mid].iter().collect::<String>() + "…";
+        if measure(&cand) <= max_w {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    let head: String = chars[..lo].iter().collect();
+    format!("{}…", head.trim_end())
+}
+
 /// Draw the whole window.
 pub fn render(surf: &mut ShmSurface, text: &mut TextEngine, st: &mut UiState) {
     let s = st.scale;
+    let pal = st.palette;
     let (vw, vh) = (surf.width() as i32, surf.height() as i32);
     let view_lw = vw as f32 / s;
     // Two columns when they fit next to a scroll bar, else the right column goes under the left.
@@ -733,8 +872,8 @@ pub fn render(surf: &mut ShmSurface, text: &mut TextEngine, st: &mut UiState) {
     // A second pass only when the content got shorter and the old offset ran past its end.
     for _ in 0..2 {
         st.hits.clear();
-        surf.clear(BG);
-        let mut p = Painter::new(surf, text, s);
+        surf.clear(pal.bg);
+        let mut p = Painter::new(surf, text, s, pal);
         p.ox = st.scroll.x;
         p.oy = st.scroll.y;
         p.w = lay_w;
@@ -771,7 +910,7 @@ pub fn render(surf: &mut ShmSurface, text: &mut TextEngine, st: &mut UiState) {
         // edges and the System tab's CCD strip runs across the whole width.
         if !stacked && matches!(st.tab, Tab::Input | Tab::Keyboard) {
             let to = (content_lh - if message.is_some() { MSG_H } else { 0.0 }).max((ah + sc.y) as f32 / s);
-            p.rect(RIGHT_X - 12.0, STRIP_H, 1.0, to - STRIP_H, LINE);
+            p.rect(RIGHT_X - 12.0, STRIP_H, 1.0, to - STRIP_H, pal.line);
         }
         // Pinned parts: no scroll offset.
         p.ox = 0;
@@ -779,15 +918,18 @@ pub fn render(surf: &mut ShmSurface, text: &mut TextEngine, st: &mut UiState) {
         strip(&mut p, st, vw as f32 / s);
         let ah_l = ah as f32 / s;
         if let Some((msg, err)) = &message {
-            p.rect(0.0, ah_l - MSG_H, aw as f32 / s, MSG_H, PANEL);
-            p.text_clip(14.0, ah_l - MSG_H + 5.0, aw as f32 / s - 28.0, msg, 12.0, false, if *err { BAD } else { GOOD });
+            let aw_l = aw as f32 / s;
+            let room = (aw_l - 28.0).max(0.0);
+            p.rect(0.0, ah_l - MSG_H, aw_l, MSG_H, pal.panel);
+            let shown = ellipsize(msg, room, &mut |t| p.measure(t, 12.0, false));
+            p.text_clip(14.0, ah_l - MSG_H + 5.0, room, &shown, 12.0, false, if *err { pal.bad } else { pal.good });
         }
         for (track, thumb) in [sc.v_bar(), sc.h_bar()].into_iter().flatten() {
-            p.fill(track, PANEL);
-            p.fill(thumb, MUTED);
+            p.fill(track, pal.panel);
+            p.fill(thumb, pal.muted);
         }
         if let (Some(_), Some(_)) = (sc.v_bar(), sc.h_bar()) {
-            p.fill((aw, ah, sc.bar, sc.bar), PANEL);
+            p.fill((aw, ah, sc.bar, sc.bar), pal.panel);
         }
         break;
     }
@@ -804,9 +946,10 @@ fn clip(r: PRect, view: PRect) -> Option<PRect> {
 
 /// The pinned tab strip across the whole view; the title only where it clears the tabs.
 fn strip(p: &mut Painter<'_>, st: &mut UiState, view_lw: f32) {
-    p.rect(0.0, 0.0, view_lw, STRIP_H, PANEL);
+    let pal = p.pal;
+    p.rect(0.0, 0.0, view_lw, STRIP_H, pal.panel);
     let (dy, dh) = nfua_probe_core::card::divider(STRIP_H, p.s);
-    p.fill((0, dy, (view_lw * p.s).round() as i32, dh), LINE);
+    p.fill((0, dy, (view_lw * p.s).round() as i32, dh), pal.line);
     let tabs = st.layout.tabs();
     // The full labels, or the short ones when the full row does not fit this view.
     let mut labels: Vec<&str> = tabs.iter().map(|(_, en, _)| tr(en)).collect();
@@ -817,11 +960,11 @@ fn strip(p: &mut Painter<'_>, st: &mut UiState, view_lw: f32) {
     }
     for (((tab, _, _), label), &(x, w)) in tabs.iter().zip(&labels).zip(&rects) {
         let on = st.tab == *tab;
-        let r = p.rect(x, 4.0, w, 32.0, if on { BG } else { PANEL });
+        let r = p.rect(x, 4.0, w, 32.0, if on { pal.bg } else { pal.panel });
         if on {
-            p.rect(x, 4.0, w, 2.0, ACCENT);
+            p.rect(x, 4.0, w, 2.0, pal.accent);
         }
-        p.text(x + 14.0, 12.0, label, 13.0, true, if on { TEXT } else { MUTED });
+        p.text(x + 14.0, 12.0, label, 13.0, true, if on { pal.text } else { pal.muted });
         st.hits.push((r, Action::Tab(*tab)));
     }
     let tabs_end = tabs_end(&rects);
@@ -830,7 +973,7 @@ fn strip(p: &mut Painter<'_>, st: &mut UiState, view_lw: f32) {
     let logo_x = title_x - LOGO_GAP - LOGO_W;
     if logo_x >= tabs_end + 8.0 {
         p.logo(logo_x, 9.0, LOGO_W);
-        p.text(title_x, 11.0, title, 12.0, false, MUTED);
+        p.text(title_x, 11.0, title, 12.0, false, pal.muted);
     }
 }
 
@@ -877,7 +1020,8 @@ pub const PILL_ROW_H: f32 = 26.0;
 
 /// Label and value; the value is right-aligned at `x + 270` unless it would run into the label.
 fn kv(p: &mut Painter<'_>, x: f32, y: f32, k: &str, v: &str, vc: Rgb) {
-    let kw = p.text_clip(x, y, KEY_W, k, 12.0, false, MUTED);
+    let pal = p.pal;
+    let kw = p.text_clip(x, y, KEY_W, k, 12.0, false, pal.muted);
     let vw = p.measure(v, 12.0, true);
     if x + 270.0 - vw >= x + kw + 10.0 {
         p.text_right(x + 270.0, y, v, 12.0, true, vc);
@@ -887,6 +1031,7 @@ fn kv(p: &mut Painter<'_>, x: f32, y: f32, k: &str, v: &str, vc: Rgb) {
 }
 
 fn input_tab(p: &mut Painter<'_>, st: &mut UiState) {
+    let pal = p.pal;
     let inp = &st.input;
     let src = inp.headline();
     let now = st.now_ns.max(inp.last_ns);
@@ -894,18 +1039,18 @@ fn input_tab(p: &mut Painter<'_>, st: &mut UiState) {
     // mouse does not fade it).
     let live = src.poll.live_hz(now);
     let hz = if inp.bench.records() && live > 0.0 { live } else { src.sustained_hz() };
-    let w = p.text(20.0, 52.0, &format!("{hz:.0} {}", tr("Hz")), 28.0, true, TEXT);
+    let w = p.text(20.0, 52.0, &format!("{hz:.0} {}", tr("Hz")), 28.0, true, pal.text);
     if let Some(t) = src.poll.tier() {
-        p.text(28.0 + w, 66.0, &tr("{0} Hz tier").replace("{0}", &t.to_string()), 13.0, false, MUTED);
+        p.text(28.0 + w, 66.0, &tr("{0} Hz tier").replace("{0}", &t.to_string()), 13.0, false, pal.muted);
     }
     let (badge, bc) = match inp.source() {
-        Source::Kernel => (tr("Kernel µs"), GOOD),
-        Source::Delivery => (tr("X server (delivery)"), WARN),
+        Source::Kernel => (tr("Kernel µs"), pal.good),
+        Source::Delivery => (tr("X server (delivery)"), pal.warn),
     };
     // Clock, display stack and mouse acceleration pills; the last one goes under the others
     // when the row is too narrow for it in this language.
-    let stack = st.display.map(|d| (tr(d.label()), stack_colour(d)));
-    let accel = st.accel.as_ref().map(|a| (accel_pill(&tr, a, crate::strings::lang()), accel_colour(a)));
+    let stack = st.display.map(|d| (tr(d.label()), pal.stack_colour(d)));
+    let accel = st.accel.as_ref().map(|a| (accel_pill(&tr, a, crate::strings::lang()), pal.accel_colour(a)));
     let pill_w = |p: &mut Painter<'_>, l: Option<&str>| l.map_or(0.0, |l| p.measure(l, 11.0, true) + 16.0);
     let widths = [pill_w(p, Some(badge)), pill_w(p, stack.map(|s| s.0)), pill_w(p, accel.as_ref().map(|a| a.0.as_str()))];
     let (at, dy) = pill_row(widths);
@@ -918,47 +1063,48 @@ fn input_tab(p: &mut Painter<'_>, st: &mut UiState) {
     }
     let bx = at[2].0 + widths[2] + if widths[2] > 0.0 { 8.0 } else { 0.0 };
     if let Some(name) = &st.replay_name {
-        p.text_clip(bx, at[2].1 + 3.0, (20.0 + HEADLINE_W - bx).max(0.0), &format!("{} · {name}", tr("Replay")), 11.0, false, MUTED);
+        p.text_clip(bx, at[2].1 + 3.0, (20.0 + HEADLINE_W - bx).max(0.0), &format!("{} · {name}", tr("Replay")), 11.0, false, pal.muted);
     }
     // Headline.
-    let miss_c = if src.missing.missing == 0 { GOOD } else { BAD };
+    let miss_c = if src.missing.missing == 0 { pal.good } else { pal.bad };
     p.text_clip(20.0, 124.0 + dy, HEADLINE_W, &headline(src), 13.0, true, miss_c);
 
     // Stats.
     let y0 = 150.0 + dy;
     stat_rows(p, inp, 20.0, y0);
     if inp.overflow > 0 {
-        p.text(20.0, y0 + 82.0, tr("probe fell behind, not a mouse fault"), 11.0, false, WARN);
+        p.text(20.0, y0 + 82.0, tr("probe fell behind, not a mouse fault"), 11.0, false, pal.warn);
     }
 
     // Interval histogram 540×170 over 0..4·T.
     let (hx, hy, hw, hh) = (20.0, 256.0 + dy, 580.0, 170.0);
-    p.text(hx, hy - 18.0, tr("Report intervals"), 12.0, true, TEXT);
+    p.text(hx, hy - 18.0, tr("Report intervals"), 12.0, true, pal.text);
     let lb = p.button(hx + hw - LOG_W, hy - 22.0, LOG_W, tr("Log scale"), st.log_y);
     st.hits.push((lb, Action::ToggleLog));
     hist(p, hx, hy, hw, hh, src, st.log_y);
 
     // Events per wakeup (XI2 bursts).
     let (bx, by, bw2, bh) = (20.0, 470.0 + dy, 580.0, 70.0);
-    p.text(bx, by - 18.0, tr("Events per wakeup"), 12.0, true, TEXT);
+    p.text(bx, by - 18.0, tr("Events per wakeup"), 12.0, true, pal.text);
     bursts(p, inp, bx, by, bw2, bh);
     stats_right_column(p, st, by + bh);
 }
 
 /// The eight label/value rows of the input numbers, two per line from `(x, y)`.
 fn stat_rows(p: &mut Painter<'_>, inp: &InputStats, x: f32, y0: f32) {
+    let pal = p.pal;
     let src = inp.headline();
-    let miss_c = if src.missing.missing == 0 { GOOD } else { BAD };
+    let miss_c = if src.missing.missing == 0 { pal.good } else { pal.bad };
     let lat = &inp.matcher.latency;
     let rows: [(&str, String, Rgb); 8] = [
-        (tr("Packets"), fmt_count(src.packets), TEXT),
+        (tr("Packets"), fmt_count(src.packets), pal.text),
         (tr("Missing"), format!("{} ({} %)", fmt_count(src.missing.missing), fdec(nfua_probe_core::stats::missing_share(src.missing.missing, src.packets) * 100.0, 4)), miss_c),
-        (tr("Overflow"), fmt_count(inp.overflow), if inp.overflow == 0 { TEXT } else { WARN }),
-        ("p50 / p99 / p99.9", format!("{} / {} / {}", fmt_num(src.intervals.percentile(0.5)), fmt_num(src.intervals.percentile(0.99)), fmt_us(src.intervals.percentile(0.999))), TEXT),
-        (tr("Jitter σ"), src.intervals.stddev().map_or("—".into(), |v| format!("{} {}", fdec(v, 1), tr("µs"))), TEXT),
-        (tr("Stability"), src.stability().map_or("—".into(), |v| format!("{} %", fdec(v * 100.0, 2))), TEXT),
-        (tr("Kernel → app"), if lat.count() > 0 { format!("{} / {} / {}", lat.percentile(0.5).unwrap_or(0), lat.percentile(0.99).unwrap_or(0), fmt_us(lat.percentile(0.999))) } else { "—".into() }, ACCENT),
-        (tr("Events per wakeup"), inp.events_per_wakeup().map_or("—".into(), |v| fdec(v, 2)), TEXT),
+        (tr("Overflow"), fmt_count(inp.overflow), if inp.overflow == 0 { pal.text } else { pal.warn }),
+        ("p50 / p99 / p99.9", format!("{} / {} / {}", fmt_num(src.intervals.percentile(0.5)), fmt_num(src.intervals.percentile(0.99)), fmt_us(src.intervals.percentile(0.999))), pal.text),
+        (tr("Jitter σ"), src.intervals.stddev().map_or("—".into(), |v| format!("{} {}", fdec(v, 1), tr("µs"))), pal.text),
+        (tr("Stability"), src.stability().map_or("—".into(), |v| format!("{} %", fdec(v * 100.0, 2))), pal.text),
+        (tr("Kernel → app"), if lat.count() > 0 { format!("{} / {} / {}", lat.percentile(0.5).unwrap_or(0), lat.percentile(0.99).unwrap_or(0), fmt_us(lat.percentile(0.999))) } else { "—".into() }, pal.accent),
+        (tr("Events per wakeup"), inp.events_per_wakeup().map_or("—".into(), |v| fdec(v, 2)), pal.text),
     ];
     for (i, (k, v, c)) in rows.iter().enumerate() {
         let col = (i % 2) as f32;
@@ -967,31 +1113,41 @@ fn stat_rows(p: &mut Painter<'_>, inp: &InputStats, x: f32, y0: f32) {
     }
 }
 
+/// Tail sum (`32+`) and maximum column value for the burst bar chart (B14).
+pub fn burst_scale(bursts: &[u64; BURST_BUCKETS]) -> (u64, u64) {
+    let cols = 33usize;
+    let tail: u64 = bursts[cols - 1..BURST_BUCKETS].iter().sum();
+    let maxb = bursts[1..cols - 1].iter().copied().max().unwrap_or(0).max(tail).max(1);
+    (tail, maxb)
+}
+
 /// Bars of XI2 events per wakeup (1 … 32+), square-root scaled.
 fn bursts(p: &mut Painter<'_>, inp: &InputStats, bx: f32, by: f32, bw2: f32, bh: f32) {
-    p.rect(bx, by, bw2, bh, PANEL);
-    let maxb = inp.bursts.iter().copied().max().unwrap_or(0).max(1);
+    let pal = p.pal;
+    p.rect(bx, by, bw2, bh, pal.panel);
     let cols = 33usize;
-    for i in 1..cols {
-        let c = if i == cols - 1 { inp.bursts[i..BURST_BUCKETS].iter().sum::<u64>() } else { inp.bursts[i] };
+    let (tail, maxb) = burst_scale(&inp.bursts);
+    for (i, &bucket) in inp.bursts.iter().enumerate().take(cols).skip(1) {
+        let c = if i == cols - 1 { tail } else { bucket };
         if c == 0 {
             continue;
         }
         let colw = bw2 / cols as f32;
         let h = (bh - 4.0) * (c as f32 / maxb as f32).sqrt();
-        p.rect(bx + i as f32 * colw + 1.0, by + bh - h, colw - 2.0, h, if i == 1 { GOOD } else { ACCENT });
+        p.rect(bx + i as f32 * colw + 1.0, by + bh - h, colw - 2.0, h, if i == 1 { pal.good } else { pal.accent });
     }
-    p.text(bx + 4.0, by + bh + 4.0, "1", 10.0, false, MUTED);
-    p.text_right(bx + bw2 - 2.0, by + bh + 4.0, "32+", 10.0, false, MUTED);
+    p.text(bx + 4.0, by + bh + 4.0, "1", 10.0, false, pal.muted);
+    p.text_right(bx + bw2 - 2.0, by + bh + 4.0, "32+", 10.0, false, pal.muted);
 }
 
 /// The Input tab's right column (under the charts, which end at `charts_end`, when the view is
 /// narrow).
 fn stats_right_column(p: &mut Painter<'_>, st: &mut UiState, charts_end: f32) {
+    let pal = p.pal;
     let inp = &st.input;
     let src = inp.headline();
     let (rx, top) = if p.stacked { (20.0, charts_end + 34.0) } else { (RIGHT_X, 52.0) };
-    p.text(rx, top, tr("Pointers"), 13.0, true, TEXT);
+    p.text(rx, top, tr("Pointers"), 13.0, true, pal.text);
     let mut y = top + 22.0;
     let auto_on = inp.source_id.is_none();
     let r = p.button(rx, y, COL_W, tr("Auto (first that moves)"), auto_on);
@@ -1010,45 +1166,45 @@ fn stats_right_column(p: &mut Painter<'_>, st: &mut UiState, charts_end: f32) {
     match &inp.kernel_state {
         KernelState::On => {}
         KernelState::NoAccess => {
-            p.text(rx, y, tr("Kernel timestamps: off"), 12.0, true, WARN);
+            p.text(rx, y, tr("Kernel timestamps: off"), 12.0, true, pal.warn);
             y += 18.0;
-            y = wrap(p, rx, y, 320.0, tr("Pointer node not readable. Install the opt-in mouse rule (71-nfua-pointer-uaccess) for µs kernel stamps."), 11.0, MUTED);
+            y = wrap(p, rx, y, 320.0, tr("Pointer node not readable. Install the opt-in mouse rule (71-nfua-pointer-uaccess) for µs kernel stamps."), 11.0, pal.muted);
         }
         KernelState::NoNode if inp.xwayland => {
-            p.text(rx, y, tr("Kernel timestamps: off"), 12.0, true, MUTED);
+            p.text(rx, y, tr("Kernel timestamps: off"), 12.0, true, pal.muted);
             y += 18.0;
-            y = wrap(p, rx, y, 320.0, tr("XWayland shows no kernel node: move the mouse to find it among the readable pointers, or install the opt-in mouse rule (71-nfua-pointer-uaccess)."), 11.0, MUTED);
+            y = wrap(p, rx, y, 320.0, tr("XWayland shows no kernel node: move the mouse to find it among the readable pointers, or install the opt-in mouse rule (71-nfua-pointer-uaccess)."), 11.0, pal.muted);
         }
         KernelState::NoNode => {
-            p.text(rx, y, tr("Kernel timestamps: off"), 12.0, true, MUTED);
+            p.text(rx, y, tr("Kernel timestamps: off"), 12.0, true, pal.muted);
             y += 18.0;
-            y = wrap(p, rx, y, 320.0, tr("This pointer has no kernel node (XTEST, virtual or remote)."), 11.0, MUTED);
+            y = wrap(p, rx, y, 320.0, tr("This pointer has no kernel node (XTEST, virtual or remote)."), 11.0, pal.muted);
         }
         KernelState::Error(e) => {
-            p.text(rx, y, tr("Kernel timestamps: off"), 12.0, true, BAD);
+            p.text(rx, y, tr("Kernel timestamps: off"), 12.0, true, pal.bad);
             y += 18.0;
             // The reason is the system's own text; a card never carries it (it can name paths).
             if !st.card && !e.is_empty() {
                 let e = nfua_probe_core::strings::error_summary(crate::strings::lang(), e);
-                p.text_clip(rx, y, 320.0, &e, 11.0, false, MUTED);
+                p.text_clip(rx, y, 320.0, &e, 11.0, false, pal.muted);
                 y += 16.0;
             }
         }
     }
     let configured = st.configured.clone().or_else(|| inp.node.as_deref().and_then(configured_rate));
     if let Some(rate) = configured {
-        p.text_clip(rx, y + 4.0, 320.0, &format!("{} {rate}", tr("Configured")), 11.0, false, MUTED);
+        p.text_clip(rx, y + 4.0, 320.0, &format!("{} {rate}", tr("Configured")), 11.0, false, pal.muted);
         y += 20.0;
     }
     // Motion meter.
     y = y.max(top + 278.0);
     let motion = src.missing.motion_per_report();
-    p.text(rx, y, tr("Sustained motion"), 12.0, true, TEXT);
-    p.rect(rx, y + 20.0, 320.0, 12.0, PANEL);
+    p.text(rx, y, tr("Sustained motion"), 12.0, true, pal.text);
+    p.rect(rx, y + 20.0, 320.0, 12.0, pal.panel);
     let frac = (motion / 8.0).clamp(0.0, 1.0) as f32;
-    p.rect(rx, y + 20.0, 320.0 * frac, 12.0, if src.missing.sustained() { GOOD } else { WARN });
-    p.rect(rx + 80.0, y + 18.0, 1.0, 16.0, TEXT);
-    p.text(rx, y + 38.0, if src.packets == 0 { tr("Move the mouse in fast circles.") } else if src.missing.sustained() { tr("Sustained motion") } else { tr("Keep circling faster") }, 11.0, false, MUTED);
+    p.rect(rx, y + 20.0, 320.0 * frac, 12.0, if src.missing.sustained() { pal.good } else { pal.warn });
+    p.rect(rx + 80.0, y + 18.0, 1.0, 16.0, pal.text);
+    p.text(rx, y + 38.0, if src.packets == 0 { tr("Move the mouse in fast circles.") } else if src.missing.sustained() { tr("Sustained motion") } else { tr("Keep circling faster") }, 11.0, false, pal.muted);
     // The 20 s benchmark: its button(s) and status strip.
     let lang = crate::strings::lang();
     let bench = inp.bench;
@@ -1082,26 +1238,21 @@ fn stats_right_column(p: &mut Painter<'_>, st: &mut UiState, charts_end: f32) {
     if let Some((line, c)) = readiness_line(st, crate::strings::lang()) {
         ny = wrap(p, rx, ny, COL_W, &line, 11.0, c) + 4.0;
     }
-    wrap(p, rx, ny, 320.0, tr("Kernel timestamps are exact to 1 µs and land on 125 µs USB micro-frames; controller interrupt batching adds some spread."), 10.0, MUTED);
+    wrap(p, rx, ny, 320.0, tr("Kernel timestamps are exact to 1 µs and land on 125 µs USB micro-frames; controller interrupt batching adds some spread."), 10.0, pal.muted);
 }
 
 /// Colour of a benchmark tone.
 pub fn bench_colour(t: BenchTone) -> Rgb {
-    match t {
-        BenchTone::Muted => MUTED,
-        BenchTone::Countdown => WARN,
-        BenchTone::Recording => ACCENT,
-        BenchTone::Locked => GOOD,
-        BenchTone::Bad => BAD,
-    }
+    Palette::DARK.bench_colour(t)
 }
 
 /// The benchmark's status strip at `(x, y)`: a bold first line, a second line and a 3 px
 /// progress bar along the bottom, framed in the state's colour.
 fn bench_strip(p: &mut Painter<'_>, x: f32, y: f32, v: &BenchView) {
-    let c = bench_colour(v.tone);
-    let frame = if v.tone == BenchTone::Muted { LINE } else { c };
-    p.rect(x, y, COL_W, STRIP_BOX_H, PANEL);
+    let pal = p.pal;
+    let c = pal.bench_colour(v.tone);
+    let frame = if v.tone == BenchTone::Muted { pal.line } else { c };
+    p.rect(x, y, COL_W, STRIP_BOX_H, pal.panel);
     if let Some(f) = v.progress {
         let w = ((COL_W - 2.0) * f.clamp(0.0, 1.0) as f32).max(0.0);
         if w > 0.0 {
@@ -1110,8 +1261,8 @@ fn bench_strip(p: &mut Painter<'_>, x: f32, y: f32, v: &BenchView) {
     }
     p.frame(x, y, COL_W, STRIP_BOX_H, frame);
     let room = COL_W - 2.0 * STRIP_PAD;
-    p.text_clip(x + STRIP_PAD, y + 5.0, room, &v.title, 11.0, true, if v.tone == BenchTone::Muted { TEXT } else { c });
-    p.text_clip(x + STRIP_PAD, y + 21.0, room, &v.detail, 11.0, false, if v.tone == BenchTone::Muted { MUTED } else { TEXT });
+    p.text_clip(x + STRIP_PAD, y + 5.0, room, &v.title, 11.0, true, if v.tone == BenchTone::Muted { pal.text } else { c });
+    p.text_clip(x + STRIP_PAD, y + 21.0, room, &v.detail, 11.0, false, if v.tone == BenchTone::Muted { pal.muted } else { pal.text });
 }
 
 /// The live line under `Validate online`: what the run still needs (amber) or that it is ready
@@ -1123,8 +1274,8 @@ pub fn readiness_line(st: &UiState, lang: &str) -> Option<(String, Rgb)> {
     }
     let n = crate::card::input_numbers(&st.input);
     Some(match nfua_probe_core::validate::readiness(&n, st.replay_name.is_some(), &st.api_base) {
-        Ok(()) => (nfua_probe_core::validate::ready_message(lang).to_string(), GOOD),
-        Err(n) => (n.message(lang), WARN),
+        Ok(()) => (nfua_probe_core::validate::ready_message(lang).to_string(), st.palette.good),
+        Err(n) => (n.message(lang), st.palette.warn),
     })
 }
 
@@ -1213,8 +1364,9 @@ fn wrap(p: &mut Painter<'_>, x: f32, mut y: f32, w: f32, t: &str, pt: f32, c: Rg
 
 /// Interval histogram over `0..4·T` µs, one bucket range per physical pixel column.
 fn hist(p: &mut Painter<'_>, lx: f32, ly: f32, lw: f32, lh: f32, src: &SourceStats, log_y: bool) {
-    let r = p.rect(lx, ly, lw, lh, PANEL);
-    p.frame(lx, ly, lw, lh, LINE);
+    let pal = p.pal;
+    let r = p.rect(lx, ly, lw, lh, pal.panel);
+    p.frame(lx, ly, lw, lh, pal.line);
     let target_us = src.poll.target_ns().map_or(1000, |t| (t / 1000).max(1)) as usize;
     let range = target_us * 4;
     let b = border(1.0, p.s);
@@ -1240,23 +1392,36 @@ fn hist(p: &mut Painter<'_>, lx: f32, ly: f32, lw: f32, lh: f32, src: &SourceSta
     };
     // Target line at T, behind the bars.
     let tx = x0 + (target_us as i64 * i64::from(w) / range as i64) as i32;
-    p.fill((tx, y0, border(1.0, p.s), h), LINE);
+    p.fill((tx, y0, border(1.0, p.s), h), pal.line);
     for (c, &v) in cols.iter().enumerate() {
         let bh = scale(v);
         if bh > 0 {
             let us = c * range / w as usize;
-            let colour = if us.abs_diff(target_us) <= target_us / 8 { GOOD } else if us > target_us * 3 / 2 { BAD } else { ACCENT };
+            let colour = if us.abs_diff(target_us) <= target_us / 8 { pal.good } else if us > target_us * 3 / 2 { pal.bad } else { pal.accent };
             p.fill((x0 + c as i32, y0 + h - bh, 1, bh), colour);
         }
     }
     if over > 0 {
         let oh = scale(over.min(max));
         let ow = border(4.0, p.s);
-        p.fill((x0 + w - ow, y0 + h - oh, ow, oh), BAD);
+        p.fill((x0 + w - ow, y0 + h - oh, ow, oh), pal.bad);
     }
-    p.text(lx + 4.0, ly + lh + 4.0, "0", 10.0, false, MUTED);
-    p.text_right(lx + lw * 0.25 + 30.0, ly + lh + 4.0, &format!("T = {target_us} {}", tr("µs")), 10.0, false, TEXT);
-    p.text_right(lx + lw - 2.0, ly + lh + 4.0, &format!("{range} {}", tr("µs")), 10.0, false, MUTED);
+    p.text(lx + 4.0, ly + lh + 4.0, "0", 10.0, false, pal.muted);
+    p.text_right(lx + lw * 0.25 + 30.0, ly + lh + 4.0, &format!("T = {target_us} {}", tr("µs")), 10.0, false, pal.text);
+    p.text_right(lx + lw - 2.0, ly + lh + 4.0, &format!("{range} {}", tr("µs")), 10.0, false, pal.muted);
+}
+
+/// Refresh rate for the Shutter helper: RandR period, else last proof's measured rate on the
+/// selected monitor, else 60 Hz (BUG-07).
+pub fn shutter_hz(f: &FramesState) -> f64 {
+    let crtc = f.crtcs.get(f.monitor);
+    if let Some(p) = crtc.map(|c| c.period_ns).filter(|&p| p > 0) {
+        return 1e9 / p as f64;
+    }
+    if let Some(p) = f.last.as_ref().filter(|o| crtc.is_none_or(|c| o.crtc == *c)).and_then(|o| o.measured_period_ns).filter(|&p| p > 0) {
+        return 1e9 / p as f64;
+    }
+    60.0
 }
 
 fn warning_text(t: Tr<'_>, w: &Warning) -> &'static str {
@@ -1271,8 +1436,9 @@ fn warning_text(t: Tr<'_>, w: &Warning) -> &'static str {
 }
 
 fn frames_tab(p: &mut Painter<'_>, st: &mut UiState) {
+    let pal = p.pal;
     let f = st.frames.clone();
-    p.text(20.0, 52.0, tr("Monitor"), 13.0, true, TEXT);
+    p.text(20.0, 52.0, tr("Monitor"), 13.0, true, pal.text);
     let mut y = 74.0;
     for (i, c) in f.crtcs.iter().enumerate().take(4) {
         let measured = f.last.as_ref().filter(|o| o.crtc == *c).and_then(|o| o.measured_period_ns);
@@ -1291,11 +1457,11 @@ fn frames_tab(p: &mut Painter<'_>, st: &mut UiState) {
         y += 30.0;
     }
     y += 8.0;
-    kv(p, 20.0, y, tr("Backend"), f.backend, TEXT);
+    kv(p, 20.0, y, tr("Backend"), f.backend, pal.text);
     y += 26.0;
     for w in &f.warnings {
-        p.square(20.0, y + 4.0, BAD);
-        p.text_clip(34.0, y, 560.0, warning_text(&tr, w), 12.0, false, BAD);
+        p.square(20.0, y + 4.0, pal.bad);
+        p.text_clip(34.0, y, 560.0, warning_text(&tr, w), 12.0, false, pal.bad);
         y += 20.0;
     }
     // Options (under the monitor list when the view is narrow).
@@ -1310,11 +1476,11 @@ fn frames_tab(p: &mut Painter<'_>, st: &mut UiState) {
     oy += 32.0;
     let r = p.button(ox, oy, 40.0, "−", false);
     st.hits.push((r, Action::StepDown));
-    p.text_clip(ox + 50.0, oy + 5.0, SPEED_W, &speed_label(&tr, f.step), 12.0, false, TEXT);
+    p.text_clip(ox + 50.0, oy + 5.0, SPEED_W, &speed_label(&tr, f.step), 12.0, false, pal.text);
     let r = p.button(ox + COL_W - 40.0, oy, 40.0, "+", false);
     st.hits.push((r, Action::StepUp));
     oy += 32.0;
-    let hz = f.crtcs.get(f.monitor).filter(|c| c.period_ns > 0).map_or(60.0, |c| 1e9 / c.period_ns as f64);
+    let hz = shutter_hz(&f);
     let sh = SHUTTERS[f.shutter % SHUTTERS.len()];
     let r = p.button(ox, oy, COL_W, &shutter_label(&tr, hz, sh), false);
     st.hits.push((r, Action::Shutter));
@@ -1322,39 +1488,40 @@ fn frames_tab(p: &mut Painter<'_>, st: &mut UiState) {
     let r = p.button(ox, oy, COL_W, tr("HUD heartbeat"), f.hud);
     st.hits.push((r, Action::Hud));
     oy += 44.0;
-    let r = p.rect(ox, oy, COL_W, 40.0, (0x0e, 0x5a, 0x7a));
-    p.frame(ox, oy, COL_W, 40.0, ACCENT);
+    let r = p.rect(ox, oy, COL_W, 40.0, pal.cta_bg);
+    p.frame(ox, oy, COL_W, 40.0, pal.accent);
     let tw = p.measure(tr("Start proof"), 15.0, true);
-    p.text(ox + (COL_W - tw) / 2.0, oy + 10.0, tr("Start proof"), 15.0, true, TEXT);
+    p.text(ox + (COL_W - tw) / 2.0, oy + 10.0, tr("Start proof"), 15.0, true, pal.cta_text);
     st.hits.push((r, Action::StartProof));
-    p.text(ox, oy + 48.0, tr("Esc exits the proof."), 11.0, false, MUTED);
+    p.text(ox, oy + 48.0, tr("Esc exits the proof."), 11.0, false, pal.muted);
 
     // Results.
     let ry = if p.stacked { oy + 80.0 } else { y.max(250.0) + 10.0 };
-    p.text(20.0, ry, tr("Result"), 13.0, true, TEXT);
+    p.text(20.0, ry, tr("Result"), 13.0, true, pal.text);
     let Some(o) = &f.last else {
-        p.text(20.0, ry + 24.0, tr("No proof yet."), 12.0, false, MUTED);
+        p.text(20.0, ry + 24.0, tr("No proof yet."), 12.0, false, pal.muted);
         let lang = crate::strings::lang();
-        p.badge(20.0, ry + 48.0, &FrameVerdict::Waiting.badge(lang), MUTED);
-        wrap(p, 20.0, ry + 78.0, 560.0, tr("Start proof: every VBlank stamp is checked against the refresh period; a gap over 1.5 periods is a skip."), 11.0, MUTED);
+        p.badge(20.0, ry + 48.0, &FrameVerdict::Waiting.badge(lang), pal.muted);
+        wrap(p, 20.0, ry + 78.0, 560.0, tr("Start proof: every VBlank stamp is checked against the refresh period; a gap over 1.5 periods is a skip."), 11.0, pal.muted);
         return;
     };
     let s = &o.stats;
     let (verdict, vc) = match (s.verdict(PROOF_MIN_NS), o.ended) {
-        (Verdict::Skips(n), _) => (format!("{n} {}", nfua_probe_core::frames::skips_word(crate::strings::lang(), n).to_lowercase()), BAD),
-        (Verdict::NoVblank, _) => (tr("no hardware VBlank").to_string(), BAD),
+        (Verdict::Skips(n), _) if !o.complete() => (format!("{} ({n} {})", tr("Incomplete"), nfua_probe_core::frames::skips_word(crate::strings::lang(), n).to_lowercase()), pal.bad),
+        (Verdict::Skips(n), _) => (format!("{n} {}", nfua_probe_core::frames::skips_word(crate::strings::lang(), n).to_lowercase()), pal.bad),
+        (Verdict::NoVblank, _) => (tr("no hardware VBlank").to_string(), pal.bad),
         // Cut short by a display change: whatever came before proves nothing whole.
-        (_, EndReason::Aborted(a)) => (format!("{}: {}", tr("Incomplete"), tr(a.reason())), WARN),
-        (Verdict::ZeroSkip, _) => (tr("ZERO SKIP").to_string(), GOOD),
-        (Verdict::Running, _) => (format!("{} {sec} < 10 {sec}", fdec(s.covered_ns() as f64 / 1e9, 1), sec = tr("s")), WARN),
+        (_, EndReason::Aborted(a)) => (format!("{}: {}", tr("Incomplete"), tr(a.reason())), pal.warn),
+        (Verdict::ZeroSkip, _) => (tr("ZERO SKIP").to_string(), pal.good),
+        (Verdict::Running, _) => (format!("{} {sec} < 10 {sec}", fdec(s.covered_ns() as f64 / 1e9, 1), sec = tr("s")), pal.warn),
     };
     p.text(20.0, ry + 22.0, &verdict, 24.0, true, vc);
     // The frame-skip detector: its badge from the same VBlank stamps and the proof's state.
     let fv = s.skip.verdict(o.scanout_path(st.display), o.context());
-    let tc = tone_colour(fv.tone());
+    let tc = pal.tone_colour(fv.tone());
     p.badge(20.0, ry + 58.0, &fv.badge(crate::strings::lang()), tc);
     for (i, (k, v)) in skip_rows(o, false).iter().enumerate() {
-        let c = if i == 0 && s.skip.confirmed_skips() > 0 { BAD } else { TEXT };
+        let c = if i == 0 && s.skip.confirmed_skips() > 0 { pal.bad } else { pal.text };
         kv(p, 20.0 + (i % 2) as f32 * 290.0, ry + 88.0 + (i / 2) as f32 * 20.0, k, v, c);
     }
     let mut yy = ry + 140.0;
@@ -1367,11 +1534,11 @@ fn frames_tab(p: &mut Painter<'_>, st: &mut UiState) {
         (tr("Slack"), format!("p50 {} · p99 {}", fmt_us(s.slack.percentile(0.5)), fmt_us(s.slack.percentile(0.99)))),
     ];
     for (i, (k, v)) in rows.iter().enumerate() {
-        kv(p, 20.0 + (i % 2) as f32 * 290.0, yy + (i / 2) as f32 * 20.0, k, v, TEXT);
+        kv(p, 20.0 + (i % 2) as f32 * 290.0, yy + (i / 2) as f32 * 20.0, k, v, pal.text);
     }
     yy += 70.0;
     if !s.events.is_empty() {
-        p.text(20.0, yy, tr("Last skips"), 12.0, true, TEXT);
+        p.text(20.0, yy, tr("Last skips"), 12.0, true, pal.text);
         yy += 18.0;
         for e in s.events.iter().rev().take(8) {
             let what = match e.kind {
@@ -1379,7 +1546,7 @@ fn frames_tab(p: &mut Painter<'_>, st: &mut UiState) {
                 SkipKind::Late => tr("Late").to_string(),
                 SkipKind::Discarded => tr("Discarded").to_string(),
             };
-            p.text(20.0, yy, &format!("#{} · MSC {} · {what}", e.frame, e.msc), 11.0, false, BAD);
+            p.text(20.0, yy, &format!("#{} · MSC {} · {what}", e.frame, e.msc), 11.0, false, pal.bad);
             yy += 16.0;
         }
     }
@@ -1407,14 +1574,18 @@ pub fn fmt_delta(t: Tr<'_>, ns: u64) -> String {
 /// The keyboard's headline rate: the measured tier, else the floor `≥ 1/min delta` on kernel
 /// stamps; on a receipt clock only the delivery cadence `≈ 1/median`, never a USB rate.
 pub fn key_rate_text(t: Tr<'_>, k: &KeyStats) -> (String, Rgb) {
+    key_rate_text_pal(t, k, Palette::DARK)
+}
+
+fn key_rate_text_pal(t: Tr<'_>, k: &KeyStats, pal: Palette) -> (String, Rgb) {
     if let Some(tier) = k.tier() {
-        (format!("{tier} {}", t("Hz")), GOOD)
+        (format!("{tier} {}", t("Hz")), pal.good)
     } else if let Some(f) = k.floor_hz() {
-        (format!("≥ {f:.0} {}", t("Hz")), TEXT)
+        (format!("≥ {f:.0} {}", t("Hz")), pal.text)
     } else if let Some(c) = k.receipt_clock().then(|| k.cadence_hz()).flatten() {
-        (format!("≈ {c:.0} {}", t("Hz")), WARN)
+        (format!("≈ {c:.0} {}", t("Hz")), pal.warn)
     } else {
-        (format!("— {}", t("Hz")), MUTED)
+        (format!("— {}", t("Hz")), pal.muted)
     }
 }
 
@@ -1433,20 +1604,24 @@ pub fn key_rate_note(t: Tr<'_>, k: &KeyStats) -> &'static str {
 
 /// The keyboard clock pill.
 pub fn key_clock_pill(t: Tr<'_>, k: &KeyStats) -> (&'static str, Rgb) {
+    key_clock_pill_pal(t, k, Palette::DARK)
+}
+
+fn key_clock_pill_pal(t: Tr<'_>, k: &KeyStats, pal: Palette) -> (&'static str, Rgb) {
     match k.clock {
-        KeyClock::Kernel => (t("Kernel µs"), GOOD),
-        KeyClock::Delivery | KeyClock::RawInputQpc => (t("X server (delivery)"), WARN),
+        KeyClock::Kernel => (t("Kernel µs"), pal.good),
+        KeyClock::Delivery | KeyClock::RawInputQpc => (t("X server (delivery)"), pal.warn),
     }
 }
 
 /// Chatter count and its colour: confirmed bounces in red, short taps alone only suspected.
-fn chatter_text(k: &KeyStats) -> (String, Rgb) {
+fn chatter_text(k: &KeyStats, pal: Palette) -> (String, Rgb) {
     let suspected = k.suspected_chatter();
     let extra = if suspected > 0 { format!(" · {} {}", fmt_count(suspected), tr("suspected")) } else { String::new() };
     match k.chatter_min_ns {
-        Some(m) if k.chatter > 0 => (format!("{} ({} {}){extra}", fmt_count(k.chatter), tr("min"), fmt_ms(m, 2)), BAD),
-        _ if suspected > 0 => (format!("0{extra}"), WARN),
-        _ => ("0".into(), if k.events > 0 { GOOD } else { TEXT }),
+        Some(m) if k.chatter > 0 => (format!("{} ({} {}){extra}", fmt_count(k.chatter), tr("min"), fmt_ms(m, 2)), pal.bad),
+        _ if suspected > 0 => (format!("0{extra}"), pal.warn),
+        _ => ("0".into(), if k.events > 0 { pal.good } else { pal.text }),
     }
 }
 
@@ -1470,28 +1645,30 @@ fn key_rate_label(k: &KeyStats) -> &'static str {
 /// Label and value inside a box of logical width `w`: the label clipped on the left, the value
 /// right-aligned at `x + w`.
 fn kv_in(p: &mut Painter<'_>, x: f32, y: f32, w: f32, k: &str, v: &str, vc: Rgb) {
+    let pal = p.pal;
     let vw = p.measure(v, 12.0, true);
-    p.text_clip(x, y, (w - vw - 8.0).max(0.0), k, 12.0, false, MUTED);
+    p.text_clip(x, y, (w - vw - 8.0).max(0.0), k, 12.0, false, pal.muted);
     p.text_clip(x + (w - vw).max(0.0), y, w, v, 12.0, true, vc);
 }
 
 /// The keyboard's eight label/value rows, two per line from `(x, y0)`.
 fn key_rows(p: &mut Painter<'_>, k: &KeyStats, x: f32, y0: f32) {
-    let (chatter, cc) = chatter_text(k);
+    let pal = p.pal;
+    let (chatter, cc) = chatter_text(k, pal);
     let delivery = if k.delivery.count() > 0 {
         format!("{} / {}", k.delivery.percentile(0.5).unwrap_or(0), fmt_us(k.delivery.percentile(0.99)))
     } else {
         "—".into()
     };
     let rows: [(&str, String, Rgb); 8] = [
-        (key_delta_label(k), k.min_delta_ns.map_or("—".into(), |d| fmt_delta(&tr, d)), ACCENT),
-        (key_rate_label(k), key_rate_text(&tr, k).0, TEXT),
-        (tr("Fastest tap"), k.fastest_tap_ns().map_or("—".into(), |d| fmt_ms(d, 1)), ACCENT),
-        (tr("Mean tap"), k.mean_tap_ns().map_or("—".into(), |d| fmt_ms(d, 1)), TEXT),
+        (key_delta_label(k), k.min_delta_ns.map_or("—".into(), |d| fmt_delta(&tr, d)), pal.accent),
+        (key_rate_label(k), key_rate_text_pal(&tr, k, pal).0, pal.text),
+        (tr("Fastest tap"), k.fastest_tap_ns().map_or("—".into(), |d| fmt_ms(d, 1)), pal.accent),
+        (tr("Mean tap"), k.mean_tap_ns().map_or("—".into(), |d| fmt_ms(d, 1)), pal.text),
         (tr("Chatter < 5 ms"), chatter, cc),
-        (tr("Key → app"), delivery, TEXT),
-        (tr("Key events"), fmt_count(k.events), TEXT),
-        (tr("Taps"), fmt_count(k.taps), TEXT),
+        (tr("Key → app"), delivery, pal.text),
+        (tr("Key events"), fmt_count(k.events), pal.text),
+        (tr("Taps"), fmt_count(k.taps), pal.text),
     ];
     for (i, (key, v, c)) in rows.iter().enumerate() {
         kv(p, x + (i % 2) as f32 * 290.0, y0 + (i / 2) as f32 * 20.0, key, v, *c);
@@ -1504,8 +1681,9 @@ pub const KEY_BINS: usize = 44;
 /// The last 256 key report intervals on a logarithmic axis, with the 8000 / 1000 / 125 Hz periods
 /// marked.
 fn key_hist(p: &mut Painter<'_>, lx: f32, ly: f32, lw: f32, lh: f32, k: &KeyStats) {
-    let r = p.rect(lx, ly, lw, lh, PANEL);
-    p.frame(lx, ly, lw, lh, LINE);
+    let pal = p.pal;
+    let r = p.rect(lx, ly, lw, lh, pal.panel);
+    p.frame(lx, ly, lw, lh, pal.line);
     let b = border(1.0, p.s);
     let (x0, y0, w, h) = (r.0 + b, r.1 + b, r.2 - 2 * b, r.3 - 2 * b);
     if w <= KEY_BINS as i32 || h <= 2 {
@@ -1513,7 +1691,7 @@ fn key_hist(p: &mut Painter<'_>, lx: f32, ly: f32, lw: f32, lh: f32, k: &KeyStat
     }
     for hz in [8000u32, 1000, 125] {
         let x = x0 + (keyboard::rolling_x(keyboard::tier_period_ns(hz) as f64) * f64::from(w)).round() as i32;
-        p.fill((x, y0, border(1.0, p.s), h), LINE);
+        p.fill((x, y0, border(1.0, p.s), h), pal.line);
     }
     let bins = k.rolling_bins(KEY_BINS);
     let max = bins.iter().copied().max().unwrap_or(0).max(1);
@@ -1526,29 +1704,30 @@ fn key_hist(p: &mut Painter<'_>, lx: f32, ly: f32, lw: f32, lh: f32, k: &KeyStat
         let a = x0 + (i as i64 * i64::from(w) / KEY_BINS as i64) as i32;
         let z = x0 + ((i as i64 + 1) * i64::from(w) / KEY_BINS as i64) as i32;
         let bh = ((f64::from(c) / f64::from(max)) * f64::from(h - 2)).round().max(1.0) as i32;
-        p.fill((a + gap, y0 + h - bh, (z - a - 2 * gap).max(1), bh), if Some(i) == tier_bin { GOOD } else { ACCENT });
+        p.fill((a + gap, y0 + h - bh, (z - a - 2 * gap).max(1), bh), if Some(i) == tier_bin { pal.good } else { pal.accent });
     }
     for (hz, label) in [(8000u32, "8000"), (1000, "1000"), (125, "125")] {
         let lxm = lx + keyboard::rolling_x(keyboard::tier_period_ns(hz) as f64) as f32 * lw;
-        p.text(lxm + 4.0, ly + 4.0, &format!("{label} {}", tr("Hz")), 10.0, false, MUTED);
+        p.text(lxm + 4.0, ly + 4.0, &format!("{label} {}", tr("Hz")), 10.0, false, pal.muted);
     }
-    p.text(lx + 4.0, ly + lh + 4.0, &format!("62.5 {}", tr("µs")), 10.0, false, MUTED);
-    p.text_right(lx + lw - 2.0, ly + lh + 4.0, &format!("128 {}", tr("ms")), 10.0, false, MUTED);
+    p.text(lx + 4.0, ly + lh + 4.0, &format!("{} {}", fdec(62.5, 1), tr("µs")), 10.0, false, pal.muted);
+    p.text_right(lx + lw - 2.0, ly + lh + 4.0, &format!("128 {}", tr("ms")), 10.0, false, pal.muted);
 }
 
 /// The recent key events: class, interval, tap and chatter, newest first. Never a key name.
 fn key_log(p: &mut Painter<'_>, x: f32, mut y: f32, w: f32, k: &KeyStats, rows: usize) -> f32 {
+    let pal = p.pal;
     if k.log.is_empty() {
-        p.text(x, y, tr("No keys yet."), 11.0, false, MUTED);
+        p.text(x, y, tr("No keys yet."), 11.0, false, pal.muted);
         return y + 16.0;
     }
     for e in k.log.iter().rev().take(rows) {
         let c = if e.chatter {
-            BAD
+            pal.bad
         } else if e.suspect {
-            WARN
+            pal.warn
         } else {
-            TEXT
+            pal.text
         };
         let arrow = if e.down { "↓" } else { "↑" };
         p.text(x, y, &format!("{arrow} {}", tr(e.class.label())), 11.0, true, c);
@@ -1558,14 +1737,14 @@ fn key_log(p: &mut Painter<'_>, x: f32, mut y: f32, w: f32, k: &KeyStats, rows: 
             None if e.ambiguous => tr("same batch?").to_string(),
             None => "—".into(),
         };
-        p.text_clip(x + 90.0, y, 120.0, &delta, 11.0, false, if e.chatter { BAD } else { MUTED });
+        p.text_clip(x + 90.0, y, 120.0, &delta, 11.0, false, if e.chatter { pal.bad } else { pal.muted });
         if let Some(t) = e.tap_ns {
             p.text_clip(x + 220.0, y, 170.0, &format!("{} {}", tr("tap"), fmt_ms(t, 1)), 11.0, false, c);
         }
         if e.chatter {
-            p.text_clip(x + 400.0, y, (w - 400.0).max(0.0), tr("CHATTER"), 11.0, true, BAD);
+            p.text_clip(x + 400.0, y, (w - 400.0).max(0.0), tr("CHATTER"), 11.0, true, pal.bad);
         } else if e.suspect {
-            p.text_clip(x + 400.0, y, (w - 400.0).max(0.0), tr("SUSPECTED"), 11.0, true, WARN);
+            p.text_clip(x + 400.0, y, (w - 400.0).max(0.0), tr("SUSPECTED"), 11.0, true, pal.warn);
         }
         y += 16.0;
     }
@@ -1573,41 +1752,46 @@ fn key_log(p: &mut Painter<'_>, x: f32, mut y: f32, w: f32, k: &KeyStats, rows: 
 }
 
 fn keyboard_tab(p: &mut Painter<'_>, st: &mut UiState) {
+    let pal = p.pal;
     let inp = st.input.clone();
     let k = &inp.keys;
-    let (rate, rc) = key_rate_text(&tr, k);
+    let (rate, rc) = key_rate_text_pal(&tr, k, pal);
     let w = p.text(20.0, 52.0, &rate, 28.0, true, rc);
-    p.text_clip(28.0 + w, 66.0, (HEADLINE_W - 8.0 - w).max(0.0), key_rate_note(&tr, k), 13.0, false, MUTED);
-    let (clock, cc) = key_clock_pill(&tr, k);
-    let (arm, ac) = if inp.kbd_armed { (tr("Measuring"), GOOD) } else { (tr("Paused: focus this tab"), MUTED) };
+    p.text_clip(28.0 + w, 66.0, (HEADLINE_W - 8.0 - w).max(0.0), key_rate_note(&tr, k), 13.0, false, pal.muted);
+    let (clock, cc) = key_clock_pill_pal(&tr, k, pal);
+    let (arm, ac) = if inp.kbd_armed { (tr("Measuring"), pal.good) } else { (tr("Paused: focus this tab"), pal.muted) };
     let bw = p.badge(20.0, 96.0, clock, cc);
     let aw = p.badge(28.0 + bw, 96.0, arm, ac);
     if let Some(name) = &st.replay_name {
         let bx = 36.0 + bw + aw;
-        p.text_clip(bx, 99.0, (20.0 + HEADLINE_W - bx).max(0.0), &format!("{} · {name}", tr("Replay")), 11.0, false, MUTED);
+        p.text_clip(bx, 99.0, (20.0 + HEADLINE_W - bx).max(0.0), &format!("{} · {name}", tr("Replay")), 11.0, false, pal.muted);
     }
+    let chatter_head = if nfua_probe_core::strings::is_uk(crate::strings::lang()) {
+        format!("{}: {}", tr("chatter"), fmt_count(k.chatter))
+    } else {
+        format!("{} {}", fmt_count(k.chatter), tr("chatter"))
+    };
     let head = format!(
-        "{} {} · {} {} · {} {}",
+        "{} {} · {} {} · {chatter_head}",
         tr("Min delta"),
         k.min_delta_ns.map_or("—".into(), |d| fmt_ms(d, 3)),
         tr("fastest tap"),
         k.fastest_tap_ns().map_or("—".into(), |d| fmt_ms(d, 1)),
-        fmt_count(k.chatter),
-        tr("chatter")
     );
-    p.text_clip(20.0, 124.0, HEADLINE_W, &head, 13.0, true, if k.chatter > 0 { BAD } else if k.events > 0 { GOOD } else { MUTED });
+    p.text_clip(20.0, 124.0, HEADLINE_W, &head, 13.0, true, if k.chatter > 0 { pal.bad } else if k.events > 0 { pal.good } else { pal.muted });
     key_rows(p, k, 20.0, 150.0);
     let (hx, hy, hw, hh) = (20.0, 256.0, 580.0, 170.0);
-    p.text(hx, hy - 18.0, &format!("{} ({})", tr("Key report intervals"), keyboard::ROLLING_LEN), 12.0, true, TEXT);
+    p.text(hx, hy - 18.0, &format!("{} ({})", tr("Key report intervals"), keyboard::ROLLING_LEN), 12.0, true, pal.text);
     key_hist(p, hx, hy, hw, hh, k);
-    p.text(20.0, 452.0, tr("Recent keys"), 12.0, true, TEXT);
+    p.text(20.0, 452.0, tr("Recent keys"), 12.0, true, pal.text);
     let log_end = key_log(p, 20.0, 472.0, 580.0, k, 10);
     keyboard_right_column(p, st, &inp, log_end);
 }
 
 fn keyboard_right_column(p: &mut Painter<'_>, st: &mut UiState, inp: &InputStats, left_end: f32) {
+    let pal = p.pal;
     let (rx, top) = if p.stacked { (20.0, left_end + 24.0) } else { (RIGHT_X, 52.0) };
-    p.text(rx, top, tr("Keyboard"), 13.0, true, TEXT);
+    p.text(rx, top, tr("Keyboard"), 13.0, true, pal.text);
     let mut y = top + 22.0;
     match inp.kbd {
         KbdSource::Kernel(_) => {
@@ -1616,41 +1800,41 @@ fn keyboard_right_column(p: &mut Painter<'_>, st: &mut UiState, inp: &InputStats
             } else {
                 inp.kbd_node.as_deref().filter(|_| !st.card).unwrap_or(tr("first key that types"))
             };
-            p.text_clip(rx, y, COL_W, &format!("{} · {node}", tr("Kernel µs")), 12.0, true, GOOD);
+            p.text_clip(rx, y, COL_W, &format!("{} · {node}", tr("Kernel µs")), 12.0, true, pal.good);
             y += 20.0;
         }
         KbdSource::NoAccess => {
-            p.text(rx, y, tr("Kernel timestamps: off"), 12.0, true, WARN);
-            y = wrap(p, rx, y + 18.0, COL_W, tr("Keyboard nodes are not readable: the stamps are the X server's delivery (no USB grid, so no poll tier)."), 11.0, MUTED);
+            p.text(rx, y, tr("Kernel timestamps: off"), 12.0, true, pal.warn);
+            y = wrap(p, rx, y + 18.0, COL_W, tr("Keyboard nodes are not readable: the stamps are the X server's delivery (no USB grid, so no poll tier)."), 11.0, pal.muted);
         }
         KbdSource::NoNode => {
-            p.text(rx, y, tr("Kernel timestamps: off"), 12.0, true, MUTED);
-            y = wrap(p, rx, y + 18.0, COL_W, tr("No keyboard node (virtual or remote display): the stamps are the X server's delivery."), 11.0, MUTED);
+            p.text(rx, y, tr("Kernel timestamps: off"), 12.0, true, pal.muted);
+            y = wrap(p, rx, y + 18.0, COL_W, tr("No keyboard node (virtual or remote display): the stamps are the X server's delivery."), 11.0, pal.muted);
         }
     }
     y += 10.0;
-    p.text(rx, y, tr("How to test"), 12.0, true, TEXT);
+    p.text(rx, y, tr("How to test"), 12.0, true, pal.text);
     y += 20.0;
     for tip in [
         tr("Poll rate: roll two keys (or mash). The shortest gap between two reports is one poll period."),
         tr("Rapid Trigger: tap one key as fast as you can. The fastest press → release is the switch's reset speed."),
         tr("Chatter: a re-press or a tap under 5 ms on one key is switch bounce."),
     ] {
-        p.square(rx, y + 4.0, ACCENT);
-        y = wrap(p, rx + 14.0, y, COL_W - 14.0, tip, 11.0, MUTED) + 4.0;
+        p.square(rx, y + 4.0, pal.accent);
+        y = wrap(p, rx + 14.0, y, COL_W - 14.0, tip, 11.0, pal.muted) + 4.0;
     }
     y += 6.0;
-    p.text(rx, y, tr("Poll periods"), 12.0, true, TEXT);
+    p.text(rx, y, tr("Poll periods"), 12.0, true, pal.text);
     y += 20.0;
-    for (hz, ms) in [(125u32, "8.0"), (1000, "1.0"), (8000, "0.125")] {
-        kv_in(p, rx, y, COL_W, &format!("{hz} {}", tr("Hz")), &format!("{ms} {}", tr("ms")), if k_tier(inp) == Some(hz) { GOOD } else { TEXT });
+    for (hz, ms, dec) in [(125u32, 8.0, 1), (1000, 1.0, 1), (8000, 0.125, 3)] {
+        kv_in(p, rx, y, COL_W, &format!("{hz} {}", tr("Hz")), &format!("{} {}", fdec(ms, dec), tr("ms")), if k_tier(inp) == Some(hz) { pal.good } else { pal.text });
         y += 18.0;
     }
     y += 10.0;
     let r = p.button(rx, y, RESET_W, tr("Reset"), false);
     st.hits.push((r, Action::Reset));
     y += 36.0;
-    wrap(p, rx, y, COL_W, tr("Only timings and a key class (KEY, MOD, FN, NAV) are kept, and only while this tab has the focus. No key is ever recorded or exported."), 10.0, MUTED);
+    wrap(p, rx, y, COL_W, tr("Only timings and a key class (KEY, MOD, FN, NAV) are kept, and only while this tab has the focus. No key is ever recorded or exported."), 10.0, pal.muted);
 }
 
 fn k_tier(inp: &InputStats) -> Option<u32> {
@@ -1731,17 +1915,19 @@ pub const CARD_H: f32 = 212.0;
 
 /// A card's frame and title; returns the y its content starts at.
 fn card_box(p: &mut Painter<'_>, x: f32, y: f32, w: f32, title: &str) -> f32 {
-    p.rect(x, y, w, CARD_H, PANEL);
-    p.frame(x, y, w, CARD_H, LINE);
-    p.text_clip(x + 12.0, y + 10.0, w - 24.0, title, 12.0, true, MUTED);
+    let pal = p.pal;
+    p.rect(x, y, w, CARD_H, pal.panel);
+    p.frame(x, y, w, CARD_H, pal.line);
+    p.text_clip(x + 12.0, y + 10.0, w - 24.0, title, 12.0, true, pal.muted);
     y + 30.0
 }
 
 /// The big number, the line under it and a pill; returns the y of the first row.
 #[allow(clippy::too_many_arguments)]
 fn card_head(p: &mut Painter<'_>, x: f32, y: f32, w: f32, big: &str, bc: Rgb, note: &str, pill: (&str, Rgb)) -> f32 {
+    let pal = p.pal;
     p.text_clip(x + 12.0, y, w - 24.0, big, 24.0, true, bc);
-    p.text_clip(x + 12.0, y + 34.0, w - 24.0, note, 11.0, false, MUTED);
+    p.text_clip(x + 12.0, y + 34.0, w - 24.0, note, 11.0, false, pal.muted);
     let pw = p.measure(pill.0, 11.0, true) + 16.0;
     if pw <= w - 24.0 {
         p.badge(x + 12.0, y + 56.0, pill.0, pill.1);
@@ -1752,6 +1938,7 @@ fn card_head(p: &mut Painter<'_>, x: f32, y: f32, w: f32, big: &str, bc: Rgb, no
 }
 
 fn overview_tab(p: &mut Painter<'_>, st: &mut UiState) {
+    let pal = p.pal;
     let inp = st.input.clone();
     let lang = crate::strings::lang();
     let (cw, step_x, step_y) = if p.stacked { (580.0, 0.0, CARD_H + 12.0) } else { ((p.w.min(TWO_COL_W - BAR_W) - 40.0 - 24.0) / 3.0, 0.0, 0.0) };
@@ -1768,16 +1955,16 @@ fn overview_tab(p: &mut Painter<'_>, st: &mut UiState) {
     let hz = if inp.bench.records() && live > 0.0 { live } else { src.sustained_hz() };
     let tier = src.poll.tier().map_or(tr("Move the mouse in fast circles.").to_string(), |t| tr("{0} Hz tier").replace("{0}", &t.to_string()));
     let pill = match inp.source() {
-        Source::Kernel => (tr("Kernel µs"), GOOD),
-        Source::Delivery => (tr("X server (delivery)"), WARN),
+        Source::Kernel => (tr("Kernel µs"), pal.good),
+        Source::Delivery => (tr("X server (delivery)"), pal.warn),
     };
-    let mut ry = card_head(p, x, y, cw, &format!("{hz:.0} {}", tr("Hz")), TEXT, &tier, pill);
+    let mut ry = card_head(p, x, y, cw, &format!("{hz:.0} {}", tr("Hz")), pal.text, &tier, pill);
     let lat = &inp.matcher.latency;
     let rows: [(&str, String, Rgb); 4] = [
-        (tr("Missing"), fmt_count(src.missing.missing), if src.missing.missing == 0 { GOOD } else { BAD }),
-        ("p50 / p99", format!("{} / {}", fmt_num(src.intervals.percentile(0.5)), fmt_us(src.intervals.percentile(0.99))), TEXT),
-        (tr("Jitter σ"), src.intervals.stddev().map_or("—".into(), |v| format!("{} {}", fdec(v, 1), tr("µs"))), TEXT),
-        (tr("Kernel → app"), if lat.count() > 0 { fmt_us(lat.percentile(0.5)) } else { "—".into() }, ACCENT),
+        (tr("Missing"), fmt_count(src.missing.missing), if src.missing.missing == 0 { pal.good } else { pal.bad }),
+        ("p50 / p99", format!("{} / {}", fmt_num(src.intervals.percentile(0.5)), fmt_us(src.intervals.percentile(0.99))), pal.text),
+        (tr("Jitter σ"), src.intervals.stddev().map_or("—".into(), |v| format!("{} {}", fdec(v, 1), tr("µs"))), pal.text),
+        (tr("Kernel → app"), if lat.count() > 0 { fmt_us(lat.percentile(0.5)) } else { "—".into() }, pal.accent),
     ];
     for (k, v, c) in &rows {
         kv_in(p, x + 12.0, ry, iw, k, v, *c);
@@ -1788,14 +1975,14 @@ fn overview_tab(p: &mut Painter<'_>, st: &mut UiState) {
     let (x, y) = at(1);
     let y = card_box(p, x, y, cw, tr("Keyboard / Rapid Trigger"));
     let k = &inp.keys;
-    let (rate, rc) = key_rate_text(&tr, k);
-    let mut ry = card_head(p, x, y, cw, &rate, rc, key_rate_note(&tr, k), key_clock_pill(&tr, k));
-    let (chatter, cc) = chatter_text(k);
+    let (rate, rc) = key_rate_text_pal(&tr, k, pal);
+    let mut ry = card_head(p, x, y, cw, &rate, rc, key_rate_note(&tr, k), key_clock_pill_pal(&tr, k, pal));
+    let (chatter, cc) = chatter_text(k, pal);
     let rows: [(&str, String, Rgb); 4] = [
-        (key_delta_label(k), k.min_delta_ns.map_or("—".into(), |d| fmt_ms(d, 3)), ACCENT),
-        (tr("Fastest tap"), k.fastest_tap_ns().map_or("—".into(), |d| fmt_ms(d, 1)), ACCENT),
+        (key_delta_label(k), k.min_delta_ns.map_or("—".into(), |d| fmt_ms(d, 3)), pal.accent),
+        (tr("Fastest tap"), k.fastest_tap_ns().map_or("—".into(), |d| fmt_ms(d, 1)), pal.accent),
         (tr("Chatter < 5 ms"), chatter, cc),
-        (tr("Key → app"), if k.delivery.count() > 0 { fmt_us(k.delivery.percentile(0.5)) } else { "—".into() }, TEXT),
+        (tr("Key → app"), if k.delivery.count() > 0 { fmt_us(k.delivery.percentile(0.5)) } else { "—".into() }, pal.text),
     ];
     for (key, v, c) in &rows {
         kv_in(p, x + 12.0, ry, iw, key, v, *c);
@@ -1809,17 +1996,18 @@ fn overview_tab(p: &mut Painter<'_>, st: &mut UiState) {
         (Some(o), Some(v)) => {
             let n = o.stats.skip.confirmed_skips().max(o.stats.skips());
             let big = format!("{} {}", fmt_count(n), nfua_probe_core::frames::skips_word(lang, n));
-            let ry = card_head(p, x, y, cw, &big, tone_colour(v.tone()), &format!("{} · {}", o.backend.label(), o.stats.last_mode.map_or("—", |m| m.label())), (&v.badge(lang), tone_colour(v.tone())));
+            let vc = pal.tone_colour(v.tone());
+            let ry = card_head(p, x, y, cw, &big, vc, &format!("{} · {}", o.backend.label(), o.stats.last_mode.map_or("—", |m| m.label())), (&v.badge(lang), vc));
             let mut ry = ry;
             for (key, v) in skip_rows(&o, true) {
-                kv_in(p, x + 12.0, ry, iw, key, &v, TEXT);
+                kv_in(p, x + 12.0, ry, iw, key, &v, pal.text);
                 ry += 20.0;
             }
             ry
         }
         _ => {
-            let ry = card_head(p, x, y, cw, "—", MUTED, tr("No proof yet."), (&FrameVerdict::Waiting.badge(lang), MUTED));
-            wrap(p, x + 12.0, ry, iw, tr("Start proof: every VBlank stamp is checked against the refresh period; a gap over 1.5 periods is a skip."), 11.0, MUTED)
+            let ry = card_head(p, x, y, cw, "—", pal.muted, tr("No proof yet."), (&FrameVerdict::Waiting.badge(lang), pal.muted));
+            wrap(p, x + 12.0, ry, iw, tr("Start proof: every VBlank stamp is checked against the refresh period; a gap over 1.5 periods is a skip."), 11.0, pal.muted)
         }
     };
     ry = ry.max(52.0);
@@ -1829,17 +2017,17 @@ fn overview_tab(p: &mut Painter<'_>, st: &mut UiState) {
     let _ = ry;
     let (chart_w, cx2, cy2) = if p.stacked { (580.0, 20.0, top + 150.0) } else { ((3.0 * cw + 24.0 - 12.0) / 2.0, 0.0, top) };
     let cx2 = if p.stacked { cx2 } else { 20.0 + chart_w + 12.0 };
-    p.text(20.0, top, tr("Report intervals"), 12.0, true, TEXT);
+    p.text(20.0, top, tr("Report intervals"), 12.0, true, pal.text);
     hist(p, 20.0, top + 18.0, chart_w, 100.0, src, st.log_y);
-    p.text(cx2, cy2, &format!("{} ({})", tr("Key report intervals"), keyboard::ROLLING_LEN), 12.0, true, TEXT);
+    p.text(cx2, cy2, &format!("{} ({})", tr("Key report intervals"), keyboard::ROLLING_LEN), 12.0, true, pal.text);
     key_hist(p, cx2, cy2 + 18.0, chart_w, 100.0, k);
 
     // Actions.
     let by = cy2 + 18.0 + 100.0 + 30.0;
-    let r = p.rect(20.0, by, COL_W, 40.0, (0x0e, 0x5a, 0x7a));
-    p.frame(20.0, by, COL_W, 40.0, ACCENT);
+    let r = p.rect(20.0, by, COL_W, 40.0, pal.cta_bg);
+    p.frame(20.0, by, COL_W, 40.0, pal.accent);
     let tw = p.measure(tr("Start proof"), 15.0, true);
-    p.text(20.0 + (COL_W - tw) / 2.0, by + 10.0, tr("Start proof"), 15.0, true, TEXT);
+    p.text(20.0 + (COL_W - tw) / 2.0, by + 10.0, tr("Start proof"), 15.0, true, pal.cta_text);
     st.hits.push((r, Action::StartProof));
     let bench = inp.bench;
     let (bx, bly) = if p.stacked { (20.0, by + 48.0) } else { (20.0 + COL_W + 12.0, by + 7.0) };
@@ -1848,25 +2036,31 @@ fn overview_tab(p: &mut Painter<'_>, st: &mut UiState) {
     let r = p.button(bx + WIDE_W + 12.0, bly, RESET_W, tr("Reset"), false);
     st.hits.push((r, Action::Reset));
     let ny = if p.stacked { bly + 36.0 } else { by + 50.0 };
-    wrap(p, 20.0, ny, if p.stacked { 580.0 } else { 3.0 * cw + 24.0 }, tr("One screen for all three signals. The Mouse, Keyboard and Frames tabs hold the full numbers. Keys count only while this window has the focus."), 10.0, MUTED);
+    wrap(p, 20.0, ny, if p.stacked { 580.0 } else { 3.0 * cw + 24.0 }, tr("One screen for all three signals. The Mouse, Keyboard and Frames tabs hold the full numbers. Keys count only while this window has the focus."), 10.0, pal.muted);
 }
 
 fn system_tab(p: &mut Painter<'_>, st: &mut UiState) {
+    let pal = p.pal;
     let sys = st.system.clone();
-    p.text(20.0, 52.0, tr("Xorg input thread"), 13.0, true, TEXT);
+    p.text(20.0, 52.0, tr("Xorg input thread"), 13.0, true, pal.text);
     // A snapshot on entry and on Refresh; the 1 Hz timer only runs while sampling.
-    let r = p.button(20.0, 76.0, 140.0, tr("Refresh"), false);
+    let r = p.button(20.0, 76.0, 130.0, tr("Refresh"), false);
     st.hits.push((r, Action::SystemRefresh));
     let sample = if sys.sampling_left > 0 { format!("{} · {} {}", tr("Stop"), sys.sampling_left, tr("s")) } else { tr("Sample 10 s").to_string() };
-    let r = p.button(168.0, 76.0, 160.0, &sample, sys.sampling_left > 0);
+    let r = p.button(158.0, 76.0, 148.0, &sample, sys.sampling_left > 0);
     st.hits.push((r, Action::SystemSample));
+    // BUG-05: Export Proof Card and Export JSON buttons on Tab 4 (System).
+    let r = p.button(314.0, 76.0, HALF_W, tr("Export proof card"), false);
+    st.hits.push((r, Action::Export));
+    let r = p.button(477.0, 76.0, 123.0, tr("Export JSON"), false);
+    st.hits.push((r, Action::ExportJson));
     let mut y = 116.0;
     if sys.virtual_display {
-        p.text(20.0, y, tr("n/a (virtual display)"), 12.0, false, MUTED);
+        p.text(20.0, y, tr("n/a (virtual display)"), 12.0, false, pal.muted);
         y += 22.0;
     }
     if sys.xorg_pid.is_none() {
-        p.text(20.0, y, tr("X server not found"), 12.0, false, WARN);
+        p.text(20.0, y, tr("X server not found"), 12.0, false, pal.warn);
         y += 22.0;
     }
     let mut used: Vec<u32> = Vec::new();
@@ -1874,10 +2068,12 @@ fn system_tab(p: &mut Painter<'_>, st: &mut UiState) {
     let mut rows = sys.rows.clone();
     // InputThread first.
     rows.sort_by_key(|r| (r.comm != "InputThread", r.tid));
+    let lang = crate::strings::lang();
+    let ctxsw_unit = nfua_probe_core::strings::is_uk(lang).then(|| tr("ctxsw/s"));
     for r in rows.iter().take(14) {
-        let c = if r.comm == "InputThread" { ACCENT } else { TEXT };
+        let c = if r.comm == "InputThread" { pal.accent } else { pal.text };
         // The thread row's own numbers (wait µs) as this language writes decimals.
-        let line = nfua_probe_core::strings::localize_decimals(crate::strings::lang(), &r.line_with([tr("wait"), tr("µs/wake"), tr("allowed")]));
+        let line = nfua_probe_core::strings::localize_decimals(lang, &r.line_with_ctxsw([tr("wait"), tr("µs/wake"), tr("allowed")], ctxsw_unit));
         p.text_clip(20.0, y, p.w - 32.0, &line, 12.0, r.comm == "InputThread", c);
         used.push(r.stat.cpu);
         y += 20.0;
@@ -1886,18 +2082,19 @@ fn system_tab(p: &mut Painter<'_>, st: &mut UiState) {
     let _ = shown;
     // CCD strip.
     y += 14.0;
-    p.text(20.0, y, tr("CCD map"), 13.0, true, TEXT);
+    p.text(20.0, y, tr("CCD map"), 13.0, true, pal.text);
     y += 22.0;
     let n = sys.ccds.len().max(1);
     let cell = ((p.w - 32.0) / n as f32).min(48.0);
     for (i, (cpu, ccd)) in sys.ccds.iter().enumerate() {
         let x = 20.0 + i as f32 * cell;
-        let base = if ccd % 2 == 0 { (0x1c, 0x30, 0x3a) } else { (0x30, 0x26, 0x3a) };
+        let base = if ccd % 2 == 0 { pal.ccd_even } else { pal.ccd_odd };
         let input_here = sys.rows.iter().any(|r| r.comm == "InputThread" && r.stat.cpu == *cpu);
-        let c = if input_here { ACCENT } else if used.contains(cpu) { (0x56, 0x63, 0x73) } else { base };
+        let c = if input_here { pal.accent } else if used.contains(cpu) { pal.ccd_used } else { base };
+        let fg = if input_here { pal.ccd_active_text } else { pal.text };
         p.rect(x, y, cell - 4.0, 28.0, c);
-        p.text(x + 4.0, y + 7.0, &cpu.to_string(), 11.0, true, TEXT);
-        p.text(x + 4.0, y + 32.0, &format!("CCD{ccd}"), 9.0, false, MUTED);
+        p.text(x + 4.0, y + 7.0, &cpu.to_string(), 11.0, true, fg);
+        p.text(x + 4.0, y + 32.0, &format!("CCD{ccd}"), 9.0, false, pal.muted);
     }
     y += 60.0;
     // One value column for every row, right of the widest label in this language.
@@ -1912,27 +2109,27 @@ fn system_tab(p: &mut Painter<'_>, st: &mut UiState) {
         if sys.os.is_empty() { "—" } else { &sys.os },
     ];
     for (k, v) in keys.iter().zip(values) {
-        p.text(20.0, y, k, 12.0, false, MUTED);
-        p.text_clip(vx, y, room, v, 12.0, true, TEXT);
+        p.text(20.0, y, k, 12.0, false, pal.muted);
+        p.text_clip(vx, y, room, v, 12.0, true, pal.text);
         y += 20.0;
     }
-    p.text(20.0, y + 4.0, keys[4], 12.0, false, MUTED);
+    p.text(20.0, y + 4.0, keys[4], 12.0, false, pal.muted);
     match st.display {
         Some(d) => {
-            p.badge(vx, y + 1.0, tr(d.label()), stack_colour(d));
+            p.badge(vx, y + 1.0, tr(d.label()), pal.stack_colour(d));
         }
         None => {
-            p.text(vx, y + 4.0, "—", 12.0, true, TEXT);
+            p.text(vx, y + 4.0, "—", 12.0, true, pal.text);
         }
     }
     y += 26.0;
-    p.text(20.0, y + 4.0, keys[5], 12.0, false, MUTED);
+    p.text(20.0, y + 4.0, keys[5], 12.0, false, pal.muted);
     match &st.accel {
         Some(a) => {
-            p.badge(vx, y + 1.0, &a.text(crate::strings::lang()), accel_colour(a));
+            p.badge(vx, y + 1.0, &a.text(crate::strings::lang()), pal.accel_colour(a));
         }
         None => {
-            p.text(vx, y + 4.0, "—", 12.0, true, TEXT);
+            p.text(vx, y + 4.0, "—", 12.0, true, pal.text);
         }
     }
 }
@@ -2076,6 +2273,9 @@ mod tests {
             btn(t("Auto (first that moves)"), COL_W),
             btn(t("Reset"), RESET_W),
             btn(t("Export proof card"), HALF_W),
+            btn(t("Export JSON"), 123.0),
+            btn(t("Refresh"), 130.0),
+            btn(t("Sample 10 s"), 148.0),
             btn(t("Validate online"), HALF_W),
             btn(t("Validating…"), HALF_W),
             btn(t("HUD heartbeat"), WIDE_W),
@@ -2504,7 +2704,7 @@ mod tests {
                 let mut surf = ShmSurface::new_offscreen(200, 200);
                 surf.clear(BG);
                 let r = {
-                    let mut p = Painter::new(&mut surf, &mut text, s);
+                    let mut p = Painter::new(&mut surf, &mut text, s, Palette::DARK);
                     p.logo(7.3, 5.9, side)
                 };
                 // Nothing outside the snapped square; inside only background, cyan and gold.
@@ -2714,6 +2914,7 @@ mod tests {
             ended: crate::proof::EndReason::Done,
             warnings: Vec::new(),
             wall_ns: 14_000_000_000,
+            display_stack: Some(DisplayStack::X11Direct),
         });
         st
     }
@@ -2795,5 +2996,67 @@ mod tests {
         f.crtcs[0].period_ns = 0;
         assert_eq!(monitor_fact(&f), "3840×2160");
         assert_eq!(monitor_fact(&FramesState::default()), "—");
+    }
+
+    #[test]
+    fn burst_scale_includes_32_plus_tail_and_shutter_uses_measured_hz() {
+        // B14: 32+ tail sum exceeds individual bucket max -> maxb must include tail so bars never overflow.
+        let mut b = [0u64; BURST_BUCKETS];
+        b[1] = 2;
+        b[32] = 5;
+        b[33] = 5;
+        assert_eq!(burst_scale(&b), (10, 10));
+
+        // BUG-07: Shutter uses measured_hz when RandR period_ns == 0.
+        let mut f = FramesState::default();
+        let crtc = CrtcRate { x: 0, y: 0, w: 1920, h: 1080, period_ns: 0 };
+        f.crtcs = vec![crtc];
+        assert!((shutter_hz(&f) - 60.0).abs() < 1e-6);
+        f.last = Some(ProofOutcome {
+            backend: crate::proof::BackendKind::Present,
+            stats: crate::vblank::VblankStats::new(0),
+            randr_period_ns: None,
+            measured_period_ns: Some(16_964_104), // ~58.948 Hz
+            crtc,
+            ended: EndReason::Done,
+            warnings: vec![],
+            wall_ns: 10_000_000_000,
+            display_stack: None,
+        });
+        assert!((shutter_hz(&f) - 58.948).abs() < 0.01, "{}", shutter_hz(&f));
+    }
+
+    #[test]
+    fn light_palette_renders_light_canvas_and_system_tab_exposes_export_buttons() {
+        // BUG-02 + BUG-05 + BUG-08: Light theme renders light bg/panel, System tab exposes Export & ExportJson,
+        // and ellipsize truncates cleanly with `…`.
+        let Some(mut text) = engine() else { return };
+        let mut st = UiState::new(1.0);
+        st.palette = Palette::for_mode(nfua_common_rs::theme::ThemeMode::Light);
+        st.tab = Tab::System;
+        st.message = Some(("Saved /very/long/path/to/nfua-latency-probe-1234567890.png".into(), false));
+        let mut surf = ShmSurface::new_offscreen(WIN_W as u32, WIN_H as u32);
+        render(&mut surf, &mut text, &mut st);
+        assert_eq!(px(&surf, 2, (STRIP_H as i32) + 4), Palette::LIGHT.bg);
+        assert_eq!(px(&surf, 2, 2), Palette::LIGHT.panel);
+        assert!(st.hits.iter().any(|(_, a)| *a == Action::Export), "Export proof card button on System tab");
+        assert!(st.hits.iter().any(|(_, a)| *a == Action::ExportJson), "Export JSON button on System tab");
+
+        let mut measure = |s: &str| s.chars().count() as f32;
+        let short = ellipsize("Saved /a/b/c/nfua-latency-probe.png", 12.0, &mut measure);
+        assert!(short.ends_with('…') && measure(&short) <= 12.0, "{short}");
+        assert_eq!(ellipsize("OK", 12.0, &mut measure), "OK");
+    }
+
+    #[test]
+    fn uk_localization_polish_strings() {
+        // BUG-10: verify polished Ukrainian strings.
+        let t = |en: &'static str| crate::strings::tr_in("uk", en);
+        assert_eq!(t("Roll two keys or mash to start."), "Швидко чергуйте дві клавіші або натискайте клавіші.");
+        assert_eq!(t("bars"), "смуги");
+        assert_eq!(t("ctxsw/s"), "перем./с");
+        assert_eq!(t("Accel"), "Прискорення");
+        assert_eq!(t("Mouse accel"), "Прискорення миші");
+        assert_eq!(t("sustained motion"), "безперервного руху");
     }
 }

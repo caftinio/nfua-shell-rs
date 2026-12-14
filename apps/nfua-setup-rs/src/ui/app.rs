@@ -1,7 +1,7 @@
 //! The wizard window: X11 setup, the event loop, input, and the install worker thread.
 
 use super::keys::*;
-use super::pages::{self, Action, Frame, Scroll, WIN_H, WIN_W};
+use super::pages::{self, Action, Frame, Scroll, ScrollbarGeom, WIN_H, WIN_W};
 use super::paint::{Painter, Palette};
 use super::state::*;
 use super::{display, WizardOptions};
@@ -66,6 +66,7 @@ struct App {
     pressed: Option<Action>,
     pressed_pos: Option<(f32, f32)>,
     dragging_slider: bool,
+    dragging_scrollbar: Option<(ScrollbarGeom, i32)>,
     dragging_field: Option<Field>,
     field_last_click_at: Option<Instant>,
     field_last_click_pos: (f32, f32),
@@ -288,6 +289,7 @@ pub fn run(opts: WizardOptions) -> Result<i32, String> {
         pressed: None,
         pressed_pos: None,
         dragging_slider: false,
+        dragging_scrollbar: None,
         dragging_field: None,
         field_last_click_at: None,
         field_last_click_pos: (0.0, 0.0),
@@ -544,6 +546,11 @@ impl App {
                     self.update_slider_from_x(x);
                     return true;
                 }
+                if let Some((g, grab)) = self.dragging_scrollbar {
+                    let ns = g.drag_to_scroll(y, grab);
+                    self.set_scroll(g.target, ns);
+                    return true;
+                }
                 if let Some(field) = self.dragging_field {
                     return self.drag_field_to_x(field, x);
                 }
@@ -559,6 +566,10 @@ impl App {
                 self.pressed_pos = None;
                 if self.dragging_slider {
                     self.dragging_slider = false;
+                    self.pressed = None;
+                    return true;
+                }
+                if self.dragging_scrollbar.take().is_some() {
                     self.pressed = None;
                     return true;
                 }
@@ -583,6 +594,17 @@ impl App {
                 self.wiz.caps_lock = caps;
                 match e.detail {
                     1 => {
+                        if let Some((g, grab, jumped)) = self.frame.scrollbar_press(x, y) {
+                            self.pressed = None;
+                            self.pressed_pos = None;
+                            self.dragging_field = None;
+                            self.dragging_slider = false;
+                            self.dragging_scrollbar = Some((g, grab));
+                            if let Some(ns) = jumped {
+                                self.set_scroll(g.target, ns);
+                            }
+                            return true;
+                        }
                         let a = self.frame.action_at(x, y).cloned();
                         match a {
                             Some(Action::Focus(field)) => {
@@ -651,6 +673,18 @@ impl App {
                 false
             }
             _ => false,
+        }
+    }
+
+    fn set_scroll(&mut self, target: Scroll, val: usize) {
+        match target {
+            Scroll::Lang => self.wiz.lang_scroll = val,
+            Scroll::Tz => self.wiz.tz_scroll = val,
+            Scroll::Disks => self.wiz.disk_scroll = val,
+            Scroll::Replace => self.wiz.replace_scroll = val,
+            Scroll::Dropdown => self.wiz.dd_scroll = val,
+            Scroll::Review => self.wiz.review_scroll = val,
+            Scroll::Log => self.wiz.install.log_scroll = val,
         }
     }
 

@@ -1,7 +1,7 @@
 //! Native 200% HiDPI MIT-SHM modal dialogs for NFUA File Explorer:
 //! - About & Shortcuts (via `nfua_common_rs::dialogs::show_about_dialog`, strict 90° sharp 3×3 logo)
 //! - Copy / Move / Archive Progress Dialog (Pause/Resume, Cancel, Speed Graph)
-//! - File / Folder / Drive Properties Dialog (with capacity pie chart)
+//! - File / Folder / Drive Properties Dialog (with modern anti-aliased storage donut gauge)
 //! - R8 DaVinci Resolve Converter Dialog
 //! - R10 BitLocker / LUKS Unlock Drive Dialog
 
@@ -18,7 +18,7 @@ use nfua_common_rs::dialogs::{self, AboutInfo, ConfirmOpts};
 use nfua_common_rs::i18n;
 use nfua_common_rs::scrollbar::VScrollbar;
 use nfua_common_rs::shm_surface::{
-    self, detect_scale_strict, PhysicalKeys, ShmSurface, XK_DOWN, XK_ESCAPE, XK_LEFT, XK_RETURN,
+    self, PhysicalKeys, ShmSurface, XK_DOWN, XK_ESCAPE, XK_LEFT, XK_RETURN,
     XK_RIGHT, XK_UP,
 };
 use nfua_common_rs::text::{FontRole, TextEngine, TextMode};
@@ -1387,7 +1387,7 @@ pub fn show_standalone_copy_progress_dialog(job: &Arc<FileJobHandle>) {
     let Ok((conn, screen_num)) = RustConnection::connect(None) else {
         return;
     };
-    let scale = detect_scale_strict(Some(&conn), screen_num);
+    let scale = nfua_common_rs::monitor_scale::WindowScale::guess(&conn, screen_num, None);
     let Some(mut text) = TextEngine::new(None) else {
         return;
     };
@@ -1619,20 +1619,37 @@ fn paint_drive_properties(
             if let (Some(tot), Some(free)) = (d.total_bytes, d.free_bytes) {
                 if tot > 0 {
                     let used = tot.saturating_sub(free);
+                    let used_frac = (used as f64 / tot as f64).clamp(0.0, 1.0);
+                    let gauge = storage_gauge_colors(pal.light, used_frac);
                     let bytes_col_x = val_x;
                     let human_col_x = px + pw - sp(72, scale);
+                    let sw_r = 2.0 * scale as f64;
 
-                    // Used space row with color swatch
-                    surf.fill_rect(px, y + sp(3, scale), sw_sz, sw_sz, pal.bar);
-                    surf.stroke_rect(px, y + sp(3, scale), sw_sz, sw_sz, t1, pal.pie_edge);
+                    // Used space row with sleek modern rounded color swatch
+                    draw_aa_rounded_swatch(
+                        surf,
+                        px,
+                        y + sp(3, scale),
+                        sw_sz,
+                        sw_r,
+                        gauge.used_swatch,
+                        gauge.used_border,
+                    );
                     draw_text_top(surf, text, k_used, px + sw_sz + sp(7, scale), y, bytes_col_x - sp(4, scale), 12.0, scale, FontRole::UiRegular, pal.text);
                     draw_text_top(surf, text, &fs_ops::fmt_bytes_full(used), bytes_col_x, y, human_col_x - sp(4, scale), 12.0, scale, FontRole::UiRegular, pal.text);
                     draw_text_top(surf, text, &fs_ops::fmt_size(used), human_col_x, y, px + pw, 12.0, scale, FontRole::UiRegular, pal.text);
                     y += sp(22, scale);
 
-                    // Free space row with color swatch
-                    surf.fill_rect(px, y + sp(3, scale), sw_sz, sw_sz, pal.pie_free);
-                    surf.stroke_rect(px, y + sp(3, scale), sw_sz, sw_sz, t1, pal.pie_edge);
+                    // Free space row with sleek modern rounded color swatch
+                    draw_aa_rounded_swatch(
+                        surf,
+                        px,
+                        y + sp(3, scale),
+                        sw_sz,
+                        sw_r,
+                        gauge.track,
+                        gauge.track_swatch_border,
+                    );
                     draw_text_top(surf, text, k_free, px + sw_sz + sp(7, scale), y, bytes_col_x - sp(4, scale), 12.0, scale, FontRole::UiRegular, pal.text);
                     draw_text_top(surf, text, &fs_ops::fmt_bytes_full(free), bytes_col_x, y, human_col_x - sp(4, scale), 12.0, scale, FontRole::UiRegular, pal.text);
                     draw_text_top(surf, text, &fs_ops::fmt_size(free), human_col_x, y, px + pw, 12.0, scale, FontRole::UiRegular, pal.text);
@@ -1645,27 +1662,73 @@ fn paint_drive_properties(
                     draw_text_top(surf, text, k_cap, px, y, bytes_col_x - sp(4, scale), 12.0, scale, FontRole::UiRegular, pal.text);
                     draw_text_top(surf, text, &fs_ops::fmt_bytes_full(tot), bytes_col_x, y, human_col_x - sp(4, scale), 12.0, scale, FontRole::UiRegular, pal.text);
                     draw_text_top(surf, text, &fs_ops::fmt_size(tot), human_col_x, y, px + pw, 12.0, scale, FontRole::UiRegular, pal.text);
-                    y += sp(26, scale);
+                    y += sp(22, scale);
 
-                    // Crisp 3D elliptical pie chart (matching classic Drive Properties & widgets.py PieWidget)
-                    let pie_rx = sp(74, scale);
-                    let pie_ry = sp(38, scale);
+                    // Modern silky 8-bit SDF anti-aliased storage donut / ring gauge
+                    let r_out = 50.0 * scale as f64;
+                    let ring_w = 12.5 * scale as f64;
+                    let r_in = r_out - ring_w;
+                    let r_out_i = r_out.ceil() as i32;
                     let pie_cx = px + pw / 2;
-                    let pie_cy = y + pie_ry + sp(2, scale);
-                    let used_frac = (used as f64 / tot as f64).clamp(0.0, 1.0);
-                    draw_3d_pie_chart(
+                    let pie_cy = y + r_out_i + sp(2, scale);
+                    draw_modern_storage_donut(
                         surf,
                         pie_cx,
                         pie_cy,
-                        pie_rx,
-                        pie_ry,
-                        sp(10, scale),
+                        r_in,
+                        r_out,
                         used_frac,
-                        pal.bar,
-                        pal.pie_free,
-                        pal.pie_edge,
+                        &gauge,
                     );
-                    y = pie_cy + pie_ry + sp(18, scale);
+
+                    // Centered crisp hard-pixel Arial percentage + subtle used/зайнято readout inside hole
+                    let pct_val = used_frac * 100.0;
+                    let pct_str = if used > 0 && pct_val < 1.0 {
+                        format!("{pct_val:.1}%")
+                    } else {
+                        format!("{}%", pct_val.round() as u32)
+                    };
+                    let sub_lbl = if i18n::current_locale() == "uk" {
+                        "зайнято"
+                    } else {
+                        "used"
+                    };
+                    let pct_pt = 17.0_f32;
+                    let sub_pt = 10.5_f32;
+                    let pct_w = text.measure_width(&pct_str, pct_pt, scale, FontRole::UiBold);
+                    let (pct_asc, pct_desc, _) = text.line_metrics(pct_pt, scale, FontRole::UiBold);
+                    let pct_h = pct_asc + pct_desc;
+                    let sub_w = text.measure_width(sub_lbl, sub_pt, scale, FontRole::UiRegular);
+                    let (sub_asc, sub_desc, _) = text.line_metrics(sub_pt, scale, FontRole::UiRegular);
+                    let sub_h = sub_asc + sub_desc;
+                    let stack_gap = sp(2, scale);
+                    let total_h = pct_h + stack_gap + sub_h;
+                    let top_y = pie_cy - total_h / 2;
+                    let hole_max_x = pie_cx + (r_in as i32) - sp(2, scale);
+                    surf.draw_text(
+                        text,
+                        pie_cx - pct_w / 2,
+                        top_y + pct_asc,
+                        hole_max_x,
+                        &pct_str,
+                        pct_pt,
+                        scale,
+                        FontRole::UiBold,
+                        pal.text,
+                    );
+                    surf.draw_text(
+                        text,
+                        pie_cx - sub_w / 2,
+                        top_y + pct_h + stack_gap + sub_asc,
+                        hole_max_x,
+                        sub_lbl,
+                        sub_pt,
+                        scale,
+                        FontRole::UiRegular,
+                        pal.dim,
+                    );
+
+                    y = pie_cy + r_out_i + sp(12, scale);
 
                     // "Drive X:" + "Disk Cleanup" button row
                     let drv_lbl = match d.letter {
@@ -1695,7 +1758,7 @@ fn paint_drive_properties(
                         draw_button(surf, text, pal, cr.0, cr.1, cr.2, cr.3, cleanup_lbl, hover_id == 10, false, true, scale);
                         lay.cleanup_rect = Some(cr);
                     }
-                    y += sp(34, scale);
+                    y += sp(32, scale);
                 }
             } else {
                 let cap_str = d
@@ -2225,8 +2288,12 @@ pub fn show_change_drive_letter_dialog(
         }
         if need_parent {
             repaint_parent();
+            continue;
         }
-        std::thread::sleep(Duration::from_millis(10));
+        if need_draw {
+            continue;
+        }
+        wait_x11_event_blocking(conn, -1);
     }
 }
 
@@ -2513,8 +2580,12 @@ fn show_drive_properties_modal(
         }
         if need_parent {
             repaint_parent();
+            continue;
         }
-        std::thread::sleep(Duration::from_millis(10));
+        if need_draw {
+            continue;
+        }
+        wait_x11_event_blocking(conn, -1);
     }
 }
 
@@ -2681,20 +2752,29 @@ fn show_path_properties_modal(
         // Poll async background folder stats without blocking modal responsiveness!
         if let Some(ref rx) = stats_rx {
             let mut got_tick = false;
-            while let Ok((t, d, f, dr, done)) = rx.try_recv() {
-                logical_bytes = t;
-                disk_bytes = d;
-                nf = f;
-                nd = dr;
-                stats_done = done;
-                if !single {
-                    name_text = if i18n::current_locale() == "en" {
-                        format!("{nf} Files, {nd} Folders")
-                    } else {
-                        format!("{nf} {}, {nd} {}", i18n::tr("Files"), i18n::tr("Folders"))
-                    };
+            loop {
+                match rx.try_recv() {
+                    Ok((t, d, f, dr, done)) => {
+                        logical_bytes = t;
+                        disk_bytes = d;
+                        nf = f;
+                        nd = dr;
+                        stats_done = done;
+                        if !single {
+                            name_text = if i18n::current_locale() == "en" {
+                                format!("{nf} Files, {nd} Folders")
+                            } else {
+                                format!("{nf} {}, {nd} {}", i18n::tr("Files"), i18n::tr("Folders"))
+                            };
+                        }
+                        got_tick = true;
+                    }
+                    Err(mpsc::TryRecvError::Empty) => break,
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        stats_done = true;
+                        break;
+                    }
                 }
-                got_tick = true;
             }
             if got_tick {
                 need_draw = true;
@@ -3216,105 +3296,226 @@ fn show_path_properties_modal(
         }
         if need_parent {
             repaint_parent();
+            continue;
         }
-        std::thread::sleep(Duration::from_millis(10));
+        if need_draw {
+            continue;
+        }
+        let has_active_job = sha_job.is_some()
+            || md5_job.is_some()
+            || (stats_rx.is_some() && !stats_done);
+        wait_x11_event_blocking(conn, properties_poll_timeout_ms(has_active_job));
     }
 }
 
-fn darken_rgb(c: Rgb, factor: f32) -> Rgb {
+#[derive(Debug, Clone, Copy)]
+struct StorageGaugeColors {
+    used_start: Rgb,
+    used_end: Rgb,
+    used_swatch: Rgb,
+    used_border: Rgb,
+    track: Rgb,
+    track_outer_sheen: Rgb,
+    track_inner_sheen: Rgb,
+    track_swatch_border: Rgb,
+}
+
+fn storage_gauge_colors(light: bool, used_frac: f64) -> StorageGaugeColors {
+    let (used_start, used_end, used_swatch, used_border) = if used_frac >= 0.93 {
+        // Coral-red critical tier (>= 93% full)
+        (
+            (0xFF, 0x45, 0x57),
+            (0xE8, 0x11, 0x23),
+            (0xE8, 0x11, 0x23),
+            if light { (0xC0, 0x10, 0x1E) } else { (0xFF, 0x6A, 0x78) },
+        )
+    } else if used_frac >= 0.85 {
+        // Warm amber warning tier (>= 85% full)
+        (
+            (0xFB, 0xBF, 0x24),
+            (0xF5, 0x9E, 0x0B),
+            (0xF5, 0x9E, 0x0B),
+            if light { (0xC7, 0x7C, 0x06) } else { (0xFD, 0xD2, 0x58) },
+        )
+    } else {
+        // Crisp modern accent blue tier
+        (
+            (0x20, 0xA0, 0xF0),
+            (0x00, 0x78, 0xD7),
+            (0x0F, 0x8C, 0xE3),
+            if light { (0x00, 0x62, 0xB3) } else { (0x4A, 0xB6, 0xF7) },
+        )
+    };
+    let (track, track_outer_sheen, track_inner_sheen, track_swatch_border) = if light {
+        (
+            (0xD6, 0xDA, 0xE0),
+            (0xB8, 0xBE, 0xC8),
+            (0xC2, 0xC7, 0xD0),
+            (0xB4, 0xBA, 0xC4),
+        )
+    } else {
+        (
+            (0x3C, 0x40, 0x48),
+            (0x54, 0x5A, 0x66),
+            (0x23, 0x26, 0x2B),
+            (0x52, 0x58, 0x64),
+        )
+    };
+    StorageGaugeColors {
+        used_start,
+        used_end,
+        used_swatch,
+        used_border,
+        track,
+        track_outer_sheen,
+        track_inner_sheen,
+        track_swatch_border,
+    }
+}
+
+#[inline]
+fn lerp_rgb(a: Rgb, b: Rgb, t: f64) -> Rgb {
+    let t = t.clamp(0.0, 1.0);
     (
-        ((c.0 as f32) * factor).round().clamp(0.0, 255.0) as u8,
-        ((c.1 as f32) * factor).round().clamp(0.0, 255.0) as u8,
-        ((c.2 as f32) * factor).round().clamp(0.0, 255.0) as u8,
+        (a.0 as f64 + (b.0 as f64 - a.0 as f64) * t).round().clamp(0.0, 255.0) as u8,
+        (a.1 as f64 + (b.1 as f64 - a.1 as f64) * t).round().clamp(0.0, 255.0) as u8,
+        (a.2 as f64 + (b.2 as f64 - a.2 as f64) * t).round().clamp(0.0, 255.0) as u8,
     )
 }
 
-#[allow(clippy::too_many_arguments)]
-fn draw_3d_pie_chart(
+#[inline]
+fn scale_rgb_luma(c: Rgb, factor: f64) -> Rgb {
+    (
+        (c.0 as f64 * factor).round().clamp(0.0, 255.0) as u8,
+        (c.1 as f64 * factor).round().clamp(0.0, 255.0) as u8,
+        (c.2 as f64 * factor).round().clamp(0.0, 255.0) as u8,
+    )
+}
+
+/// Draw a sleek anti-aliased slightly-rounded legend swatch with a delicate 1-px border.
+fn draw_aa_rounded_swatch(
+    surf: &mut ShmSurface,
+    x: i32,
+    y: i32,
+    sz: i32,
+    radius: f64,
+    fill_col: Rgb,
+    border_col: Rgb,
+) {
+    if sz <= 0 {
+        return;
+    }
+    let half = sz as f64 * 0.5;
+    let r = radius.clamp(0.0, half);
+    let cx = x as f64 + half;
+    let cy = y as f64 + half;
+    let bx = half - r;
+    let by = half - r;
+    for py in (y - 1)..=(y + sz) {
+        for px in (x - 1)..=(x + sz) {
+            let dx = (px as f64 + 0.5 - cx).abs() - bx;
+            let dy = (py as f64 + 0.5 - cy).abs() - by;
+            let sdf = dx.max(0.0).hypot(dy.max(0.0)) + dx.max(dy).min(0.0) - r;
+            let cov = (0.5 - sdf).clamp(0.0, 1.0);
+            if cov <= 0.0 {
+                continue;
+            }
+            // Subtle 1-px hairline rim on the outer border (no harsh black stroke)
+            let rim = (1.0 - (sdf + 0.6).abs()).clamp(0.0, 1.0) * 0.45;
+            let col = lerp_rgb(fill_col, border_col, rim);
+            blend_px_bgra(surf, px, py, col, (cov * 255.0).round() as u8);
+        }
+    }
+}
+
+/// Render a silky 8-bit SDF anti-aliased modern donut / ring storage gauge.
+/// Starts at 12 o'clock clockwise with smooth rounded arc caps, subtle radial/sweep depth,
+/// and a recessed track with delicate 1-px inner/outer hairline sheen.
+fn draw_modern_storage_donut(
     surf: &mut ShmSurface,
     cx: i32,
     cy: i32,
-    rx: i32,
-    ry: i32,
-    depth: i32,
+    r_in: f64,
+    r_out: f64,
     used_frac: f64,
-    used_col: Rgb,
-    free_col: Rgb,
-    edge_col: Rgb,
+    colors: &StorageGaugeColors,
 ) {
-    let rxf = rx.max(4) as f64;
-    let ryf = ry.max(4) as f64;
-    let sweep = used_frac * std::f64::consts::TAU;
-    let used_side = darken_rgb(used_col, 0.65);
-    let free_side = darken_rgb(free_col, 0.72);
+    let r_mid = 0.5 * (r_in + r_out);
+    let half_w = 0.5 * (r_out - r_in);
+    let sweep = used_frac.clamp(0.0, 1.0) * std::f64::consts::TAU;
+    let p0x = 0.0_f64;
+    let p0y = -r_mid;
+    let p1x = r_mid * sweep.sin();
+    let p1y = -r_mid * sweep.cos();
+    let cx_f = cx as f64;
+    let cy_f = cy as f64;
+    let bound = r_out.ceil() as i32 + 2;
 
-    // 1. Lower 3D skirt (drawn bottom-to-top)
-    for dz in (1..=depth).rev() {
-        let sy = cy + dz;
-        for dy in 0..=ry {
-            let yf = dy as f64 / ryf;
-            if yf > 1.0 {
+    for py in (cy - bound)..=(cy + bound) {
+        let dy = py as f64 + 0.5 - cy_f;
+        for px in (cx - bound)..=(cx + bound) {
+            let dx = px as f64 + 0.5 - cx_f;
+            let r = dx.hypot(dy);
+            let d_ring = (r - r_mid).abs() - half_w;
+            let track_cov = (0.5 - d_ring).clamp(0.0, 1.0);
+            if track_cov <= 0.0 {
                 continue;
             }
-            let x_max = ((1.0 - yf * yf).sqrt() * rxf).round() as i32;
-            for dx in -x_max..=x_max {
-                let d2 = (dx as f64 / rxf).powi(2) + (dy as f64 / ryf).powi(2);
-                if d2 > 1.0 {
-                    continue;
-                }
-                let col = if dz == depth && d2 >= 0.92 {
-                    edge_col
-                } else {
-                    let mut ang = (dy as f64 / ryf).atan2(dx as f64 / rxf) + std::f64::consts::FRAC_PI_2;
-                    if ang < 0.0 {
-                        ang += std::f64::consts::TAU;
-                    }
-                    if ang <= sweep {
-                        used_side
-                    } else {
-                        free_side
-                    }
-                };
-                surf.fill_rect(cx + dx, sy + dy, 1, 1, col);
-            }
-        }
-    }
 
-    // 2. Top elliptical face with crisp border and radial seam lines
-    for dy in -ry..=ry {
-        for dx in -rx..=rx {
-            let nx = dx as f64 / rxf;
-            let ny = dy as f64 / ryf;
-            let d2 = nx * nx + ny * ny;
-            if d2 > 1.0 {
-                continue;
-            }
-            let mut ang = ny.atan2(nx) + std::f64::consts::FRAC_PI_2;
-            if ang < 0.0 {
-                ang += std::f64::consts::TAU;
-            }
-            let col = if d2 >= 0.93 {
-                edge_col
-            } else if used_frac > 0.005 && used_frac < 0.995 {
-                let dist_zero = (dx.abs() <= 1 && dy <= 0) as u8;
-                let seam_x = (sweep - std::f64::consts::FRAC_PI_2).cos() * rxf;
-                let seam_y = (sweep - std::f64::consts::FRAC_PI_2).sin() * ryf;
-                let cross = ((dx as f64) * seam_y - (dy as f64) * seam_x).abs();
-                let seg_len = seam_x.hypot(seam_y).max(1.0);
-                let dot = (dx as f64) * seam_x + (dy as f64) * seam_y;
-                if dist_zero == 1 || (dot >= 0.0 && cross / seg_len < 1.1) {
-                    edge_col
-                } else if ang <= sweep {
-                    used_col
-                } else {
-                    free_col
+            // Recessed track color with delicate 1-px inner & outer hairline sheen
+            let outer_rim = (1.0 - (r - (r_out - 0.5)).abs()).clamp(0.0, 1.0) * 0.38;
+            let inner_rim = (1.0 - (r - (r_in + 0.5)).abs()).clamp(0.0, 1.0) * 0.32;
+            let mut track_col = lerp_rgb(colors.track, colors.track_outer_sheen, outer_rim);
+            track_col = lerp_rgb(track_col, colors.track_inner_sheen, inner_rim);
+
+            // Analytical SDF for the used-space arc with semicircular rounded caps
+            let (arc_cov, arc_t) = if used_frac <= 0.0001 {
+                (0.0, 0.0)
+            } else if used_frac >= 0.9999 {
+                let mut ang = dx.atan2(-dy);
+                if ang < 0.0 {
+                    ang += std::f64::consts::TAU;
                 }
-            } else if used_frac >= 0.995 {
-                used_col
+                (track_cov, (ang / std::f64::consts::TAU).clamp(0.0, 1.0))
             } else {
-                free_col
+                let mut ang = dx.atan2(-dy);
+                if ang < 0.0 {
+                    ang += std::f64::consts::TAU;
+                }
+                if ang <= sweep {
+                    let cov = (0.5 - ((r - r_mid).abs() - half_w)).clamp(0.0, 1.0);
+                    (cov, (ang / sweep.max(1e-6)).clamp(0.0, 1.0))
+                } else {
+                    let d0 = (dx - p0x).hypot(dy - p0y);
+                    let d1 = (dx - p1x).hypot(dy - p1y);
+                    let (d_cap, t_cap) = if d0 <= d1 { (d0, 0.0) } else { (d1, 1.0) };
+                    let cov = (0.5 - (d_cap - half_w)).clamp(0.0, 1.0);
+                    (cov, t_cap)
+                }
             };
-            surf.fill_rect(cx + dx, cy + dy, 1, 1, col);
+
+            // Composite arc over track with zero edge fringe on shared inner/outer ring rims
+            let arc_w = arc_cov;
+            let track_w = (track_cov - arc_cov).max(0.0);
+            let tot = arc_w + track_w;
+            if tot <= 0.0 {
+                continue;
+            }
+
+            let out_col = if arc_w > 0.0 {
+                let u_rad = ((r - r_in) / (r_out - r_in).max(1.0)).clamp(0.0, 1.0);
+                let base_arc = lerp_rgb(colors.used_start, colors.used_end, arc_t);
+                // Subtle radial sheen (+5% outer rim, -4% inner rim) for crisp modern depth
+                let arc_col = scale_rgb_luma(base_arc, 0.96 + 0.09 * u_rad);
+                if track_w > 0.0 {
+                    lerp_rgb(track_col, arc_col, arc_w / tot)
+                } else {
+                    arc_col
+                }
+            } else {
+                track_col
+            };
+            blend_px_bgra(surf, px, py, out_col, (tot * 255.0).round() as u8);
         }
     }
 }
@@ -3992,13 +4193,27 @@ fn arranger_visible_workarea(conn: &RustConnection, screen_num: usize) -> x11::R
     intersect_workarea_rect(wa, mon).unwrap_or(mon)
 }
 
-fn wait_x11_event(conn: &RustConnection, timeout_ms: i32) {
+fn poll_fd_blocking(fd: std::os::fd::RawFd, timeout_ms: i32) -> i32 {
     let mut pfd = libc::pollfd {
-        fd: conn.stream().as_raw_fd(),
+        fd,
         events: libc::POLLIN,
         revents: 0,
     };
-    let _ = unsafe { libc::poll(&mut pfd, 1, timeout_ms.max(0)) };
+    // SAFETY: `pfd` points to a single valid `pollfd`; negative `timeout_ms` blocks until readable.
+    unsafe { libc::poll(&mut pfd, 1, timeout_ms) }
+}
+
+fn properties_poll_timeout_ms(has_active_job: bool) -> i32 {
+    if has_active_job { 25 } else { -1 }
+}
+
+fn wait_x11_event_blocking(conn: &RustConnection, timeout_ms: i32) {
+    let _ = conn.flush();
+    let _ = poll_fd_blocking(conn.stream().as_raw_fd(), timeout_ms);
+}
+
+fn wait_x11_event(conn: &RustConnection, timeout_ms: i32) {
+    let _ = poll_fd_blocking(conn.stream().as_raw_fd(), timeout_ms.max(0));
 }
 
 fn draw_rounded_pill(
@@ -8366,5 +8581,66 @@ mod tests {
         assert!(reset.reset_default);
         assert!(reset.order.is_empty());
         assert!(reset.hidden.is_empty());
+    }
+
+    #[test]
+    fn modern_storage_donut_tiers_and_aa_ring() {
+        // Blue (< 85%), amber (>= 85%), coral-red (>= 93%)
+        let blue = storage_gauge_colors(false, 0.17);
+        assert_eq!(blue.used_start, (0x20, 0xA0, 0xF0));
+        assert_eq!(blue.used_end, (0x00, 0x78, 0xD7));
+
+        let amber = storage_gauge_colors(false, 0.85);
+        assert_eq!(amber.used_swatch, (0xF5, 0x9E, 0x0B));
+
+        let red = storage_gauge_colors(true, 0.93);
+        assert_eq!(red.used_swatch, (0xE8, 0x11, 0x23));
+
+        // Track adapts cleanly between dark and light themes
+        assert!(storage_gauge_colors(false, 0.5).track.0 < 0x60);
+        assert!(storage_gauge_colors(true, 0.5).track.0 > 0xC0);
+
+        // Render donut onto an offscreen surface and verify AA edges, clear hole, and zero #000000 border
+        let mut surf = ShmSurface::new_offscreen(240, 240);
+        let bg = (0x2B, 0x2B, 0x2B);
+        surf.fill_rect(0, 0, 240, 240, bg);
+        draw_modern_storage_donut(&mut surf, 120, 120, 75.0, 100.0, 0.35, &blue);
+        let pix = surf.pixels();
+        // Center hole must remain untouched dialog background
+        let c_idx = ((120 * 240 + 120) * 4) as usize;
+        assert_eq!((pix[c_idx + 2], pix[c_idx + 1], pix[c_idx]), bg);
+        // Must have vibrant blue used-arc pixels, recessed track pixels, and intermediate AA edge pixels
+        let mut blue_px = 0usize;
+        let mut pure_black_px = 0usize;
+        for chunk in pix.as_chunks::<4>().0 {
+            let (b, g, r) = (chunk[0], chunk[1], chunk[2]);
+            if b > 180 && r < 60 {
+                blue_px += 1;
+            }
+            if r == 0 && g == 0 && b == 0 {
+                pure_black_px += 1;
+            }
+        }
+        assert!(blue_px > 500, "expected vibrant blue arc pixels, got {blue_px}");
+        assert_eq!(pure_black_px, 0, "modern donut must not draw harsh #000000 outlines");
+    }
+
+    #[test]
+    fn properties_dialog_uses_blocking_poll_when_idle() {
+        assert_eq!(properties_poll_timeout_ms(false), -1, "idle properties dialog must block with timeout=-1");
+        assert!(properties_poll_timeout_ms(true) > 0, "active async job must use bounded poll timeout");
+
+        // Verify poll_fd_blocking wakes immediately on readable fd with timeout=-1 and times out cleanly when empty.
+        let mut fds = [0i32; 2];
+        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+        let (rfd, wfd) = (fds[0], fds[1]);
+        assert_eq!(poll_fd_blocking(rfd, 5), 0, "empty pipe must time out with 0");
+        let b = [1u8];
+        assert_eq!(unsafe { libc::write(wfd, b.as_ptr().cast(), 1) }, 1);
+        assert_eq!(poll_fd_blocking(rfd, -1), 1, "timeout=-1 must wake immediately when fd is readable");
+        unsafe {
+            libc::close(rfd);
+            libc::close(wfd);
+        }
     }
 }

@@ -1169,7 +1169,7 @@ mod tests {
             parttype: String::new(),
             parttypename: String::new(),
             partflags: String::new(),
-            mounts: vec!["/run/media/user/backup_ssd".into()],
+            mounts: vec!["/run/media/user/kubuntu_qvo".into()],
             held_mounts: Vec::new(),
             held_paths: Vec::new(),
             held_swap: false,
@@ -1228,7 +1228,7 @@ UUID=dddd-4444 none swap sw 0 0
         );
 
         // Unconfigured internal data drive shows clear manual-mount warning
-        let v_unconf = sample_data_vol("eeee-5555", "backup_ssd", "/dev/sdf1", "ext4");
+        let v_unconf = sample_data_vol("eeee-5555", "kubuntu_qvo", "/dev/sdf1", "ext4");
         assert_eq!(
             automount_status_line(&v_unconf, &entries),
             AUTOMOUNT_STATUS_NOT_CONFIGURED
@@ -1266,7 +1266,7 @@ UUID=dddd-4444 none swap sw 0 0
             assert!(automount_dry_run_preview(&sys_vol, true).starts_with("Refused:"));
 
             // Non-protected volume mounted at a root-owned unwritable path emits the exact tip.
-            let mut data_ro = sample_data_vol("eeee-5555", "backup_ssd", "/dev/sdf1", "ext4");
+            let mut data_ro = sample_data_vol("eeee-5555", "kubuntu_qvo", "/dev/sdf1", "ext4");
             data_ro.mounts = vec!["/".into()];
             assert_eq!(
                 root_owned_warning_for_volume(&data_ro),

@@ -25,6 +25,9 @@ pub const GPU_PRIO_PATH: &str = "/proc/driver/nvidia/gpu-prio";
 /// GPU nice override for games: `HIGH` interleave, 5000 us timeslice, still preemptible.
 pub const GAME_GPU_NICE: i32 = -10;
 
+/// Default `perf_boost` duration (seconds) requested on Esports entry.
+pub const PERF_BOOST_DURATION_SECS: u32 = 3600;
+
 const O_NOFOLLOW: i32 = 0x20000;
 const O_CLOEXEC: i32 = 0x80000;
 const ESRCH: i32 = 3;
@@ -52,6 +55,10 @@ pub struct GpuPrioBooster {
     boosted: BTreeSet<u32>,
     /// One-time note for a present but unusable interface (permissions, driver state).
     noted_unusable: bool,
+    /// Last requested GSP-RM `perf_boost` state (avoids repeated writes on unchanged ticks).
+    perf_boost_wanted: bool,
+    /// Whether the driver accepted `perf_boost 1` (and we therefore owe `perf_boost 0`).
+    perf_boost_active: bool,
 }
 
 impl GpuPrioBooster {
@@ -67,12 +74,74 @@ impl GpuPrioBooster {
             wanted: BTreeSet::new(),
             boosted: BTreeSet::new(),
             noted_unusable: false,
+            perf_boost_wanted: false,
+            perf_boost_active: false,
         }
     }
 
     #[cfg(test)]
     pub fn boosted(&self) -> &BTreeSet<u32> {
         &self.boosted
+    }
+
+    /// Whether GSP-RM `PERF_BOOST` is currently engaged via `gpu-prio`.
+    #[cfg(test)]
+    pub fn perf_boost_active(&self) -> bool {
+        self.perf_boost_active
+    }
+
+    /// Engage or clear zero-fork GSP-RM `PERF_BOOST` via `/proc/driver/nvidia/gpu-prio`.
+    /// Silent no-op when disabled, absent (`ENOENT`), symlink, or unsupported by an older driver.
+    pub fn set_perf_boost(&mut self, active: bool) -> bool {
+        let want = active && self.enabled;
+        if want == self.perf_boost_wanted && (!want || self.perf_boost_active) {
+            return false;
+        }
+        self.perf_boost_wanted = want;
+        if !want && !self.perf_boost_active {
+            return false;
+        }
+        let mut file = match self.open() {
+            Ok(f) => f,
+            Err(_) => {
+                self.perf_boost_active = false;
+                return false;
+            }
+        };
+        let cmd = if want {
+            format!("perf_boost 1 {PERF_BOOST_DURATION_SECS}\n")
+        } else {
+            "perf_boost 0\n".to_string()
+        };
+        match write_cmd(&mut file, &cmd) {
+            Ok(()) => {
+                self.perf_boost_active = want;
+                true
+            }
+            Err(_) => {
+                // Older driver without `perf_boost` support or refused: stay non-fatal.
+                self.perf_boost_active = false;
+                false
+            }
+        }
+    }
+
+    /// Observable state for `STATUS` IPC: `disabled`, `active` (boosting games), `ready` (driver
+    /// interface present and usable, no games boosted), or `unavailable` (absent/symlink/refused).
+    pub fn status(&self) -> &'static str {
+        if !self.enabled {
+            return "disabled";
+        }
+        if !self.boosted.is_empty() {
+            return "active";
+        }
+        if self.noted_unusable {
+            return "unavailable";
+        }
+        match std::fs::symlink_metadata(&self.path) {
+            Ok(meta) if !meta.file_type().is_symlink() => "ready",
+            _ => "unavailable",
+        }
     }
 
     /// Boost every game PID while `esports` is on; reset PIDs that left the set.
@@ -95,10 +164,11 @@ impl GpuPrioBooster {
         stats
     }
 
-    /// Reset every PID we boosted (daemon shutdown).
+    /// Reset every PID we boosted and clear `perf_boost` (daemon shutdown).
     pub fn clear_all(&mut self) -> SyncStats {
         let stats = self.apply(&BTreeSet::new());
         self.wanted.clear();
+        self.set_perf_boost(false);
         stats
     }
 
@@ -333,5 +403,67 @@ mod tests {
         root.write(REL, "");
         b.sync(true, &games(&[4242, 5000]));
         assert_eq!(take_log(&root), "pid 4242 -10\npid 5000 -10\n");
+    }
+
+    #[test]
+    fn status_reports_disabled_unavailable_ready_and_active() {
+        let root = FakeRoot::new("gpu-prio-status");
+        let off = GpuPrioBooster::with_path(&root.path(REL), false);
+        assert_eq!(off.status(), "disabled");
+
+        let mut b = GpuPrioBooster::with_path(&root.path(REL), true);
+        assert_eq!(b.status(), "unavailable");
+
+        root.write(REL, "");
+        assert_eq!(b.status(), "ready");
+
+        b.sync(true, &games(&[4242]));
+        assert_eq!(b.status(), "active");
+
+        b.sync(false, &games(&[]));
+        assert_eq!(b.status(), "ready");
+    }
+
+    #[test]
+    fn perf_boost_writes_once_on_transition_and_clears_on_shutdown() {
+        let (root, mut b) = setup("gpu-prio-perf-boost");
+        assert!(!b.perf_boost_active());
+        assert!(b.set_perf_boost(true));
+        assert!(b.perf_boost_active());
+        assert_eq!(take_log(&root), "perf_boost 1 3600\n");
+
+        // Repeat calls while already active write nothing.
+        assert!(!b.set_perf_boost(true));
+        assert_eq!(take_log(&root), "");
+
+        // Turning off clears once.
+        assert!(b.set_perf_boost(false));
+        assert!(!b.perf_boost_active());
+        assert_eq!(take_log(&root), "perf_boost 0\n");
+        assert!(!b.set_perf_boost(false));
+        assert_eq!(take_log(&root), "");
+
+        // Shutdown clear_all also drops an active perf_boost.
+        assert!(b.set_perf_boost(true));
+        take_log(&root);
+        let _ = b.clear_all();
+        assert!(!b.perf_boost_active());
+        assert_eq!(take_log(&root), "perf_boost 0\n");
+    }
+
+    #[test]
+    fn perf_boost_is_silent_no_op_when_absent_or_symlink() {
+        let root = FakeRoot::new("gpu-prio-perf-absent");
+        let mut b = GpuPrioBooster::with_path(&root.path(REL), true);
+        assert!(!b.set_perf_boost(true));
+        assert!(!b.perf_boost_active());
+        assert!(!root.exists(REL));
+
+        root.write("victim", "stay\n");
+        root.write("proc/driver/nvidia/.keep", "");
+        symlink(root.path("victim"), root.path(REL)).unwrap();
+        let mut s = GpuPrioBooster::with_path(&root.path(REL), true);
+        assert!(!s.set_perf_boost(true));
+        assert_eq!(root.read("victim"), "stay\n");
     }
 }

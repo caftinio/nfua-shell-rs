@@ -35,6 +35,7 @@ use nfua_common_rs::modern_ui::draw_card;
 use nfua_common_rs::i18n;
 use nfua_common_rs::icon_loader::IconLoader;
 use nfua_common_rs::ipc::{self, LineServer};
+use nfua_common_rs::monitor_scale::WindowScale;
 use nfua_common_rs::shm_surface::{
     detect_scale_strict, PhysicalKeys, ShmSurface, XK_ESCAPE, XK_RETURN, XK_SPACE, XK_TAB,
 };
@@ -46,7 +47,7 @@ use nfua_common_rs::xdnd::{XdndEvent, XdndTarget};
 use serde_json::{json, Value};
 use x11rb::connection::Connection;
 use x11rb::protocol::xproto::{
-    ConnectionExt, EventMask, InputFocus, KeyButMask, Window,
+    AtomEnum, ConnectionExt, EventMask, InputFocus, KeyButMask, PropMode, Window,
 };
 use x11rb::protocol::Event;
 use x11rb::rust_connection::RustConnection;
@@ -3167,7 +3168,13 @@ pub fn run_usbwriter_gui(opts: WriterLaunchOpts) -> i32 {
     };
     let screen = &conn.setup().roots[screen_num];
     let depth = screen.root_depth;
-    let scale = detect_scale_strict(Some(&conn), screen_num);
+    let geom_store = WindowGeomStore::for_app(WRITER_APP).ok();
+    let fallback_scale = detect_scale_strict(Some(&conn), screen_num);
+    let place_hint = geom_store
+        .as_ref()
+        .and_then(|s| s.load("main", fallback_scale))
+        .map(|g| (g.x + g.w as i32 / 2, g.y + g.h as i32 / 2));
+    let mut scale = WindowScale::guess(&conn, screen_num, place_hint);
 
     let (mut theme_snap, mut pal) = load_palette(opts.theme_override);
     let mut text = match TextEngine::new(None) {
@@ -3193,7 +3200,6 @@ pub fn run_usbwriter_gui(opts: WriterLaunchOpts) -> i32 {
         st.set_image(img);
     }
 
-    let geom_store = WindowGeomStore::for_app(WRITER_APP).ok();
     let default_w = px(580, scale) as u32;
     let default_h = px(500, scale) as u32;
     let min_w = px(520, scale) as u32;
@@ -3234,6 +3240,7 @@ pub fn run_usbwriter_gui(opts: WriterLaunchOpts) -> i32 {
 
     window_geom::set_window_title(&conn, zwin.window, i18n::tr(WRITER_TITLE));
     window_geom::set_wm_class(&conn, zwin.window, WRITER_APP, WRITER_APP);
+    let mut win_scale = WindowScale::attach(&conn, zwin.root, zwin.window, scale);
     if let Some(ref xd) = xdnd {
         let _ = xd.advertise(&conn, zwin.window);
     }
@@ -3557,6 +3564,27 @@ pub fn run_usbwriter_gui(opts: WriterLaunchOpts) -> i32 {
         // Poll X11 events (coalescing MotionNotify)
         let mut last_motion: Option<(i32, i32)> = None;
         while let Ok(Some(ev)) = conn.poll_for_event() {
+            if let Some(ch) = win_scale.on_event(&conn, &ev) {
+                scale = ch.new;
+                icon_loader.clear();
+                cursors.release(&conn);
+                cursors = CursorManager::new(&conn, screen_num, scale);
+                let min_w = px(520, scale) as u32;
+                let min_h = px(475, scale) as u32;
+                let mut hints = [0u32; 18];
+                hints[0] = 1 << 4; // PMinSize
+                hints[5] = min_w;
+                hints[6] = min_h;
+                let _ = conn.change_property32(
+                    PropMode::REPLACE,
+                    zwin.window,
+                    AtomEnum::WM_NORMAL_HINTS,
+                    AtomEnum::WM_SIZE_HINTS,
+                    &hints,
+                );
+                st.hover = WriterHit::None;
+                need_repaint = true;
+            }
             match ev {
                 Event::Expose(e) if e.window == zwin.window && e.count == 0 => {
                     need_repaint = true;

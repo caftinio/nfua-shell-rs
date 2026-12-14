@@ -42,6 +42,7 @@ use nfua_common_rs::context_menu::{
 use nfua_common_rs::i18n;
 use nfua_common_rs::icon_loader::IconLoader;
 use nfua_common_rs::ipc::{self, LineServer};
+use nfua_common_rs::monitor_scale::WindowScale;
 use nfua_common_rs::paths;
 use nfua_common_rs::shm_surface::{
     self, detect_scale_strict, PhysicalKeys, ShmSurface, XK_DOWN, XK_END, XK_HOME, XK_LEFT,
@@ -54,7 +55,7 @@ use nfua_common_rs::xcursor::{CursorKind, CursorManager};
 use serde_json::{json, Map, Value};
 use x11rb::connection::Connection;
 use x11rb::protocol::xproto::{
-    ConfigureWindowAux, ConnectionExt, EventMask, KeyButMask, Window,
+    AtomEnum, ConfigureWindowAux, ConnectionExt, EventMask, KeyButMask, PropMode, Window,
 };
 use x11rb::protocol::Event;
 use x11rb::rust_connection::RustConnection;
@@ -1086,7 +1087,17 @@ fn run_gui(opts: LaunchOpts, sock: &Path, keys: &KeyTable) -> i32 {
     };
     let screen = &conn.setup().roots[screen_num];
     let depth = screen.root_depth;
-    let scale = detect_scale_strict(Some(&conn), screen_num);
+    let geom_store = WindowGeomStore::for_app(APP).ok();
+    let fallback_scale = detect_scale_strict(Some(&conn), screen_num);
+    let place_hint = if opts.embed_into.is_none() {
+        geom_store
+            .as_ref()
+            .and_then(|s| s.load("main", fallback_scale))
+            .map(|g| (g.x + g.w as i32 / 2, g.y + g.h as i32 / 2))
+    } else {
+        None
+    };
+    let mut scale = WindowScale::guess(&conn, screen_num, place_hint);
 
     let (mut theme_snap, mut pal) = load_palette(opts.theme_override);
     let mut text = match TextEngine::new(None) {
@@ -1163,7 +1174,6 @@ fn run_gui(opts: LaunchOpts, sock: &Path, keys: &KeyTable) -> i32 {
     }
 
     // Window geometry (fits cleanly on 1366x768@100%, 1920x1080@150%, 3840x2160@200%)
-    let geom_store = WindowGeomStore::for_app(APP).ok();
     let default_w = px(940, scale) as u32;
     let default_h = px(640, scale) as u32;
     let min_w = px(560, scale) as u32;
@@ -1213,6 +1223,7 @@ fn run_gui(opts: LaunchOpts, sock: &Path, keys: &KeyTable) -> i32 {
 
     window_geom::set_window_title(&conn, zwin.window, i18n::tr(TITLE));
     window_geom::set_wm_class(&conn, zwin.window, APP, APP);
+    let mut win_scale = WindowScale::attach(&conn, zwin.root, zwin.window, scale);
 
     if let Some(slot_xid) = opts.embed_into {
         let _ = conn.reparent_window(zwin.window, slot_xid, 0, 0);
@@ -1585,6 +1596,43 @@ fn run_gui(opts: LaunchOpts, sock: &Path, keys: &KeyTable) -> i32 {
         // Drain X11 events (coalescing MotionNotify for zero flicker)
         let mut last_motion: Option<(i32, i32)> = None;
         while let Ok(Some(ev)) = conn.poll_for_event() {
+            if let Some(ch) = win_scale.on_event(&conn, &ev) {
+                let ratio = if ch.old > 0.0 { ch.new / ch.old } else { 1.0 };
+                scale = ch.new;
+                icon_loader.clear();
+                cursors.release(&conn);
+                cursors = CursorManager::new(&conn, screen_num, scale);
+                if opts.embed_into.is_none() {
+                    let min_w = px(560, scale) as u32;
+                    let min_h = px(360, scale) as u32;
+                    let mut hints = [0u32; 18];
+                    hints[0] = 1 << 4; // PMinSize
+                    hints[5] = min_w;
+                    hints[6] = min_h;
+                    let _ = conn.change_property32(
+                        PropMode::REPLACE,
+                        zwin.window,
+                        AtomEnum::WM_NORMAL_HINTS,
+                        AtomEnum::WM_SIZE_HINTS,
+                        &hints,
+                    );
+                }
+                ui.vol_scroll_y = ((ui.vol_scroll_y as f32) * ratio).round().max(0.0) as i32;
+                ui.disk_scroll_y = ((ui.disk_scroll_y as f32) * ratio).round().max(0.0) as i32;
+                ui.map_scroll_y = ((ui.map_scroll_y as f32) * ratio).round().max(0.0) as i32;
+                ui.dragging_scroll = None;
+                ui.hover_menu = None;
+                ui.hover_tool = None;
+                ui.hover_splitter = false;
+                ui.hover_vol_col_sep = None;
+                ui.hover_disk_col_sep = None;
+                ui.hover_vol_row = None;
+                ui.hover_disk_row = None;
+                ui.hover_map_item = None;
+                ui.hover_scroll = None;
+                drag = DragMode::None;
+                need_repaint = true;
+            }
             match ev {
                 Event::Expose(e) if e.window == zwin.window && e.count == 0 => {
                     need_repaint = true;
@@ -4761,5 +4809,56 @@ mod tests {
         }
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn scale_change_renders_crisp_and_preserves_state() {
+        use nfua_common_rs::monitor_scale::{WindowScale, WindowScaleValue};
+        let Some(mut text) = TextEngine::new(None) else {
+            return;
+        };
+        let lay = Layout::from_nodes(
+            Vec::new(),
+            Vec::new(),
+            HashMap::new(),
+            std::collections::HashSet::new(),
+            Vec::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            String::new(),
+            HashMap::new(),
+            false,
+            &Source::from_env(),
+        )
+        .expect("empty layout");
+        let mut ui = UiState {
+            top_view: PaneView::Volumes,
+            bottom_view: PaneView::Graph,
+            selected: Some("nvme0n1p1".into()),
+            ..Default::default()
+        };
+        let (_, pal) = load_palette(Some(true));
+        let mut ws = WindowScale::detached(1, 2.0);
+        for &(pct, want) in &[(100u16, 1.0f32), (150, 1.5), (200, 2.0)] {
+            let ch = ws
+                .apply(WindowScaleValue { pct, gen: 1, monitor: 1 })
+                .expect("scale change");
+            assert!((ch.new - want).abs() < 1e-4);
+            let w = px(940, ch.new) as u32;
+            let h = px(640, ch.new) as u32;
+            let mut surf = ShmSurface::new_offscreen(w, h);
+            let _hits = render_main_window(&mut surf, &mut text, &lay, &mut ui, ch.new, &pal);
+            assert!(surf.pixels().iter().any(|&b| b != 0));
+            assert_eq!(ui.selected.as_deref(), Some("nvme0n1p1"));
+            assert_eq!(ui.top_view, PaneView::Volumes);
+        }
+        let src = include_str!("lib.rs");
+        let code = src.split("#[cfg(test)]").next().unwrap();
+        assert!(code.contains("WindowScale::attach(&conn, zwin.root, zwin.window, scale)"));
+        assert!(code.contains("win_scale.on_event(&conn, &ev)"));
+        let wsrc = include_str!("usbwriter.rs");
+        assert!(wsrc.contains("WindowScale::attach(&conn, zwin.root, zwin.window, scale)"));
+        assert!(wsrc.contains("win_scale.on_event(&conn, &ev)"));
     }
 }

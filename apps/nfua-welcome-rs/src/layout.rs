@@ -34,8 +34,8 @@ pub fn usable_area(monitor: Rect, workarea: Rect) -> Rect {
 
 /// Where the window opens: `(x, y, w, h, min_w, min_h)`.
 ///
-/// Full screen (the first sign-in) covers exactly the active monitor, never the whole X screen
-/// (which spans every monitor). A standalone window is at most `monitor - (32, 96)` and inside the
+/// First sign-in centers the card in the usable area so the desktop remains visible.
+/// A standalone window is at most `monitor - (32, 96)` and inside the
 /// usable area; a saved size or position from a bigger screen is pulled back in. The minimum size
 /// never exceeds what fits, so the window manager cannot push it past the screen edge either.
 pub fn initial_window_rect(
@@ -47,13 +47,14 @@ pub fn initial_window_rect(
 ) -> (i32, i32, u32, u32, u32, u32) {
     let s = scale.clamp(0.5, 4.0);
     let mon = Rect::new(monitor.x, monitor.y, monitor.w.max(1), monitor.h.max(1));
+    let area = usable_area(mon, workarea);
     if !standalone {
-        let (w, h) = (mon.w as u32, mon.h as u32);
+        let card = crate::ui::wizard_card_rect(area.w, area.h, s);
+        let (w, h) = (card.w as u32, card.h as u32);
         let min_w = (px(MIN_W, s) as u32).min(w);
         let min_h = (px(MIN_H, s) as u32).min(h);
-        return (mon.x, mon.y, w, h, min_w, min_h);
+        return (area.x + card.x, area.y + card.y, w, h, min_w, min_h);
     }
-    let area = usable_area(mon, workarea);
     let max_w = area.w.min(mon.w - MONITOR_MARGIN_W).max(1);
     let max_h = area.h.min(mon.h - MONITOR_MARGIN_H).max(1);
     let min_w = px(MIN_W, s).min(max_w).max(1);
@@ -327,9 +328,11 @@ mod tests {
                 assert!(inside(r, wa), "{w}x{h}@{s} {saved:?}: {r:?} outside the work area {wa:?}");
                 assert!(min_w <= ww && min_h <= wh, "the minimum size fits too");
             }
-            // Full screen: exactly the monitor.
+            // First sign-in leaves the desktop visible on both sides.
             let (x, y, ww, wh, min_w, min_h) = initial_window_rect(mon, wa, s, false, None);
-            assert_eq!((x, y, ww as i32, wh as i32), (0, 0, w, h));
+            assert!(inside(Rect::new(x, y, ww as i32, wh as i32), wa));
+            assert!(x > 0 && x == (wa.w - ww as i32) / 2);
+            assert_eq!(y, (wa.h - wh as i32) / 2);
             assert!(min_w <= ww && min_h <= wh);
         }
     }
@@ -340,7 +343,7 @@ mod tests {
         let laptop = Rect::new(0, 0, 1366, 768);
         let workarea = Rect::new(0, 0, 5206, 2112);
         let (x, y, w, h, _, _) = initial_window_rect(laptop, workarea, 1.0, false, None);
-        assert_eq!((x, y, w, h), (0, 0, 1366, 768));
+        assert_eq!((x, y, w, h), (223, 16, 920, 736));
         let (x, y, w, h, _, _) = initial_window_rect(laptop, workarea, 1.0, true, None);
         assert!(x >= 0 && x + w as i32 <= 1366 && y >= 0 && y + h as i32 <= 768);
         // A work area that misses this monitor entirely falls back to the monitor.

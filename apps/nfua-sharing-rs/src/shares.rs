@@ -1441,7 +1441,15 @@ pub fn set_guest_flags(guest_ok: bool, conf: &Conf) -> Result<Vec<String>, Strin
         if let Some(prob) = comment_problem(&s.comment) {
             return Err(prob);
         }
-        run_net(&["add", &s.name, &s.path, &s.comment, &acl_s, &guest_arg])?;
+        let share_path = Path::new(&s.path);
+        let verdict = check_folder(share_path, false);
+        if verdict.level == VerdictLevel::Refuse {
+            return Err(verdict.reasons.join(" "));
+        }
+        let canon = fs::canonicalize(share_path)
+            .map_err(|e| format!("Share folder {} is no longer accessible: {e}", s.path))?;
+        let canon_str = share_path_arg(&canon)?;
+        run_net(&["add", &s.name, &canon_str, &s.comment, &acl_s, &guest_arg])?;
         done.push(s.name);
     }
     if !done.is_empty() {

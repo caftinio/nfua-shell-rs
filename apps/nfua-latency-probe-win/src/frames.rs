@@ -26,8 +26,143 @@ use nfua_probe_core::frames::FrameSkipStats;
 
 /// Real samples a proof needs (10.0 s of VBlank stamps).
 pub const MIN_PROOF_NS: u64 = 10_000_000_000;
+/// Longest we wait after warmup with zero valid DXGI samples before reporting a diagnostic error.
+pub const NO_STATS_TIMEOUT_NS: u64 = 3_000_000_000;
+/// `DXGI_ERROR_FRAME_STATISTICS_DISJOINT`.
+pub const HR_DISJOINT: i32 = 0x887A_000Bu32 as i32;
+/// `DXGI_ERROR_WAS_STILL_DRAWING`.
+pub const HR_WAS_STILL_DRAWING: i32 = 0x887A_000Au32 as i32;
+/// Consecutive post-warmup empty/still-drawing media calls before falling back to `GetFrameStatistics`.
+pub const MEDIA_ZERO_LIMIT: u32 = 10;
+/// Consecutive post-warmup hard errors on `GetFrameStatistics` (with no samples yet) before failing early.
+pub const STD_HARD_ERR_LIMIT: u32 = 30;
 /// VBlanks per frame tracked one by one; longer frames share the last bucket.
 const REFRESH_BUCKETS: usize = 64;
+
+/// Which DXGI frame-statistics API the proof loop currently queries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StatsBackend {
+    /// `IDXGISwapChainMedia::GetFrameStatisticsMedia` (also reports independent flip / overlay).
+    Media,
+    /// Universal `IDXGISwapChain::GetFrameStatistics`.
+    Standard,
+}
+
+/// Decision returned by [`StatsSelector::on_result`] for one frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StatsAction {
+    /// Valid sample ready for [`FrameStats::on_sample`].
+    Accept(Sample),
+    /// Disjoint window — call [`FrameStats::disjoint`] when [`StatsSelector::any_stats`] is set.
+    Disjoint,
+    /// Warmup, transient `WAS_STILL_DRAWING`, or zero sample — continue to next frame.
+    Ignore,
+    /// `Media` failed or produced sustained zeros; switched to `Standard`, caller should retry now.
+    FallbackAndRetry,
+    /// Standard stats repeatedly returned hard errors with no samples; stop and report diagnostics.
+    FailNoStats,
+}
+
+/// Stateful `GetFrameStatisticsMedia` -> `GetFrameStatistics` fallback controller.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StatsSelector {
+    pub backend: StatsBackend,
+    pub any_stats: bool,
+    pub media_zero_streak: u32,
+    pub std_hard_err_streak: u32,
+    pub media_last_hr: Option<i32>,
+    pub std_last_hr: Option<i32>,
+}
+
+impl StatsSelector {
+    pub fn new(has_media: bool) -> Self {
+        Self {
+            backend: if has_media { StatsBackend::Media } else { StatsBackend::Standard },
+            any_stats: false,
+            media_zero_streak: 0,
+            std_hard_err_streak: 0,
+            media_last_hr: None,
+            std_last_hr: None,
+        }
+    }
+
+    /// Process one DXGI statistics call result for the active [`Self::backend`].
+    pub fn on_result(&mut self, in_warmup: bool, hr: i32, sample: Sample) -> StatsAction {
+        match self.backend {
+            StatsBackend::Media => self.media_last_hr = Some(hr),
+            StatsBackend::Standard => self.std_last_hr = Some(hr),
+        }
+
+        if hr == HR_DISJOINT {
+            return if in_warmup { StatsAction::Ignore } else { StatsAction::Disjoint };
+        }
+
+        if hr == HR_WAS_STILL_DRAWING {
+            if !in_warmup && !self.any_stats && self.backend == StatsBackend::Media {
+                self.media_zero_streak += 1;
+                if self.media_zero_streak > MEDIA_ZERO_LIMIT {
+                    self.backend = StatsBackend::Standard;
+                    return StatsAction::FallbackAndRetry;
+                }
+            }
+            return StatsAction::Ignore;
+        }
+
+        if hr < 0 {
+            if self.backend == StatsBackend::Media {
+                self.backend = StatsBackend::Standard;
+                return StatsAction::FallbackAndRetry;
+            }
+            if !in_warmup && !self.any_stats {
+                self.std_hard_err_streak += 1;
+                if self.std_hard_err_streak >= STD_HARD_ERR_LIMIT {
+                    return StatsAction::FailNoStats;
+                }
+            }
+            return StatsAction::Ignore;
+        }
+
+        let valid = sample.sync > 0 && sample.present_refresh > 0 && sample.qpc_ns > 0;
+        if valid {
+            self.media_zero_streak = 0;
+            self.std_hard_err_streak = 0;
+            if in_warmup {
+                return StatsAction::Ignore;
+            }
+            self.any_stats = true;
+            return StatsAction::Accept(sample);
+        }
+
+        // `hr >= 0` but counters are still zero.
+        if !in_warmup && self.backend == StatsBackend::Media {
+            self.media_zero_streak += 1;
+            if self.media_zero_streak > MEDIA_ZERO_LIMIT {
+                self.backend = StatsBackend::Standard;
+                return StatsAction::FallbackAndRetry;
+            }
+        }
+        StatsAction::Ignore
+    }
+
+    /// Clear diagnostic message with exact `HRESULT` codes when DXGI yields no frame statistics.
+    pub fn diagnostic_error(&self) -> String {
+        match (self.media_last_hr, self.std_last_hr) {
+            (Some(m), Some(s)) => format!(
+                "DXGI gave no frame statistics (media=0x{:08X}, stats=0x{:08X}; remote session or no display output?)",
+                m as u32, s as u32
+            ),
+            (None, Some(s)) => format!(
+                "DXGI gave no frame statistics (stats=0x{:08X}; remote session or no display output?)",
+                s as u32
+            ),
+            (Some(m), None) => format!(
+                "DXGI gave no frame statistics (media=0x{:08X}; remote session or no display output?)",
+                m as u32
+            ),
+            (None, None) => "DXGI gave no frame statistics (remote session or no display output?)".into(),
+        }
+    }
+}
 
 /// `DXGI_FRAME_PRESENTATION_MODE`.
 pub mod mode {
@@ -73,19 +208,23 @@ impl Fit {
         self.sxx - self.sx * self.sx / self.n
     }
 
-    fn slope(&self) -> Option<f64> {
-        (self.n >= 2.0 && self.sxx_c() > 0.0).then(|| (self.sxy - self.sx * self.sy / self.n) / self.sxx_c())
+    fn sxy_c(&self) -> f64 {
+        self.sxy - self.sx * self.sy / self.n
     }
 
-    /// Standard deviation of the residuals around the fitted line.
-    fn residual_sigma(&self) -> f64 {
-        if self.n < 3.0 || self.sxx_c() <= 0.0 {
-            return 0.0;
-        }
-        let sxy = self.sxy - self.sx * self.sy / self.n;
-        let syy = self.syy - self.sy * self.sy / self.n;
-        ((syy - sxy * sxy / self.sxx_c()).max(0.0) / self.n).sqrt()
+    fn syy_c(&self) -> f64 {
+        self.syy - self.sy * self.sy / self.n
     }
+}
+
+/// Centered OLS sums folded from prior continuous windows (each with its own intercept) so a
+/// disjoint phase/counter reset never corrupts the fitted period or drift σ.
+#[derive(Debug, Clone, Copy, Default)]
+struct PooledFit {
+    n: f64,
+    sxx: f64,
+    sxy: f64,
+    syy: f64,
 }
 
 #[derive(Debug, Clone)]
@@ -103,6 +242,8 @@ pub struct FrameStats {
     /// The first sync pair of the current window (the fit's origin).
     origin: Option<(u32, u64)>,
     fit: Fit,
+    /// Centered sums from windows closed by `disjoint()`.
+    prev_fit: PooledFit,
     /// Shown frames by VBlanks on screen (`[1]` = one refresh each).
     refreshes: [u64; REFRESH_BUCKETS],
     /// QPC span covered by real samples, summed over windows.
@@ -127,6 +268,7 @@ impl FrameStats {
             last: None,
             origin: None,
             fit: Fit::default(),
+            prev_fit: PooledFit::default(),
             refreshes: [0; REFRESH_BUCKETS],
             covered_ns: 0,
             window_start_ns: None,
@@ -147,6 +289,14 @@ impl FrameStats {
         if let (Some(start), Some(last)) = (self.window_start_ns, self.last) {
             self.covered_ns += last.qpc_ns.saturating_sub(start);
         }
+        if self.fit.n >= 2.0 && self.fit.sxx_c() > 0.0 {
+            self.prev_fit.n += self.fit.n;
+            self.prev_fit.sxx += self.fit.sxx_c();
+            self.prev_fit.sxy += self.fit.sxy_c();
+            self.prev_fit.syy += self.fit.syy_c();
+        }
+        self.fit = Fit::default();
+        self.origin = None;
         self.window_start_ns = None;
         self.last = None;
     }
@@ -165,7 +315,7 @@ impl FrameStats {
         }
         let d_present = s.present.wrapping_sub(prev.present);
         let d_refresh = s.present_refresh.wrapping_sub(prev.present_refresh);
-        if d_present > 1_000_000 || d_refresh > 1_000_000 || s.qpc_ns < prev.qpc_ns {
+        if d_present > 1_000_000 || d_refresh > 1_000_000 || d_refresh == 0 || s.qpc_ns < prev.qpc_ns {
             self.disjoint();
             return;
         }
@@ -230,12 +380,32 @@ impl FrameStats {
 
     /// What the shared detector needs to know about the whole proof.
     pub fn context(&self, stopped_early: bool) -> nfua_probe_core::frames::ProofContext {
-        nfua_probe_core::frames::ProofContext { running: false, complete: self.certified(stopped_early), backend_skips: self.missed, gaps: 0 }
+        nfua_probe_core::frames::ProofContext {
+            running: false,
+            complete: self.certified(stopped_early),
+            backend_skips: self.missed,
+            gaps: self.dropped.saturating_sub(self.skip.gaps),
+        }
+    }
+
+    fn combined_fit(&self) -> (f64, f64, f64, f64) {
+        let mut n = self.prev_fit.n;
+        let mut sxx = self.prev_fit.sxx;
+        let mut sxy = self.prev_fit.sxy;
+        let mut syy = self.prev_fit.syy;
+        if self.fit.n >= 2.0 && self.fit.sxx_c() > 0.0 {
+            n += self.fit.n;
+            sxx += self.fit.sxx_c();
+            sxy += self.fit.sxy_c();
+            syy += self.fit.syy_c();
+        }
+        (n, sxx, sxy, syy)
     }
 
     /// Refresh period fitted to the VBlank stamps.
     pub fn measured_period_ns(&self) -> Option<f64> {
-        self.fit.slope().filter(|v| v.is_finite() && *v > 0.0)
+        let (n, sxx, sxy, _) = self.combined_fit();
+        (n >= 2.0 && sxx > 0.0).then(|| sxy / sxx).filter(|v| v.is_finite() && *v > 0.0)
     }
 
     /// The period frames are timed with: measured, else nominal.
@@ -245,7 +415,11 @@ impl FrameStats {
 
     /// Scatter of the VBlank stamps around the fitted refresh grid (ns).
     pub fn drift_sigma_ns(&self) -> f64 {
-        self.fit.residual_sigma()
+        let (n, sxx, sxy, syy) = self.combined_fit();
+        if n < 3.0 || sxx <= 0.0 {
+            return 0.0;
+        }
+        ((syy - sxy * sxy / sxx).max(0.0) / n).sqrt()
     }
 
     /// Frame time at quantile `q` (µs) of the shown frames.
@@ -278,6 +452,23 @@ pub fn nominal_hz(modes: &[f64], measured_hz: Option<f64>, fallback: f64) -> f64
         return modes.iter().copied().find(|v| v.floor() as u64 == fallback as u64).unwrap_or(fallback);
     };
     modes.iter().copied().filter(|v| v.is_finite() && *v > 0.0).min_by(|a, b| (a - m).abs().total_cmp(&(b - m).abs())).filter(|v| (v - m).abs() / m < 0.02).unwrap_or(fallback)
+}
+
+/// Whether `f` satisfies every schema bound enforced by the online validator (`_worker.js`).
+pub fn frame_summary_valid(f: &nfua_probe_core::summary::FrameSummary) -> bool {
+    if !f.refresh_hz.is_finite() || !(24.0..=1000.0).contains(&f.refresh_hz) {
+        return false;
+    }
+    if !f.measured_hz.is_finite() || !(1.0..=2000.0).contains(&f.measured_hz) {
+        return false;
+    }
+    if f.measured_hz < f.refresh_hz * 0.25 || f.measured_hz > f.refresh_hz * 2.0 + 10.0 {
+        return false;
+    }
+    if !(100..=1_000_000).contains(&f.frame_count) || f.dropped_frames > f.frame_count {
+        return false;
+    }
+    matches!(f.p99_frametime_ms, Some(v) if v.is_finite() && v > 0.0 && v <= 1000.0)
 }
 
 #[cfg(test)]
@@ -452,5 +643,160 @@ mod tests {
         let covered = st.covered_ns();
         st.disjoint();
         assert_eq!(st.covered_ns(), covered);
+    }
+
+    #[test]
+    fn media_error_falls_back_immediately_to_standard_get_frame_statistics() {
+        let mut sel = StatsSelector::new(true);
+        let zero = Sample { present: 0, present_refresh: 0, sync: 0, qpc_ns: 0, mode: None };
+        let good = Sample { present: 1, present_refresh: 100, sync: 101, qpc_ns: 1_000_000, mode: None };
+        // DXGI_ERROR_UNSUPPORTED (0x887A0004) triggers immediate fallback even during warmup.
+        let unsupported = 0x887A_0004u32 as i32;
+        assert_eq!(sel.on_result(true, unsupported, zero), StatsAction::FallbackAndRetry);
+        assert_eq!(sel.backend, StatsBackend::Standard);
+        assert_eq!(sel.media_last_hr, Some(unsupported));
+        // Retry with Standard succeeds.
+        assert_eq!(sel.on_result(false, 0, good), StatsAction::Accept(good));
+        assert!(sel.any_stats);
+    }
+
+    #[test]
+    fn media_sustained_zeros_after_warmup_fall_back_after_ten_frames() {
+        let mut sel = StatsSelector::new(true);
+        let zero = Sample { present: 0, present_refresh: 0, sync: 0, qpc_ns: 0, mode: Some(mode::NONE) };
+        let good = Sample { present: 5, present_refresh: 200, sync: 201, qpc_ns: 5_000_000, mode: None };
+        // Warmup zeros never trigger fallback.
+        for _ in 0..30 {
+            assert_eq!(sel.on_result(true, 0, zero), StatsAction::Ignore);
+            assert_eq!(sel.backend, StatsBackend::Media);
+        }
+        // First 10 post-warmup zero frames wait; 11th (> 10) falls back and retries.
+        for _ in 0..MEDIA_ZERO_LIMIT {
+            assert_eq!(sel.on_result(false, 0, zero), StatsAction::Ignore);
+            assert_eq!(sel.backend, StatsBackend::Media);
+        }
+        assert_eq!(sel.on_result(false, 0, zero), StatsAction::FallbackAndRetry);
+        assert_eq!(sel.backend, StatsBackend::Standard);
+        assert_eq!(sel.on_result(false, 0, good), StatsAction::Accept(good));
+        assert!(sel.any_stats);
+    }
+
+    #[test]
+    fn was_still_drawing_is_transient_and_disjoint_does_not_force_fallback() {
+        let mut sel = StatsSelector::new(true);
+        let zero = Sample { present: 0, present_refresh: 0, sync: 0, qpc_ns: 0, mode: None };
+        let good = Sample { present: 2, present_refresh: 50, sync: 51, qpc_ns: 2_000_000, mode: Some(mode::OVERLAY) };
+        assert_eq!(sel.on_result(false, HR_DISJOINT, zero), StatsAction::Disjoint);
+        assert_eq!(sel.backend, StatsBackend::Media);
+        assert_eq!(sel.on_result(false, HR_WAS_STILL_DRAWING, zero), StatsAction::Ignore);
+        assert_eq!(sel.backend, StatsBackend::Media);
+        assert_eq!(sel.on_result(false, 0, good), StatsAction::Accept(good));
+        // Once stats are flowing, WAS_STILL_DRAWING stays transient without falling back.
+        for _ in 0..20 {
+            assert_eq!(sel.on_result(false, HR_WAS_STILL_DRAWING, zero), StatsAction::Ignore);
+        }
+        assert_eq!(sel.backend, StatsBackend::Media);
+    }
+
+    #[test]
+    fn repeated_standard_errors_fail_with_exact_hresult_diagnostics() {
+        let mut sel = StatsSelector::new(true);
+        let zero = Sample { present: 0, present_refresh: 0, sync: 0, qpc_ns: 0, mode: None };
+        let media_err = 0x8000_4001u32 as i32; // E_NOTIMPL
+        let std_err = 0x887A_0022u32 as i32; // DXGI_ERROR_NOT_CURRENTLY_AVAILABLE
+        assert_eq!(sel.on_result(false, media_err, zero), StatsAction::FallbackAndRetry);
+        for _ in 0..STD_HARD_ERR_LIMIT - 1 {
+            assert_eq!(sel.on_result(false, std_err, zero), StatsAction::Ignore);
+        }
+        assert_eq!(sel.on_result(false, std_err, zero), StatsAction::FailNoStats);
+        let msg = sel.diagnostic_error();
+        assert!(msg.contains("0x80004001"), "{msg}");
+        assert!(msg.contains("0x887A0022"), "{msg}");
+    }
+
+    #[test]
+    fn disjoint_after_first_sample_reports_gap_and_resets_fit_origin() {
+        let p = 1e9 / 144.0;
+        let mut st = FrameStats::new(p as u64);
+        // One initial sample, then an immediate disjoint before any interval is recorded.
+        st.on_sample(Sample { present: 1, present_refresh: 500, sync: 501, qpc_ns: 1_000_000_000, mode: Some(mode::OVERLAY) });
+        st.disjoint();
+        assert_eq!(st.dropped, 1);
+        assert_eq!(st.skip.gaps, 0);
+        // New window with reset sync counter and shifted phase (would corrupt fit if origin wasn't reset).
+        let base_qpc = 5_000_000_000u64;
+        for i in 0..1460u32 {
+            let vb = 10 + i;
+            let sync = vb + 1;
+            st.on_sample(Sample {
+                present: 100 + i,
+                present_refresh: vb,
+                sync,
+                qpc_ns: base_qpc + (f64::from(i) * p) as u64,
+                mode: Some(mode::OVERLAY),
+            });
+        }
+        assert!(st.certified(false));
+        assert!(!st.zero_skip(false));
+        let ctx = st.context(false);
+        assert_eq!(ctx.gaps, 1);
+        assert_eq!(
+            st.skip.verdict(nfua_probe_core::frames::ScanoutPath::Direct, ctx),
+            nfua_probe_core::frames::FrameVerdict::UnknownGaps(1)
+        );
+        assert!((st.measured_period_ns().unwrap() - p).abs() < 1.0);
+        assert!(st.drift_sigma_ns() < 1_000.0, "drift_sigma_ns={}", st.drift_sigma_ns());
+
+        // Two full windows separated by a disjoint + counter reset + phase shift still pool cleanly.
+        let mut st2 = FrameStats::new(p as u64);
+        run(&mut st2, p, 700, None, Some(mode::OVERLAY));
+        st2.disjoint();
+        for i in 0..800u32 {
+            let vb = 5 + i;
+            let sync = vb + 1;
+            st2.on_sample(Sample {
+                present: 2000 + i,
+                present_refresh: vb,
+                sync,
+                qpc_ns: 99_000_000_000 + (f64::from(i) * p) as u64,
+                mode: Some(mode::OVERLAY),
+            });
+        }
+        assert!((st2.measured_period_ns().unwrap() - p).abs() < 1.0);
+        assert!(st2.drift_sigma_ns() < 1_000.0, "pooled drift_sigma_ns={}", st2.drift_sigma_ns());
+    }
+
+    #[test]
+    fn zero_refresh_delta_is_treated_as_disjoint() {
+        let p = 1e9 / 144.0;
+        let mut st = FrameStats::new(p as u64);
+        st.on_sample(Sample { present: 10, present_refresh: 100, sync: 101, qpc_ns: 1_000_000, mode: None });
+        // Present advanced but PresentRefreshCount did not -> unpaced/tearing -> disjoint.
+        st.on_sample(Sample { present: 11, present_refresh: 100, sync: 101, qpc_ns: 2_000_000, mode: None });
+        assert_eq!(st.dropped, 1);
+        assert_eq!(st.frames, 0);
+    }
+
+    #[test]
+    fn frame_summary_bounds_match_validator_schema() {
+        use nfua_probe_core::summary::FrameSummary;
+        let valid = FrameSummary {
+            refresh_hz: 144.0,
+            measured_hz: 143.99,
+            frame_count: 1440,
+            dropped_frames: 0,
+            p99_frametime_ms: Some(6.94),
+            sync_mode: "DXGI · INDEPENDENT FLIP".into(),
+        };
+        assert!(frame_summary_valid(&valid));
+        assert!(!frame_summary_valid(&FrameSummary { frame_count: 99, ..valid.clone() }));
+        assert!(!frame_summary_valid(&FrameSummary { dropped_frames: 1441, ..valid.clone() }));
+        assert!(!frame_summary_valid(&FrameSummary { p99_frametime_ms: None, ..valid.clone() }));
+        assert!(!frame_summary_valid(&FrameSummary { p99_frametime_ms: Some(0.0), ..valid.clone() }));
+        assert!(!frame_summary_valid(&FrameSummary { p99_frametime_ms: Some(1001.0), ..valid.clone() }));
+        assert!(!frame_summary_valid(&FrameSummary { refresh_hz: 23.9, ..valid.clone() }));
+        assert!(!frame_summary_valid(&FrameSummary { refresh_hz: 1001.0, ..valid.clone() }));
+        assert!(!frame_summary_valid(&FrameSummary { measured_hz: 30.0, ..valid.clone() }));
+        assert!(!frame_summary_valid(&FrameSummary { measured_hz: 300.0, ..valid.clone() }));
     }
 }

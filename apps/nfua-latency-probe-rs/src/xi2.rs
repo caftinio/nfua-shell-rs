@@ -180,9 +180,15 @@ pub fn decode(ev: &x11rb::protocol::Event, vals: &mut Vec<f64>) -> Option<Raw> {
     use x11rb::protocol::Event;
     match ev {
         Event::XinputRawMotion(rm) => {
+            if rm.valuator_mask.first().is_none_or(|&w| w & 0b11 == 0) {
+                return None;
+            }
             vals.clear();
             vals.extend(rm.axisvalues_raw.iter().map(|v| fp3232(v.integral, v.frac)));
             let (dx, dy) = raw_xy_from_mask(&rm.valuator_mask, vals);
+            if dx == 0.0 && dy == 0.0 {
+                return None;
+            }
             Some(Raw::Motion { source: rm.sourceid, dx, dy })
         }
         Event::XinputRawButtonPress(b) | Event::XinputRawButtonRelease(b) => Some(Raw::Button { source: b.sourceid }),
@@ -212,5 +218,34 @@ mod tests {
         ];
         assert_eq!(id_for_node(&list, "/dev/input/event7"), Some(9));
         assert_eq!(id_for_node(&list, "/dev/input/event8"), None);
+    }
+
+    #[test]
+    fn raw_motion_ignores_scroll_axes_and_zero_xy() {
+        // B09: XI_RawMotion on scroll axes (bits 2/3) or with (0, 0) must not inject fake motions.
+        let mk = |mask: Vec<u32>, vals_raw: Vec<(i32, u32)>| {
+            x11rb::protocol::Event::XinputRawMotion(xinput::RawMotionEvent {
+                response_type: 35,
+                extension: 131,
+                sequence: 1,
+                length: 0,
+                event_type: 17,
+                deviceid: 2,
+                time: 0,
+                detail: 0,
+                sourceid: 9,
+                flags: 0u32.into(),
+                valuator_mask: mask,
+                axisvalues: vec![],
+                axisvalues_raw: vals_raw.into_iter().map(|(integral, frac)| xinput::Fp3232 { integral, frac }).collect(),
+            })
+        };
+        let mut buf = Vec::new();
+        // Scroll wheel on axis 2 (mask = 0b100): ignored.
+        assert_eq!(decode(&mk(vec![0b0100], vec![(120, 0)]), &mut buf), None);
+        // X/Y bits set but both deltas are 0: ignored.
+        assert_eq!(decode(&mk(vec![0b0011], vec![(0, 0), (0, 0)]), &mut buf), None);
+        // Real X/Y motion: decoded.
+        assert_eq!(decode(&mk(vec![0b0011], vec![(3, 0), (-2, 0)]), &mut buf), Some(Raw::Motion { source: 9, dx: 3.0, dy: -2.0 }));
     }
 }

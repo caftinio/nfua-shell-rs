@@ -388,7 +388,21 @@ pub fn snapshot(dir: &Path) -> Vec<(PathBuf, Vec<u8>)> {
             if t.is_dir() {
                 todo.push(e.path());
             } else if t.is_file() {
-                out.push((e.path(), fs::read(e.path()).unwrap()));
+                let bytes = match fs::read(e.path()) {
+                    Ok(b) => b,
+                    Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => {
+                        let m = e.metadata().ok();
+                        let len = m.as_ref().map(|x| x.len()).unwrap_or(0);
+                        let mtime = m
+                            .and_then(|x| x.modified().ok())
+                            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                            .map(|d| d.as_nanos())
+                            .unwrap_or(0);
+                        format!("EACCES:{len}:{mtime}").into_bytes()
+                    }
+                    Err(err) => panic!("snapshot read {}: {err}", e.path().display()),
+                };
+                out.push((e.path(), bytes));
             }
         }
     }

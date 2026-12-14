@@ -2108,6 +2108,111 @@ pub fn in_test_sandbox(path: &Path) -> bool {
         && fs::canonicalize(path).map_or(true, |real| real.to_string_lossy().starts_with(PREFIX))
 }
 
+/// Encode an RGBA8 buffer to PNG bytes (for clipboard copy of annotated slides).
+pub fn rgba_to_png_bytes(w: u32, h: u32, rgba: Vec<u8>) -> Result<Vec<u8>, String> {
+    let img = image::RgbaImage::from_raw(w, h, rgba)
+        .ok_or_else(|| "invalid rgba buffer".to_string())?;
+    let mut out = Cursor::new(Vec::new());
+    DynamicImage::ImageRgba8(img)
+        .write_to(&mut out, ImageFormat::Png)
+        .map_err(|e| format!("png encode: {e}"))?;
+    Ok(out.into_inner())
+}
+
+/// Returns `true` if `img` at `path` can be atomically overwritten with composited annotations.
+pub fn can_overwrite_annotated_image(img: &DecodedImage, path: &Path) -> bool {
+    if img.is_svg || img.frames.len() > 1 {
+        return false;
+    }
+    let fmt = img.format_name.as_str();
+    let supported_fmt = matches!(fmt, "PNG" | "JPEG" | "WebP" | "BMP" | "TGA" | "QOI")
+        || matches!(
+            ext_of(path).as_str(),
+            "png" | "jpg" | "jpeg" | "jpe" | "jfif" | "webp" | "bmp" | "tga" | "qoi"
+        );
+    if !supported_fmt {
+        return false;
+    }
+    fs::metadata(path).is_ok_and(|m| !m.permissions().readonly())
+}
+
+/// Encode `rgba` in the file's original format (`PNG`, `JPEG` q95, `WebP`, `BMP`, `TGA`, `QOI`)
+/// and atomically overwrite `path` on disk via `atomic_replace_file`.
+pub fn save_annotated_image(path: &Path, img: &DecodedImage, rgba: &[u8]) -> Result<(), String> {
+    if paths::in_automation()
+        && env::var("NFUA_PHOTOVIEWER_ALLOW_WRITE").as_deref() != Ok("1")
+        && !in_test_sandbox(path)
+    {
+        return Err("write blocked outside test sandbox".into());
+    }
+    if img.is_svg || img.frames.len() > 1 {
+        return Err("unsupported_format".into());
+    }
+    let target = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let meta = fs::metadata(&target).map_err(|e| e.to_string())?;
+    if meta.permissions().readonly() {
+        return Err("readonly".into());
+    }
+
+    let fmt = match img.format_name.as_str() {
+        "PNG" => "PNG",
+        "JPEG" => "JPEG",
+        "WebP" => "WebP",
+        "BMP" => "BMP",
+        "TGA" => "TGA",
+        "QOI" => "QOI",
+        _ => match ext_of(&target).as_str() {
+            "png" => "PNG",
+            "jpg" | "jpeg" | "jpe" | "jfif" => "JPEG",
+            "webp" => "WebP",
+            "bmp" => "BMP",
+            "tga" => "TGA",
+            "qoi" => "QOI",
+            _ => return Err("unsupported_format".into()),
+        },
+    };
+
+    let rgba_img = image::RgbaImage::from_raw(img.w, img.h, rgba.to_vec())
+        .ok_or_else(|| "invalid buffer".to_string())?;
+    let mut encoded = Cursor::new(Vec::new());
+    match fmt {
+        "JPEG" => {
+            let rgb = DynamicImage::ImageRgba8(rgba_img).to_rgb8();
+            let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut encoded, 95);
+            enc.encode_image(&rgb)
+                .map_err(|e| format!("encode JPEG: {e}"))?;
+        }
+        "PNG" => {
+            DynamicImage::ImageRgba8(rgba_img)
+                .write_to(&mut encoded, ImageFormat::Png)
+                .map_err(|e| format!("encode PNG: {e}"))?;
+        }
+        "WebP" => {
+            DynamicImage::ImageRgba8(rgba_img)
+                .write_to(&mut encoded, ImageFormat::WebP)
+                .map_err(|e| format!("encode WebP: {e}"))?;
+        }
+        "BMP" => {
+            DynamicImage::ImageRgba8(rgba_img)
+                .write_to(&mut encoded, ImageFormat::Bmp)
+                .map_err(|e| format!("encode BMP: {e}"))?;
+        }
+        "TGA" => {
+            DynamicImage::ImageRgba8(rgba_img)
+                .write_to(&mut encoded, ImageFormat::Tga)
+                .map_err(|e| format!("encode TGA: {e}"))?;
+        }
+        "QOI" => {
+            DynamicImage::ImageRgba8(rgba_img)
+                .write_to(&mut encoded, ImageFormat::Qoi)
+                .map_err(|e| format!("encode QOI: {e}"))?;
+        }
+        _ => return Err("unsupported_format".into()),
+    }
+    atomic_replace_file(&target, &encoded.into_inner())?;
+    Ok(())
+}
+
 pub fn save_rotated_image(path: &Path, img: &DecodedImage, quarter_turns: i32) -> Result<bool, String> {
     if paths::in_automation() && env::var("NFUA_PHOTOVIEWER_ALLOW_WRITE").as_deref() != Ok("1") {
         // Still allow writes inside `/tmp/nfua-rust-lab-*` test sandboxes
@@ -2992,6 +3097,11 @@ impl ThumbCache {
 
     pub fn forget(&mut self, path: &Path) {
         self.entries.remove(path);
+    }
+
+    pub fn clear(&mut self) {
+        self.entries.clear();
+        self.order.clear();
     }
 
     pub fn contains(&self, path: &Path) -> bool {

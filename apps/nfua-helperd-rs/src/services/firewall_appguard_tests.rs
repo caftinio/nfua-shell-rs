@@ -830,3 +830,42 @@ fn the_shipped_policy_has_every_action() {
     assert!(monitor.contains("<allow_active>yes</allow_active>"));
     assert!(monitor.contains("<allow_any>no</allow_any>") && monitor.contains("<allow_inactive>no</allow_inactive>"));
 }
+
+#[test]
+fn identify_program_blocks_inaccessible_0700_dirs_and_symlinks() {
+    use std::os::unix::fs::PermissionsExt;
+    let g = rig("ag-ident-oracle");
+    g.r.write("/root-secret/bin/tool", "bin");
+    std::fs::set_permissions(g.r.path("/root-secret"), std::fs::Permissions::from_mode(0o700)).unwrap();
+    g.r.link("/tmp/leak", "/root-secret/bin/tool");
+    let fw = Firewall::with_guard(g.r.config(), g.tools.clone(), g.guard.clone());
+    let unpriv = crate::polkit::Caller { sender: ":1.99".into(), pid: 42, uid: 65534 };
+    let root = crate::polkit::Caller { sender: ":1.1".into(), pid: 1, uid: 0 };
+    for p in ["/root-secret/bin/tool", "/root-secret/bin/does-not-exist", "/tmp/leak"] {
+        let err = fw.identify(&unpriv, p).unwrap_err();
+        assert_eq!(err.kind, crate::error::Kind::NotAuthorized, "must block {p} for unpriv caller");
+    }
+    assert_eq!(fw.identify(&root, "/root-secret/bin/tool").unwrap()["exists"], true);
+    // Restore permissions so TempRoot Drop can remove it cleanly.
+    std::fs::set_permissions(g.r.path("/root-secret"), std::fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+#[test]
+fn post_auth_recheck_refuses_toctou_blocking_rule_mutation() {
+    let g = rig("ag-toctou");
+    let fw = Arc::new(Firewall::with_guard(g.r.config(), g.tools.clone(), g.guard.clone()));
+    // Insert an outbound allow rule (does not require SWITCH to delete).
+    let mut r = Rule::plain("TestOut".into(), "", "", "out", "allow");
+    r.local_ports = "443".into();
+    let id = fw.change(|s, cfg| fw.add(s, cfg, &r, false, false)).unwrap();
+    // Simulate a DeleteRule prepared while the rule was "allow" (action = CHANGE, elevated = false),
+    // then flipped to "deny" before the lock is acquired post-auth.
+    fw.change(|s, cfg| {
+        s.rules.get_mut(&id).unwrap().action = "deny".into();
+        fw.sync_nft(s, cfg, false)
+    })
+    .unwrap();
+    let err = fw.change(|s, cfg| fw.delete(s, cfg, std::slice::from_ref(&id), false)).unwrap_err();
+    assert_eq!(err.kind, crate::error::Kind::Refused);
+    assert!(fw.load().unwrap().rules.contains_key(&id), "blocking rule must survive TOCTOU delete");
+}

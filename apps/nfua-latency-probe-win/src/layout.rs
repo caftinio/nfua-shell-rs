@@ -6,7 +6,8 @@ pub const HEADLINE_W: f32 = 580.0;
 pub const PILL_ROW_H: f32 = 26.0;
 /// The Input tab's right column.
 pub const COL_W: f32 = 320.0;
-/// Two buttons side by side in the right column, 10 px apart.
+/// Two buttons side by side in the right column, 10 px apart (verified at design width in tests).
+#[cfg(test)]
 pub const HALF_W: f32 = (COL_W - 10.0) / 2.0;
 /// The 20 s benchmark's status strip under its buttons: a bold and a regular 11 px line.
 pub const STRIP_BOX_H: f32 = 40.0;
@@ -18,13 +19,13 @@ pub const STRIP_PAD: f32 = 16.0;
 const _: () = assert!(21.0 + 11.0 * 1.15 <= STRIP_BOX_H - 4.0);
 
 /// Logical top-left of the Input tab's three pills of widths `ws` (0 = not drawn) and how far
-/// the content under them moves down: all on one row at y 96 when they fit in the headline
-/// width, else the third one alone on a second row.
-pub fn pill_row(ws: [f32; 3]) -> ([(f32, f32); 3], f32) {
+/// the content under them moves down: all on one row at y 96 when they fit in `max_w`, else the
+/// third one alone on a second row.
+pub fn pill_row(ws: [f32; 3], max_w: f32) -> ([(f32, f32); 3], f32) {
     let gap = |w: f32| if w > 0.0 { w + 8.0 } else { 0.0 };
     let x1 = 20.0 + gap(ws[0]);
     let x2 = x1 + gap(ws[1]);
-    if ws[2] <= 0.0 || x2 + ws[2] <= 20.0 + HEADLINE_W {
+    if ws[2] <= 0.0 || x2 + ws[2] <= 20.0 + max_w {
         ([(20.0, 96.0), (x1, 96.0), (x2, 96.0)], 0.0)
     } else {
         ([(20.0, 96.0), (x1, 96.0), (20.0, 96.0 + PILL_ROW_H)], PILL_ROW_H)
@@ -109,7 +110,7 @@ mod tests {
                 ] {
                     let pill = format!("{} · {}", tr("Accel"), a.text(lang));
                     let ws = [w(tr("Raw Input · QPC µs")), w(tr(stack)), w(&pill)];
-                    let (at, dy) = pill_row(ws);
+                    let (at, dy) = pill_row(ws, HEADLINE_W);
                     for (i, ((x, y), wi)) in at.iter().zip(ws).enumerate() {
                         assert!(*x >= 20.0 && x + wi <= 20.0 + HEADLINE_W, "{lang} {pill}: pill {i}");
                         for ((x2, y2), w2) in at.iter().zip(ws).skip(i + 1) {
@@ -123,7 +124,10 @@ mod tests {
                 }
             }
         }
-        assert_eq!(pill_row([80.0, 280.0, 260.0]), ([(20.0, 96.0), (108.0, 96.0), (20.0, 122.0)], PILL_ROW_H));
+        assert_eq!(pill_row([80.0, 280.0, 260.0], HEADLINE_W), ([(20.0, 96.0), (108.0, 96.0), (20.0, 122.0)], PILL_ROW_H));
+        // Narrow HiDPI window wraps pill 2 even when it would fit in HEADLINE_W.
+        assert_eq!(pill_row([150.0, 180.0, 190.0], 500.0), ([(20.0, 96.0), (178.0, 96.0), (20.0, 122.0)], PILL_ROW_H));
+        assert_eq!(pill_row([150.0, 180.0, 190.0], HEADLINE_W), ([(20.0, 96.0), (178.0, 96.0), (366.0, 96.0)], 0.0));
     }
 
     /// Advance widths of a TrueType font (`cmap` format 4 + `hmtx`), enough to measure what GDI

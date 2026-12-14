@@ -28,6 +28,55 @@ impl Rect {
     }
 }
 
+/// Overwrite all allocated bytes (including spare capacity) of `s` with zeroes using volatile
+/// writes + a compiler fence so dead-store elimination cannot elide secret wiping.
+pub fn zeroize_string(s: &mut String) {
+    // SAFETY: writing zeroes to allocated UTF-8 buffer bytes leaves valid empty UTF-8 once len=0.
+    let v = unsafe { s.as_mut_vec() };
+    for b in v.iter_mut() {
+        unsafe { std::ptr::write_volatile(b, 0) };
+    }
+    for slot in v.spare_capacity_mut() {
+        unsafe { std::ptr::write_volatile(slot.as_mut_ptr(), 0) };
+    }
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+    v.clear();
+}
+
+/// Password/secret string that redacts `Debug` output and volatile-wipes its heap buffer on drop.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct SecretString(String);
+
+impl SecretString {
+    pub fn new(s: String) -> Self {
+        Self(s)
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub fn clear(&mut self) {
+        zeroize_string(&mut self.0);
+    }
+}
+
+impl std::fmt::Debug for SecretString {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("SecretString([REDACTED])")
+    }
+}
+
+impl Drop for SecretString {
+    fn drop(&mut self) {
+        self.clear();
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct TextField {
     pub value: String,
@@ -36,6 +85,14 @@ pub struct TextField {
     pub readonly: bool,
     pub max_len: usize,
     pub placeholder: String,
+}
+
+impl Drop for TextField {
+    fn drop(&mut self) {
+        if self.masked {
+            zeroize_string(&mut self.value);
+        }
+    }
 }
 
 impl TextField {
@@ -69,13 +126,27 @@ impl TextField {
     }
 
     pub fn set_text(&mut self, text: impl Into<String>) {
+        if self.masked {
+            zeroize_string(&mut self.value);
+        }
         self.value = text.into();
         self.cursor = self.value.chars().count();
     }
 
     pub fn clear(&mut self) {
-        self.value.clear();
+        if self.masked {
+            zeroize_string(&mut self.value);
+        } else {
+            self.value.clear();
+        }
         self.cursor = 0;
+    }
+
+    /// Move out the text as a zeroizing [`SecretString`] and wipe the field buffer.
+    pub fn take_secret(&mut self) -> SecretString {
+        let out = SecretString::new(std::mem::take(&mut self.value));
+        self.cursor = 0;
+        out
     }
 
     fn byte_index(&self, char_idx: usize) -> usize {
@@ -1058,5 +1129,24 @@ mod qa_tests {
             eng.elide_right(short, px(400.0, 2.0), 12.5, 2.0, FontRole::UiBold),
             short
         );
+    }
+
+    #[test]
+    fn secret_string_and_masked_textfield_zeroize_and_redact() {
+        let mut s = String::from("hunter2-secret-pw");
+        zeroize_string(&mut s);
+        assert!(s.is_empty());
+
+        let mut sec = SecretString::new("top-secret-password".into());
+        assert_eq!(format!("{sec:?}"), "SecretString([REDACTED])");
+        assert_eq!(sec.as_str(), "top-secret-password");
+        sec.clear();
+        assert!(sec.is_empty());
+
+        let mut tf = TextField::password(64);
+        tf.insert_str("my-pass");
+        let moved = tf.take_secret();
+        assert!(tf.value.is_empty());
+        assert_eq!(moved.as_str(), "my-pass");
     }
 }

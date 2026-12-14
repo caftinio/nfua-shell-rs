@@ -52,6 +52,9 @@ impl Surface {
             let mut bits: *mut c_void = null_mut();
             let bmp = CreateDIBSection(dc, &bmi, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
             if bmp.is_null() || bits.is_null() {
+                if !bmp.is_null() {
+                    DeleteObject(bmp);
+                }
                 DeleteDC(dc);
                 return None;
             }
@@ -195,17 +198,19 @@ impl Canvas for Surface {
         if text.is_empty() || clip_x1 <= x {
             return 0;
         }
-        let w = self.measure(text, px, bold);
         if !self.select_font(px, bold) {
             return 0;
         }
         let t: Vec<u16> = text.encode_utf16().collect();
+        let mut size = SIZE::default();
         let clip = RECT { left: x.max(0), top: 0, right: clip_x1.min(self.w), bottom: self.h };
         // SAFETY: valid DC with its font selected, rectangle and UTF-16 buffer.
-        unsafe {
+        let w = unsafe {
+            let got = GetTextExtentPoint32W(self.dc, t.as_ptr(), t.len() as i32, &mut size);
             SetTextColor(self.dc, u32::from(c.0) | (u32::from(c.1) << 8) | (u32::from(c.2) << 16));
             ExtTextOutW(self.dc, x, baseline, ETO_CLIPPED, &clip, t.as_ptr(), t.len() as u32, std::ptr::null());
-        }
+            if got != 0 { size.cx } else { 0 }
+        };
         self.pending = true;
         w.min(clip_x1 - x)
     }

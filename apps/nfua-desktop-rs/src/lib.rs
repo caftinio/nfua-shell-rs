@@ -48,6 +48,10 @@ use nfua_common_rs::cli::{self, KeySpec, KeyTable};
 use nfua_common_rs::clipboard::ClipboardManager;
 use nfua_common_rs::config;
 use nfua_common_rs::filmstrip;
+use nfua_common_rs::glass::{
+    self, GlassLiveMode, WallpaperBlurPublisher, ATOM_WALLPAPER_BLUR_SEQ, WALLPAPER_BLUR_FLAG_LIVE,
+    WALLPAPER_BLUR_FLAG_STATIC_SNAPSHOT,
+};
 use nfua_common_rs::i18n::{self, MsgKey};
 use nfua_common_rs::context_menu::{self, MenuItem, MenuMark};
 use nfua_common_rs::dialogs::{self, ConfirmOpts};
@@ -5881,6 +5885,7 @@ struct DesktopAtoms {
     client_list: Atom,
     net_workarea: Atom,
     nfua_fullscreen_active: Atom,
+    nfua_wallpaper_blur_seq: Atom,
 }
 
 impl DesktopAtoms {
@@ -5909,6 +5914,7 @@ impl DesktopAtoms {
             client_list: a(b"_NET_CLIENT_LIST")?,
             net_workarea: a(b"_NET_WORKAREA")?,
             nfua_fullscreen_active: a(b"_NFUA_FULLSCREEN_ACTIVE")?,
+            nfua_wallpaper_blur_seq: a(ATOM_WALLPAPER_BLUR_SEQ)?,
         })
     }
 }
@@ -8675,6 +8681,31 @@ fn run_daemon(standalone: bool) -> i32 {
     let mut hue_frames: u64 = 0;
     let mut last_hue_ms: f64 = 0.0;
     let mut hue_pacer = hue_pace::HuePacer::new(Instant::now());
+    let mut glass_cfg = glass::current_config();
+    let mut blur_pub = WallpaperBlurPublisher::new();
+    let mut blur_static_published = false;
+    let mut fullscreen_active = is_nfua_fullscreen_active(&conn, root, atoms.nfua_fullscreen_active);
+    if glass_cfg.glass_enabled {
+        let flags = if live_scene.is_procedural()
+            && glass_cfg.glass_live_wallpaper == GlassLiveMode::Live144Hz
+        {
+            WALLPAPER_BLUR_FLAG_LIVE
+        } else {
+            WALLPAPER_BLUR_FLAG_STATIC_SNAPSHOT
+        };
+        if let Ok(seq) = blur_pub.publish_full(
+            surface.pixels(),
+            scr_w,
+            scr_h,
+            glass_cfg.glass_strength,
+            flags,
+        ) {
+            WallpaperBlurPublisher::notify_x11_seq(&conn, root, atoms.nfua_wallpaper_blur_seq, seq);
+            blur_static_published = true;
+        }
+    } else {
+        blur_pub.cleanup();
+    }
     let mut covered_pause_reason = if matches!(live_scene, LiveScene::Off) {
         None
     } else {
@@ -9015,6 +9046,7 @@ fn run_daemon(standalone: bool) -> i32 {
         let mut need_full_redraw = false;
         let mut need_lasso_redraw = false;
         let mut need_wp_reload = false;
+        let mut need_glass_reblur = false;
         let mut need_rescan = false;
         let mut need_screen_resize = false;
         let mut cfg_changed = false;
@@ -9801,6 +9833,10 @@ fn run_daemon(standalone: bool) -> i32 {
                                 need_full_redraw = true;
                             }
                         }
+                    }
+                    if pn.window == root && pn.atom == atoms.nfua_fullscreen_active {
+                        fullscreen_active =
+                            is_nfua_fullscreen_active(&conn, root, atoms.nfua_fullscreen_active);
                     }
                     if !matches!(live_scene, LiveScene::Off)
                         && property_notify_triggers_pause_recheck(pn.window, root, pn.atom, &atoms)
@@ -11930,6 +11966,7 @@ fn run_daemon(standalone: bool) -> i32 {
                         &ConfigureWindowAux::new().x(0).y(0).width(scr_w).height(scr_h),
                     );
                     surface.ensure_size(&conn, scr_w, scr_h);
+                    blur_pub.invalidate_cached_source();
                     clean_tiles.clear();
                     sparse_overlay.clear_ram();
                     hover_layer.clear();
@@ -12045,6 +12082,64 @@ fn run_daemon(standalone: bool) -> i32 {
                 || st.cfg.wp_mode != old_mode
             {
                 need_wp_reload = true;
+                blur_pub.invalidate_cached_source();
+            }
+            if live_scene != old_live {
+                blur_pub.invalidate_cached_source();
+            }
+            let next_glass = glass::current_config();
+            if next_glass != glass_cfg || live_scene != old_live {
+                glass_cfg = next_glass;
+                blur_static_published = false;
+                let surface_ready = !old_live.is_procedural()
+                    && !(matches!(live_scene, LiveScene::Off) && matches!(old_live, LiveScene::HueShift))
+                    && surface.width() == scr_w
+                    && surface.height() == scr_h;
+                match plan_glass_reload(
+                    glass_cfg.glass_enabled,
+                    live_scene.is_procedural(),
+                    need_wp_reload,
+                    blur_pub.has_cached_source(scr_w, scr_h),
+                    surface_ready,
+                ) {
+                    GlassReloadAction::Disable => {
+                        need_glass_reblur = false;
+                        blur_pub.cleanup();
+                        WallpaperBlurPublisher::notify_x11_seq(
+                            &conn,
+                            root,
+                            atoms.nfua_wallpaper_blur_seq,
+                            0,
+                        );
+                    }
+                    GlassReloadAction::ReblurCachedSmall => {
+                        if let Some(Ok(seq)) = blur_pub.republish_cached(
+                            glass_cfg.glass_strength,
+                            WALLPAPER_BLUR_FLAG_STATIC_SNAPSHOT,
+                        ) {
+                            WallpaperBlurPublisher::notify_x11_seq(
+                                &conn,
+                                root,
+                                atoms.nfua_wallpaper_blur_seq,
+                                seq,
+                            );
+                            blur_static_published = true;
+                            need_glass_reblur = false;
+                        } else {
+                            need_glass_reblur = true;
+                        }
+                    }
+                    GlassReloadAction::ReblurCleanSurface => {
+                        need_glass_reblur = true;
+                    }
+                    GlassReloadAction::DecodeWallpaper => {
+                        need_wp_reload = true;
+                        need_glass_reblur = false;
+                    }
+                    GlassReloadAction::None => {
+                        need_glass_reblur = false;
+                    }
+                }
             }
             if live_scene != old_live {
                 let keep_mpv = match (&live_scene, &mpv_guard) {
@@ -12120,6 +12215,7 @@ fn run_daemon(standalone: bool) -> i32 {
         }
 
         if need_wp_reload {
+            need_glass_reblur = false;
             sync_shm_if_pending(&conn, &mut pending_shm_sync);
             clean_tiles.clear();
             let img = st.effective_wallpaper_image();
@@ -12143,6 +12239,23 @@ fn run_daemon(standalone: bool) -> i32 {
             } else {
                 None
             };
+            if glass_cfg.glass_enabled {
+                if let Ok(seq) = blur_pub.publish_full(
+                    surface.pixels(),
+                    scr_w,
+                    scr_h,
+                    glass_cfg.glass_strength,
+                    WALLPAPER_BLUR_FLAG_STATIC_SNAPSHOT,
+                ) {
+                    WallpaperBlurPublisher::notify_x11_seq(
+                        &conn,
+                        root,
+                        atoms.nfua_wallpaper_blur_seq,
+                        seq,
+                    );
+                    blur_static_published = true;
+                }
+            }
             trim_pending = true;
             need_full_redraw = true;
         }
@@ -12308,6 +12421,40 @@ fn run_daemon(standalone: bool) -> i32 {
                             vblank.arm(&conn, win, div);
                         }
                         let _ = conn.flush();
+                        if glass_cfg.glass_enabled && !live_paused && !fullscreen_active {
+                            if glass_cfg.glass_live_wallpaper == GlassLiveMode::Live144Hz {
+                                if let Ok(seq) = blur_pub.publish_full(
+                                    surface.pixels(),
+                                    scr_w,
+                                    scr_h,
+                                    glass_cfg.glass_strength,
+                                    WALLPAPER_BLUR_FLAG_LIVE,
+                                ) {
+                                    WallpaperBlurPublisher::notify_x11_seq(
+                                        &conn,
+                                        root,
+                                        atoms.nfua_wallpaper_blur_seq,
+                                        seq,
+                                    );
+                                }
+                            } else if !blur_static_published {
+                                if let Ok(seq) = blur_pub.publish_full(
+                                    surface.pixels(),
+                                    scr_w,
+                                    scr_h,
+                                    glass_cfg.glass_strength,
+                                    WALLPAPER_BLUR_FLAG_STATIC_SNAPSHOT,
+                                ) {
+                                    WallpaperBlurPublisher::notify_x11_seq(
+                                        &conn,
+                                        root,
+                                        atoms.nfua_wallpaper_blur_seq,
+                                        seq,
+                                    );
+                                    blur_static_published = true;
+                                }
+                            }
+                        }
                         live_frames += 1;
                         if dirty != LiveDirty::Full {
                             live_partial_frames += 1;
@@ -12590,6 +12737,40 @@ fn run_daemon(standalone: bool) -> i32 {
                     }
                 }
                 let _ = conn.flush();
+                if glass_cfg.glass_enabled && !live_paused && !fullscreen_active {
+                    if glass_cfg.glass_live_wallpaper == GlassLiveMode::Live144Hz {
+                        if let Ok(seq) = blur_pub.publish_full(
+                            surface.pixels(),
+                            scr_w,
+                            scr_h,
+                            glass_cfg.glass_strength,
+                            WALLPAPER_BLUR_FLAG_LIVE,
+                        ) {
+                            WallpaperBlurPublisher::notify_x11_seq(
+                                &conn,
+                                root,
+                                atoms.nfua_wallpaper_blur_seq,
+                                seq,
+                            );
+                        }
+                    } else if !blur_static_published {
+                        if let Ok(seq) = blur_pub.publish_full(
+                            surface.pixels(),
+                            scr_w,
+                            scr_h,
+                            glass_cfg.glass_strength,
+                            WALLPAPER_BLUR_FLAG_STATIC_SNAPSHOT,
+                        ) {
+                            WallpaperBlurPublisher::notify_x11_seq(
+                                &conn,
+                                root,
+                                atoms.nfua_wallpaper_blur_seq,
+                                seq,
+                            );
+                            blur_static_published = true;
+                        }
+                    }
+                }
                 let frame_ms = t0.elapsed().as_secs_f64() * 1000.0;
                 last_live_ms = (frame_ms * 100.0).round() / 100.0;
                 live_frames += 1;
@@ -12701,6 +12882,40 @@ fn run_daemon(standalone: bool) -> i32 {
                             );
                         }
                         paint_hue_frame(&mut surface, hc, st.cfg.wp_color, scr_w, scr_h, hue_deg);
+                        if glass_cfg.glass_enabled && !live_paused && !fullscreen_active {
+                            if glass_cfg.glass_live_wallpaper == GlassLiveMode::Live144Hz {
+                                if let Ok(seq) = blur_pub.publish_full(
+                                    surface.pixels(),
+                                    scr_w,
+                                    scr_h,
+                                    glass_cfg.glass_strength,
+                                    WALLPAPER_BLUR_FLAG_LIVE,
+                                ) {
+                                    WallpaperBlurPublisher::notify_x11_seq(
+                                        &conn,
+                                        root,
+                                        atoms.nfua_wallpaper_blur_seq,
+                                        seq,
+                                    );
+                                }
+                            } else if !blur_static_published {
+                                if let Ok(seq) = blur_pub.publish_full(
+                                    surface.pixels(),
+                                    scr_w,
+                                    scr_h,
+                                    glass_cfg.glass_strength,
+                                    WALLPAPER_BLUR_FLAG_STATIC_SNAPSHOT,
+                                ) {
+                                    WallpaperBlurPublisher::notify_x11_seq(
+                                        &conn,
+                                        root,
+                                        atoms.nfua_wallpaper_blur_seq,
+                                        seq,
+                                    );
+                                    blur_static_published = true;
+                                }
+                            }
+                        }
                         if use_cache {
                             sparse_overlay.composite_into(surface.pixels_mut());
                         } else {
@@ -12773,6 +12988,23 @@ fn run_daemon(standalone: bool) -> i32 {
                         // Off / video: the clean wallpaper tiles hold the picture.
                         clean_tiles.restore_dirty(&mut surface);
                     }
+                }
+            }
+            if need_glass_reblur && glass_cfg.glass_enabled && !live_scene.is_procedural() {
+                if let Ok(seq) = blur_pub.publish_full(
+                    surface.pixels(),
+                    scr_w,
+                    scr_h,
+                    glass_cfg.glass_strength,
+                    WALLPAPER_BLUR_FLAG_STATIC_SNAPSHOT,
+                ) {
+                    WallpaperBlurPublisher::notify_x11_seq(
+                        &conn,
+                        root,
+                        atoms.nfua_wallpaper_blur_seq,
+                        seq,
+                    );
+                    blur_static_published = true;
                 }
             }
             if matches!(live_scene, LiveScene::Off | LiveScene::Video(_)) {
@@ -13583,6 +13815,42 @@ impl Drop for LocaleTestGuard {
         }
         let _ = i18n::set_active_locale(&self.prev_active);
     }
+}
+
+/// How a theme/glass reload should refresh `wallpaper-blur.shm` without re-decoding the
+/// wallpaper JPEG from disk when the wallpaper itself did not change.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GlassReloadAction {
+    None,
+    Disable,
+    ReblurCachedSmall,
+    ReblurCleanSurface,
+    DecodeWallpaper,
+}
+
+fn plan_glass_reload(
+    glass_enabled: bool,
+    is_procedural: bool,
+    need_wp_reload: bool,
+    has_cached_small: bool,
+    surface_has_clean_wallpaper: bool,
+) -> GlassReloadAction {
+    if !glass_enabled {
+        return GlassReloadAction::Disable;
+    }
+    if is_procedural {
+        return GlassReloadAction::None;
+    }
+    if need_wp_reload {
+        return GlassReloadAction::DecodeWallpaper;
+    }
+    if has_cached_small {
+        return GlassReloadAction::ReblurCachedSmall;
+    }
+    if surface_has_clean_wallpaper {
+        return GlassReloadAction::ReblurCleanSurface;
+    }
+    GlassReloadAction::DecodeWallpaper
 }
 
 #[cfg(test)]
@@ -16462,6 +16730,7 @@ mod desktop_menu_live_sync_tests {
             client_list: 14,
             net_workarea: 15,
             nfua_fullscreen_active: 16,
+            nfua_wallpaper_blur_seq: 17,
         };
         let root: Window = 100;
         let desktop_win: Window = 200;
@@ -16531,5 +16800,86 @@ mod desktop_menu_live_sync_tests {
         assert!(!screensaver_poll_suppressed_by_pause(true, Some("battery")));
         assert!(!screensaver_poll_suppressed_by_pause(false, Some("game_mode")));
         assert!(!screensaver_poll_suppressed_by_pause(false, None));
+    }
+
+    #[test]
+    fn glass_strength_toggle_reblurs_cached_framebuffer_without_jpeg_redecode() {
+        use nfua_common_rs::glass::{GlassStrength, WallpaperBlurReader};
+
+        // Decision planner: toggling glass_strength with unchanged wallpaper MUST NOT re-decode!
+        assert_eq!(
+            plan_glass_reload(true, false, false, true, true),
+            GlassReloadAction::ReblurCachedSmall
+        );
+        // First time turning glass on when wallpaper is already decoded in `surface`: zero JPEG decode!
+        assert_eq!(
+            plan_glass_reload(true, false, false, false, true),
+            GlassReloadAction::ReblurCleanSurface
+        );
+        // Wallpaper changed -> decode new wallpaper.
+        assert_eq!(
+            plan_glass_reload(true, false, true, true, true),
+            GlassReloadAction::DecodeWallpaper
+        );
+        // Glass turned off -> disable & free cache.
+        assert_eq!(
+            plan_glass_reload(false, false, false, true, true),
+            GlassReloadAction::Disable
+        );
+        // Procedural scene -> live loop publishes blur, no static decode.
+        assert_eq!(
+            plan_glass_reload(true, true, false, false, false),
+            GlassReloadAction::None
+        );
+
+        // End-to-end cached framebuffer re-blur across Subtle -> Balanced -> Frosted (zero disk decode).
+        let tmp_dir = std::env::temp_dir().join(format!("nfua-t87-blur-cache-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        let tmp = tmp_dir.join("wallpaper-blur.shm");
+        let (sw, sh) = (1366u32, 768u32);
+        let mut fb = vec![0u8; (sw as usize) * (sh as usize) * 4];
+        for y in 0..sh {
+            for x in 0..sw {
+                let o = ((y * sw + x) * 4) as usize;
+                fb[o] = ((x * 255) / sw) as u8;
+                fb[o + 1] = ((y * 255) / sh) as u8;
+                fb[o + 2] = if (x / 64 + y / 64) % 2 == 0 { 220 } else { 30 };
+                fb[o + 3] = 255;
+            }
+        }
+        let mut pub_ = WallpaperBlurPublisher::at_path(tmp.clone());
+        let s1 = pub_
+            .publish_full(&fb, sw, sh, GlassStrength::Subtle, WALLPAPER_BLUR_FLAG_STATIC_SNAPSHOT)
+            .unwrap();
+        assert_eq!(s1, 1);
+        assert!(pub_.has_cached_source(sw, sh));
+
+        // Re-blur directly from cached framebuffer (no `fb` passed, zero JPEG decode/rescale!).
+        let t0 = Instant::now();
+        let s2 = pub_
+            .republish_cached(GlassStrength::Balanced, WALLPAPER_BLUR_FLAG_STATIC_SNAPSHOT)
+            .expect("cached source present")
+            .unwrap();
+        let s3 = pub_
+            .republish_cached(GlassStrength::Frosted, WALLPAPER_BLUR_FLAG_STATIC_SNAPSHOT)
+            .expect("cached source present")
+            .unwrap();
+        let elapsed = t0.elapsed();
+        assert_eq!((s2, s3), (2, 3));
+        assert!(
+            elapsed < Duration::from_millis(50),
+            "cached re-blur should be well under budget, took {elapsed:?}"
+        );
+
+        // Reader sees updated blurred pixels from `wallpaper-blur.shm` after cached re-blur.
+        let mut reader = WallpaperBlurReader::at_path(tmp.clone());
+        let mut surf = ShmSurface::new_offscreen(64, 64);
+        assert!(reader.sample_into_surface(&mut surf, 100, 100, false, GlassStrength::Frosted));
+        assert!(reader.last_seq() >= 6, "3 publishes = 6 seqlock increments");
+        assert!(surf.pixels().iter().any(|&b| b != 0 && b != 255));
+
+        pub_.cleanup();
+        assert!(!pub_.has_cached_source(sw, sh));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

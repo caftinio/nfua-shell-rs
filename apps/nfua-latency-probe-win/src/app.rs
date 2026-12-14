@@ -44,9 +44,8 @@ pub const ONE_COL_W: f32 = 620.0;
 pub const MIN_W: f32 = ONE_COL_W + BAR_W;
 pub const MIN_H: f32 = 360.0;
 pub const RIGHT_X: f32 = 624.0;
-pub use crate::layout::{BUTTON_PAD, COL_W, HALF_W, STRIP_BOX_H, STRIP_PAD};
+pub use crate::layout::{BUTTON_PAD, COL_W, STRIP_BOX_H, STRIP_PAD};
 pub const RESET_W: f32 = 120.0;
-pub const WIDE_W: f32 = 190.0;
 pub const KEY_W: f32 = 150.0;
 pub use crate::layout::HEADLINE_W;
 pub const LOGO_W: f32 = 18.0;
@@ -66,6 +65,7 @@ const START: Rgb = (0x0e, 0x5a, 0x7a);
 
 pub const WM_APP_VALIDATED: u32 = WM_APP + 1;
 const TIMER_ID: usize = 1;
+const KBD_TIMER_ID: usize = 2;
 
 /// Current DPI, readable while the window state is borrowed (WM_GETMINMAXINFO).
 pub static DPI: AtomicU32 = AtomicU32::new(96);
@@ -134,8 +134,8 @@ impl ProofResult {
     }
 }
 
-/// A validation answer and the run generation it was started on.
-type Answer = Arc<Mutex<Option<(u64, Result<Validated, ValidateError>)>>>;
+/// Pending validation answers paired with the run generation each was started on.
+type Answer = Arc<Mutex<Vec<(u64, Result<Validated, ValidateError>)>>>;
 
 pub struct App {
     pub hwnd: HWND,
@@ -154,10 +154,15 @@ pub struct App {
     pub mice: Vec<Mouse>,
     surf: Option<Surface>,
     pub scroll: Scroll,
+    /// Remainder accumulator for high-resolution wheel / Precision Touchpad sub-notch deltas.
+    wheel_rem: i32,
     hits: Vec<(PRect, Action)>,
     drag: Option<i32>,
     pub message: Option<(String, bool)>,
     timer_on: bool,
+    kbd_timer_on: bool,
+    kbd_dirty: bool,
+    proof_running: bool,
     last_packet: u64,
     /// Why raw input cannot be read, if it cannot.
     input_error: Option<String>,
@@ -298,15 +303,32 @@ impl P<'_> {
         }
     }
 
-    /// Label and bold value; the value right-aligned at `x + 270` unless it would hit the label.
-    fn kv(&mut self, x: f32, y: f32, k: &str, v: &str, vc: Rgb) {
-        let kw = self.text_clip(x, y, KEY_W, k, 12.0, false, MUTED);
+    /// Label and bold value inside a column of width `col_w`; the value right-aligns at
+    /// `x + align_w` unless it would hit the label, and is always fitted/clipped inside `col_w`.
+    #[allow(clippy::too_many_arguments)]
+    fn kv_col(&mut self, x: f32, y: f32, align_w: f32, col_w: f32, k: &str, v: &str, vc: Rgb) {
+        let max_k = (col_w - 80.0).clamp(40.0, 175.0).max(KEY_W.min((col_w - 60.0).max(40.0)));
+        let kw = self.text_clip(x, y, max_k, k, 12.0, false, MUTED);
         let vw = self.measure(v, 12.0, true);
-        if x + 270.0 - vw >= x + kw + 10.0 {
-            self.text_right(x + 270.0, y, v, 12.0, true, vc);
+        let align = align_w.min(col_w);
+        if x + align - vw >= x + kw + 10.0 {
+            self.text_right(x + align, y, v, 12.0, true, vc);
         } else {
-            self.text_clip(x + kw + 10.0, y, (self.w - x - kw - 22.0).max(20.0), v, 12.0, true, vc);
+            let room = (col_w - kw - 10.0).max(20.0);
+            let fitted = self.fit(v, room, 12.0, true);
+            self.text_clip(x + kw + 10.0, y, room, &fitted, 12.0, true, vc);
         }
+    }
+
+    /// Single-column label and bold value within the headline width.
+    fn kv(&mut self, x: f32, y: f32, k: &str, v: &str, vc: Rgb) {
+        let col_w = self.hw();
+        self.kv_col(x, y, 270.0, col_w, k, v, vc);
+    }
+
+    /// Two-column grid label and bold value strictly clipped to `col_w`.
+    fn kv_grid(&mut self, x: f32, y: f32, col_w: f32, k: &str, v: &str, vc: Rgb) {
+        self.kv_col(x, y, col_w, col_w, k, v, vc);
     }
 
     fn wrap(&mut self, x: f32, mut y: f32, w: f32, t: &str, size: f32, c: Rgb) -> f32 {
@@ -358,19 +380,23 @@ impl App {
             mice: devices::list_mice(),
             surf: None,
             scroll: Scroll::default(),
+            wheel_rem: 0,
             hits: Vec::new(),
             drag: None,
             message: None,
             timer_on: false,
+            kbd_timer_on: false,
+            kbd_dirty: false,
+            proof_running: false,
             last_packet: 0,
             input_error: None,
             proof: None,
             proof_err: None,
-            sys: sysinfo::collect(),
+            sys: sysinfo::collect(hwnd),
             base,
             validated: None,
             validating: None,
-            answer: Arc::new(Mutex::new(None)),
+            answer: Arc::new(Mutex::new(Vec::new())),
             accel: sysinfo::mouse_accel(),
             keys: KeyStats::new(KeyClock::RawInputQpc),
             kbd: KeySource::default(),
@@ -379,6 +405,7 @@ impl App {
         };
         // A registration failure may have been posted before this state existed: show it now.
         app.pull();
+        app.sync_wants_mouse();
         app
     }
 
@@ -425,6 +452,34 @@ impl App {
         }
     }
 
+    fn stop_timer(&mut self) {
+        if self.timer_on {
+            // SAFETY: our timer.
+            unsafe { KillTimer(self.hwnd, TIMER_ID) };
+            self.timer_on = false;
+            self.input.shared.ui_ticking.store(false, Ordering::Release);
+        }
+    }
+
+    fn stop_kbd_timer(&mut self) {
+        self.kbd_dirty = false;
+        if self.kbd_timer_on {
+            // SAFETY: our timer.
+            unsafe { KillTimer(self.hwnd, KBD_TIMER_ID) };
+            self.kbd_timer_on = false;
+        }
+    }
+
+    /// Tell the Raw Input thread whether the UI currently needs mouse wakeup notifications.
+    fn sync_wants_mouse(&self) {
+        let wants = self.tab == Tab::Input || self.bench.running();
+        self.input.shared.ui_wants_mouse.store(wants, Ordering::Release);
+    }
+
+    fn is_validating(&self) -> bool {
+        self.validating == Some(self.bench.run_gen())
+    }
+
     fn t(&self, en: &'static str) -> &'static str {
         strings::tr(self.lang, en)
     }
@@ -432,7 +487,7 @@ impl App {
     /// What the frames go through.
     pub fn stack(&self) -> DisplayStackKind {
         match &self.proof {
-            Some(p) if p.stats.direct() => DisplayStackKind::WindowsFlipDirect,
+            Some(p) if p.certified && p.stats.direct() => DisplayStackKind::WindowsFlipDirect,
             _ if !self.sys.dwm => DisplayStackKind::WindowsFlipDirect,
             _ => DisplayStackKind::WindowsDwm,
         }
@@ -440,7 +495,8 @@ impl App {
 
     fn mouse_name(&self) -> String {
         let id = self.choose.or(self.locked);
-        id.and_then(|h| self.mice.iter().find(|m| m.handle == h)).map(|m| m.name.clone()).unwrap_or_default()
+        let raw = id.and_then(|h| self.mice.iter().find(|m| m.handle == h)).map(|m| m.name.as_str()).unwrap_or("");
+        crate::names::ascii_or_fallback(raw, "Mouse")
     }
 
     /// The card / validation summary of the current run, scrubbed.
@@ -450,7 +506,7 @@ impl App {
         sum.kernel = self.sys.kernel.clone();
         sum.display_stack = Some(self.stack());
         sum.cpu = self.sys.cpu.clone();
-        sum.gpu = self.sys.gpu.clone();
+        sum.gpu = crate::names::ascii_or_fallback(&self.sys.gpu, "Basic Display Adapter");
         sum.monitor = self.sys.monitor(nfua_probe_core::strings::tr(self.lang, "Hz"));
         sum.mouse = self.mouse_name();
         sum.scheduler = self.sys.power_plan.clone();
@@ -458,18 +514,21 @@ impl App {
         sum.input = self.stats.numbers(qpc_ns().max(self.stats.last_ns));
         // A finished 20 s run submits its elapsed time.
         sum.input.run_s = self.bench.run_elapsed_s();
-        // Only a complete proof (10 s of real samples, no Esc or display change) is a frame
-        // proof, and a clean one only without holes in its statistics.
+        // Only a complete proof (10 s of real samples, no Esc or display change) that satisfies
+        // every validator schema bound is attached to the payload.
         if let Some(p) = self.proof.as_ref().filter(|p| p.card_worthy()) {
             let st = &p.stats;
-            sum.frames = Some(FrameSummary {
+            let fs = FrameSummary {
                 refresh_hz: p.refresh_hz,
                 measured_hz: st.measured_period_ns().map_or(0.0, |v| 1e9 / v),
                 frame_count: st.frames,
                 dropped_frames: st.missed,
                 p99_frametime_ms: st.frametime_us(0.99).map(|v| v / 1000.0),
                 sync_mode: if st.direct() { "DXGI · INDEPENDENT FLIP".into() } else { "DXGI · FLIP_DISCARD".into() },
-            });
+            };
+            if crate::frames::frame_summary_valid(&fs) {
+                sum.frames = Some(fs);
+            }
         }
         let ms = nfua_probe_core::strings::tr(self.lang, "ms");
         sum.system_rows = vec![
@@ -512,7 +571,8 @@ impl App {
         let stacked = view_lw < TWO_COL_W;
         let top = (STRIP_H * s).round() as i32;
         let msg_lh = if self.message.is_some() { MSG_H } else { 0.0 };
-        for _ in 0..2 {
+        let msg_h_px = if self.message.is_some() { (MSG_H * s).round() as i32 } else { 0 };
+        for pass in 0..2 {
             let mut hits = Vec::new();
             surf.clear(BG);
             // The real room after the scroll bar: a narrow window (a small high-DPI display) fits
@@ -539,16 +599,17 @@ impl App {
             let had_bar = self.scroll.has_bar();
             let moved = sc.clamp();
             self.scroll = sc;
-            if moved || had_bar != sc.has_bar() {
+            if pass == 0 && (moved || had_bar != sc.has_bar()) {
                 continue;
             }
-            // Hits only where the content shows.
+            // Hits only where the content shows (never under the strip or bottom message bar).
             let aw = sc.avail_w();
+            let content_bottom = (vh - msg_h_px).max(top);
             self.hits = hits
                 .into_iter()
                 .filter_map(|(r, a)| {
                     let y0 = r.1.max(top);
-                    let y1 = (r.1 + r.3).min(vh);
+                    let y1 = (r.1 + r.3).min(content_bottom);
                     let x1 = (r.0 + r.2).min(aw);
                     (y1 > y0 && x1 > r.0).then_some(((r.0, y0, x1 - r.0, y1 - y0), a))
                 })
@@ -624,7 +685,7 @@ impl App {
         };
         let accel = format!("{} · {}", self.t("Accel"), self.accel.text(lang));
         let mut pill_w = |l: &str| (p.measure(l, 11.0, true)).ceil() + 1.0 + 16.0;
-        let (at, dy) = crate::layout::pill_row([pill_w(source), pill_w(label), pill_w(&accel)]);
+        let (at, dy) = crate::layout::pill_row([pill_w(source), pill_w(label), pill_w(&accel)], p.hw());
         p.badge(at[0].0, at[0].1, source, GOOD);
         p.badge(at[1].0, at[1].1, label, tone_rgb(stack.tone()));
         p.badge(at[2].0, at[2].1, &accel, accel_rgb(&self.accel));
@@ -653,8 +714,10 @@ impl App {
             (self.t("Max interval"), self.stats.intervals.max().map_or("—".into(), |v| format!("{v} {us}")), TEXT),
             (self.t("Events per wakeup"), n.events_per_wakeup.map_or("—".into(), |v| fmt_dec(lang, v, 2)), TEXT),
         ];
+        let col_w = ((p.hw() - 20.0) / 2.0).clamp(120.0, 280.0);
+        let col_step = col_w + 20.0;
         for (i, (k, v, c)) in rows.iter().enumerate() {
-            p.kv(20.0 + (i % 2) as f32 * 290.0, 150.0 + dy + (i / 2) as f32 * 20.0, k, v, *c);
+            p.kv_grid(20.0 + (i % 2) as f32 * col_step, 150.0 + dy + (i / 2) as f32 * 20.0, col_w, k, v, *c);
         }
         // Report intervals over 0..4·T, one bucket range per physical column, log height.
         let (hx, hy, hw, hh) = (20.0, 256.0 + dy, p.hw(), 170.0);
@@ -709,22 +772,23 @@ impl App {
 
     fn input_right(&self, p: &mut P<'_>, charts_end: f32) {
         let (rx, top) = if p.stacked { (20.0, charts_end + 34.0) } else { (RIGHT_X, 52.0) };
+        let cw = p.cw(rx);
         p.text(rx, top, self.t("Pointers"), 13.0, true, TEXT);
         let mut y = top + 22.0;
-        p.button(rx, y, p.cw(rx), self.t("Auto (first that moves)"), self.choose.is_none(), Action::Pointer(None));
+        p.button(rx, y, cw, self.t("Auto (first that moves)"), self.choose.is_none(), Action::Pointer(None));
         y += 30.0;
         for m in self.mice.iter().take(6) {
             let on = self.choose == Some(m.handle) || (self.choose.is_none() && self.locked == Some(m.handle));
-            p.button(rx, y, p.cw(rx), &m.name, on, Action::Pointer(Some(m.handle)));
+            p.button(rx, y, cw, &m.name, on, Action::Pointer(Some(m.handle)));
             y += 30.0;
         }
         y = y.max(top + 278.0);
         let motion = self.stats.miss.motion_per_report();
         let sustained = self.stats.miss.sustained();
         p.text(rx, y, self.t("Sustained motion"), 12.0, true, TEXT);
-        p.rect(rx, y + 20.0, p.cw(rx), 12.0, PANEL);
-        p.rect(rx, y + 20.0, p.cw(rx) * (motion / 8.0).clamp(0.0, 1.0) as f32, 12.0, if sustained { GOOD } else { WARN });
-        p.rect(rx + 80.0, y + 18.0, 1.0, 16.0, TEXT);
+        p.rect(rx, y + 20.0, cw, 12.0, PANEL);
+        p.rect(rx, y + 20.0, cw * (motion / 8.0).clamp(0.0, 1.0) as f32, 12.0, if sustained { GOOD } else { WARN });
+        p.rect(rx + cw * 0.25, y + 18.0, 1.0, 16.0, TEXT);
         let hint = if self.stats.packets == 0 {
             self.t("Move the mouse in fast circles.")
         } else if sustained {
@@ -738,10 +802,11 @@ impl App {
         let primary = self.bench.primary_label(self.lang);
         let prominent = !self.bench.running();
         if let Some(live) = self.bench.live_label(self.lang) {
-            p.button(rx, yb, HALF_W, primary, prominent, Action::Bench);
-            p.button(rx + p.cw(rx) - HALF_W, yb, HALF_W, live, false, Action::Live);
+            let half_w = ((cw - 10.0) / 2.0).max(20.0);
+            p.button(rx, yb, half_w, primary, prominent, Action::Bench);
+            p.button(rx + cw - half_w, yb, half_w, live, false, Action::Live);
         } else {
-            p.button(rx, yb, p.cw(rx), primary, prominent, Action::Bench);
+            p.button(rx, yb, cw, primary, prominent, Action::Bench);
         }
         let now = qpc_ns();
         let view = self.bench.view(now, self.stats.packets, self.lang);
@@ -753,32 +818,35 @@ impl App {
             BenchTone::Bad => BAD,
         };
         let sy = yb + 34.0;
-        p.rect(rx, sy, p.cw(rx), STRIP_BOX_H, PANEL);
+        p.rect(rx, sy, cw, STRIP_BOX_H, PANEL);
         if let Some(f) = view.progress {
-            p.rect(rx + 1.0, sy + STRIP_BOX_H - 4.0, (p.cw(rx) - 2.0) * f.clamp(0.0, 1.0) as f32, 3.0, tone);
+            p.rect(rx + 1.0, sy + STRIP_BOX_H - 4.0, (cw - 2.0) * f.clamp(0.0, 1.0) as f32, 3.0, tone);
         }
-        p.frame(rx, sy, p.cw(rx), STRIP_BOX_H, tone);
+        p.frame(rx, sy, cw, STRIP_BOX_H, tone);
         let title_c = if view.tone == BenchTone::Muted { TEXT } else { tone };
-        p.text_clip(rx + 8.0, sy + 5.0, p.cw(rx) - STRIP_PAD, &view.title, 11.0, true, title_c);
+        p.text_clip(rx + 8.0, sy + 5.0, cw - STRIP_PAD, &view.title, 11.0, true, title_c);
         let detail_c = if view.tone == BenchTone::Muted { MUTED } else { TEXT };
-        p.text_clip(rx + 8.0, sy + 21.0, p.cw(rx) - STRIP_PAD, &view.detail, 11.0, false, detail_c);
+        p.text_clip(rx + 8.0, sy + 21.0, cw - STRIP_PAD, &view.detail, 11.0, false, detail_c);
         let yb = sy + STRIP_BOX_H + 8.0;
-        p.button(rx, yb, RESET_W, self.t("Reset"), false, Action::Reset);
-        p.button(rx + RESET_W + 10.0, yb, WIDE_W, self.t("Export proof card"), false, Action::Export);
-        let vlabel = if self.validating.is_some() { self.t("Validating…") } else { self.t("Validate online") };
-        p.button(rx, yb + 34.0, p.cw(rx), vlabel, self.validating.is_some() || self.bench.complete(), Action::Validate);
+        let reset_w = (cw * (RESET_W / COL_W)).clamp(40.0, RESET_W);
+        let export_w = (cw - reset_w - 10.0).max(40.0);
+        p.button(rx, yb, reset_w, self.t("Reset"), false, Action::Reset);
+        p.button(rx + reset_w + 10.0, yb, export_w, self.t("Export proof card"), false, Action::Export);
+        let validating = self.is_validating();
+        let vlabel = if validating { self.t("Validating…") } else { self.t("Validate online") };
+        p.button(rx, yb + 34.0, cw, vlabel, validating || self.bench.complete(), Action::Validate);
         // Validation readiness, live: what the run still needs (5 s and 20 000 reports).
         let mut ny = yb + 68.0;
         if let Some((line, c)) = self.readiness() {
-            ny = p.wrap(rx, ny, p.cw(rx), &line, 11.0, c) + 4.0;
+            ny = p.wrap(rx, ny, cw, &line, 11.0, c) + 4.0;
         }
-        p.wrap(rx, ny, p.cw(rx), self.t("Raw input is read on its own high-priority thread. All packets of one wakeup share its QueryPerformanceCounter receipt stamp: a batch is one interval, never lost reports."), 10.0, MUTED);
+        p.wrap(rx, ny, cw, self.t("Raw input is read on its own high-priority thread. All packets of one wakeup share its QueryPerformanceCounter receipt stamp: a batch is one interval, never lost reports."), 10.0, MUTED);
     }
 
     /// The line under `Validate online`: amber with what is missing, green when ready, nothing
     /// once validated or while a request runs.
     fn readiness(&self) -> Option<(String, Rgb)> {
-        if self.validated.is_some() || self.validating.is_some() || self.bench.running() {
+        if self.validated.is_some() || self.is_validating() || self.bench.running() {
             return None;
         }
         let n = self.stats.numbers(qpc_ns().max(self.stats.last_ns));
@@ -820,8 +888,10 @@ impl App {
             (self.t("Key events"), fmt_count(k.events, self.lang), TEXT),
             (self.t("Taps"), fmt_count(k.taps, self.lang), TEXT),
         ];
+        let col_w = ((p.hw() - 20.0) / 2.0).clamp(120.0, 280.0);
+        let col_step = col_w + 20.0;
         for (i, (key, v, c)) in rows.iter().enumerate() {
-            p.kv(20.0 + (i % 2) as f32 * 290.0, 130.0 + (i / 2) as f32 * 20.0, key, v, *c);
+            p.kv_grid(20.0 + (i % 2) as f32 * col_step, 130.0 + (i / 2) as f32 * 20.0, col_w, key, v, *c);
         }
         let mut y = 206.0;
         if let Some(e) = self.keys_error {
@@ -870,7 +940,7 @@ impl App {
         ] {
             ry = p.wrap(rx, ry, p.cw(rx), tip, 11.0, MUTED) + 4.0;
         }
-        p.button(rx, ry + 8.0, RESET_W, self.t("Reset"), false, Action::Reset);
+        p.button(rx, ry + 8.0, RESET_W.min(p.cw(rx)), self.t("Reset"), false, Action::Reset);
         p.wrap(rx, ry + 44.0, p.cw(rx), self.t("Only timings and a key class (KEY, MOD, FN, NAV) are kept, and only while this tab has the focus. No key is ever recorded or exported."), 10.0, MUTED);
     }
 
@@ -892,7 +962,7 @@ impl App {
         let ry = p.wrap(ox, oy + 66.0, p.hw(), self.t("A borderless fullscreen flip-model swap chain presents every refresh for 10 s."), 11.0, MUTED) + 18.0;
         p.text(20.0, ry, self.t("Result"), 13.0, true, TEXT);
         if let Some(e) = &self.proof_err {
-            p.text_clip(20.0, ry + 24.0, p.hw(), &format!("{}: {}", self.t("The proof could not run"), error_summary(self.lang, e)), 12.0, false, BAD);
+            p.wrap(20.0, ry + 24.0, p.hw(), &format!("{}: {}", self.t("The proof could not run"), error_summary(self.lang, e)), 12.0, BAD);
             return;
         }
         let Some(res) = &self.proof else {
@@ -1036,13 +1106,20 @@ impl App {
         if what == 1 {
             self.mice = devices::list_mice();
         }
+        if what == 0 && self.tab != Tab::Input && !self.bench.running() {
+            self.sync_wants_mouse();
+            return;
+        }
         let was_frozen = self.bench.frozen();
         self.pull();
+        self.sync_wants_mouse();
         if self.bench.frozen() && !was_frozen {
             // The input thread locked the run on its 20 000th report.
             self.on_locked();
         }
-        self.invalidate();
+        if what == 1 || self.tab == Tab::Input || self.bench.running() {
+            self.invalidate();
+        }
         if self.tab == Tab::Input || self.bench.running() {
             self.ensure_timer();
         }
@@ -1054,25 +1131,25 @@ impl App {
         // The countdown and the 20 s / 30 s ends run on the clock, also with the mouse still.
         let e = if self.bench.running() { self.with_input(|s| s.tick(qpc_ns())) } else { self.pull(); Effect::None };
         self.bench_effect(e);
+        self.sync_wants_mouse();
         if self.bench.frozen() && !was_frozen && e != Effect::Locked {
             // The input thread locked the run on a report.
             self.on_locked();
         }
         let idle = qpc_ns().saturating_sub(self.last_packet);
-        if idle < 1_000_000_000 || self.bench.running() {
+        if (idle < 1_000_000_000 && self.tab == Tab::Input) || self.bench.running() {
             self.invalidate();
         }
-        if idle >= 1_000_000_000 && !self.bench.running() {
-            // SAFETY: our timer.
-            unsafe { KillTimer(self.hwnd, TIMER_ID) };
-            self.timer_on = false;
-            self.input.shared.ui_ticking.store(false, Ordering::Release);
-            // A packet measured while the timer was being stopped still wakes the window.
-            let before = self.last_packet;
-            self.pull();
-            if self.last_packet != before {
-                self.ensure_timer();
-                self.invalidate();
+        if (idle >= 1_000_000_000 || self.tab != Tab::Input) && !self.bench.running() {
+            self.stop_timer();
+            if self.tab == Tab::Input {
+                // A packet measured while the timer was being stopped still wakes the window.
+                let before = self.last_packet;
+                self.pull();
+                if self.last_packet != before {
+                    self.ensure_timer();
+                    self.invalidate();
+                }
             }
         }
     }
@@ -1084,17 +1161,28 @@ impl App {
                 if t != self.tab {
                     // Nothing is measured across the time keys were not.
                     self.keys.discontinuity();
+                    self.stop_kbd_timer();
                 }
                 self.tab = t;
+                self.sync_wants_mouse();
                 self.accel = sysinfo::mouse_accel();
-                if t != Tab::Input {
-                    self.sys = sysinfo::collect();
+                if t == Tab::Input {
+                    // Pull once so mouse stats measured while off-tab show immediately.
+                    self.pull();
+                } else {
+                    if !self.bench.running() {
+                        self.stop_timer();
+                    }
+                    self.sys = sysinfo::collect(self.hwnd);
                 }
                 self.scroll.y = 0;
+                self.wheel_rem = 0;
             }
             Action::Reset => {
                 self.kbd.reset(&mut self.keys);
+                self.stop_kbd_timer();
                 self.with_input(InputState::restart);
+                self.sync_wants_mouse();
                 self.message = self.input_error.as_deref().map(|e| (error_summary(self.lang, e), true));
                 self.validated = None;
             }
@@ -1103,6 +1191,7 @@ impl App {
             Action::Pointer(h) => {
                 // Another mouse: any run of the old one is cancelled with its numbers.
                 self.with_input(|s| s.choose(h));
+                self.sync_wants_mouse();
                 self.validated = None;
                 self.message = None;
                 self.mice = devices::list_mice();
@@ -1115,13 +1204,19 @@ impl App {
                 });
             }
             Action::Validate => self.start_validation(),
-            Action::StartProof => return After::Proof,
+            Action::StartProof => {
+                if self.proof_running {
+                    return After::None;
+                }
+                self.proof_running = true;
+                return After::Proof;
+            }
         }
         After::None
     }
 
     fn start_validation(&mut self) {
-        if self.validating.is_some() {
+        if self.is_validating() {
             return;
         }
         if self.bench.running() {
@@ -1136,6 +1231,7 @@ impl App {
         // Live: freeze first, so the submitted numbers are exactly what stays on screen.
         if self.bench.live() {
             self.with_input(|s| s.command(BenchCmd::Freeze, qpc_ns()));
+            self.sync_wants_mouse();
         }
         let gen = self.bench.run_gen();
         let sum = self.summary();
@@ -1145,7 +1241,7 @@ impl App {
         let answer = Arc::clone(&self.answer);
         std::thread::spawn(move || {
             let r = validate::run(&mut crate::winhttp::WinHttp, &base, &sum, "Anonymous", &Scrubber::from_env());
-            *answer.lock().unwrap_or_else(|e| e.into_inner()) = Some((gen, r));
+            answer.lock().unwrap_or_else(|e| e.into_inner()).push((gen, r));
             // A bare wakeup: the answer itself stays in Rust-owned memory.
             // SAFETY: posting to a window handle; a closed window only makes the call fail.
             unsafe { PostMessageW(hwnd as HWND, WM_APP_VALIDATED, 0, 0) };
@@ -1157,6 +1253,7 @@ impl App {
         let was_frozen = self.bench.frozen();
         let e = self.with_input(|s| s.command(cmd, qpc_ns()));
         self.bench_effect(e);
+        self.sync_wants_mouse();
         if was_frozen && self.bench.live() {
             // Measuring again: the old permalink no longer describes the numbers.
             self.validated = None;
@@ -1192,12 +1289,17 @@ impl App {
     }
 
     fn on_validated(&mut self, gen: u64, r: Result<Validated, ValidateError>) {
-        self.validating = None;
+        if self.validating == Some(gen) {
+            self.validating = None;
+        }
         self.pull();
         if !crate::input::answer_belongs(gen, &self.bench) {
-            // Reset, Live, a new run or another mouse since: the answer is not about these numbers.
-            self.message = Some((self.t("Validation answer dropped: the numbers changed").to_string(), true));
-            self.invalidate();
+            // Reset, Live, a new run or another mouse since: ignore stale replies while a newer
+            // validation is active or already succeeded.
+            if !self.is_validating() && self.validated.is_none() {
+                self.message = Some((self.t("Validation answer dropped: the numbers changed").to_string(), true));
+                self.invalidate();
+            }
             return;
         }
         match r {
@@ -1244,12 +1346,22 @@ impl App {
                 Some(0)
             }
             WM_DPICHANGED => {
-                self.dpi = (w & 0xffff) as u32;
+                let old_dpi = self.dpi.max(96);
+                let new_dpi = ((w & 0xffff) as u32).max(96);
+                self.dpi = new_dpi;
                 DPI.store(self.dpi, Ordering::Relaxed);
+                self.scroll.y = ((i64::from(self.scroll.y) * i64::from(new_dpi) + i64::from(old_dpi) / 2) / i64::from(old_dpi)) as i32;
+                self.wheel_rem = 0;
                 // SAFETY: lParam of WM_DPICHANGED points to the suggested window rectangle; the
                 // icons are reloaded for the new DPI.
                 *after = After::SetPos(unsafe { *(l as *const RECT) });
                 unsafe { crate::dress_window(self.hwnd) };
+                let (mw, mh, mhz) = sysinfo::display_mode(self.hwnd);
+                if mw > 0 {
+                    self.sys.width = mw;
+                    self.sys.height = mh;
+                    self.sys.refresh_hz = mhz;
+                }
                 self.invalidate();
                 Some(0)
             }
@@ -1266,6 +1378,15 @@ impl App {
             }
             WM_TIMER if w == TIMER_ID => {
                 self.on_timer();
+                Some(0)
+            }
+            WM_TIMER if w == KBD_TIMER_ID => {
+                if self.kbd_dirty {
+                    self.kbd_dirty = false;
+                    self.invalidate();
+                } else {
+                    self.stop_kbd_timer();
+                }
                 Some(0)
             }
             WM_LBUTTONDOWN => {
@@ -1306,19 +1427,26 @@ impl App {
             WM_MOUSEWHEEL => {
                 let delta = ((w >> 16) & 0xffff) as i16 as i32;
                 let step = self.wheel.notch_px(s, self.scroll.page_h());
-                if self.scroll.scroll_by(-delta * step / 120) {
+                let dy = crate::scroll::wheel_step(&mut self.wheel_rem, delta, step);
+                if dy != 0 && self.scroll.scroll_by(dy) {
                     self.invalidate();
                 }
                 Some(0)
             }
             // Keys, stamped on receipt: only while the window is in the foreground (no input
-            // sink) and only on the Keyboard tab. The input still goes to DefWindowProc.
+            // sink) and only on the Keyboard tab. Repaints are coalesced on a 50 ms timer so full
+            // GDI paints never stall the message loop between rapid-trigger transitions.
             WM_INPUT => {
                 let t = qpc_ns();
                 if self.tab == Tab::Keyboard {
                     if let Some(k) = devices::read_key(l) {
                         if self.kbd.on_key(&mut self.keys, k.device, t, k.code, KeyClass::of_vk(k.vkey), k.down) {
-                            self.invalidate();
+                            self.kbd_dirty = true;
+                            if !self.kbd_timer_on {
+                                // SAFETY: our window.
+                                unsafe { SetTimer(self.hwnd, KBD_TIMER_ID, 50, null()) };
+                                self.kbd_timer_on = true;
+                            }
                         }
                     }
                 }
@@ -1336,7 +1464,15 @@ impl App {
                 self.keys.discontinuity();
                 None
             }
-            // On the Keyboard tab every key is a measurement, never a shortcut.
+            // On the Keyboard tab every key is a measurement, never a shortcut or system-menu
+            // trigger (except Alt+F4 so the user can always close the window).
+            WM_SYSKEYDOWN | WM_SYSKEYUP if self.tab == Tab::Keyboard => {
+                if w == VK_F4 && (l & (1 << 29)) != 0 {
+                    None
+                } else {
+                    Some(0)
+                }
+            }
             WM_KEYDOWN if self.tab == Tab::Keyboard => Some(0),
             WM_KEYDOWN => {
                 let step = (WHEEL_STEP * s).round() as i32;
@@ -1369,9 +1505,12 @@ impl App {
                 Some(0)
             }
             WM_APP_VALIDATED => {
-                // The wakeup carries nothing; the answer waits in `self.answer`.
-                let a = self.answer.lock().unwrap_or_else(|e| e.into_inner()).take();
-                if let Some((gen, r)) = a {
+                // The wakeup carries nothing; pending answers wait in `self.answer`.
+                let pending: Vec<_> = {
+                    let mut guard = self.answer.lock().unwrap_or_else(|e| e.into_inner());
+                    std::mem::take(&mut *guard)
+                };
+                for (gen, r) in pending {
                     self.on_validated(gen, r);
                 }
                 Some(0)
@@ -1500,14 +1639,37 @@ pub unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
             ReleaseCapture();
         }
         After::Proof => {
-            let period = APP.with(|a| a.borrow().as_ref().map_or(16_666_667, App::period_ns));
-            let res = crate::d3d::run(period);
-            APP.with(|a| {
-                if let Some(app) = a.borrow_mut().as_mut() {
-                    app.proof_done(res);
+            let period = APP.with(|a| {
+                let mut g = a.borrow_mut();
+                if let Some(app) = g.as_mut() {
+                    let (mw, mh, mhz) = sysinfo::display_mode(hwnd);
+                    if mw > 0 {
+                        app.sys.width = mw;
+                        app.sys.height = mh;
+                        app.sys.refresh_hz = mhz;
+                    }
+                    app.period_ns()
+                } else {
+                    16_666_667
                 }
             });
-            SetForegroundWindow(hwnd);
+            EnableWindow(hwnd, 0);
+            let res = crate::d3d::run(hwnd, period);
+            let alive = IsWindow(hwnd) != 0;
+            if alive {
+                EnableWindow(hwnd, 1);
+            }
+            APP.with(|a| {
+                if let Some(app) = a.borrow_mut().as_mut() {
+                    app.proof_running = false;
+                    if alive {
+                        app.proof_done(res);
+                    }
+                }
+            });
+            if alive {
+                SetForegroundWindow(hwnd);
+            }
         }
     }
     match r {

@@ -6,6 +6,7 @@ license.workspace = true
 authors.workspace = true
 
 [dependencies]
+nfua-ui = { path = "../../crates/nfua-ui" }
 nfua-common-rs = { path = "../../crates/nfua-common-rs" }
 image.workspace = true
 libc.workspace = true

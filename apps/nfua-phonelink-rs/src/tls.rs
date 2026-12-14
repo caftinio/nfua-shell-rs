@@ -22,6 +22,9 @@ use crate::model;
 const SSL_FILETYPE_PEM: c_int = 1;
 const SSL_VERIFY_PEER: c_int = 0x01;
 const SSL_VERIFY_FAIL_IF_NO_PEER_CERT: c_int = 0x02;
+const SSL_CTRL_SET_MIN_PROTO_VERSION: c_int = 123;
+const TLS1_2_VERSION: libc::c_long = 0x0303;
+const TLS_HANDSHAKE_DEADLINE: std::time::Duration = std::time::Duration::from_secs(15);
 pub const SSL_ERROR_WANT_READ: c_int = 2;
 pub const SSL_ERROR_WANT_WRITE: c_int = 3;
 const SSL_ERROR_ZERO_RETURN: c_int = 6;
@@ -42,6 +45,7 @@ struct OpenSslFns {
     tls_client_method: unsafe extern "C" fn() -> *const c_void,
     ctx_new: unsafe extern "C" fn(*const c_void) -> *mut c_void,
     ctx_free: unsafe extern "C" fn(*mut c_void),
+    ctx_ctrl: unsafe extern "C" fn(*mut c_void, c_int, libc::c_long, *mut c_void) -> libc::c_long,
     ctx_use_cert_file: unsafe extern "C" fn(*mut c_void, *const c_char, c_int) -> c_int,
     ctx_use_key_file: unsafe extern "C" fn(*mut c_void, *const c_char, c_int) -> c_int,
     ctx_set_verify: unsafe extern "C" fn(*mut c_void, c_int, Option<VerifyCb>),
@@ -127,6 +131,11 @@ fn openssl() -> Result<&'static OpenSslFns, String> {
                     unsafe extern "C" fn(*const c_void) -> *mut c_void
                 ),
                 ctx_free: sym!(ssl_h, c"SSL_CTX_free", unsafe extern "C" fn(*mut c_void)),
+                ctx_ctrl: sym!(
+                    ssl_h,
+                    c"SSL_CTX_ctrl",
+                    unsafe extern "C" fn(*mut c_void, c_int, libc::c_long, *mut c_void) -> libc::c_long
+                ),
                 ctx_use_cert_file: sym!(
                     ssl_h,
                     c"SSL_CTX_use_certificate_file",
@@ -505,6 +514,15 @@ unsafe impl Send for TlsStream {}
 
 impl TlsStream {
     fn setup(stream: TcpStream, bundle: &CertBundle, is_server: bool) -> Result<Self, String> {
+        Self::setup_with_timeout(stream, bundle, is_server, TLS_HANDSHAKE_DEADLINE)
+    }
+
+    pub(crate) fn setup_with_timeout(
+        stream: TcpStream,
+        bundle: &CertBundle,
+        is_server: bool,
+        timeout: std::time::Duration,
+    ) -> Result<Self, String> {
         let fns = openssl()?;
         let cert_c = CString::new(bundle.cert_path.to_string_lossy().as_bytes())
             .map_err(|_| "invalid cert path".to_string())?;
@@ -520,6 +538,10 @@ impl TlsStream {
             let ctx = (fns.ctx_new)(method);
             if ctx.is_null() {
                 return Err("SSL_CTX_new failed".into());
+            }
+            if (fns.ctx_ctrl)(ctx, SSL_CTRL_SET_MIN_PROTO_VERSION, TLS1_2_VERSION, std::ptr::null_mut()) != 1 {
+                (fns.ctx_free)(ctx);
+                return Err("SSL_CTX_set_min_proto_version(TLS1.2) failed".into());
             }
             if (fns.ctx_use_cert_file)(ctx, cert_c.as_ptr(), SSL_FILETYPE_PEM) != 1 {
                 (fns.ctx_free)(ctx);
@@ -541,23 +563,70 @@ impl TlsStream {
                 (fns.ctx_free)(ctx);
                 return Err("SSL_new failed".into());
             }
-            if (fns.ssl_set_fd)(ssl, stream.as_raw_fd()) != 1 {
+            let raw_fd = stream.as_raw_fd();
+            if (fns.ssl_set_fd)(ssl, raw_fd) != 1 {
                 (fns.ssl_free)(ssl);
                 (fns.ctx_free)(ctx);
                 return Err("SSL_set_fd failed".into());
             }
 
-            let rc = if is_server {
-                (fns.ssl_accept)(ssl)
-            } else {
-                (fns.ssl_connect)(ssl)
-            };
-            if rc != 1 {
+            // Enforce a strict total wall-clock deadline across non-blocking TLS handshake rounds.
+            let _ = stream.set_nonblocking(true);
+            let deadline = std::time::Instant::now() + timeout;
+            loop {
+                let rc = if is_server {
+                    (fns.ssl_accept)(ssl)
+                } else {
+                    (fns.ssl_connect)(ssl)
+                };
+                if rc == 1 {
+                    break;
+                }
                 let err = (fns.ssl_get_error)(ssl, rc);
-                (fns.ssl_free)(ssl);
-                (fns.ctx_free)(ctx);
-                return Err(format!("TLS handshake failed (SSL_get_error={err})"));
+                let events = match err {
+                    SSL_ERROR_WANT_READ => libc::POLLIN,
+                    SSL_ERROR_WANT_WRITE => libc::POLLOUT,
+                    _ => {
+                        (fns.ssl_free)(ssl);
+                        (fns.ctx_free)(ctx);
+                        return Err(format!("TLS handshake failed (SSL_get_error={err})"));
+                    }
+                };
+                let now = std::time::Instant::now();
+                if now >= deadline {
+                    (fns.ssl_free)(ssl);
+                    (fns.ctx_free)(ctx);
+                    return Err("TLS handshake timed out".into());
+                }
+                let rem_ms = (deadline - now).as_millis().clamp(1, i32::MAX as u128) as libc::c_int;
+                let mut pfd = libc::pollfd {
+                    fd: raw_fd,
+                    events,
+                    revents: 0,
+                };
+                let prc = libc::poll(&mut pfd, 1, rem_ms);
+                if prc == 0 {
+                    (fns.ssl_free)(ssl);
+                    (fns.ctx_free)(ctx);
+                    return Err("TLS handshake timed out".into());
+                }
+                if prc < 0 {
+                    if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    (fns.ssl_free)(ssl);
+                    (fns.ctx_free)(ctx);
+                    return Err("TLS handshake poll failed".into());
+                }
+                if (pfd.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL)) != 0
+                    && (pfd.revents & events) == 0
+                {
+                    (fns.ssl_free)(ssl);
+                    (fns.ctx_free)(ctx);
+                    return Err("TLS handshake peer closed".into());
+                }
             }
+            let _ = stream.set_nonblocking(false);
 
             let peer_x509 = (fns.ssl_get_peer_cert)(ssl);
             if peer_x509.is_null() {
@@ -568,6 +637,12 @@ impl TlsStream {
             }
             let (peer_cert_der, peer_spki_der, peer_cn) = extract_x509_info(fns, peer_x509);
             (fns.x509_free)(peer_x509);
+            if peer_cert_der.is_empty() || peer_spki_der.is_empty() {
+                (fns.ssl_shutdown)(ssl);
+                (fns.ssl_free)(ssl);
+                (fns.ctx_free)(ctx);
+                return Err("peer certificate missing DER or SPKI".into());
+            }
 
             Ok(Self {
                 ssl,
@@ -592,6 +667,10 @@ impl TlsStream {
 
     pub fn raw_fd(&self) -> RawFd {
         self.stream.as_raw_fd()
+    }
+
+    pub fn local_addr(&self) -> io::Result<std::net::SocketAddr> {
+        self.stream.local_addr()
     }
 
     pub fn set_nonblocking(&self, nb: bool) -> io::Result<()> {
@@ -789,6 +868,34 @@ mod tests {
             assert_eq!(b.cert_der, bundles[0].cert_der, "all concurrent callers must converge on one cert");
             assert_eq!(b.fingerprint, bundles[0].fingerprint);
         }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_tls_handshake_wall_clock_deadline_aborts_silent_peer() {
+        let dir = std::env::temp_dir().join(format!("nfua-pl-tls-deadline-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let id = model::new_device_id();
+        let bundle = ensure_identity_cert(&dir, &id).unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let holder = std::thread::spawn(move || {
+            // Accept and stay silent without sending TLS ClientHello/ServerHello.
+            let _silent = listener.accept().unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(600));
+        });
+        let cli = TcpStream::connect(addr).unwrap();
+        let t0 = std::time::Instant::now();
+        let res = TlsStream::setup_with_timeout(
+            cli,
+            &bundle,
+            false,
+            std::time::Duration::from_millis(150),
+        );
+        assert!(res.is_err(), "silent peer must time out at handshake deadline");
+        assert!(t0.elapsed() < std::time::Duration::from_millis(500));
+        let _ = holder.join();
         let _ = fs::remove_dir_all(&dir);
     }
 }

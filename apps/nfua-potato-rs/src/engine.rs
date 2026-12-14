@@ -393,7 +393,7 @@ fn derive_app_key(comm: &str, argv: &[String]) -> String {
     if lower.contains("telegram") {
         return "telegram".into();
     }
-    // Some CLIs run as a version-named binary (`…/<tool>/versions/<x.y.z>`): match the path too.
+    // The CLI runs as a version-named binary (`…/claude/versions/2.1.330`): match the path too.
     if lower.contains("claude")
         || lower.starts_with("cowork-")
         || argv.first().is_some_and(|a| a.contains("/claude/versions/"))

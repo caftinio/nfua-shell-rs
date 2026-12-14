@@ -43,12 +43,13 @@ use nfua_common_rs::cli::{self, KeyTable};
 use nfua_common_rs::clipboard::ClipboardManager;
 use nfua_common_rs::config::{self, FileSig};
 use nfua_common_rs::dialogs;
+use nfua_common_rs::glass::{GlassConfig, GlassLiveMode, GlassStrength};
 use nfua_common_rs::inotify::FileWatcher;
 use nfua_common_rs::ipc::{self, AskResult, InstanceLock, LineServer};
 use nfua_common_rs::modern_ui::ModernPaletteId;
-use nfua_common_rs::monitor_scale::ScaleMode;
+use nfua_common_rs::monitor_scale::{self, ScaleChange, ScaleMode, WindowScale};
 use nfua_common_rs::paths::{self, XdgKind};
-use nfua_common_rs::shm_surface::{self, detect_scale_strict, PhysicalKeys, ShmSurface, XK_ESCAPE};
+use nfua_common_rs::shm_surface::{self, PhysicalKeys, ShmSurface, XK_ESCAPE};
 use nfua_common_rs::text::{FontRole, TextEngine, TextMode};
 use nfua_common_rs::theme::{self, FontSmoothing, ThemeMode, UiStyle};
 use nfua_common_rs::wheel::WheelCoalescer;
@@ -273,9 +274,11 @@ struct AppState {
     apps_light: bool,
     custom_colour_mode: bool,
     ui_style: UiStyle,
+    glass_cfg: GlassConfig,
     modern_palette: ModernPaletteId,
     accent_hex: String,
     palette_target: String,
+    pending_custom_color: bool,
     icon_style: String,
     home_layout: String,
     show_details: bool,
@@ -395,6 +398,7 @@ impl AppState {
         let shell_light = th.shell_mode == ThemeMode::Light;
         let apps_light = th.apps_mode == ThemeMode::Light;
         let ui_style = backends::read_ui_style();
+        let glass_cfg = backends::read_glass_config();
         let modern_palette = backends::read_modern_palette();
         let icon_style = backends::own_read_str("icon_style", "line");
         let home_layout = backends::own_read_str("home_layout", "stacked");
@@ -450,9 +454,11 @@ impl AppState {
             apps_light,
             custom_colour_mode: shell_light != apps_light,
             ui_style,
+            glass_cfg,
             modern_palette,
             accent_hex: th.accent,
             palette_target: "accent".into(),
+            pending_custom_color: false,
             icon_style,
             home_layout,
             show_details,
@@ -943,12 +949,33 @@ impl AppState {
         };
     }
 
+    /// Adapt pixel-denominated scroll offsets and transient pointer/dropdown state on a live
+    /// per-monitor DPI transition (`WindowScale::on_event`), preserving current page & history.
+    fn on_scale_change(&mut self, ch: ScaleChange) {
+        if self.scroll_y > 0 {
+            self.scroll_y = monitor_scale::convert_len(self.scroll_y, ch.old, ch.new).max(0);
+        }
+        if self.sidebar_scroll_y > 0 {
+            self.sidebar_scroll_y =
+                monitor_scale::convert_len(self.sidebar_scroll_y, ch.old, ch.new).max(0);
+        }
+        self.open_dropdown = None;
+        self.dd_ui = dropdown::DropdownUi::default();
+        self.armed_hit = None;
+        self.hover_id = None;
+        self.dragging_slider = None;
+        self.dragging_scrollbar = None;
+        self.dragging_sidebar_scrollbar = None;
+        self.dragging_lang_scrollbar = None;
+    }
+
     fn refresh_live(&mut self) {
         let th = theme::current_theme();
         self.shell_light = th.shell_mode == ThemeMode::Light;
         self.apps_light = th.apps_mode == ThemeMode::Light;
         self.custom_colour_mode = self.shell_light != self.apps_light;
         self.ui_style = backends::read_ui_style();
+        self.glass_cfg = backends::read_glass_config();
         self.modern_palette = backends::read_modern_palette();
         self.accent_hex = th.accent;
         self.icon_style = backends::own_read_str("icon_style", "line");
@@ -2153,6 +2180,11 @@ impl AppState {
         let _ = backends::write_ui_style(style);
     }
 
+    fn apply_glass_config(&mut self, cfg: GlassConfig) {
+        self.glass_cfg = cfg;
+        let _ = backends::write_glass_config(cfg);
+    }
+
     fn apply_modern_palette(&mut self, palette: ModernPaletteId) {
         self.modern_palette = palette;
         let _ = backends::write_modern_palette(palette);
@@ -2165,6 +2197,15 @@ impl AppState {
         m.insert("show_details".into(), json!(self.show_details));
         m.insert("ui_style".into(), json!(self.ui_style.as_str()));
         m.insert("modern_palette".into(), json!(self.modern_palette.as_str()));
+        m.insert("glass_enabled".into(), json!(self.glass_cfg.glass_enabled));
+        m.insert(
+            "glass_strength".into(),
+            json!(self.glass_cfg.glass_strength.as_str()),
+        );
+        m.insert(
+            "glass_live_wallpaper".into(),
+            json!(self.glass_cfg.glass_live_wallpaper.as_str()),
+        );
         m
     }
 
@@ -2202,6 +2243,28 @@ impl AppState {
                         .ok_or_else(|| format!("modern_palette: invalid value {s:?}"))?;
                     self.modern_palette = parsed;
                     backends::write_modern_palette(parsed)?;
+                }
+            }
+            "glass_enabled" => {
+                if let Some(b) = val.as_bool() {
+                    self.glass_cfg.glass_enabled = b;
+                    backends::write_glass_config(self.glass_cfg)?;
+                }
+            }
+            "glass_strength" => {
+                if let Some(s) = val.as_str() {
+                    let parsed = GlassStrength::from_str_opt(s)
+                        .ok_or_else(|| format!("glass_strength: invalid value {s:?}"))?;
+                    self.glass_cfg.glass_strength = parsed;
+                    backends::write_glass_config(self.glass_cfg)?;
+                }
+            }
+            "glass_live_wallpaper" => {
+                if let Some(s) = val.as_str() {
+                    let parsed = GlassLiveMode::from_str_opt(s)
+                        .ok_or_else(|| format!("glass_live_wallpaper: invalid value {s:?}"))?;
+                    self.glass_cfg.glass_live_wallpaper = parsed;
+                    backends::write_glass_config(self.glass_cfg)?;
                 }
             }
             _ => return Err(format!("unknown key {key}")),
@@ -2604,6 +2667,7 @@ fn paint_state(
         apps_light: st.apps_light,
         custom_colour_mode: st.custom_colour_mode,
         ui_style: st.ui_style,
+        glass_cfg: st.glass_cfg,
         modern_palette: st.modern_palette,
         accent_hex: &st.accent_hex,
         palette_target: &st.palette_target,
@@ -3598,6 +3662,44 @@ fn handle_click(
             return true;
         }
     }
+    if id == "glass_enabled:toggle" {
+        let mut next = st.glass_cfg;
+        next.glass_enabled = !next.glass_enabled;
+        st.apply_glass_config(next);
+        st.status_banner = if next.glass_enabled {
+            "Glass Transparency enabled.".into()
+        } else {
+            "Glass Transparency disabled.".into()
+        };
+        return true;
+    }
+    if let Some(s_val) = id.strip_prefix("glass_strength:") {
+        if let Some(strength) = GlassStrength::from_str_opt(s_val) {
+            let mut next = st.glass_cfg;
+            next.glass_strength = strength;
+            st.apply_glass_config(next);
+            st.status_banner = match strength {
+                GlassStrength::Subtle => "Glass Style set to Subtle.".into(),
+                GlassStrength::Balanced => "Glass Style set to Balanced.".into(),
+                GlassStrength::Frosted => "Glass Style set to Frosted.".into(),
+            };
+            return true;
+        }
+    }
+    if let Some(l_val) = id.strip_prefix("glass_live:") {
+        if let Some(live) = GlassLiveMode::from_str_opt(l_val) {
+            let mut next = st.glass_cfg;
+            next.glass_live_wallpaper = live;
+            st.apply_glass_config(next);
+            st.status_banner = match live {
+                GlassLiveMode::Live144Hz => "Live Wallpaper Glass set to 144 Hz Live.".into(),
+                GlassLiveMode::StaticSnapshot => {
+                    "Live Wallpaper Glass set to Static Snapshot.".into()
+                }
+            };
+            return true;
+        }
+    }
     if let Some(pal_s) = id.strip_prefix("modern_palette:") {
         if pal_s == "studio" {
             st.status_banner = backends::spawn_external("nfua-studio", &["--page", "presets"]);
@@ -3624,6 +3726,10 @@ fn handle_click(
             apply_taskbar_colour(hex);
             st.status_banner = format!("Taskbar tint set to {hex}");
         }
+        return true;
+    }
+    if id == "accent_custom" {
+        st.pending_custom_color = true;
         return true;
     }
     if id == "accent_reset" {
@@ -6079,7 +6185,21 @@ fn run_gui(
             return 1;
         }
     };
-    let scale = detect_scale_strict(Some(&conn), screen_num);
+    let (def_w, def_h, min_w, min_h, geom_key) = if is_classic {
+        (CLASSIC_W, CLASSIC_H, 720, 420, "classic-system")
+    } else {
+        (FIRST_W, FIRST_H, 500, 400, "main")
+    };
+    let geom_store = WindowGeomStore::for_app("settings").ok();
+    let saved_centre = if shot_path.is_some() {
+        None
+    } else {
+        geom_store
+            .as_ref()
+            .and_then(|gs| gs.load(geom_key, 1.0))
+            .map(|g| (g.x + g.w as i32 / 2, g.y + g.h as i32 / 2))
+    };
+    let mut scale = WindowScale::guess(&conn, screen_num, saved_centre);
     let mut pkeys = PhysicalKeys::from_connection(&conn);
     // Layout-aware text input (Ukrainian group, AltGr, Caps Lock) for the search box and text
     // fields; shortcuts keep using the physical group-0 keys above.
@@ -6087,17 +6207,11 @@ fn run_gui(
     let mut text_keys = xkb::CoreKeymap::from_connection(&conn);
     let mut level3 = xkb::level3_mask(&conn, &text_keys);
 
-    let (def_w, def_h, min_w, min_h, geom_key) = if is_classic {
-        (CLASSIC_W, CLASSIC_H, 720, 420, "classic-system")
-    } else {
-        (FIRST_W, FIRST_H, 500, 400, "main")
-    };
     let def_pw = ((def_w as f32) * scale).round() as u32;
     let def_ph = ((def_h as f32) * scale).round() as u32;
-    let min_pw = ((min_w as f32) * scale).round() as u32;
-    let min_ph = ((min_h as f32) * scale).round() as u32;
+    let mut min_pw = ((min_w as f32) * scale).round() as u32;
+    let mut min_ph = ((min_h as f32) * scale).round() as u32;
 
-    let geom_store = WindowGeomStore::for_app("settings").ok();
     let saved = if shot_path.is_some() {
         SavedGeom::new(80, 60, def_pw, def_ph, false, scale)
     } else {
@@ -6122,6 +6236,7 @@ fn run_gui(
         None,
         EventMask::EXPOSURE
             | EventMask::STRUCTURE_NOTIFY
+            | EventMask::PROPERTY_CHANGE
             | EventMask::KEY_PRESS
             | EventMask::BUTTON_PRESS
             | EventMask::BUTTON_RELEASE
@@ -6137,6 +6252,7 @@ fn run_gui(
     let gc = win_ctx.gc;
     let depth = win_ctx.depth;
     let wm_delete = win_ctx.wm_delete_window;
+    let mut win_scale = WindowScale::attach(&conn, root, win, scale);
 
     let wake = WakePipe::new();
     let wake_r = wake.as_ref().map(|w| w.read_fd).unwrap_or(-1);
@@ -6361,6 +6477,23 @@ fn run_gui(
         // 2. Drain X11 events (coalescing MotionNotify to eliminate hover/drag flicker!)
         let mut last_motion: Option<(i32, i32)> = None;
         while let Some(ev) = queued_ev.take().or_else(|| conn.poll_for_event().ok().flatten()) {
+            // Moved to a monitor of another scale: rebuild cursors, min-size hints, icons,
+            // scroll offsets, and repaint at the new DPI; WM's ConfigureNotify brings the new size.
+            if let Some(ch) = win_scale.on_event(&conn, &ev) {
+                scale = ch.new;
+                min_pw = ((min_w as f32) * scale).round().max(1.0) as u32;
+                min_ph = ((min_h as f32) * scale).round().max(1.0) as u32;
+                window_geom::apply_min_size_hints(&conn, win, min_pw, min_ph);
+                cursors.release(&conn);
+                cursors = CursorManager::new(&conn, screen_num, scale);
+                assets.clear_icons();
+                state.on_scale_change(ch);
+                need_repaint = true;
+                if matches!(ev, Event::ConfigureNotify(_)) {
+                    queued_ev = Some(ev);
+                }
+                break;
+            }
             match ev {
                 Event::MappingNotify(m) if m.request != Mapping::POINTER => {
                     pkeys = PhysicalKeys::from_connection(&conn);
@@ -6837,6 +6970,52 @@ fn run_gui(
             }
         }
 
+        if state.pending_custom_color {
+            state.pending_custom_color = false;
+            let mut tok = nfua_common_rs::modern_ui::ModernTokens::for_palette(
+                nfua_common_rs::modern_ui::current_palette_id(),
+                state.apps_light,
+                &state.accent_hex,
+            );
+            tok.apply_overrides(&nfua_common_rs::modern_ui::current_custom_colors());
+            if theme::effective_ui_style("nfua-settings") == theme::UiStyle::Classic {
+                tok.r_window = 0;
+                tok.r_card = 0;
+                tok.r_input = 0;
+                tok.r_tile = 0;
+                tok.r_pill = 0;
+            }
+            let init_hex = state.accent_hex.clone();
+            let title = l10n::tr_for(&state.active_locale, "Custom color...");
+            let mut repaint_cb = || {
+                let _ = surface.present(&conn, win, gc, depth);
+                let _ = conn.flush();
+            };
+            if let Some(hex) = nfua_common_rs::color_picker::show_color_picker_dialog(
+                &conn,
+                screen_num,
+                win,
+                &mut text,
+                scale,
+                title,
+                &init_hex,
+                &tok,
+                &mut repaint_cb,
+            ) {
+                if state.palette_target == "accent" {
+                    state.accent_hex = hex;
+                    state.apply_theme_write();
+                } else if state.palette_target == "frames" {
+                    apply_frames_colour(&hex);
+                    state.status_banner = format!("Window frames colour set to {hex}");
+                } else if state.palette_target == "taskbar" {
+                    apply_taskbar_colour(&hex);
+                    state.status_banner = format!("Taskbar tint set to {hex}");
+                }
+            }
+            need_repaint = true;
+        }
+
         // Keep live PageWatcher synced with the active page's bound config files
         page_watcher.sync_mode(state.mode, &state.page_items);
 
@@ -7011,6 +7190,7 @@ fn handle_cli_hooks(args: &[String], is_classic: bool) -> Option<i32> {
                         let th = theme::current_theme();
                         let style = backends::read_ui_style();
                         let palette = backends::read_modern_palette();
+                        let gcfg = backends::read_glass_config();
                         let mut m = Map::new();
                         m.insert("running".into(), json!(false));
                         m.insert("visible".into(), json!(false));
@@ -7027,12 +7207,19 @@ fn handle_cli_hooks(args: &[String], is_classic: bool) -> Option<i32> {
                         );
                         m.insert("ui_style".into(), json!(style.as_str()));
                         m.insert("modern_palette".into(), json!(palette.as_str()));
+                        m.insert("glass_enabled".into(), json!(gcfg.glass_enabled));
+                        m.insert("glass_strength".into(), json!(gcfg.glass_strength.as_str()));
+                        m.insert(
+                            "glass_live_wallpaper".into(),
+                            json!(gcfg.glass_live_wallpaper.as_str()),
+                        );
                         m.insert("has_light".into(), json!(true));
                         m
                     },
                     || ipc::lock_pid(app_id),
                 );
                 if let Some(Value::Object(settings)) = st.get_mut("settings") {
+                    let gcfg = backends::read_glass_config();
                     settings.insert(
                         "ui_style".into(),
                         json!(backends::read_ui_style().as_str()),
@@ -7040,6 +7227,12 @@ fn handle_cli_hooks(args: &[String], is_classic: bool) -> Option<i32> {
                     settings.insert(
                         "modern_palette".into(),
                         json!(backends::read_modern_palette().as_str()),
+                    );
+                    settings.insert("glass_enabled".into(), json!(gcfg.glass_enabled));
+                    settings.insert("glass_strength".into(), json!(gcfg.glass_strength.as_str()));
+                    settings.insert(
+                        "glass_live_wallpaper".into(),
+                        json!(gcfg.glass_live_wallpaper.as_str()),
                     );
                 }
                 println!(
@@ -7049,23 +7242,36 @@ fn handle_cli_hooks(args: &[String], is_classic: bool) -> Option<i32> {
                 );
                 return Some(cli::OK);
             }
-            "--get" if rest.len() == 1 && matches!(rest[0].as_str(), "ui_style" | "modern_palette") => {
+            "--get"
+                if rest.len() == 1
+                    && matches!(
+                        rest[0].as_str(),
+                        "ui_style"
+                            | "modern_palette"
+                            | "glass_enabled"
+                            | "glass_strength"
+                            | "glass_live_wallpaper"
+                    ) =>
+            {
                 let key = rest[0].as_str();
                 let fallback = || match key {
-                    "ui_style" => backends::read_ui_style().as_str(),
-                    _ => backends::read_modern_palette().as_str(),
+                    "ui_style" => json!(backends::read_ui_style().as_str()),
+                    "modern_palette" => json!(backends::read_modern_palette().as_str()),
+                    "glass_enabled" => json!(backends::read_glass_config().glass_enabled),
+                    "glass_strength" => json!(backends::read_glass_config().glass_strength.as_str()),
+                    _ => json!(backends::read_glass_config().glass_live_wallpaper.as_str()),
                 };
                 match ipc::ask(&sock, &format!("GET {key}"), Duration::from_millis(800)) {
                     AskResult::Reply(r) if r.starts_with("OK") => {
                         let tail = r[2..].trim();
                         if tail.is_empty() {
-                            println!("\"{}\"", fallback());
+                            println!("{}", serde_json::to_string(&fallback()).unwrap_or_else(|_| "null".into()));
                         } else {
                             println!("{tail}");
                         }
                     }
                     _ => {
-                        println!("\"{}\"", fallback());
+                        println!("{}", serde_json::to_string(&fallback()).unwrap_or_else(|_| "null".into()));
                     }
                 }
                 return Some(cli::OK);
@@ -7073,9 +7279,13 @@ fn handle_cli_hooks(args: &[String], is_classic: bool) -> Option<i32> {
             "--set" => {
                 let multi = rest.len() >= 2 && rest.iter().all(|a| a.contains('='));
                 if multi
-                    && rest
-                        .iter()
-                        .any(|a| a.starts_with("ui_style=") || a.starts_with("modern_palette="))
+                    && rest.iter().any(|a| {
+                        a.starts_with("ui_style=")
+                            || a.starts_with("modern_palette=")
+                            || a.starts_with("glass_enabled=")
+                            || a.starts_with("glass_strength=")
+                            || a.starts_with("glass_live_wallpaper=")
+                    })
                 {
                     let mut pairs = Map::new();
                     for arg in rest {
@@ -7116,6 +7326,37 @@ fn handle_cli_hooks(args: &[String], is_classic: bool) -> Option<i32> {
                                         if let Err(e) = backends::write_modern_palette(p) {
                                             eprintln!(
                                                 "{app_id}: cannot write modern_palette: {e}"
+                                            );
+                                            return Some(cli::REFUSED);
+                                        }
+                                    }
+                                } else if k == "glass_enabled" {
+                                    if let Some(b) = v.as_bool() {
+                                        let mut g = backends::read_glass_config();
+                                        g.glass_enabled = b;
+                                        if let Err(e) = backends::write_glass_config(g) {
+                                            eprintln!("{app_id}: cannot write glass_enabled: {e}");
+                                            return Some(cli::REFUSED);
+                                        }
+                                    }
+                                } else if k == "glass_strength" {
+                                    if let Some(s) = v.as_str().and_then(GlassStrength::from_str_opt)
+                                    {
+                                        let mut g = backends::read_glass_config();
+                                        g.glass_strength = s;
+                                        if let Err(e) = backends::write_glass_config(g) {
+                                            eprintln!("{app_id}: cannot write glass_strength: {e}");
+                                            return Some(cli::REFUSED);
+                                        }
+                                    }
+                                } else if k == "glass_live_wallpaper" {
+                                    if let Some(m) = v.as_str().and_then(GlassLiveMode::from_str_opt)
+                                    {
+                                        let mut g = backends::read_glass_config();
+                                        g.glass_live_wallpaper = m;
+                                        if let Err(e) = backends::write_glass_config(g) {
+                                            eprintln!(
+                                                "{app_id}: cannot write glass_live_wallpaper: {e}"
                                             );
                                             return Some(cli::REFUSED);
                                         }
@@ -7172,8 +7413,30 @@ fn handle_cli_hooks(args: &[String], is_classic: bool) -> Option<i32> {
                                 .strip_prefix("modern_palette=")
                                 .map(|v| ("modern_palette", v))
                         })
+                        .or_else(|| {
+                            rest[0]
+                                .strip_prefix("glass_enabled=")
+                                .map(|v| ("glass_enabled", v))
+                        })
+                        .or_else(|| {
+                            rest[0]
+                                .strip_prefix("glass_strength=")
+                                .map(|v| ("glass_strength", v))
+                        })
+                        .or_else(|| {
+                            rest[0]
+                                .strip_prefix("glass_live_wallpaper=")
+                                .map(|v| ("glass_live_wallpaper", v))
+                        })
                 } else if rest.len() == 2
-                    && matches!(rest[0].as_str(), "ui_style" | "modern_palette")
+                    && matches!(
+                        rest[0].as_str(),
+                        "ui_style"
+                            | "modern_palette"
+                            | "glass_enabled"
+                            | "glass_strength"
+                            | "glass_live_wallpaper"
+                    )
                 {
                     Some((rest[0].as_str(), rest[1].as_str()))
                 } else {
@@ -7188,21 +7451,48 @@ fn handle_cli_hooks(args: &[String], is_classic: bool) -> Option<i32> {
                                 return Some(cli::REFUSED);
                             }
                         };
-                    let parsed_str = parsed.as_str().unwrap_or("");
                     let wire = format!(
                         "SET {theme_key} {}",
-                        serde_json::to_string(parsed_str).unwrap_or_else(|_| "\"\"".into())
+                        serde_json::to_string(&parsed).unwrap_or_else(|_| "null".into())
                     );
                     match ipc::ask(&sock, &wire, Duration::from_secs(5)) {
                         AskResult::NoServer => {
-                            let wr = if theme_key == "ui_style" {
-                                let style =
-                                    UiStyle::from_str_opt(parsed_str).unwrap_or(UiStyle::Classic);
-                                backends::write_ui_style(style)
-                            } else {
-                                let palette = ModernPaletteId::from_str_opt(parsed_str)
-                                    .unwrap_or(ModernPaletteId::TitaniumNeon);
-                                backends::write_modern_palette(palette)
+                            let wr = match theme_key {
+                                "ui_style" => {
+                                    let style = parsed
+                                        .as_str()
+                                        .and_then(UiStyle::from_str_opt)
+                                        .unwrap_or(UiStyle::Classic);
+                                    backends::write_ui_style(style)
+                                }
+                                "modern_palette" => {
+                                    let palette = parsed
+                                        .as_str()
+                                        .and_then(ModernPaletteId::from_str_opt)
+                                        .unwrap_or(ModernPaletteId::TitaniumNeon);
+                                    backends::write_modern_palette(palette)
+                                }
+                                "glass_enabled" => {
+                                    let mut g = backends::read_glass_config();
+                                    g.glass_enabled = parsed.as_bool().unwrap_or(false);
+                                    backends::write_glass_config(g)
+                                }
+                                "glass_strength" => {
+                                    let mut g = backends::read_glass_config();
+                                    g.glass_strength = parsed
+                                        .as_str()
+                                        .and_then(GlassStrength::from_str_opt)
+                                        .unwrap_or(GlassStrength::Balanced);
+                                    backends::write_glass_config(g)
+                                }
+                                _ => {
+                                    let mut g = backends::read_glass_config();
+                                    g.glass_live_wallpaper = parsed
+                                        .as_str()
+                                        .and_then(GlassLiveMode::from_str_opt)
+                                        .unwrap_or(GlassLiveMode::Live144Hz);
+                                    backends::write_glass_config(g)
+                                }
                             };
                             if let Err(e) = wr {
                                 eprintln!("{app_id}: cannot write {theme_key}: {e}");
@@ -8388,6 +8678,78 @@ mod audit_tests {
     }
 
     #[test]
+    fn test_glass_settings_toggle_persistence_and_catalog_search() {
+        let _g = ENV_LOCK.lock().unwrap();
+        let _env = TempEnv::new("glasscfg");
+        let hw = HardwareInfo::default();
+
+        let tf = theme::theme_file();
+        fs::write(
+            &tf,
+            r##"{"shell":"dark","apps":"dark","accent":"#0078d7","ui_style":"classic","keep_me":7}"##,
+        )
+        .unwrap();
+
+        // Upgrade over old theme.json defaults glass_enabled = false
+        let def = backends::read_glass_config();
+        assert!(!def.glass_enabled);
+        assert_eq!(def.glass_strength, GlassStrength::Balanced);
+        assert_eq!(def.glass_live_wallpaper, GlassLiveMode::Live144Hz);
+
+        // Toggle ON + Frosted + StaticSnapshot persists atomically & preserves sibling keys
+        let on_cfg = GlassConfig {
+            glass_enabled: true,
+            glass_strength: GlassStrength::Frosted,
+            glass_live_wallpaper: GlassLiveMode::StaticSnapshot,
+        };
+        let items = catalog::build_page_items("colours", &hw);
+        let mut watcher = PageWatcher::new(ViewMode::Page("colours"), &items);
+        assert!(!watcher.poll_changed());
+        backends::write_glass_config(on_cfg).unwrap();
+        assert_eq!(backends::read_glass_config(), on_cfg);
+        assert_eq!(nfua_common_rs::glass::current_config(), on_cfg);
+        assert!(watcher.poll_changed(), "glass change must trigger live theme watcher");
+        let raw = config::read(&tf);
+        assert_eq!(raw.get("glass_enabled"), Some(&json!(true)));
+        assert_eq!(raw.get("glass_strength"), Some(&json!("frosted")));
+        assert_eq!(raw.get("glass_live_wallpaper"), Some(&json!("static_snapshot")));
+        assert_eq!(raw.get("keep_me"), Some(&json!(7)));
+
+        // Search catalog finds Glass Transparency on colours page
+        let hits = catalog::search_catalog("glass transparency", &hw, 20);
+        assert!(
+            hits.iter().any(|h| h.page_id == "colours"),
+            "search for 'glass transparency' must find Colours page"
+        );
+
+        // Render Colours page in EN and UK at 200% scale with glass ON and verify clickable hits exist
+        if let Some(mut text) = TextEngine::new(None) {
+            let mut assets = crate::assets::SettingsAssets::new();
+            let mut surf = ShmSurface::new_offscreen(2260, 1600);
+            for loc in ["en", "uk"] {
+                let view = RenderView {
+                    glass_cfg: on_cfg,
+                    active_locale: loc,
+                    ..test_view(ViewMode::Page("colours"), Box::leak(Box::new(items.clone())))
+                };
+                let lay = render::render_frame(&mut surf, &mut text, &mut assets, &view, 2.0);
+                assert!(
+                    lay.hits.iter().any(|h| h.id == "glass_enabled:toggle"),
+                    "missing glass_enabled:toggle hit rect in locale {loc}"
+                );
+                assert!(
+                    lay.hits.iter().any(|h| h.id == "glass_strength:balanced"),
+                    "missing glass_strength:balanced hit rect in locale {loc}"
+                );
+                assert!(
+                    lay.hits.iter().any(|h| h.id == "glass_live:live144hz"),
+                    "missing glass_live:live144hz hit rect in locale {loc}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn test_modern_palette_roundtrip_preserves_theme_keys_and_triggers_watcher() {
         let _g = ENV_LOCK.lock().unwrap();
         let _env = TempEnv::new("modernpalette");
@@ -8694,6 +9056,7 @@ mod audit_tests {
             apps_light: false,
             custom_colour_mode: false,
             ui_style: theme::UiStyle::Classic,
+            glass_cfg: GlassConfig::default(),
             modern_palette: ModernPaletteId::from_str_opt("obsidian").unwrap(),
             accent_hex: "#0078d7",
             palette_target: "accent",
@@ -8818,6 +9181,7 @@ mod audit_tests {
             apps_light: false,
             custom_colour_mode: false,
             ui_style: theme::UiStyle::Classic,
+            glass_cfg: GlassConfig::default(),
             modern_palette: ModernPaletteId::from_str_opt("obsidian").unwrap(),
             accent_hex: "#0078d7",
             palette_target: "accent",
@@ -9923,9 +10287,11 @@ mod audit_tests {
             apps_light: false,
             custom_colour_mode: false,
             ui_style: theme::UiStyle::Classic,
+            glass_cfg: GlassConfig::default(),
             modern_palette: ModernPaletteId::from_str_opt("obsidian").unwrap(),
             accent_hex: "#0078d7".into(),
             palette_target: "accent".into(),
+            pending_custom_color: false,
             icon_style: "line".into(),
             home_layout: "stacked".into(),
             show_details: false,
@@ -11379,5 +11745,78 @@ mod audit_tests {
                 assert!(sfx_x + text.measure_width(&sfx, 14.0, scale, role) <= pw, "{tag}: {sfx:?} past the edge");
             }
         }
+    }
+
+    #[test]
+    fn test_settings_live_scale_change_2_0_to_1_0_to_1_5_to_2_0() {
+        use nfua_common_rs::monitor_scale::{WindowScale, WindowScaleValue};
+
+        let Some(mut text) = TextEngine::new(None) else {
+            return;
+        };
+        let mut assets = SettingsAssets::new();
+        let items: &'static [PageItem] =
+            Box::leak(catalog::build_page_items("colours", &HardwareInfo::default()).into_boxed_slice());
+
+        // Simulate AppState scroll + page preservation across 2.0 -> 1.0 -> 1.5 -> 2.0 live transitions.
+        let mut ws = WindowScale::detached(42, 2.0);
+        let mut scroll_y = 240i32; // 120 lpx at 2.0
+        let mut sidebar_scroll_y = 120i32; // 60 lpx at 2.0
+        let steps: &[(u16, u32, u32, f32)] = &[
+            (100, 1, 1, 1.0),
+            (150, 2, 2, 1.5),
+            (200, 3, 0, 2.0),
+        ];
+
+        // Initial render at 2.0
+        {
+            let w = (FIRST_W as f32 * 2.0).round() as u32;
+            let h = (FIRST_H as f32 * 2.0).round() as u32;
+            let mut surf = ShmSurface::new_offscreen(w, h);
+            let mut view = test_view(ViewMode::Page("colours"), items);
+            view.scroll_y = scroll_y;
+            view.sidebar_scroll_y = sidebar_scroll_y;
+            let lay = render::render_frame(&mut surf, &mut text, &mut assets, &view, 2.0);
+            assert!(!lay.hits.is_empty(), "initial 2.0x render must produce interactive hits");
+            assert!(lay.max_scroll > 0, "colours page must scroll cleanly at 2.0x");
+        }
+
+        for &(pct, gen, mon, expected) in steps {
+            let ch = ws
+                .apply(WindowScaleValue { pct, gen, monitor: mon })
+                .expect("scale step must produce ScaleChange");
+            assert!((ch.new - expected).abs() < 0.001);
+            scroll_y = monitor_scale::convert_len(scroll_y, ch.old, ch.new).max(0);
+            sidebar_scroll_y = monitor_scale::convert_len(sidebar_scroll_y, ch.old, ch.new).max(0);
+            assets.clear_icons();
+
+            let w = (FIRST_W as f32 * ch.new).round() as u32;
+            let h = (FIRST_H as f32 * ch.new).round() as u32;
+            let mut surf = ShmSurface::new_offscreen(w, h);
+            let mut view = test_view(ViewMode::Page("colours"), items);
+            view.scroll_y = scroll_y;
+            view.sidebar_scroll_y = sidebar_scroll_y;
+            let lay = render::render_frame(&mut surf, &mut text, &mut assets, &view, ch.new);
+            assert!(!lay.hits.is_empty(), "scale {expected}x must produce hits");
+            assert!(lay.max_scroll > 0, "scale {expected}x must compute scrollbar bounds");
+            // Every visible interactive hit must stay within window width (zero horizontal clipping).
+            for hit in &lay.hits {
+                assert!(
+                    hit.x >= 0 && hit.x + hit.w <= w as i32 + 1,
+                    "scale {expected}x hit {:?} clipped outside {w}px width",
+                    hit
+                );
+            }
+        }
+        // Round-trip 2.0 -> 1.0 -> 1.5 -> 2.0 preserves scroll offsets without drift!
+        assert!((scroll_y - 240).abs() <= 2, "scroll_y drifted: {scroll_y}");
+        assert!((sidebar_scroll_y - 120).abs() <= 2, "sidebar_scroll_y drifted: {sidebar_scroll_y}");
+
+        // Also assert run_gui event loop wires WindowScale::attach + on_event + on_scale_change.
+        let src = include_str!("lib.rs");
+        assert!(src.contains("WindowScale::guess(&conn, screen_num, saved_centre)"));
+        assert!(src.contains("WindowScale::attach(&conn, root, win, scale)"));
+        assert!(src.contains("if let Some(ch) = win_scale.on_event(&conn, &ev)"));
+        assert!(src.contains("state.on_scale_change(ch)"));
     }
 }

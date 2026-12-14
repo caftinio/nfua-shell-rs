@@ -30,6 +30,8 @@ pub enum Tool {
     TestParm,
     SmbStatus,
     AptGet,
+    Curl,
+    DebconfSetSelections,
     Journalctl,
     Snap,
     Flatpak,
@@ -55,6 +57,7 @@ pub enum Tool {
     Lsinitramfs,
     Loginctl,
     SystemdRun,
+    Conntrack,
 }
 
 impl Tool {
@@ -78,6 +81,8 @@ impl Tool {
             Tool::SmbControl => "/usr/bin/smbcontrol",
             Tool::TestParm => "/usr/bin/testparm",
             Tool::SmbStatus => "/usr/bin/smbstatus",
+            Tool::Curl => "/usr/bin/curl",
+            Tool::DebconfSetSelections => "/usr/bin/debconf-set-selections",
             Tool::AptGet => "/usr/bin/apt-get",
             Tool::Journalctl => "/usr/bin/journalctl",
             Tool::Snap => "/usr/bin/snap",
@@ -104,6 +109,7 @@ impl Tool {
             Tool::Lsinitramfs => "/usr/bin/lsinitramfs",
             Tool::Loginctl => "/usr/bin/loginctl",
             Tool::SystemdRun => "/usr/bin/systemd-run",
+            Tool::Conntrack => "/usr/sbin/conntrack",
         }
     }
 
@@ -118,8 +124,9 @@ impl Tool {
             Tool::UpdateGrub | Tool::OsProber | Tool::FcCache | Tool::UpdateInitramfs => 300,
             Tool::Lsinitramfs => 60,
             Tool::Systemctl | Tool::Journalctl | Tool::Snap | Tool::Btrfs | Tool::DpkgQuery => 120,
-            Tool::SystemdRun => 30,
+            Tool::SystemdRun | Tool::Curl | Tool::DebconfSetSelections => 30,
             Tool::Nft
+            | Tool::Conntrack
             | Tool::Ufw
             | Tool::GroupAdd
             | Tool::GroupDel
@@ -176,7 +183,8 @@ pub struct Io<'a> {
     /// Folder to run in (`/` without one).
     pub dir: Option<&'a Path>,
     /// A package job: no time limit, error output in line with the rest, its own session. A stop asks
-    /// with SIGINT and never kills: half-unpacked packages are worse than waiting.
+    /// with SIGINT first, then SIGTERM if a maintainer script ignores the interrupt.
+    /// Never force-kill dpkg while it may be writing its database.
     pub package_job: bool,
     /// A download worker: its own session, low CPU and idle disk priority, dies with the helper, no time
     /// limit (the caller watches for stalls), the watcher is asked ten times a second. A stop sends
@@ -460,6 +468,7 @@ impl Runner for SystemRunner {
         let mut tick = Instant::now();
         let every = if io.download_job { Duration::from_millis(100) } else { Duration::from_secs(1) };
         let mut kill_at: Option<Instant> = None;
+        let mut terminated = false;
         let mut drain_deadline: Option<Instant> = None;
         let status = loop {
             let done = child.try_wait().map_err(|e| e.to_string())?;
@@ -502,6 +511,11 @@ impl Runner for SystemRunner {
             if let Some(s) = done {
                 break s;
             }
+            if io.package_job && !terminated && kill_at.is_some_and(|t| Instant::now() >= t) {
+                // SAFETY: the unreaped child leads the private session created in spawn.
+                unsafe { libc::kill(-(child.id() as libc::pid_t), libc::SIGTERM) };
+                terminated = true;
+            }
             if !io.package_job && kill_at.is_some_and(|t| Instant::now() >= t) {
                 if io.download_job {
                     // The whole group: apt's download methods run as children of the worker.
@@ -519,6 +533,18 @@ impl Runner for SystemRunner {
             std::thread::sleep(nap);
             nap = (nap * 2).min(MAX_NAP);
         };
+        if io.package_job && kill_at.is_some() {
+            // apt can exit before dpkg and its scripts. Keep the job slot until the group drains.
+            let group = child.id() as libc::pid_t;
+            if group_alive(group) {
+                // SAFETY: the process group still exists after its leader exited.
+                unsafe { libc::kill(-group, libc::SIGTERM) };
+                let until = Instant::now() + Duration::from_secs(10);
+                while group_alive(group) && Instant::now() < until {
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+            }
+        }
         if io.download_job {
             // apt's download methods are children of the worker and may outlive it (an early exit,
             // a cancel): the whole group ends before the caller releases the folder they write to.

@@ -834,6 +834,75 @@ fn draw_user_icon(surf: &mut ShmSurface, x: i32, y: i32, sz: i32, col: Rgb) {
     surf.fill_rect(cx - sh_w / 2, sh_y, sh_w, sh_h, col);
 }
 
+/// Relative sRGB luminance (0.0..=255.0).
+#[inline]
+fn rgb_luma(r: u8, g: u8, b: u8) -> f32 {
+    0.299 * r as f32 + 0.587 * g as f32 + 0.114 * b as f32
+}
+
+/// Guard monochrome/symbolic icons against invisible low-contrast rendering on Light or Dark rows.
+///
+/// If all visible pixels (`alpha > 40`) are monochrome/low-saturation (`max_chroma < 28`) AND
+/// their average luminance is too close to the row background (`avg_luma > 210` on Light row
+/// `bg_luma > 180`, or `avg_luma < 55` on Dark row `bg_luma < 80`), returns a re-tinted copy in
+/// crisp high-contrast theme ink (`#2B2B2B` on Light, `#E6E6E6` on Dark) while preserving exact
+/// anti-aliased alpha. Full-color icons (`max_chroma >= 28`) and already-contrasting icons return
+/// `None` so callers blit the original pixmap untouched with zero allocation.
+pub(crate) fn contrast_guard_icon(
+    ic: &nfua_common_rs::icon_loader::IconPixmap,
+    bg: Rgb,
+) -> Option<nfua_common_rs::icon_loader::IconPixmap> {
+    let bg_luma = rgb_luma(bg.0, bg.1, bg.2);
+    let check_light = bg_luma > 180.0;
+    let check_dark = bg_luma < 80.0;
+    if !check_light && !check_dark {
+        return None;
+    }
+
+    let mut vis_count = 0u64;
+    let mut sum_luma = 0.0f64;
+    let mut max_chroma = 0u8;
+    for px in ic.rgba.as_chunks::<4>().0 {
+        if px[3] > 40 {
+            let (r, g, b) = (px[0], px[1], px[2]);
+            let chroma = r.max(g).max(b) - r.min(g).min(b);
+            if chroma > max_chroma {
+                max_chroma = chroma;
+                if max_chroma >= 28 {
+                    return None;
+                }
+            }
+            sum_luma += rgb_luma(r, g, b) as f64;
+            vis_count += 1;
+        }
+    }
+    if vis_count == 0 {
+        return None;
+    }
+    let avg_luma = (sum_luma / vis_count as f64) as f32;
+    let target_rgb: Rgb = if check_light && avg_luma > 210.0 {
+        (0x2B, 0x2B, 0x2B)
+    } else if check_dark && avg_luma < 55.0 {
+        (0xE6, 0xE6, 0xE6)
+    } else {
+        return None;
+    };
+
+    let mut rgba = ic.rgba.clone();
+    for px in rgba.as_chunks_mut::<4>().0 {
+        if px[3] > 0 {
+            px[0] = target_rgb.0;
+            px[1] = target_rgb.1;
+            px[2] = target_rgb.2;
+        }
+    }
+    Some(nfua_common_rs::icon_loader::IconPixmap {
+        w: ic.w,
+        h: ic.h,
+        rgba,
+    })
+}
+
 /// Draw real app icon via `IconLoader`, gear icon for `:service` / `Service Host:`, or C++ blue-header mini-window fallback!
 #[allow(clippy::too_many_arguments)]
 fn draw_item_icon(
@@ -852,7 +921,11 @@ fn draw_item_icon(
     }
     if !icon_key.is_empty() {
         if let Some(ic) = icons.load(icon_key, sz as u32) {
-            surf.blit_icon(x, y, ic);
+            if let Some(tinted) = contrast_guard_icon(ic, pal.bg) {
+                surf.blit_icon(x, y, &tinted);
+            } else {
+                surf.blit_icon(x, y, ic);
+            }
             return;
         }
     }
@@ -870,9 +943,12 @@ pub(crate) struct GpuStatsLayout {
     pub pairs_dy: i32,
     /// Offset of the value column from `pairs_x`.
     pub val_dx: i32,
+    /// Narrow pane: bit `i` puts label `i` above its value (word-wrapped at the pane edge);
+    /// the other rows stay side by side.
+    pub split: u32,
     /// `false` when the pane is too narrow for the table even below the tiles.
     pub show_pairs: bool,
-    /// Table moved below the tiles (narrow window or long translation).
+    /// Table moved below the tiles (too narrow for a third column).
     pub stacked: bool,
     /// Height reserved under the graphs (tiles + table + bottom padding).
     pub block_h: i32,
@@ -880,10 +956,49 @@ pub(crate) struct GpuStatsLayout {
 
 pub(crate) const GPU_PAIR_PT: f32 = 8.8;
 pub(crate) const GPU_PAIR_ROW: i32 = 19;
+/// Height of the stat tiles themselves (third row at 88, 32 tall): a third column stays within it.
+const GPU_TILES_INK_H: i32 = 120;
 const GPU_TILE_LBL_PT: f32 = 8.5;
 
-/// Lay out the GPU stats block so every details value renders in full (never `...`): beside the
-/// tiles when it fits, otherwise below them at full pane width, otherwise not at all.
+/// Fit the details table into a column `max_w` wide: `(split mask, value offset, line count)`.
+/// `None` when a label or a single word of a value cannot fit at all.
+fn gpu_pair_flow(text: &mut TextEngine, pairs: &[(&str, String)], max_w: i32, scale: f32) -> Option<(u32, i32, i32)> {
+    let s = |v: i32| (v as f32 * scale).round() as i32;
+    let px = scale * PT_TO_PX;
+    let mut meas = |t: &str| text.measure_width(t, GPU_PAIR_PT, px, FontRole::UiRegular);
+    let widths: Vec<(i32, i32)> = pairs.iter().map(|(k, v)| (meas(k), meas(v))).collect();
+    // One value column for the rows that stay side by side.
+    let val_dx = widths.iter().filter(|(k, v)| k + s(8) + v <= max_w).map(|(k, _)| k + s(8)).max().unwrap_or(0);
+    let (mut split, mut lines) = (0u32, 0i32);
+    for (i, ((_, v), (kw, vw))) in pairs.iter().zip(&widths).enumerate() {
+        if kw + s(8) + vw <= max_w && val_dx + vw <= max_w {
+            lines += 1;
+            continue;
+        }
+        if *kw > max_w || v.split_whitespace().any(|w| meas(w) > max_w) {
+            return None;
+        }
+        split |= 1 << i;
+        let mut cur = String::new();
+        let mut wrapped = 1;
+        for word in v.split_whitespace() {
+            let cand = if cur.is_empty() { word.to_string() } else { format!("{cur} {word}") };
+            if cur.is_empty() || meas(&cand) <= max_w {
+                cur = cand;
+            } else {
+                cur = word.to_string();
+                wrapped += 1;
+            }
+        }
+        lines += 1 + wrapped;
+    }
+    Some((split, val_dx, lines))
+}
+
+/// Lay out the GPU stats block so every details value renders in full (never `...`). The table is
+/// the third column, top-aligned with the tiles and no taller than them, so the graphs keep the
+/// height: label and value side by side, with only the pairs too long for that split onto a label
+/// line and value lines. Only a pane too narrow for a third column moves it below the tiles.
 pub(crate) fn gpu_stats_layout(
     text: &mut TextEngine,
     scale: f32,
@@ -911,21 +1026,36 @@ pub(crate) fn gpu_stats_layout(
         pairs_x: col3,
         pairs_dy: 0,
         val_dx,
+        split: 0,
         show_pairs: true,
         stacked: false,
         block_h: tiles_h,
     };
-    if col3 + s(140) <= right && col3 + val_dx + val_w <= right {
+    if col3 + val_dx + val_w <= right {
         return l;
     }
+    if let Some((split, dx, lines)) = gpu_pair_flow(text, pairs, right - col3, scale) {
+        if lines * s(GPU_PAIR_ROW) <= s(GPU_TILES_INK_H) {
+            (l.split, l.val_dx) = (split, dx);
+            return l;
+        }
+    }
+    // Below the third tile row (`y + 88`, 32 px tall) with an 8 px gap.
+    l.stacked = true;
+    l.pairs_x = rx;
+    l.pairs_dy = s(128);
     if rx + val_dx + val_w <= right {
-        // Below the third tile row (`y + 88`, 32 px tall) with an 8 px gap.
-        l.stacked = true;
-        l.pairs_x = rx;
-        l.pairs_dy = s(128);
         l.block_h = l.pairs_dy + (pairs.len() as i32) * s(GPU_PAIR_ROW) + s(20);
         return l;
     }
+    if let Some((split, dx, lines)) = gpu_pair_flow(text, pairs, rw, scale) {
+        (l.split, l.val_dx) = (split, dx);
+        l.block_h = l.pairs_dy + lines * s(GPU_PAIR_ROW) + s(20);
+        return l;
+    }
+    l.stacked = false;
+    l.pairs_x = col3;
+    l.pairs_dy = 0;
     l.show_pairs = false;
     l
 }
@@ -1723,11 +1853,16 @@ pub fn render_frame_into(
             } else if hov {
                 surf.fill_rect(0, y, pw, row_h, pal.hover);
             }
-            if let Some(ic) = icons.load(&g.icon_key, s(16) as u32) {
-                surf.blit_icon(s(10), y + (row_h - s(16)) / 2, ic);
-            } else {
-                draw_generic_app_icon(surf, s(10), y + (row_h - s(16)) / 2, s(16), &pal);
-            }
+            draw_item_icon(
+                surf,
+                icons,
+                &g.icon_key,
+                &g.display_name,
+                s(10),
+                y + (row_h - s(16)) / 2,
+                s(16),
+                &pal,
+            );
             let disp = i18n::tr_dyn(&g.display_name);
             surf.draw_text(text, s(34), y + (row_h - rlh) / 2 + ra, pw - s(16), &disp, 9.5, scale * PT_TO_PX, FontRole::UiRegular, pal.text);
             hits.push(HitRect { x: 0, y, w: pw, h: row_h, target: HitTarget::FewerRow(pid) });
@@ -4093,7 +4228,7 @@ fn render_performance(
                 } else {
                     "—".to_string()
                 };
-                let pcie_pair = if (g.has & GPU_HAS_PCIE) != 0 && g.pcie_gen > 0 {
+                let pcie_pair = if (g.has & GPU_HAS_PCIE) != 0 && g.pcie_gen > 0 && g.pcie_width > 0 {
                     format!("Gen {} x{}", g.pcie_gen, g.pcie_width)
                 } else {
                     "—".into()
@@ -4200,11 +4335,21 @@ fn render_performance(
                 if gl.show_pairs {
                     // `gpu_stats_layout` guarantees every value fits: no ellipsis needed.
                     let (px0, vx) = (gl.pairs_x, gl.pairs_x + gl.val_dx);
+                    let mut sy = y + gl.pairs_dy;
                     for (i, (k, v)) in gpu_pairs.iter().enumerate() {
-                        let sy = y + gl.pairs_dy + (i as i32) * s(GPU_PAIR_ROW);
                         if sy + s(14) > body_y + body_h { break; }
-                        surf.draw_text(text, px0, sy + lbl_a, vx - s(4), k, GPU_PAIR_PT, scale * PT_TO_PX, FontRole::UiRegular, pal.grey);
-                        surf.draw_text(text, vx, sy + lbl_a, rx + rw, v, GPU_PAIR_PT, scale * PT_TO_PX, FontRole::UiRegular, pal.text);
+                        if gl.split & (1 << i) != 0 {
+                            surf.draw_text(text, px0, sy + lbl_a, rx + rw, k, GPU_PAIR_PT, scale * PT_TO_PX, FontRole::UiRegular, pal.grey);
+                            sy += s(GPU_PAIR_ROW);
+                            for line in wrap_words(text, v, rx + rw - px0, GPU_PAIR_PT, scale * PT_TO_PX) {
+                                surf.draw_text(text, px0, sy + lbl_a, rx + rw, &line, GPU_PAIR_PT, scale * PT_TO_PX, FontRole::UiRegular, pal.text);
+                                sy += s(GPU_PAIR_ROW);
+                            }
+                        } else {
+                            surf.draw_text(text, px0, sy + lbl_a, vx - s(4), k, GPU_PAIR_PT, scale * PT_TO_PX, FontRole::UiRegular, pal.grey);
+                            surf.draw_text(text, vx, sy + lbl_a, rx + rw, v, GPU_PAIR_PT, scale * PT_TO_PX, FontRole::UiRegular, pal.text);
+                            sy += s(GPU_PAIR_ROW);
+                        }
                     }
                 }
             }

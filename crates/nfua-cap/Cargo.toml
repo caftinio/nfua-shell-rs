@@ -1,0 +1,20 @@
+[package]
+name = "nfua-cap"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Pure-Rust Linux capability confinement layer (Landlock ABI v1-v11, seccomp-bpf, caps, SO_PEERPIDFD, .nfuacap manifests)"
+
+[lib]
+name = "nfua_cap"
+path = "src/lib.rs"
+
+[[bin]]
+name = "nfua-cap"
+path = "src/bin/nfua-cap.rs"
+
+[dependencies]
+libc.workspace = true
+serde.workspace = true
+serde_json.workspace = true

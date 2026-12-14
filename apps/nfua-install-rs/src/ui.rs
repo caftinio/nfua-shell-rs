@@ -1319,6 +1319,14 @@ impl ModalState {
 
 pub(crate) enum BgEvent {
     UpdatesLoaded(AptPlan),
+    AttachJob { job_id: u64, token: String },
+    MirrorEnded {
+        job_id: u64,
+        inst: HashMap<String, InstalledPkg>,
+        catalog: CatalogStore,
+        history: Vec<dpkg::HistoryEntry>,
+    },
+    CancelFailed { job_id: u64, token: String },
     /// The licence text for the confirm dialog was read (or could not be).
     EulaLoaded {
         package: String,
@@ -1476,6 +1484,35 @@ fn phase_status_text(phase: &str, text: &str) -> String {
         "done" => "Done!".to_string(),
         other => other.to_string(),
     }
+}
+
+/// Mirror a previous window's job. Its final Run reply belongs to the original
+/// caller, so refresh installed state without assuming success or replaying any followup.
+fn mirror_active_job(tx: &mpsc::Sender<BgEvent>, wake: &WakePipe, job_id: u64) -> bool {
+    let Some(mut job) = deb::active_helper_job() else { return false };
+    let token = job["token"].as_str().unwrap().to_owned();
+    let _ = tx.send(BgEvent::AttachJob { job_id, token: token.clone() });
+    loop {
+        let phase = job["phase"].as_str().unwrap_or("install").to_owned();
+        let status = phase_status_text(&phase, job["status"].as_str().unwrap_or(""));
+        let pct = job["percent"].as_f64().map(|p| p as f32);
+        if tx.send(BgEvent::Progress { job_id, phase, pct, status }).is_err() {
+            return true;
+        }
+        wake.wake();
+        std::thread::sleep(Duration::from_millis(750));
+        let Some(next) = deb::active_helper_job().filter(|j| j["token"] == token) else { break };
+        job = next;
+    }
+    let inst = dpkg::installed_packages();
+    let _ = tx.send(BgEvent::MirrorEnded {
+        job_id,
+        catalog: CatalogStore::load(&inst),
+        inst,
+        history: dpkg::read_history(),
+    });
+    wake.wake();
+    true
 }
 
 pub(crate) struct AppState {
@@ -3186,6 +3223,40 @@ impl AppState {
         while let Ok(ev) = self.bg_rx.try_recv() {
             changed = true;
             match ev {
+                BgEvent::AttachJob { job_id, token } => {
+                    if job_id == self.active_job_id {
+                        self.pending_after_job = None;
+                        self.active_install_key = None;
+                        self.modal = Some(ModalState::progress(
+                            "Package job", "Following an active package job", "Connecting...", Some(token),
+                        ));
+                    }
+                }
+                BgEvent::MirrorEnded { job_id, inst, catalog, history } => {
+                    if job_id == self.active_job_id {
+                        self.inst = inst;
+                        self.catalog = catalog;
+                        self.history = history;
+                        self.updates_loaded = false;
+                        self.modal = Some(ModalState::info(
+                            "Package job", "No longer following the previous job",
+                            vec![ModalLine::plain("Installed packages refreshed. Check the result before retrying.", false)],
+                            "Close",
+                        ));
+                    }
+                }
+                BgEvent::CancelFailed { job_id, token } => {
+                    if job_id == self.active_job_id {
+                        if let Some(ModalState { kind: ModalKind::Progress {
+                            finished: false, cancel_token: Some(current), cancellable, status_line, ..
+                        }, .. }) = &mut self.modal {
+                            if *current == token {
+                                *cancellable = true;
+                                *status_line = "Could not cancel. Try again.".into();
+                            }
+                        }
+                    }
+                }
                 BgEvent::UpdatesLoaded(plan) => {
                     self.updates_ticked = vec![true; plan.upgrade.len()];
                     self.updates_plan = Some(plan);
@@ -3236,16 +3307,15 @@ impl AppState {
                         if phase == "plan" {
                             *heading = "Inspecting & planning package...".to_string();
                         }
-                        *status_line = status;
+                        if *cancellable {
+                            *status_line = status;
+                        }
                         if let Some(p) = pct {
                             *progress_pct = Some(p.clamp(0.0, 100.0));
                         } else if phase == "done" {
                             *progress_pct = Some(100.0);
                         } else if matches!(phase.as_str(), "authorize" | "check" | "refresh" | "plan") {
                             *progress_pct = None;
-                        }
-                        if matches!(phase.as_str(), "install" | "done") {
-                            *cancellable = false;
                         }
                     }
                 }
@@ -3845,6 +3915,9 @@ impl AppState {
         let tx = self.bg_tx.clone();
         let wake = Arc::clone(&self.wake);
         std::thread::spawn(move || {
+            if mirror_active_job(&tx, &wake, job_id) {
+                return;
+            }
             let tx_r = tx.clone();
             let wake_r = Arc::clone(&wake);
             let plan = aptplan::plan_with_auto_refresh(&req, simulate_fn, move || {
@@ -4401,6 +4474,12 @@ pub(crate) fn verify_pinned_deb_before_helper(
             // A package that asks for a licence: its questions come to this window to be answered.
             if licence::wants_debconf(&req) {
                 payload["debconf"] = json!(true);
+                if licence::LicenceMode::of(&req) == licence::LicenceMode::Accepted
+                    && licence::licence_packages(req.packages.iter().map(String::as_str))
+                        .iter().any(|p| p == "ttf-mscorefonts-installer")
+                {
+                    payload["mscorefonts_accepted"] = json!(true);
+                }
             }
             if let Some(ref dpath) = req.deb {
                 let _ = tx.send(BgEvent::Progress {
@@ -4515,6 +4594,10 @@ pub(crate) fn verify_pinned_deb_before_helper(
                 wake_sig.wake();
             });
 
+            if matches!(&run_res, Err(e) if e == deb::BUSY_MESSAGE) && mirror_active_job(&tx, &wake, job_id) {
+                cleanup_temp_dir(cleanup_dir.as_deref());
+                return;
+            }
             let (ok, message) = match run_res {
                 Ok(res) => {
                     let ok = deb::helper_ok(&res);
@@ -4523,9 +4606,12 @@ pub(crate) fn verify_pinned_deb_before_helper(
                     } else {
                         req.packages.clone()
                     };
-                    dpkg::append_history(&req.op, &hist_pkgs, ok, Some(if ok { 0 } else { 1 }), false);
+                    let cancelled = res["cancelled"] == true;
+                    dpkg::append_history(&req.op, &hist_pkgs, ok, res["rc"].as_i64().map(|n| n as i32), cancelled);
                     let note = res.get("note").and_then(Value::as_str).filter(|n| !n.trim().is_empty());
-                    let msg = if ok {
+                    let msg = if cancelled {
+                        "Package job cancelled.".to_string()
+                    } else if ok {
                         note.map_or_else(|| "Done!".to_string(), |n| format!("Done! {n}"))
                     } else {
                         res.get("error")
@@ -4741,8 +4827,12 @@ pub(crate) fn verify_pinned_deb_before_helper(
                                 max_log_scroll,
                             },
                         });
+                        let (tx, wake, job_id) = (self.bg_tx.clone(), self.wake.clone(), self.active_job_id);
                         std::thread::spawn(move || {
-                            let _ = deb::cancel_helper_job(&tok);
+                            if !deb::cancel_helper_job(&tok) {
+                                let _ = tx.send(BgEvent::CancelFailed { job_id, token: tok });
+                                wake.wake();
+                            }
                         });
                     } else {
                         // In-flight download or planning: signal cancel flag, invalidate job_id, dismiss!
@@ -10449,7 +10539,7 @@ fn render_details_pane(
     if !it.source_note.is_empty() && it.note.as_deref() != Some(it.source_note.as_str()) {
         desc_parts.push(it.source_note.clone());
     }
-    if !it.how.is_empty() {
+    if !it.how.is_empty() && it.how != it.source_note && it.note.as_deref() != Some(it.how.as_str()) {
         desc_parts.push(it.how.clone());
     }
     if it.key == "pro:davinci-resolve" {
@@ -14005,6 +14095,29 @@ mod tests {
             panic!("confirm modal");
         };
         assert!(matches!(e.state, EulaState::Loading));
+    }
+
+    #[test]
+    fn active_job_keeps_cancel_through_dpkg_and_can_retry_failed_cancel() {
+        let mut st = AppState::new(&eula_opts("mirror"), 1.0);
+        let job_id = st.alloc_job_id();
+        st.bg_tx.send(BgEvent::AttachJob { job_id, token: "active".into() }).unwrap();
+        for phase in ["download", "install", "done", "install"] {
+            st.bg_tx.send(BgEvent::Progress {
+                job_id, phase: phase.into(), pct: Some(45.0), status: "Setting up".into(),
+            }).unwrap();
+            st.poll_bg_events();
+            assert!(matches!(&st.modal, Some(ModalState { kind: ModalKind::Progress {
+                cancellable: true, cancel_token: Some(t), ..
+            }, .. }) if t == "active"));
+        }
+        st.cancel_or_close_modal();
+        let Some(ModalState { kind: ModalKind::Progress { confirm_cancel: true, cancellable, .. }, .. }) =
+            &mut st.modal else { panic!("no cancel confirmation") };
+        *cancellable = false;
+        st.bg_tx.send(BgEvent::CancelFailed { job_id, token: "active".into() }).unwrap();
+        st.poll_bg_events();
+        assert!(matches!(st.modal, Some(ModalState { kind: ModalKind::Progress { cancellable: true, .. }, .. })));
     }
 
     #[test]

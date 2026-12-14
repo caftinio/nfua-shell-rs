@@ -41,18 +41,18 @@ gi.require_version("Gio", "2.0")
 from gi.repository import Gio, GLib  # noqa: E402
 
 LAB_ROOT = Path(__file__).resolve().parent.parent
-SRC_ROOT = LAB_ROOT.parent
+CLAUDE_ROOT = LAB_ROOT.parent
 REL_DIR = LAB_ROOT / "target" / "release"
 OUT_DIR = LAB_ROOT / "bench" / "out" / "watchers"
 OUT_JSON = OUT_DIR / "results.json"
 
 PY_WATCHERS = {
-    "fmproxy": [sys.executable, str(SRC_ROOT / "nfua-explorer" / "fmproxy.py")],
-    "power": [sys.executable, str(SRC_ROOT / "nfua-power" / "run.py"), "--daemon"],
-    "lockscreen": [sys.executable, str(SRC_ROOT / "nfua-lockscreen" / "nfua-lockscreen"), "--daemon"],
-    "devices": [sys.executable, str(SRC_ROOT / "nfua-devices" / "run.py"), "--watch"],
-    "steamwatch": [sys.executable, str(SRC_ROOT / "nfua-games" / "run.py"), "--steam-watch"],
-    "eventviewer": [sys.executable, str(SRC_ROOT / "nfua-eventviewer" / "watcher.py")],
+    "fmproxy": [sys.executable, str(CLAUDE_ROOT / "nfua-explorer" / "fmproxy.py")],
+    "power": [sys.executable, str(CLAUDE_ROOT / "nfua-power" / "run.py"), "--daemon"],
+    "lockscreen": [sys.executable, str(CLAUDE_ROOT / "nfua-lockscreen" / "nfua-lockscreen"), "--daemon"],
+    "devices": [sys.executable, str(CLAUDE_ROOT / "nfua-devices" / "run.py"), "--watch"],
+    "steamwatch": [sys.executable, str(CLAUDE_ROOT / "nfua-games" / "run.py"), "--steam-watch"],
+    "eventviewer": [sys.executable, str(CLAUDE_ROOT / "nfua-eventviewer" / "watcher.py")],
 }
 
 RS_WATCHERS = {

@@ -25,7 +25,7 @@ OUT_DIR = LAB_ROOT / "bench" / "out" / "pilot13"
 REL = LAB_ROOT / "target" / "release"
 REAL_ICONS = Path.home() / ".local" / "share" / "icons"
 WP_CANDIDATES = [
-    Path.home() / "src" / "nfua-desktop" / "assets" / "nfua-midnight-silk-4k.png",
+    Path.home() / "Claude" / "nfua-desktop" / "assets" / "nfua-midnight-silk-4k.png",
     Path.home() / "Pictures" / "Wallpapers" / "nfua-midnight-silk-4k.png",
 ]
 

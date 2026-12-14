@@ -76,11 +76,16 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use nfua_common_rs::cli::{self, KeyTable};
 use nfua_common_rs::config as common_cfg;
 use nfua_common_rs::context_menu::{self, MenuItem, MenuMark};
+use nfua_common_rs::glass::{
+    self, GlassConfig, TaskbarEdge, WallpaperBlurReader, ATOM_FULLSCREEN_ACTIVE,
+    ATOM_GLASS_BACKDROP_GEN, ATOM_WALLPAPER_BLUR_SEQ,
+};
 use nfua_common_rs::i18n::{self, MsgKey};
 use nfua_common_rs::icon_loader::IconLoader;
 use nfua_common_rs::inotify::FileWatcher;
 use nfua_common_rs::ipc::{self, AskResult, InstanceLock, LineServer};
 use nfua_common_rs::lockwatch::{self, LockCheckOptions};
+use nfua_common_rs::monitor_scale::{self, ATOM_MONITOR_SCALES};
 use nfua_common_rs::paths::{self, XdgKind};
 use nfua_common_rs::session::{self, Leave};
 use nfua_common_rs::shm_surface::{
@@ -261,6 +266,10 @@ struct Atoms {
     kde_desktop_file: Atom,
     gtk_application_id: Atom,
     xkb_rules_names: Atom,
+    nfua_wallpaper_blur_seq: Atom,
+    nfua_glass_backdrop_gen: Atom,
+    nfua_fullscreen_active: Atom,
+    nfua_monitor_scales: Atom,
     xdnd: XdndAtoms,
 }
 
@@ -312,6 +321,10 @@ impl Atoms {
             kde_desktop_file: get("_KDE_NET_WM_DESKTOP_FILE")?,
             gtk_application_id: get("_GTK_APPLICATION_ID")?,
             xkb_rules_names: get("_XKB_RULES_NAMES")?,
+            nfua_wallpaper_blur_seq: get(std::str::from_utf8(ATOM_WALLPAPER_BLUR_SEQ).unwrap_or("_NFUA_WALLPAPER_BLUR_SEQ"))?,
+            nfua_glass_backdrop_gen: get(std::str::from_utf8(ATOM_GLASS_BACKDROP_GEN).unwrap_or("_NFUA_GLASS_BACKDROP_GEN"))?,
+            nfua_fullscreen_active: get(std::str::from_utf8(ATOM_FULLSCREEN_ACTIVE).unwrap_or("_NFUA_FULLSCREEN_ACTIVE"))?,
+            nfua_monitor_scales: get(ATOM_MONITOR_SCALES)?,
             xdnd: XdndAtoms::intern(conn)?,
         })
     }
@@ -2568,7 +2581,9 @@ struct TaskbarDaemon {
     screen_num: usize,
     root: Window,
     depth: u8,
+    base_scale: f32,
     scale: f32,
+    fullscreen_active: bool,
     atoms: Atoms,
     pkeys: PhysicalKeys,
     super_digits: super_keys::SuperDigitKeys,
@@ -2586,6 +2601,8 @@ struct TaskbarDaemon {
     locale_sig: Option<common_cfg::FileSig>,
     theme_mode: ThemeMode,
     ui_style: UiStyle,
+    glass_cfg: GlassConfig,
+    blur_reader: WallpaperBlurReader,
     /// Shell Modern design tokens while `UiStyle::Modern` is active (Titanium Neon bar look).
     modern_tokens: Option<ModernTokens>,
     /// Set when a popup-side `current_ui_style()` consumed a theme change the bar hasn't seen yet.
@@ -2715,11 +2732,18 @@ impl TaskbarDaemon {
         let screen = &conn.setup().roots[screen_num];
         let root = screen.root;
         let depth = screen.root_depth;
-        let scale = detect_scale_strict(Some(&conn), screen_num);
+        let base_scale = detect_scale_strict(Some(&conn), screen_num);
         let atoms = Atoms::intern(&conn)?;
         let pkeys = PhysicalKeys::from_connection(&conn);
 
         let (mon_rect, screen_size) = query_primary_monitor(&conn, screen_num);
+        let scale = monitor_scale::resolve_surface_scale(
+            &conn,
+            screen_num,
+            (mon_rect[0] + mon_rect[2] / 2, mon_rect[1] + mon_rect[3] / 2),
+            base_scale,
+        );
+        let fullscreen_active = glass::is_fullscreen_active(&conn, root);
         let raw_cfg = common_cfg::read(&config_path());
         let cfg = TaskbarConfig::from_raw_for_display(&raw_cfg, mon_rect[3], scale);
         i18n::reload_active_locale();
@@ -2729,6 +2753,8 @@ impl TaskbarDaemon {
         let snap = theme_cache.snapshot().clone();
         let theme_mode = snap.shell_mode;
         let ui_style = theme_cache.ui_style();
+        let glass_cfg = theme_cache.glass();
+        let blur_reader = WallpaperBlurReader::new();
         let accent_rgb = theme::hex_to_rgb(&snap.accent).unwrap_or(DEFAULT_ACCENT);
         let theme_custom_bg = read_theme_custom_bg();
         let smoothing = theme::font_smoothing();
@@ -2851,7 +2877,9 @@ impl TaskbarDaemon {
             screen_num,
             root,
             depth,
+            base_scale,
             scale,
+            fullscreen_active,
             atoms,
             pkeys,
             super_digits: super_keys::SuperDigitKeys::default(),
@@ -2869,6 +2897,8 @@ impl TaskbarDaemon {
             locale_sig,
             theme_mode,
             ui_style,
+            glass_cfg,
+            blur_reader,
             modern_tokens: shell_modern_tokens(ui_style),
             theme_dirty: false,
             accent_rgb,
@@ -4992,8 +5022,20 @@ impl TaskbarDaemon {
         let (mon_rect, screen_size) = query_primary_monitor(&self.conn, self.screen_num);
         self.mon_rect = mon_rect;
         self.screen_size = screen_size;
+        let next_scale = monitor_scale::resolve_surface_scale(
+            &self.conn,
+            self.screen_num,
+            (mon_rect[0] + mon_rect[2] / 2, mon_rect[1] + mon_rect[3] / 2),
+            self.base_scale,
+        );
+        let scale_changed = (next_scale - self.scale).abs() > 0.001;
+        if scale_changed {
+            self.scale = next_scale;
+            self.cursors.release(&self.conn);
+            self.cursors = CursorManager::new(&self.conn, self.screen_num, self.scale);
+        }
         let new_rect = compute_bar_rect_on_monitor(&self.cfg, self.mon_rect, self.scale);
-        let geom_changed = new_rect != self.bar_rect;
+        let geom_changed = new_rect != self.bar_rect || scale_changed;
         self.bar_rect = new_rect;
         // CRITICAL for xfwm4: update WM_NORMAL_HINTS (min=max=new_rect) BEFORE configure_window,
         // otherwise xfwm4 clamps/rejects the move & resize against the OLD min/max hints!
@@ -5172,6 +5214,10 @@ impl TaskbarDaemon {
         let snap = theme::current_theme();
         self.theme_mode = snap.shell_mode;
         self.ui_style = theme::ui_style();
+        self.glass_cfg = glass::current_config();
+        if !self.glass_cfg.glass_enabled {
+            self.blur_reader.unmap();
+        }
         self.modern_tokens = shell_modern_tokens(self.ui_style);
         self.theme_dirty = false;
         self.accent_rgb = theme::hex_to_rgb(&snap.accent).unwrap_or((0x00, 0x78, 0xd7));
@@ -5265,6 +5311,22 @@ impl TaskbarDaemon {
         );
     }
 
+    fn paint_part_hover_or_glass(
+        &mut self,
+        rect: [i32; 4],
+        modern: bool,
+        top_inset: i32,
+        bg: Rgb,
+        glass_painted: bool,
+        light: bool,
+    ) {
+        if glass_painted {
+            paint_glass_pill_into(&mut self.surface, rect, self.scale, None, light, GlassSlotKind::Hover);
+        } else {
+            self.paint_part_hover(rect, modern, top_inset, bg);
+        }
+    }
+
     fn render_bar_pixels(&mut self) {
         let _ = self.surface.sync_before_draw(&self.conn);
         let pal = self.current_palette();
@@ -5284,13 +5346,33 @@ impl TaskbarDaemon {
             0
         };
 
-        self.surface.clear(pal.bar_bg);
-        if show_bar_hairline {
-            match self.cfg.edge {
-                BarEdge::Bottom => self.surface.fill_rect(0, 0, w, edge_px, pal.bar_edge),
-                BarEdge::Top => self.surface.fill_rect(0, h - edge_px, w, edge_px, pal.bar_edge),
-                BarEdge::Left => self.surface.fill_rect(w - edge_px, 0, edge_px, h, pal.bar_edge),
-                BarEdge::Right => self.surface.fill_rect(0, 0, edge_px, h, pal.bar_edge),
+        let glass_painted = glass::should_refresh_glass(
+            self.glass_cfg.glass_enabled,
+            self.fullscreen_active,
+        ) && self.blur_reader.sample_into_surface(
+            &mut self.surface,
+            self.bar_rect[0],
+            self.bar_rect[1],
+            !dark,
+            self.glass_cfg.glass_strength,
+        );
+        if glass_painted {
+            let gedge = match self.cfg.edge {
+                BarEdge::Bottom => TaskbarEdge::Bottom,
+                BarEdge::Top => TaskbarEdge::Top,
+                BarEdge::Left => TaskbarEdge::Left,
+                BarEdge::Right => TaskbarEdge::Right,
+            };
+            glass::draw_taskbar_fresnel_edge(&mut self.surface, gedge, scale, !dark);
+        } else {
+            self.surface.clear(pal.bar_bg);
+            if show_bar_hairline {
+                match self.cfg.edge {
+                    BarEdge::Bottom => self.surface.fill_rect(0, 0, w, edge_px, pal.bar_edge),
+                    BarEdge::Top => self.surface.fill_rect(0, h - edge_px, w, edge_px, pal.bar_edge),
+                    BarEdge::Left => self.surface.fill_rect(w - edge_px, 0, edge_px, h, pal.bar_edge),
+                    BarEdge::Right => self.surface.fill_rect(0, 0, edge_px, h, pal.bar_edge),
+                }
             }
         }
 
@@ -5327,7 +5409,21 @@ impl TaskbarDaemon {
 
             if self.remote_active_viewer.is_some() {
                 if self.startmenu_open && !start_hovered {
-                    if modern {
+                    if glass_painted {
+                        let tsz = if modern {
+                            tile_px
+                        } else {
+                            (sw.min(sh) - p(6)).max(p(28))
+                        };
+                        paint_glass_pill_into(
+                            &mut self.surface,
+                            lay.start,
+                            scale,
+                            Some(tsz),
+                            !dark,
+                            GlassSlotKind::Active,
+                        );
+                    } else if modern {
                         let tsz = tile_px.min(sw).min(sh);
                         self.surface.fill_rect(
                             sx + (sw - tsz) / 2,
@@ -5439,8 +5535,24 @@ impl TaskbarDaemon {
                 };
 
                 // CRITICAL: When Start glow is active, NEVER paint an opaque hover box behind the logo!
+                // When Glass is active, render a sleek translucent rounded glass highlight pill
+                // (ZERO opaque dark square cutout!), while the 3x3 NFUA logo itself keeps strict 90° corners.
                 if start_hot && !hover_glow_on {
-                    if modern {
+                    if glass_painted {
+                        let kind = if self.startmenu_open && start_hovered {
+                            GlassSlotKind::ActiveHover
+                        } else if self.startmenu_open {
+                            GlassSlotKind::Active
+                        } else {
+                            GlassSlotKind::Hover
+                        };
+                        let tsz = if modern {
+                            tile_px
+                        } else {
+                            (sw.min(sh) - p(6)).max(p(28))
+                        };
+                        paint_glass_pill_into(&mut self.surface, lay.start, scale, Some(tsz), !dark, kind);
+                    } else if modern {
                         // NFUA 3x3 logo rule #1: strict 90° corners, never a rounded wrapper.
                         let tsz = tile_px.min(sw).min(sh);
                         self.surface.fill_rect(
@@ -5478,7 +5590,21 @@ impl TaskbarDaemon {
             match self.cfg.search_mode {
                 SearchMode::Icon => {
                     if self.hover_part.as_deref() == Some("search") {
-                        if modern {
+                        if glass_painted {
+                            let tsz = if modern {
+                                tile_px
+                            } else {
+                                (bw.min(bh) - p(6)).max(p(28))
+                            };
+                            paint_glass_pill_into(
+                                &mut self.surface,
+                                [bx, by, bw, bh],
+                                scale,
+                                Some(tsz),
+                                !dark,
+                                GlassSlotKind::Hover,
+                            );
+                        } else if modern {
                             let tsz = tile_px.min(bw).min(bh);
                             draw_rounded_tile(
                                 &mut self.surface,
@@ -5518,7 +5644,29 @@ impl TaskbarDaemon {
                     } else {
                         pal.search_border
                     };
-                    if modern {
+                    if glass_painted {
+                        let gx = bx + p(3);
+                        let gw = (bw - p(6)).max(p(24));
+                        let gy = by + p(6);
+                        let gh_box = (bh - p(12)).max(p(20));
+                        let gr = ModernTokens::radius_px(9, gw, gh_box, scale);
+                        let gfill = if !dark {
+                            if s_hot { (255, 255, 255, 190) } else { (255, 255, 255, 152) }
+                        } else if s_hot {
+                            (255, 255, 255, 34)
+                        } else {
+                            (6, 9, 15, 76)
+                        };
+                        let gbdr = if s_hot {
+                            (pal.active_line.0, pal.active_line.1, pal.active_line.2, 180)
+                        } else if !dark {
+                            (20, 28, 40, 44)
+                        } else {
+                            (255, 255, 255, 44)
+                        };
+                        glass::blend_rounded_rect_rgba(&mut self.surface, gx, gy, gw, gh_box, gr, gfill);
+                        glass::stroke_rounded_rect_rgba(&mut self.surface, gx, gy, gw, gh_box, gr, 1.0, gbdr);
+                    } else if modern {
                         draw_rounded_tile(
                             &mut self.surface,
                             bx + p(2),
@@ -5569,7 +5717,19 @@ impl TaskbarDaemon {
         if let Some([vx, vy, vw, vh]) = lay.taskview {
             let tv_hot = self.taskview_open || self.hover_part.as_deref() == Some("taskview");
             if tv_hot {
-                if modern {
+                if glass_painted {
+                    let tsz = if modern {
+                        tile_px
+                    } else {
+                        (vw.min(vh) - p(6)).max(p(28))
+                    };
+                    let kind = if self.taskview_open {
+                        GlassSlotKind::Active
+                    } else {
+                        GlassSlotKind::Hover
+                    };
+                    paint_glass_pill_into(&mut self.surface, [vx, vy, vw, vh], scale, Some(tsz), !dark, kind);
+                } else if modern {
                     let tsz = tile_px.min(vw).min(vh);
                     draw_rounded_tile(
                         &mut self.surface,
@@ -5639,7 +5799,70 @@ impl TaskbarDaemon {
             let hot = is_drag_lifted
                 || (drag_inactive && (hover_task == Some(idx) || xdnd_hot));
 
-            if modern {
+            if glass_painted {
+                // Sleek translucent rounded glass highlight pills (ZERO opaque dark cutout over glass!).
+                let tsz = if modern {
+                    tile_px
+                } else {
+                    (tw.min(th) - p(6)).max(p(28))
+                };
+                if btn.urgent {
+                    let ps = tsz.min(tw - p(4)).min(th - p(6)).max(8);
+                    let px = tx + (tw - ps) / 2;
+                    let py = ty + (th - ps) / 2;
+                    let pr = ModernTokens::radius_px(7, ps, ps, scale);
+                    glass::blend_rounded_rect_rgba(
+                        surface,
+                        px,
+                        py,
+                        ps,
+                        ps,
+                        pr,
+                        (pal.alert_line.0, pal.alert_line.1, pal.alert_line.2, 96),
+                    );
+                } else if is_drag_lifted || (btn.active && hot) {
+                    paint_glass_pill_into(surface, rect, scale, Some(tsz), !dark, GlassSlotKind::ActiveHover);
+                } else if btn.active {
+                    paint_glass_pill_into(surface, rect, scale, Some(tsz), !dark, GlassSlotKind::Active);
+                } else if hot {
+                    paint_glass_pill_into(surface, rect, scale, Some(tsz), !dark, GlassSlotKind::Hover);
+                } else if running && cfg.running_button_plate {
+                    paint_glass_pill_into(surface, rect, scale, Some(tsz), !dark, GlassSlotKind::Running);
+                }
+                if multi {
+                    let ps = tsz.min(tw - p(4)).min(th - p(6)).max(8);
+                    let px = tx + (tw - ps) / 2;
+                    let py = ty + (th - ps) / 2;
+                    let stack_len = (ps - p(10)).max(p(12));
+                    let stack_thick = p(2).max(2);
+                    let stack_rgba = if btn.urgent {
+                        (pal.alert_line.0, pal.alert_line.1, pal.alert_line.2, 160)
+                    } else if !dark {
+                        (20, 28, 40, if btn.active { 88 } else { 58 })
+                    } else {
+                        (255, 255, 255, if btn.active { 96 } else { 64 })
+                    };
+                    if vert {
+                        glass::blend_rect_rgba(
+                            surface,
+                            px + (ps - stack_len) / 2,
+                            py + ps - stack_thick,
+                            stack_len,
+                            stack_thick,
+                            stack_rgba,
+                        );
+                    } else {
+                        glass::blend_rect_rgba(
+                            surface,
+                            px + ps - stack_thick,
+                            py + (ps - stack_len) / 2,
+                            stack_thick,
+                            stack_len,
+                            stack_rgba,
+                        );
+                    }
+                }
+            } else if modern {
                 let tsz = tile_px.min(tw).min(th);
                 let tile_x = tx + (tw - tsz) / 2;
                 let tile_y = ty + (th - tsz) / 2;
@@ -5911,7 +6134,11 @@ impl TaskbarDaemon {
                 } else {
                     pal.hover_bg
                 };
-                self.paint_part_hover([cx, cy, cw, ch], modern, edge_inset, bg);
+                if glass_painted {
+                    paint_glass_pill_into(&mut self.surface, [cx, cy, cw, ch], scale, None, !dark, GlassSlotKind::Hover);
+                } else {
+                    self.paint_part_hover([cx, cy, cw, ch], modern, edge_inset, bg);
+                }
             }
             draw_chevron_glyph(
                 &mut self.surface,
@@ -5949,16 +6176,20 @@ impl TaskbarDaemon {
             let [tx, ty, tw, th] = *rect;
             let being_dragged = active_tray_drag_id == Some(item.id.as_str());
             if hover_tray_idx == Some(idx) || being_dragged {
-                paint_part_hover_into(
-                    surface,
-                    [tx, ty, tw, th],
-                    bar_edge,
-                    scale,
-                    hover_r,
-                    modern,
-                    edge_inset,
-                    pal.hover_bg,
-                );
+                if glass_painted {
+                    paint_glass_pill_into(surface, [tx, ty, tw, th], scale, None, !dark, GlassSlotKind::Hover);
+                } else {
+                    paint_part_hover_into(
+                        surface,
+                        [tx, ty, tw, th],
+                        bar_edge,
+                        scale,
+                        hover_r,
+                        modern,
+                        edge_inset,
+                        pal.hover_bg,
+                    );
+                }
             }
             if let Some(ic) = resolve_sni_icon_with(
                 item,
@@ -5994,7 +6225,7 @@ impl TaskbarDaemon {
 
         if let Some([dx, dy, dw, dh]) = lay.drives {
             if self.hover_part.as_deref() == Some("drives") || self.drives_popup.visible() {
-                self.paint_part_hover([dx, dy, dw, dh], modern, edge_inset, pal.hover_bg);
+                self.paint_part_hover_or_glass([dx, dy, dw, dh], modern, edge_inset, pal.hover_bg, glass_painted, !dark);
             }
             draw_usb_eject_icon(&mut self.surface, dx + dw / 2, dy + dh / 2, gh, pal.glyph_ink);
         }
@@ -6002,7 +6233,7 @@ impl TaskbarDaemon {
         if let Some([bx, by, bw, bh]) = lay.battery {
             if let Some(ref info) = self.battery.clone() {
                 if self.hover_part.as_deref() == Some("battery") || self.battery_popup.visible() {
-                    self.paint_part_hover([bx, by, bw, bh], modern, edge_inset, pal.hover_bg);
+                    self.paint_part_hover_or_glass([bx, by, bw, bh], modern, edge_inset, pal.hover_bg, glass_painted, !dark);
                 }
                 if self.cfg.battery_show_percent && !vert {
                     let icon_cx = bx + p(15);
@@ -6037,7 +6268,7 @@ impl TaskbarDaemon {
 
         if let Some([nx, ny, nw, nh]) = lay.network {
             if self.hover_part.as_deref() == Some("network") {
-                self.paint_part_hover([nx, ny, nw, nh], modern, edge_inset, pal.hover_bg);
+                self.paint_part_hover_or_glass([nx, ny, nw, nh], modern, edge_inset, pal.hover_bg, glass_painted, !dark);
             }
             draw_network_glyph(
                 &mut self.surface,
@@ -6052,7 +6283,7 @@ impl TaskbarDaemon {
 
         if let Some([vx, vy, vw, vh]) = lay.volume {
             if self.hover_part.as_deref() == Some("volume") || self.volume_popup.visible() {
-                self.paint_part_hover([vx, vy, vw, vh], modern, edge_inset, pal.hover_bg);
+                self.paint_part_hover_or_glass([vx, vy, vw, vh], modern, edge_inset, pal.hover_bg, glass_painted, !dark);
             }
             draw_speaker_glyph(
                 &mut self.surface,
@@ -6068,7 +6299,7 @@ impl TaskbarDaemon {
 
         if let Some([lx, ly, lw, lh]) = lay.layout_ind {
             if self.hover_part.as_deref() == Some("layout") {
-                self.paint_part_hover([lx, ly, lw, lh], modern, edge_inset, pal.hover_bg);
+                self.paint_part_hover_or_glass([lx, ly, lw, lh], modern, edge_inset, pal.hover_bg, glass_painted, !dark);
             }
             let lang = layout_label(&self.xkb_layouts, self.xkb_group, &self.cfg.layout_labels);
             draw_text_centered_hv(
@@ -6088,7 +6319,7 @@ impl TaskbarDaemon {
 
         if let Some([cx, cy, cw, ch]) = lay.clock {
             if self.hover_part.as_deref() == Some("clock") || self.clock_popup.visible() {
-                self.paint_part_hover([cx, cy, cw, ch], modern, edge_inset, pal.hover_bg);
+                self.paint_part_hover_or_glass([cx, cy, cw, ch], modern, edge_inset, pal.hover_bg, glass_painted, !dark);
             }
             if self.cfg.use_solar_clock {
                 let st = self
@@ -6231,7 +6462,7 @@ impl TaskbarDaemon {
 
         if let Some([ax, ay, aw, ah]) = lay.actioncenter {
             if self.hover_part.as_deref() == Some("actioncenter") {
-                self.paint_part_hover([ax, ay, aw, ah], modern, edge_inset, pal.hover_bg);
+                self.paint_part_hover_or_glass([ax, ay, aw, ah], modern, edge_inset, pal.hover_bg, glass_painted, !dark);
             }
             draw_ac_bubble_glyph(
                 &mut self.surface,
@@ -6249,7 +6480,7 @@ impl TaskbarDaemon {
             let peek_hot = self.hover_part.as_deref() == Some("peek")
                 || self.xdnd_state.target == XdndTarget::Peek;
             if peek_hot {
-                self.paint_part_hover([px, py, pw, ph], false, edge_inset, pal.hover_bg);
+                self.paint_part_hover_or_glass([px, py, pw, ph], false, edge_inset, pal.hover_bg, glass_painted, !dark);
             }
             if vert {
                 self.surface.fill_rect(px, py, pw, edge_px, pal.mid_line);
@@ -10625,6 +10856,24 @@ impl TaskbarDaemon {
                                     self.atoms.xkb_rules_names,
                                 );
                                 need_paint = true;
+                            } else if pn.atom == self.atoms.nfua_fullscreen_active {
+                                let next_fs = glass::is_fullscreen_active(&self.conn, self.root);
+                                let exited_fs = self.fullscreen_active && !next_fs;
+                                self.fullscreen_active = next_fs;
+                                if exited_fs && self.glass_cfg.glass_enabled {
+                                    need_paint = true;
+                                }
+                            } else if pn.atom == self.atoms.nfua_monitor_scales {
+                                self.relocate_bar_window(true);
+                                need_paint = true;
+                            } else if (pn.atom == self.atoms.nfua_wallpaper_blur_seq
+                                || pn.atom == self.atoms.nfua_glass_backdrop_gen)
+                                && glass::should_refresh_glass(
+                                    self.glass_cfg.glass_enabled,
+                                    self.fullscreen_active,
+                                )
+                            {
+                                need_paint = true;
                             }
                         } else if pn.window != self.win {
                             if let Some(meta) = self.win_meta_cache.get_mut(&pn.window) {
@@ -12166,6 +12415,71 @@ impl TaskbarDaemon {
         let _ = self.conn.free_gc(self.gc);
         let _ = self.conn.destroy_window(self.win);
         let _ = self.conn.flush();
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GlassSlotKind {
+    Hover,
+    Active,
+    ActiveHover,
+    Running,
+}
+
+type Rgba8 = (u8, u8, u8, u8);
+
+#[inline]
+fn glass_slot_colors(light: bool, kind: GlassSlotKind) -> (Rgba8, Option<Rgba8>) {
+    if light {
+        match kind {
+            GlassSlotKind::Hover => ((20, 28, 42, 24), None),
+            GlassSlotKind::Active => ((255, 255, 255, 138), Some((20, 28, 42, 34))),
+            GlassSlotKind::ActiveHover => ((255, 255, 255, 174), Some((20, 28, 42, 46))),
+            GlassSlotKind::Running => ((255, 255, 255, 84), None),
+        }
+    } else {
+        match kind {
+            GlassSlotKind::Hover => ((255, 255, 255, 34), None),
+            GlassSlotKind::Active => ((255, 255, 255, 46), Some((255, 255, 255, 56))),
+            GlassSlotKind::ActiveHover => ((255, 255, 255, 62), Some((255, 255, 255, 72))),
+            GlassSlotKind::Running => ((255, 255, 255, 20), None),
+        }
+    }
+}
+
+/// Paint a sleek translucent rounded glass highlight pill for a taskbar button (Start, Search,
+/// Task View, running/active apps, tray/clock) with ZERO opaque dark square cutout.
+#[allow(clippy::too_many_arguments)]
+fn paint_glass_pill_into(
+    surface: &mut ShmSurface,
+    rect: [i32; 4],
+    scale: f32,
+    tile_px: Option<i32>,
+    light: bool,
+    kind: GlassSlotKind,
+) {
+    let [x, y, w, h] = rect;
+    let (px, py, pw, ph) = if let Some(tsz_max) = tile_px {
+        let tsz = tsz_max
+            .min(w - (4.0 * scale).round() as i32)
+            .min(h - (6.0 * scale).round() as i32)
+            .max(8);
+        (x + (w - tsz) / 2, y + (h - tsz) / 2, tsz, tsz)
+    } else {
+        let ins_x = (2.0 * scale).round() as i32;
+        let ins_y = (4.0 * scale).round() as i32;
+        (
+            x + ins_x,
+            y + ins_y,
+            (w - ins_x * 2).max(4),
+            (h - ins_y * 2).max(4),
+        )
+    };
+    let r = ModernTokens::radius_px(7, pw, ph, scale);
+    let (fill, rim) = glass_slot_colors(light, kind);
+    glass::blend_rounded_rect_rgba(surface, px, py, pw, ph, r, fill);
+    if let Some(rim_col) = rim {
+        glass::stroke_rounded_rect_rgba(surface, px, py, pw, ph, r, 1.0, rim_col);
     }
 }
 

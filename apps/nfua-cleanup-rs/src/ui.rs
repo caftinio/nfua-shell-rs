@@ -32,6 +32,7 @@ use nfua_common_rs::dialogs::{self, AboutInfo};
 use nfua_common_rs::i18n::{self, MsgKey};
 use nfua_common_rs::icon_loader::IconLoader;
 use nfua_common_rs::inotify::FileWatcher;
+use nfua_common_rs::monitor_scale::WindowScale;
 use nfua_common_rs::modern_ui::{
     draw_card, draw_toggle_switch, fill_rounded_rect, mix_rgb, stroke_rounded_rect, ModernTokens,
 };
@@ -44,9 +45,10 @@ use nfua_common_rs::window_geom::{self, SavedGeom, WindowGeomStore};
 use nfua_common_rs::xcursor::{CursorKind, CursorManager};
 use serde_json::{json, Value};
 use x11rb::connection::Connection;
-use x11rb::protocol::xproto::{ConnectionExt, EventMask};
+use x11rb::protocol::xproto::{AtomEnum, ConnectionExt, EventMask, PropMode};
 use x11rb::protocol::Event;
 use x11rb::rust_connection::RustConnection;
+use x11rb::wrapper::ConnectionExt as WrapperConnectionExt;
 
 use crate::categories::{self, JOURNAL_DEFAULT_SIZE};
 use crate::cli::ParsedArgs;
@@ -606,7 +608,7 @@ pub fn run_gui(args: &ParsedArgs) -> i32 {
             return 1;
         }
     };
-    let scale = shm_surface::detect_scale_strict(Some(&conn), screen_num);
+    let scale = WindowScale::guess(&conn, screen_num, None);
     let mut text = match TextEngine::new(None) {
         Some(t) => t,
         None => {
@@ -2121,6 +2123,7 @@ struct MainDialog {
     keys: PhysicalKeys,
     wheel: WheelCoalescer,
     scale: f32,
+    win_scale: WindowScale,
     theme_cache: ThemeCache,
     theme_override: Option<String>,
     pal: Palette,
@@ -2156,12 +2159,17 @@ impl MainDialog {
         theme_cache: ThemeCache,
     ) -> Self {
         let pal = Palette::from_snapshot(theme_cache.snapshot(), theme_override.as_deref());
+        let geom_store = WindowGeomStore::for_app(APP).ok();
+        let place_hint = geom_store
+            .as_ref()
+            .and_then(|st| st.load("main", scale))
+            .map(|g| (g.x + g.w as i32 / 2, g.y + g.h as i32 / 2));
+        let scale = WindowScale::guess(conn, screen_num, place_hint);
         let def_w = s(DEFAULT_LOGICAL_W, scale).max(540) as u32;
         let def_h = s(DEFAULT_LOGICAL_H, scale).max(480) as u32;
         let min_w = s(MIN_LOGICAL_W, scale).max(460) as u32;
         let min_h = s(MIN_LOGICAL_H, scale).max(420) as u32;
 
-        let geom_store = WindowGeomStore::for_app(APP).ok();
         let screen = &conn.setup().roots[screen_num];
         let centered_x = ((screen.width_in_pixels as i32) - (def_w as i32)) / 2;
         let centered_y = ((screen.height_in_pixels as i32) - (def_h as i32)) / 2;
@@ -2213,6 +2221,7 @@ impl MainDialog {
         };
         window_geom::set_window_title(conn, win.window, &win_title);
         window_geom::set_wm_class(conn, win.window, APP, APP);
+        let win_scale = WindowScale::attach(conn, win.root, win.window, scale);
 
         let mut surf = ShmSurface::new(conn);
         surf.ensure_size(conn, w, h);
@@ -2227,6 +2236,7 @@ impl MainDialog {
             keys,
             wheel: WheelCoalescer::new(),
             scale,
+            win_scale,
             theme_cache,
             theme_override,
             pal,
@@ -4143,6 +4153,30 @@ impl MainDialog {
                         break;
                     }
                 };
+                if let Some(ch) = self.win_scale.on_event(conn, &ev) {
+                    self.scale = ch.new;
+                    icons.clear();
+                    icon_loader.clear();
+                    self.cursors.release(conn);
+                    self.cursors = CursorManager::new(conn, screen_num, self.scale);
+                    let min_w = s(MIN_LOGICAL_W, self.scale).max(460) as u32;
+                    let min_h = s(MIN_LOGICAL_H, self.scale).max(420) as u32;
+                    let mut hints = [0u32; 18];
+                    hints[0] = 1 << 4; // PMinSize
+                    hints[5] = min_w;
+                    hints[6] = min_h;
+                    let _ = conn.change_property32(
+                        PropMode::REPLACE,
+                        self.win.window,
+                        AtomEnum::WM_NORMAL_HINTS,
+                        AtomEnum::WM_SIZE_HINTS,
+                        &hints,
+                    );
+                    self.sb_drag = None;
+                    self.hover = Hit::None;
+                    self.pressed = Hit::None;
+                    self.render(conn, text, icons);
+                }
                 match ev {
                     Event::Expose(e) if e.count == 0 => {
                         let _ = self.surf.present(conn, self.win.window, self.win.gc, self.win.depth);

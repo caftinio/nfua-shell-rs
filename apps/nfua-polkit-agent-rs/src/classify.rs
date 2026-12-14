@@ -318,14 +318,14 @@ pub fn root_caller_vouches(details: &HashMap<String, String>, proc_root: &Path) 
         return false;
     }
     match (st_before, st_after) {
-        // Same process before and after reading its uids.
+        // Same process before and after reading its uids; fail closed if /proc/<pid>/stat
+        // start time cannot be verified.
         (Some(a), Some(b)) if a == b => {
             // Started no later than the dialog (equal = same clock tick).
             if now_ticks(proc_root).is_some_and(|now| a > now) {
                 return false;
             }
         }
-        (None, None) => {}
         _ => return false,
     }
     true
@@ -1472,6 +1472,13 @@ mod tests {
         if unsafe { libc::getuid() } != 0 {
             assert!(!root_caller_vouches(&real, Path::new("/proc")));
         }
+
+        // Missing /proc/<caller>/stat (st_before == None && st_after == None) MUST fail closed.
+        let fp_nostat = FakeProc::new("root-nostat", 1000);
+        fp_nostat.add(HELPERD, 10, "0\t0\t0\t0", "/usr/libexec/nfua/nfua-helperd");
+        fp_nostat.add(APP, APP_START, "1000\t1000\t1000\t1000", "/usr/bin/nfua-diskmgmt");
+        let _ = std::fs::remove_file(fp_nostat.0.join(HELPERD.to_string()).join("stat"));
+        assert!(!root_caller_vouches(&helperd_request(), &fp_nostat.0));
     }
 
     #[test]

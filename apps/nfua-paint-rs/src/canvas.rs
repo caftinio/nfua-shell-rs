@@ -25,6 +25,9 @@ pub const MAX_IMAGE_DIM: u32 = 16_000;
 pub const MAX_IMAGE_FILE_BYTES: u64 = 512 * 1024 * 1024;
 pub const MAX_CLIPBOARD_BYTES: usize = 256 * 1024 * 1024;
 const XCLIP_TIMEOUT: Duration = Duration::from_secs(3);
+const CLIPBOARD_REPLY_TIMEOUT: Duration = Duration::from_secs(3);
+const CLIPBOARD_INCR_IDLE_TIMEOUT: Duration = Duration::from_secs(5);
+const CLIPBOARD_INCR_TOTAL_TIMEOUT: Duration = Duration::from_secs(20);
 const CWEBP_TIMEOUT: Duration = Duration::from_secs(15);
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -640,6 +643,25 @@ impl Canvas {
             self.commit_stroke();
         }
         let before = self.snapshot();
+        self.add_layer_from_rgba_with_before(before, name, x, y, pw, ph, piece_rgba)
+    }
+
+    /// Like `add_layer_from_rgba`, but uses a caller-provided `before` snapshot so
+    /// a preceding canvas expansion and layer creation undo atomically in one step.
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_layer_from_rgba_with_before(
+        &mut self,
+        before: LayerSnapshot,
+        name: String,
+        x: i32,
+        y: i32,
+        pw: u32,
+        ph: u32,
+        piece_rgba: &[u8],
+    ) -> usize {
+        if self.active_stroke.is_some() {
+            self.commit_stroke();
+        }
         let id = self.next_layer_id;
         self.next_layer_id += 1;
         let insert_at = (self.active_layer + 1).min(self.layers.len());
@@ -1910,6 +1932,17 @@ impl Canvas {
         self.resize_canvas_anchored(new_w, new_h, 0, 0, fill, false);
     }
 
+    /// Expand canvas dimensions without pushing an undo entry (used when pasting an image
+    /// larger than the current canvas so the paste + expand undo together in a single step).
+    pub fn expand_canvas_no_undo(&mut self, new_w: u32, new_h: u32, fill: (u8, u8, u8)) {
+        let nw = new_w.max(self.w).clamp(1, 16000);
+        let nh = new_h.max(self.h).clamp(1, 16000);
+        if nw == self.w && nh == self.h {
+            return;
+        }
+        self.resize_canvas_anchored_inner(nw, nh, 0, 0, fill, false);
+    }
+
     pub fn resize_canvas_anchored(
         &mut self,
         new_w: u32,
@@ -1925,6 +1958,24 @@ impl Canvas {
             return;
         }
         let before = self.snapshot();
+        self.resize_canvas_anchored_inner(nw, nh, ax, ay, fill, transparent);
+        let after = self.snapshot();
+        self.push_undo(UndoEntry::FullStack {
+            name: "Canvas size".into(),
+            before,
+            after,
+        });
+    }
+
+    fn resize_canvas_anchored_inner(
+        &mut self,
+        nw: u32,
+        nh: u32,
+        ax: u8,
+        ay: u8,
+        fill: (u8, u8, u8),
+        transparent: bool,
+    ) {
         let old_w = self.w as i32;
         let old_h = self.h as i32;
         let nw_i = nw as i32;
@@ -1968,12 +2019,6 @@ impl Canvas {
         self.w = nw;
         self.h = nh;
         self.recomposite_all();
-        let after = self.snapshot();
-        self.push_undo(UndoEntry::FullStack {
-            name: "Canvas size".into(),
-            before,
-            after,
-        });
     }
 
     #[allow(dead_code)]
@@ -2437,8 +2482,325 @@ fn write_rect_to_buf(dst: &mut [u8], w: u32, h: u32, rect: IRect, src: &[u8]) {
     }
 }
 
-/// Read an image (PNG/BMP/etc.) from the X11 clipboard via `xclip` (bounded by timeout & size).
+/// Decode percent-encoded `file://` URIs from `text/uri-list` or `x-special/gnome-copied-files`.
+pub(crate) fn parse_clipboard_file_uris(raw: &[u8]) -> Vec<PathBuf> {
+    let text = String::from_utf8_lossy(raw);
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') || trimmed == "copy" || trimmed == "cut" {
+            continue;
+        }
+        let rest = if let Some(r) = trimmed.strip_prefix("file://localhost") {
+            r
+        } else if let Some(r) = trimmed.strip_prefix("file://") {
+            r
+        } else {
+            continue;
+        };
+        if !rest.starts_with('/') {
+            continue;
+        }
+        let bytes = rest.as_bytes();
+        let mut decoded = Vec::with_capacity(bytes.len());
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] == b'%' && i + 2 < bytes.len() {
+                let hi = (bytes[i + 1] as char).to_digit(16);
+                let lo = (bytes[i + 2] as char).to_digit(16);
+                if let (Some(h), Some(l)) = (hi, lo) {
+                    decoded.push(((h << 4) | l) as u8);
+                    i += 3;
+                    continue;
+                }
+            }
+            decoded.push(bytes[i]);
+            i += 1;
+        }
+        if let Ok(path_str) = String::from_utf8(decoded) {
+            out.push(PathBuf::from(path_str));
+        }
+    }
+    out
+}
+
+/// Poll an `x11rb` connection until the next X11 event arrives or `deadline` expires.
+fn wait_x11_event_until(
+    conn: &x11rb::rust_connection::RustConnection,
+    deadline: Instant,
+) -> Option<x11rb::protocol::Event> {
+    use x11rb::connection::Connection;
+    loop {
+        if let Ok(Some(ev)) = conn.poll_for_event() {
+            return Some(ev);
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return None;
+        }
+        let rem_ms = deadline
+            .saturating_duration_since(now)
+            .as_millis()
+            .clamp(1, i32::MAX as u128) as i32;
+        let mut pfd = libc::pollfd {
+            fd: conn.stream().as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let rc = unsafe { libc::poll(&mut pfd, 1, rem_ms) };
+        if rc < 0 {
+            if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return None;
+        }
+        if rc == 0 {
+            return None;
+        }
+    }
+}
+
+/// Fetch a single X11 `CLIPBOARD` target on a dedicated connection, supporting both
+/// direct properties and ICCCM `INCR` chunked transfers (for large 4K+ screenshots > 256 KB).
+fn read_x11_clipboard_target(
+    conn: &x11rb::rust_connection::RustConnection,
+    win: x11rb::protocol::xproto::Window,
+    clipboard: x11rb::protocol::xproto::Atom,
+    target: x11rb::protocol::xproto::Atom,
+    prop: x11rb::protocol::xproto::Atom,
+    incr_atom: x11rb::protocol::xproto::Atom,
+) -> Option<(x11rb::protocol::xproto::Atom, Vec<u8>)> {
+    use x11rb::connection::Connection;
+    use x11rb::protocol::xproto::{AtomEnum, ConnectionExt, Property};
+    use x11rb::protocol::Event;
+
+    let _ = conn.delete_property(win, prop);
+    while conn.poll_for_event().ok().flatten().is_some() {}
+    conn.convert_selection(win, clipboard, target, prop, x11rb::CURRENT_TIME).ok()?;
+    conn.flush().ok()?;
+
+    let reply_deadline = Instant::now() + CLIPBOARD_REPLY_TIMEOUT;
+    let reply_prop = loop {
+        let ev = wait_x11_event_until(conn, reply_deadline)?;
+        if let Event::SelectionNotify(sn) = ev {
+            if sn.requestor == win && sn.selection == clipboard && sn.target == target {
+                if sn.property == x11rb::NONE {
+                    return None;
+                }
+                break sn.property;
+            }
+        }
+    };
+
+    // Peek without deleting first so an INCR owner cannot race chunk 1 ahead of our drain.
+    let rep = conn
+        .get_property(false, win, reply_prop, AtomEnum::ANY, 0, u32::MAX / 4)
+        .ok()?
+        .reply()
+        .ok()?;
+    if rep.type_ == x11rb::NONE {
+        let _ = conn.delete_property(win, reply_prop);
+        return None;
+    }
+    if rep.type_ != incr_atom {
+        let _ = conn.delete_property(win, reply_prop);
+        let _ = conn.flush();
+        if rep.value.len() > MAX_CLIPBOARD_BYTES {
+            return None;
+        }
+        return Some((rep.type_, rep.value));
+    }
+
+    // ICCCM INCR protocol: drain the announcement PropertyNotify, then delete `reply_prop`
+    // to signal the clipboard owner to start streaming chunks.
+    while conn.poll_for_event().ok().flatten().is_some() {}
+    conn.delete_property(win, reply_prop).ok()?;
+    conn.flush().ok()?;
+
+    let total_deadline = Instant::now() + CLIPBOARD_INCR_TOTAL_TIMEOUT;
+    let mut idle_deadline = (Instant::now() + CLIPBOARD_INCR_IDLE_TIMEOUT).min(total_deadline);
+    let mut out = Vec::new();
+
+    loop {
+        let ev = wait_x11_event_until(conn, idle_deadline)?;
+        if let Event::PropertyNotify(pn) = ev {
+            if pn.window != win || pn.atom != reply_prop || pn.state != Property::NEW_VALUE {
+                continue;
+            }
+            let chunk = conn
+                .get_property(true, win, reply_prop, AtomEnum::ANY, 0, u32::MAX / 4)
+                .ok()?
+                .reply()
+                .ok()?;
+            let _ = conn.flush();
+            if chunk.type_ == x11rb::NONE {
+                continue;
+            }
+            if chunk.value.is_empty() {
+                return Some((chunk.type_, out));
+            }
+            if out.len().saturating_add(chunk.value.len()) > MAX_CLIPBOARD_BYTES {
+                let _ = conn.delete_property(win, reply_prop);
+                let _ = conn.flush();
+                return None;
+            }
+            out.extend_from_slice(&chunk.value);
+            idle_deadline = (Instant::now() + CLIPBOARD_INCR_IDLE_TIMEOUT).min(total_deadline);
+        }
+    }
+}
+
+/// Native Pure-Rust X11 ICCCM clipboard image reader on `display` (`None` = `$DISPLAY`).
+/// Negotiates `TARGETS` (PNG/WebP/BMP/JPEG/TIFF/GIF + copied image file URIs) and
+/// handles full `INCR` incremental transfers for large 4K+ screenshots (> 256 KB).
+pub(crate) fn read_clipboard_image_from_display(display: Option<&str>) -> Option<(u32, u32, Vec<u8>)> {
+    use x11rb::connection::Connection;
+    use x11rb::protocol::xproto::{ConnectionExt, CreateWindowAux, EventMask, WindowClass};
+
+    let (conn, screen_num) = x11rb::connect(display).ok()?;
+    let root = conn.setup().roots.get(screen_num)?.root;
+    let win = conn.generate_id().ok()?;
+    conn.create_window(
+        x11rb::COPY_DEPTH_FROM_PARENT,
+        win,
+        root,
+        0,
+        0,
+        1,
+        1,
+        0,
+        WindowClass::INPUT_OUTPUT,
+        x11rb::COPY_FROM_PARENT,
+        &CreateWindowAux::new().event_mask(EventMask::PROPERTY_CHANGE),
+    )
+    .ok()?;
+    conn.flush().ok()?;
+
+    let intern = |name: &[u8]| -> Option<u32> {
+        conn.intern_atom(false, name).ok()?.reply().ok().map(|r| r.atom)
+    };
+    let clipboard = intern(b"CLIPBOARD")?;
+    let targets_atom = intern(b"TARGETS")?;
+    let incr_atom = intern(b"INCR")?;
+    let prop_atom = intern(b"NFUA_PAINT_CLIP_IN")?;
+
+    // If no window owns CLIPBOARD, bail fast without waiting for a timeout.
+    let owner = conn.get_selection_owner(clipboard).ok()?.reply().ok()?.owner;
+    if owner == x11rb::NONE {
+        let _ = conn.destroy_window(win);
+        let _ = conn.flush();
+        return None;
+    }
+
+    const IMAGE_MIME_ORDER: &[&str] = &[
+        "image/png",
+        "image/x-png",
+        "image/webp",
+        "image/bmp",
+        "image/x-bmp",
+        "image/jpeg",
+        "image/jpg",
+        "image/tiff",
+        "image/gif",
+    ];
+    const URI_MIME_ORDER: &[&str] = &["x-special/gnome-copied-files", "text/uri-list"];
+
+    let mut image_atoms: Vec<(&str, u32)> = Vec::with_capacity(IMAGE_MIME_ORDER.len());
+    for &m in IMAGE_MIME_ORDER {
+        if let Some(a) = intern(m.as_bytes()) {
+            image_atoms.push((m, a));
+        }
+    }
+    let mut uri_atoms: Vec<(&str, u32)> = Vec::with_capacity(URI_MIME_ORDER.len());
+    for &m in URI_MIME_ORDER {
+        if let Some(a) = intern(m.as_bytes()) {
+            uri_atoms.push((m, a));
+        }
+    }
+
+    // Query TARGETS first so we only request MIME types the owner actually advertises.
+    let offered: Option<Vec<u32>> =
+        read_x11_clipboard_target(&conn, win, clipboard, targets_atom, prop_atom, incr_atom)
+            .map(|(_, raw)| {
+                raw.as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|c| u32::from_ne_bytes(*c))
+                    .collect()
+            });
+
+    let candidate_image_atoms: Vec<u32> = if let Some(ref avail) = offered {
+        image_atoms
+            .iter()
+            .filter(|(_, a)| avail.contains(a))
+            .map(|(_, a)| *a)
+            .collect()
+    } else {
+        // Fallback for owners that don't answer TARGETS: probe common formats directly.
+        image_atoms
+            .iter()
+            .filter(|(m, _)| matches!(*m, "image/png" | "image/bmp" | "image/jpeg" | "image/webp"))
+            .map(|(_, a)| *a)
+            .collect()
+    };
+
+    for atom in candidate_image_atoms {
+        if let Some((_, bytes)) =
+            read_x11_clipboard_target(&conn, win, clipboard, atom, prop_atom, incr_atom)
+        {
+            if !bytes.is_empty() {
+                if let Ok(img) = decode_bytes_limited(&bytes, None) {
+                    let rgba = img.to_rgba8();
+                    let _ = conn.destroy_window(win);
+                    let _ = conn.flush();
+                    return Some((rgba.width(), rgba.height(), rgba.into_raw()));
+                }
+            }
+        }
+    }
+
+    // Fallback: copied image file(s) from a file manager (`text/uri-list` / `x-special/gnome-copied-files`).
+    if let Some(ref avail) = offered {
+        for &(_, atom) in &uri_atoms {
+            if !avail.contains(&atom) {
+                continue;
+            }
+            if let Some((_, bytes)) =
+                read_x11_clipboard_target(&conn, win, clipboard, atom, prop_atom, incr_atom)
+            {
+                for path in parse_clipboard_file_uris(&bytes) {
+                    if path.is_file() {
+                        if let Ok((dyn_img, _)) = open_image_limited(&path) {
+                            let rgba = dyn_img.to_rgba8();
+                            let _ = conn.destroy_window(win);
+                            let _ = conn.flush();
+                            return Some((rgba.width(), rgba.height(), rgba.into_raw()));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let _ = conn.destroy_window(win);
+    let _ = conn.flush();
+    None
+}
+
+/// Read an image (PNG/WebP/BMP/JPEG/TIFF/GIF or copied image file) from the X11 clipboard.
+/// Uses native `x11rb` ICCCM + `INCR` transfer first, falling back to `xclip` only if X11 connect fails.
 pub fn read_clipboard_image() -> Option<(u32, u32, Vec<u8>)> {
+    if let Some(img) = read_clipboard_image_from_display(None) {
+        return Some(img);
+    }
+    // Only fall back to xclip if native X11 connect itself could not open the display.
+    if x11rb::connect(None).is_ok() {
+        return None;
+    }
+    read_clipboard_image_xclip()
+}
+
+fn read_clipboard_image_xclip() -> Option<(u32, u32, Vec<u8>)> {
     let mut child = Command::new("xclip")
         .args(["-selection", "clipboard", "-t", "image/png", "-o"])
         .stdin(Stdio::null())
@@ -2823,5 +3185,245 @@ mod tests {
         let res = wait_child_until(&mut child, Instant::now() + Duration::from_millis(40));
         assert!(res.is_none(), "hung process must time out and be killed");
         assert!(t0.elapsed() < Duration::from_secs(1));
+    }
+
+    #[test]
+    fn test_parse_clipboard_file_uris() {
+        let gnome = b"copy\nfile:///tmp/my%20pic%231.png\nfile://localhost/var/tmp/a%2Bb.webp\n";
+        let got = parse_clipboard_file_uris(gnome);
+        assert_eq!(
+            got,
+            vec![
+                PathBuf::from("/tmp/my pic#1.png"),
+                PathBuf::from("/var/tmp/a+b.webp"),
+            ]
+        );
+        let uri_list = b"# comment\r\nhttps://example.com/nope.png\r\nfile:///tmp/ok.bmp\r\n";
+        assert_eq!(parse_clipboard_file_uris(uri_list), vec![PathBuf::from("/tmp/ok.bmp")]);
+    }
+
+    #[test]
+    fn test_x11_clipboard_incr_large_png_and_bmp_roundtrip() {
+        use std::collections::HashMap;
+        use std::sync::{
+            atomic::{AtomicBool, Ordering as AOrd},
+            Arc,
+        };
+        use std::thread;
+        use x11rb::connection::Connection;
+        use x11rb::protocol::xproto::{
+            Atom, AtomEnum, ConnectionExt, CreateWindowAux, EventMask, PropMode, Property,
+            SelectionNotifyEvent, Window, WindowClass, SELECTION_NOTIFY_EVENT,
+        };
+        use x11rb::protocol::Event;
+
+        struct XvfbGuard(std::process::Child);
+        impl Drop for XvfbGuard {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+
+        // Pick a free hidden Xvfb display >= :100 (never touches :0..:99).
+        let mut chosen_disp = None;
+        let mut guard = None;
+        for d in 140..180 {
+            let lock = format!("/tmp/.X{d}-lock");
+            if Path::new(&lock).exists() {
+                continue;
+            }
+            let disp = format!(":{d}");
+            if let Ok(child) = Command::new("Xvfb")
+                .args([&disp, "-screen", "0", "64x64x24", "-nolisten", "tcp"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+            {
+                let g = XvfbGuard(child);
+                let mut ok = false;
+                for _ in 0..40 {
+                    if x11rb::connect(Some(&disp)).is_ok() {
+                        ok = true;
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(25));
+                }
+                if ok {
+                    chosen_disp = Some(disp);
+                    guard = Some(g);
+                    break;
+                }
+            }
+        }
+        let Some(disp) = chosen_disp else {
+            return; // Xvfb unavailable in minimal environment
+        };
+        let _guard = guard;
+
+        // Build a >300 KB PNG (high-entropy 512x256 RGBA so compressed PNG exceeds 256 KB INCR threshold).
+        let (lw, lh) = (512u32, 256u32);
+        let mut raw_rgba = vec![0u8; (lw * lh * 4) as usize];
+        let mut rng: u32 = 0x1234_5678;
+        for px in raw_rgba.as_chunks_mut::<4>().0 {
+            rng = rng.wrapping_mul(1664525).wrapping_add(1013904223);
+            px[0] = (rng >> 24) as u8;
+            px[1] = (rng >> 16) as u8;
+            px[2] = (rng >> 8) as u8;
+            px[3] = 255;
+        }
+        let mut big_png = Vec::new();
+        {
+            let im = image::RgbaImage::from_raw(lw, lh, raw_rgba.clone()).unwrap();
+            let mut cur = std::io::Cursor::new(&mut big_png);
+            im.write_to(&mut cur, image::ImageFormat::Png).unwrap();
+        }
+        assert!(big_png.len() > 262_144, "PNG must exceed 256 KB to exercise INCR: {}", big_png.len());
+
+        // Helper: run an ICCCM clipboard owner on `disp` serving `(mime, payload)` with INCR above `chunk_sz`.
+        let run_roundtrip = |mime: &'static str, payload: Vec<u8>, chunk_sz: usize| -> Option<(u32, u32, Vec<u8>)> {
+            let stop = Arc::new(AtomicBool::new(false));
+            let stop_c = stop.clone();
+            let ready = Arc::new(AtomicBool::new(false));
+            let ready_c = ready.clone();
+            let disp_c = disp.clone();
+
+            let owner = thread::spawn(move || {
+                let (conn, screen_num) = x11rb::connect(Some(&disp_c)).unwrap();
+                let root = conn.setup().roots[screen_num].root;
+                let win = conn.generate_id().unwrap();
+                conn.create_window(
+                    x11rb::COPY_DEPTH_FROM_PARENT,
+                    win,
+                    root,
+                    0,
+                    0,
+                    1,
+                    1,
+                    0,
+                    WindowClass::INPUT_OUTPUT,
+                    x11rb::COPY_FROM_PARENT,
+                    &CreateWindowAux::new(),
+                )
+                .unwrap();
+                let intern = |s: &[u8]| conn.intern_atom(false, s).unwrap().reply().unwrap().atom;
+                let clipboard = intern(b"CLIPBOARD");
+                let targets = intern(b"TARGETS");
+                let incr = intern(b"INCR");
+                let mime_atom = intern(mime.as_bytes());
+                conn.set_selection_owner(win, clipboard, x11rb::CURRENT_TIME).unwrap();
+                conn.flush().unwrap();
+                ready_c.store(true, AOrd::Release);
+
+                let mut inflight: HashMap<(Window, Atom), (Atom, usize)> = HashMap::new();
+                let deadline = Instant::now() + Duration::from_secs(10);
+                while !stop_c.load(AOrd::Acquire) && Instant::now() < deadline {
+                    let Some(ev) = wait_x11_event_until(&conn, Instant::now() + Duration::from_millis(20)) else {
+                        continue;
+                    };
+                    match ev {
+                        Event::SelectionRequest(req) => {
+                            let prop = if req.property == x11rb::NONE { req.target } else { req.property };
+                            let reply_prop = if req.target == targets {
+                                let offered = [targets, mime_atom];
+                                let mut bytes = Vec::with_capacity(8);
+                                for a in offered {
+                                    bytes.extend_from_slice(&a.to_ne_bytes());
+                                }
+                                conn.change_property(PropMode::REPLACE, req.requestor, prop, AtomEnum::ATOM, 32, 2, &bytes).unwrap();
+                                prop
+                            } else if req.target == mime_atom {
+                                if payload.len() <= chunk_sz {
+                                    conn.change_property(PropMode::REPLACE, req.requestor, prop, mime_atom, 8, payload.len() as u32, &payload).unwrap();
+                                } else {
+                                    let _ = conn.change_window_attributes(
+                                        req.requestor,
+                                        &x11rb::protocol::xproto::ChangeWindowAttributesAux::new()
+                                            .event_mask(EventMask::PROPERTY_CHANGE),
+                                    );
+                                    let sz = (payload.len() as u32).to_ne_bytes();
+                                    conn.change_property(PropMode::REPLACE, req.requestor, prop, incr, 32, 1, &sz).unwrap();
+                                    inflight.insert((req.requestor, prop), (mime_atom, 0));
+                                }
+                                prop
+                            } else {
+                                x11rb::NONE
+                            };
+                            let notify = SelectionNotifyEvent {
+                                response_type: SELECTION_NOTIFY_EVENT,
+                                sequence: 0,
+                                time: req.time,
+                                requestor: req.requestor,
+                                selection: req.selection,
+                                target: req.target,
+                                property: reply_prop,
+                            };
+                            let _ = conn.send_event(false, req.requestor, EventMask::NO_EVENT, notify);
+                            let _ = conn.flush();
+                        }
+                        Event::PropertyNotify(pn) if pn.state == Property::DELETE => {
+                            if let Some(&(m_atom, off)) = inflight.get(&(pn.window, pn.atom)) {
+                                if off < payload.len() {
+                                    let end = (off + chunk_sz).min(payload.len());
+                                    let _ = conn.change_property(
+                                        PropMode::REPLACE,
+                                        pn.window,
+                                        pn.atom,
+                                        m_atom,
+                                        8,
+                                        (end - off) as u32,
+                                        &payload[off..end],
+                                    );
+                                    inflight.insert((pn.window, pn.atom), (m_atom, end));
+                                } else {
+                                    let _ = conn.change_property(
+                                        PropMode::REPLACE,
+                                        pn.window,
+                                        pn.atom,
+                                        m_atom,
+                                        8,
+                                        0,
+                                        &[],
+                                    );
+                                    inflight.remove(&(pn.window, pn.atom));
+                                }
+                                let _ = conn.flush();
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            });
+
+            while !ready.load(AOrd::Acquire) {
+                thread::sleep(Duration::from_millis(5));
+            }
+            let res = read_clipboard_image_from_display(Some(&disp));
+            stop.store(true, AOrd::Release);
+            let _ = owner.join();
+            res
+        };
+
+        // 1. Large PNG (>256 KB) transferred in 64 KB ICCCM INCR chunks!
+        let (got_w, got_h, got_rgba) = run_roundtrip("image/png", big_png, 65_536)
+            .expect("INCR clipboard PNG read must succeed");
+        assert_eq!((got_w, got_h), (lw, lh));
+        assert_eq!(got_rgba, raw_rgba);
+
+        // 2. Non-PNG target (`image/bmp`) negotiated via TARGETS!
+        let mut bmp_bytes = Vec::new();
+        {
+            let mut im = image::RgbaImage::new(16, 12);
+            for p in im.pixels_mut() {
+                *p = image::Rgba([45, 180, 90, 255]);
+            }
+            let mut cur = std::io::Cursor::new(&mut bmp_bytes);
+            im.write_to(&mut cur, image::ImageFormat::Bmp).unwrap();
+        }
+        let (bw, bh, brgba) = run_roundtrip("image/bmp", bmp_bytes, 65_536)
+            .expect("TARGETS negotiation for image/bmp must succeed");
+        assert_eq!((bw, bh), (16, 12));
+        assert_eq!(&brgba[0..4], &[45, 180, 90, 255]);
     }
 }

@@ -1,5 +1,8 @@
+# Keep GitHub's language bar focused on the Rust desktop stack
 bench/** linguist-vendored
 scripts/** linguist-vendored
 tools/** linguist-vendored
 tests/** linguist-vendored
+docs/** linguist-documentation
 *.py linguist-vendored
+*.sh linguist-vendored

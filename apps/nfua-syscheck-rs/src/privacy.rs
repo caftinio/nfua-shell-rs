@@ -190,6 +190,109 @@ fn scrub_home_paths(input: &str) -> String {
     out
 }
 
+fn scrub_media_paths(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i..].starts_with(b"/run/media/") {
+            let mut j = i + 11;
+            while j < bytes.len()
+                && (bytes[j].is_ascii_alphanumeric() || matches!(bytes[j], b'.' | b'_' | b'-'))
+            {
+                j += 1;
+            }
+            if j > i + 11 {
+                if j < bytes.len() && bytes[j] == b'/' {
+                    while j < bytes.len() && !is_path_stop(bytes[j]) {
+                        j += 1;
+                    }
+                }
+                out.push_str("<MEDIA>");
+                i = j;
+                continue;
+            }
+        }
+        let ch = input[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn scrub_pem_blocks(input: &str) -> String {
+    const BEGIN_PREFIX: &str = "-----BEGIN ";
+    const PRIV_SUFFIX: &str = "PRIVATE KEY-----";
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(pos) = rest.find(BEGIN_PREFIX) {
+        out.push_str(&rest[..pos]);
+        let tail = &rest[pos..];
+        let header_end = tail.find('\n').unwrap_or(tail.len());
+        let header = tail[..header_end].trim();
+        if header.ends_with(PRIV_SUFFIX) {
+            let end_marker = header.replacen("-----BEGIN ", "-----END ", 1);
+            if let Some(end_pos) = tail.find(&end_marker) {
+                let after = end_pos + end_marker.len();
+                out.push_str("<PRIVATE_KEY>");
+                rest = &tail[after..];
+                continue;
+            }
+            // Unterminated private key header: scrub through end of input to fail closed.
+            out.push_str("<PRIVATE_KEY>");
+            return out;
+        }
+        out.push_str(BEGIN_PREFIX);
+        rest = &tail[BEGIN_PREFIX.len()..];
+    }
+    out.push_str(rest);
+    out
+}
+
+fn is_b64url(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_')
+}
+
+fn scrub_jwts(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i..].starts_with(b"eyJ") && (i == 0 || !is_b64url(bytes[i - 1])) {
+            let mut j = i;
+            while j < bytes.len() && is_b64url(bytes[j]) {
+                j += 1;
+            }
+            let seg1 = j - i;
+            if seg1 >= 6 && j < bytes.len() && bytes[j] == b'.' {
+                let s2 = j + 1;
+                j = s2;
+                while j < bytes.len() && is_b64url(bytes[j]) {
+                    j += 1;
+                }
+                let seg2 = j - s2;
+                if seg2 >= 6 && j < bytes.len() && bytes[j] == b'.' {
+                    let s3 = j + 1;
+                    j = s3;
+                    while j < bytes.len() && is_b64url(bytes[j]) {
+                        j += 1;
+                    }
+                    let seg3 = j - s3;
+                    if seg3 >= 6 {
+                        out.push_str("<JWT>");
+                        i = j;
+                        continue;
+                    }
+                }
+            }
+        }
+        let ch = input[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
 fn replace_word_case_insensitive(input: &str, needle: &str, repl: &str) -> String {
     if needle.is_empty() {
         return input.to_string();
@@ -632,12 +735,15 @@ pub fn scrub(text: &str, extra_redact: &[&str]) -> String {
         }
     }
     out = scrub_home_paths(&out);
+    out = scrub_media_paths(&out);
     for tok in &tokens {
         if !tok.contains('/') {
             out = replace_word_case_insensitive(&out, tok, "<REDACTED>");
         }
     }
 
+    out = scrub_pem_blocks(&out);
+    out = scrub_jwts(&out);
     out = scrub_emails(&out);
     out = scrub_tokens(&out);
     out = scrub_macs(&out);
@@ -649,4 +755,30 @@ pub fn scrub(text: &str, extra_redact: &[&str]) -> String {
         out = out.replace(&format!("\x00PCISLOT_{idx}\x00"), &val);
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scrub_redacts_run_media_jwt_and_pem_private_keys() {
+        let sample = concat!(
+            "mount=/run/media/alice/BackupDrive/secret.txt\n",
+            "jwt=eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c\n",
+            "-----BEGIN OPENSSH PRIVATE KEY-----\n",
+            "b3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAA=\n",
+            "-----END OPENSSH PRIVATE KEY-----\n",
+            "done"
+        );
+        let cleaned = scrub(sample, &[]);
+        assert!(!cleaned.contains("alice"), "{cleaned}");
+        assert!(!cleaned.contains("BackupDrive"), "{cleaned}");
+        assert!(cleaned.contains("<MEDIA>"), "{cleaned}");
+        assert!(!cleaned.contains("eyJhbGci"), "{cleaned}");
+        assert!(cleaned.contains("<JWT>"), "{cleaned}");
+        assert!(!cleaned.contains("b3BlbnNzaC1rZXktdjE"), "{cleaned}");
+        assert!(cleaned.contains("<PRIVATE_KEY>"), "{cleaned}");
+        assert!(cleaned.ends_with("done"), "{cleaned}");
+    }
 }

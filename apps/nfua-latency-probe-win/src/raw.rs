@@ -106,7 +106,14 @@ pub fn record(rec: &[u8]) -> Result<(Option<Packet>, usize), ()> {
     }
     let m = &rec[HEADER..HEADER + MOUSE];
     let abs = u16_at(m, 0) & MOVE_ABSOLUTE != 0;
-    let (dx, dy) = if abs { (0, 0) } else { (u32_at(m, 12) as i32, u32_at(m, 16) as i32) };
+    let raw_dx = u32_at(m, 12) as i32;
+    let raw_dy = u32_at(m, 16) as i32;
+    // Drop button-only, scroll-wheel-only, and zero-motion reports so clicks and wheel ticks
+    // never inject human intervals into polling Stability / Jitter.
+    if raw_dx == 0 && raw_dy == 0 {
+        return Ok((None, size));
+    }
+    let (dx, dy) = if abs { (0, 0) } else { (raw_dx, raw_dy) };
     Ok((Some(Packet { device: u64_at(rec, 8) as usize, dx, dy }), size))
 }
 
@@ -132,8 +139,8 @@ pub fn buffered(buf: &[u8], count: u32) -> Result<Vec<Packet>, Vec<Packet>> {
 pub mod tests {
     use super::*;
 
-    /// A mouse record as `GetRawInputData` writes it.
-    pub fn mouse(device: u64, dx: i32, dy: i32, flags: u16) -> Vec<u8> {
+    /// A mouse record as `GetRawInputData` writes it, with `button_flags` (`usButtonFlags`).
+    pub fn mouse_with_buttons(device: u64, dx: i32, dy: i32, flags: u16, button_flags: u16) -> Vec<u8> {
         let mut r = Vec::with_capacity(HEADER + MOUSE);
         r.extend_from_slice(&TYPE_MOUSE.to_le_bytes());
         r.extend_from_slice(&((HEADER + MOUSE) as u32).to_le_bytes());
@@ -141,12 +148,18 @@ pub mod tests {
         r.extend_from_slice(&0u64.to_le_bytes());
         r.extend_from_slice(&flags.to_le_bytes());
         r.extend_from_slice(&[0u8; 2]);
-        r.extend_from_slice(&[0u8; 4]);
+        r.extend_from_slice(&button_flags.to_le_bytes());
+        r.extend_from_slice(&[0u8; 2]);
         r.extend_from_slice(&0u32.to_le_bytes());
         r.extend_from_slice(&dx.to_le_bytes());
         r.extend_from_slice(&dy.to_le_bytes());
         r.extend_from_slice(&0u32.to_le_bytes());
         r
+    }
+
+    /// A mouse record as `GetRawInputData` writes it.
+    pub fn mouse(device: u64, dx: i32, dy: i32, flags: u16) -> Vec<u8> {
+        mouse_with_buttons(device, dx, dy, flags, 0)
     }
 
     fn pack(records: &[Vec<u8>]) -> Vec<u8> {
@@ -194,6 +207,20 @@ pub mod tests {
         assert_eq!(size, 48);
         let (p, _) = record(&mouse(1, 500, 500, MOVE_ABSOLUTE)).unwrap();
         assert_eq!(p, Some(Packet { device: 1, dx: 0, dy: 0 }));
+    }
+
+    #[test]
+    fn button_and_wheel_only_mouse_reports_are_dropped() {
+        // Left click without movement, scroll wheel without movement, and bare (0, 0).
+        assert_eq!(record(&mouse_with_buttons(1, 0, 0, 0, 0x0001)).unwrap(), (None, 48));
+        assert_eq!(record(&mouse_with_buttons(1, 0, 0, 0, 0x0400)).unwrap(), (None, 48));
+        assert_eq!(record(&mouse(1, 0, 0, 0)).unwrap(), (None, 48));
+        assert_eq!(record(&mouse_with_buttons(1, 0, 0, MOVE_ABSOLUTE, 0x0001)).unwrap(), (None, 48));
+        // Real movement accompanied by a button press is kept.
+        assert_eq!(
+            record(&mouse_with_buttons(1, 5, -2, 0, 0x0001)).unwrap(),
+            (Some(Packet { device: 1, dx: 5, dy: -2 }), 48)
+        );
     }
 
     #[test]

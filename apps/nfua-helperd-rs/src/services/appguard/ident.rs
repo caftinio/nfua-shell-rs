@@ -2,7 +2,7 @@
 //! rule's program (running, replaced on disk, missing, deleted).
 
 use super::abi::{self, FwIdent};
-use crate::hash::sha256_hex;
+use crate::hash::Sha256;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::io;
@@ -93,22 +93,50 @@ pub struct Cache {
     pub programs: BTreeMap<String, Entry>,
 }
 
+/// Upper bound on executable size hashed by `file_sha256` (2 GiB).
+pub const MAX_HASH_BYTES: u64 = 2 << 30;
+/// Fixed streaming chunk size for `file_sha256` (`O(1)` daemon memory).
+const HASH_CHUNK_BYTES: usize = 64 * 1024;
+
 pub fn file_sha256(path: &Path) -> io::Result<String> {
+    file_sha256_bounded(path, MAX_HASH_BYTES)
+}
+
+pub(crate) fn file_sha256_bounded(path: &Path, max_bytes: u64) -> io::Result<String> {
     use std::io::Read;
-    use std::os::unix::fs::OpenOptionsExt;
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
     // Looked up with O_PATH first: only a regular file is ever opened for reading.
     let p = std::fs::OpenOptions::new().read(true).custom_flags(libc::O_PATH | libc::O_CLOEXEC).open(path)?;
-    if !p.metadata()?.is_file() {
+    let pm = p.metadata()?;
+    if !pm.is_file() {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "not a file"));
+    }
+    if pm.len() > max_bytes {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "file exceeds hash size limit"));
     }
     let mut f = std::fs::OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY | libc::O_CLOEXEC)
         .open(format!("/proc/self/fd/{}", p.as_raw_fd()))?;
-    let mut buf = Vec::new();
-    // Program files are bounded; refuse to hash something absurd.
-    f.by_ref().take(2 << 30).read_to_end(&mut buf)?;
-    Ok(sha256_hex(&buf))
+    let fm = f.metadata()?;
+    if !fm.is_file() || fm.ino() != pm.ino() || fm.dev() != pm.dev() {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "file changed during open"));
+    }
+    let mut hasher = Sha256::default();
+    let mut chunk = vec![0u8; HASH_CHUNK_BYTES];
+    let mut total: u64 = 0;
+    loop {
+        let n = f.read(&mut chunk)?;
+        if n == 0 {
+            break;
+        }
+        total = total.saturating_add(n as u64);
+        if total > max_bytes {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "file exceeds hash size limit"));
+        }
+        hasher.update(&chunk[..n]);
+    }
+    Ok(hasher.finish())
 }
 
 impl Cache {
@@ -312,5 +340,19 @@ mod tests {
         assert!(!valid_unit("x.socket"));
         assert!(!valid_unit("-x.service"));
         assert!(!valid_unit("a b.service"));
+    }
+
+    #[test]
+    fn file_sha256_streams_multi_chunk_and_enforces_size_limit() {
+        let dir = std::env::temp_dir().join(format!("nfua-ident-sha-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let p = dir.join("blob.bin");
+        // > 64 KiB to exercise multiple streaming chunks.
+        let data: Vec<u8> = (0..(HASH_CHUNK_BYTES * 2 + 137)).map(|i| (i % 251) as u8).collect();
+        std::fs::write(&p, &data).unwrap();
+        assert_eq!(file_sha256(&p).unwrap(), crate::hash::sha256_hex(&data));
+        let err = file_sha256_bounded(&p, (HASH_CHUNK_BYTES as u64) - 1).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

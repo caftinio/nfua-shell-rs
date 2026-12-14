@@ -28,9 +28,13 @@ pub const DEFAULT_API_BASE: &str = "https://nfuaos.org";
 pub const TEST_API_BASE_FLAG: &str = "--test-api-base";
 /// Sustained motion a run needs before it can be validated.
 pub const MIN_DURATION_S: f64 = 5.0;
+/// Longest run duration the server accepts (seconds).
+pub const MAX_DURATION_S: f64 = 600.0;
 /// Reports a run needs before it can be validated: a short burst says little about a mouse and
 /// is easy to fake, 20 000 real reports are 20 s at 1 kHz or 2.5 s at 8 kHz.
 pub const MIN_PACKETS: u64 = 20_000;
+/// Minimum packet share of `duration_s * polling_tier_hz` accepted by the server.
+pub const MIN_PACKET_RATE_SHARE: f64 = 0.25;
 /// nfuaos.org needs at least this share of the reports as measured intervals: a run whose
 /// reports mostly arrived in batches has no per-report timing to publish.
 pub const MIN_INTERVAL_SHARE: f64 = 0.45;
@@ -88,6 +92,10 @@ pub struct NotReady {
     pub replay: bool,
     /// Mean reports per wakeup, when too few reports came with an interval of their own.
     pub batched: Option<f64>,
+    /// Submitted duration exceeds [`MAX_DURATION_S`] (600 s).
+    pub too_long: bool,
+    /// Packets and submitted duration do not fit the polling tier's delivery band.
+    pub rate_mismatch: bool,
 }
 
 impl NotReady {
@@ -112,12 +120,23 @@ impl NotReady {
             } else {
                 format!("Need {need} packets to validate ({have} / {need})")
             }
-        } else {
-            let epw = self.batched.unwrap_or(0.0);
+        } else if let Some(epw) = self.batched {
             if uk {
                 format!("Звіти надходять пачками ({:.2} за пробудження): замало інтервалів для підтвердження", epw).replace('.', ",")
             } else {
                 format!("Reports arrive in batches ({epw:.2} per wakeup): too few intervals to validate")
+            }
+        } else if self.too_long {
+            if uk {
+                "Сеанс перевищує 600 с: натисніть Скинути або 20 с Бенчмарк".into()
+            } else {
+                "Run exceeds 600 s limit: press Reset or start a 20s Benchmark".into()
+            }
+        } else {
+            if uk {
+                "Запустіть 20 с Бенчмарк або Скинути (пакетів більше за безперервний рух)".into()
+            } else {
+                "Start a 20s Benchmark or Reset to validate (live packets exceed sustained time)".into()
             }
         }
     }
@@ -152,10 +171,22 @@ pub fn gate(s: &ProbeSummary, base: &str) -> Result<(), NotReady> {
 /// [`gate`] on a run's numbers, for a window's live readiness line.
 pub fn readiness(n: &InputNumbers, replay: bool, base: &str) -> Result<(), NotReady> {
     let d = n.sustained_s;
+    let submit_d = round(n.duration_s(), 1);
     let replay_ok = !replay || base != DEFAULT_API_BASE;
     let intervals: u64 = n.histogram.iter().map(|&v| u64::from(v)).sum();
     let enough_intervals = intervals as f64 >= (n.packets as f64 * MIN_INTERVAL_SHARE).floor();
-    if d.is_finite() && d >= MIN_DURATION_S && n.packets >= MIN_PACKETS && replay_ok && enough_intervals {
+    let too_long = submit_d.is_finite() && submit_d > MAX_DURATION_S;
+    let duration_ok = d.is_finite() && d >= MIN_DURATION_S && submit_d.is_finite() && (MIN_DURATION_S..=MAX_DURATION_S).contains(&submit_d);
+    let rate_ok = match n.polling_tier_hz {
+        Some(tier) if tier > 0 => {
+            let max_packets = submit_d * f64::from(tier) * 1.1 + 1000.0;
+            let min_packets = submit_d * f64::from(tier) * MIN_PACKET_RATE_SHARE;
+            let pkts = n.packets as f64;
+            pkts <= max_packets && pkts >= min_packets
+        }
+        _ => false,
+    };
+    if duration_ok && n.packets >= MIN_PACKETS && replay_ok && enough_intervals && rate_ok {
         Ok(())
     } else {
         Err(NotReady {
@@ -163,6 +194,8 @@ pub fn readiness(n: &InputNumbers, replay: bool, base: &str) -> Result<(), NotRe
             packets: n.packets,
             replay: !replay_ok,
             batched: (!enough_intervals).then(|| n.events_per_wakeup.unwrap_or(0.0)),
+            too_long,
+            rate_mismatch: !rate_ok,
         })
     }
 }
@@ -220,15 +253,32 @@ fn round(v: f64, places: i32) -> f64 {
     (v * m).round() / m
 }
 
-fn frames_payload(f: &FrameSummary) -> FramesPayload {
-    FramesPayload {
+fn frames_payload(f: &FrameSummary) -> Option<FramesPayload> {
+    if f.frame_count < 100
+        || f.dropped_frames > f.frame_count
+        || !f.refresh_hz.is_finite()
+        || !(24.0..=1000.0).contains(&f.refresh_hz)
+        || !f.measured_hz.is_finite()
+        || !(1.0..=2000.0).contains(&f.measured_hz)
+        || f.measured_hz < f.refresh_hz * 0.25
+        || f.measured_hz > f.refresh_hz * 2.0 + 10.0
+    {
+        return None;
+    }
+    let p99 = f.p99_frametime_ms.filter(|v| v.is_finite() && *v > 0.0 && *v <= 1000.0)?;
+    Some(FramesPayload {
         refresh_hz: round(f.refresh_hz, 3),
         measured_hz: round(f.measured_hz, 3),
         frame_count: f.frame_count,
         dropped_frames: f.dropped_frames,
-        p99_frametime_ms: f.p99_frametime_ms.map(|v| round(v, 3)),
+        p99_frametime_ms: Some(round(p99, 3)),
         sync_mode: f.sync_mode.clone(),
-    }
+    })
+}
+
+fn required_text(s: &str) -> String {
+    let t = s.trim();
+    if t.is_empty() { "Unknown".to_string() } else { t.to_string() }
 }
 
 impl Payload {
@@ -251,14 +301,14 @@ impl Payload {
             client_version: CLIENT_VERSION.to_string(),
             handle: sanitize_handle(&Some(scrub.scrub(handle)).filter(|h| !h.contains(crate::privacy::MASK)).unwrap_or_default()),
             platform: s.platform.key().to_string(),
-            os_name: s.os_name.clone(),
-            kernel: s.kernel.clone(),
+            os_name: required_text(&s.os_name),
+            kernel: required_text(&s.kernel),
             display_stack: s.display_stack.map(|d| d.key().to_string()),
             display_label: s.display_stack.map(|d| d.label().to_string()),
             clock_source: s.clock_source.key().to_string(),
-            cpu: s.cpu.clone(),
-            gpu: s.gpu.clone(),
-            mouse: s.mouse.clone(),
+            cpu: required_text(&s.cpu),
+            gpu: required_text(&s.gpu),
+            mouse: required_text(&s.mouse),
             scheduler: s.scheduler.clone(),
             timer_res_us: s.timer_res_us.map(|v| round(v, 3)),
             polling_hz: i.polling_hz.max(0.0).round() as u32,
@@ -275,8 +325,8 @@ impl Payload {
             delivery_p50_us: delivery.and(us(i.delivery_p50_us)),
             delivery_p99_us: delivery.and(us(i.delivery_p99_us)),
             delivery_p999_us: delivery.and(us(i.delivery_p999_us)),
-            events_per_wakeup: i.events_per_wakeup.map(|v| round(v, 2)),
-            frames: s.frames.as_ref().map(frames_payload),
+            events_per_wakeup: Some(i.events_per_wakeup.filter(|v| v.is_finite()).map_or(1.0, |v| round(v.clamp(1.0, 128.0), 2))),
+            frames: s.frames.as_ref().and_then(frames_payload),
             histogram: i.histogram.clone(),
             wakeup_bins: i.wakeup_bins.to_vec(),
         }
@@ -502,7 +552,8 @@ mod tests {
     #[test]
     fn a_run_whose_reports_mostly_came_in_batches_is_not_submitted() {
         let mut s = ready_summary();
-        // 25 000 reports in batches of 4: 6 250 wakeup intervals, a quarter of the reports.
+        // 25 000 reports over 25 s in batches of 4: 6 250 wakeup intervals, a quarter of the reports.
+        s.input.run_s = Some(25.0);
         s.input.packets = 25_000;
         s.input.events_per_wakeup = Some(4.0);
         s.input.histogram = vec![0; crate::hist::COMPACT_BINS];
@@ -514,6 +565,76 @@ mod tests {
         // 45 % of the reports with an interval of their own is enough.
         s.input.histogram[63] = 11_250;
         assert!(can_validate(&s).is_ok());
+    }
+
+    #[test]
+    fn live_duration_and_packet_rate_bounds_match_server() {
+        // B04: slow motion + short burst -> packets=21000 > 6.0 * 1000 * 1.1 + 1000 = 7600.
+        let mut s = ready_summary();
+        s.input.run_s = None;
+        s.input.sustained_s = 6.0;
+        s.input.packets = 21_000;
+        s.input.polling_tier_hz = Some(1000);
+        let err = can_validate(&s).unwrap_err();
+        assert!(err.rate_mismatch);
+        assert!(err.message("en").contains("20s Benchmark"));
+        assert!(err.message("uk").contains("Бенчмарк"));
+        // Duration > 600 s is rejected before submit.
+        s.input.sustained_s = 601.0;
+        s.input.packets = 300_000;
+        s.input.histogram[16] = 300_000;
+        let err = can_validate(&s).unwrap_err();
+        assert!(err.too_long);
+        assert!(err.message("en").contains("600 s"));
+        assert!(err.message("uk").contains("600 с"));
+        // Valid 20 s live run passes.
+        s.input.sustained_s = 20.0;
+        s.input.packets = 20_500;
+        s.input.histogram[16] = 20_500;
+        assert!(can_validate(&s).is_ok());
+    }
+
+    #[test]
+    fn payload_filters_invalid_frames_and_fills_required_fallbacks() {
+        // B10: short/invalid frame proofs are omitted instead of causing HTTP 400.
+        let mut s = ready_summary();
+        s.os_name = " ".into();
+        s.kernel = String::new();
+        s.cpu = String::new();
+        s.gpu = String::new();
+        s.mouse = String::new();
+        s.input.events_per_wakeup = None;
+        s.frames = Some(FrameSummary {
+            refresh_hz: 144.0,
+            measured_hz: 144.0,
+            frame_count: 42, // < 100
+            dropped_frames: 1,
+            p99_frametime_ms: Some(7.0),
+            sync_mode: "XPresent · FLIP".into(),
+        });
+        let p = Payload::build(&s, "n", "", &Scrubber::default());
+        assert!(p.frames.is_none(), "frame_count < 100 omitted");
+        assert_eq!(p.os_name, "Unknown");
+        assert_eq!(p.kernel, "Unknown");
+        assert_eq!(p.cpu, "Unknown");
+        assert_eq!(p.gpu, "Unknown");
+        assert_eq!(p.mouse, "Unknown");
+        assert_eq!(p.events_per_wakeup, Some(1.0));
+        // Also omit when refresh_hz == 0, dropped > frame_count, or p99 is None/0.
+        for bad in [
+            FrameSummary { refresh_hz: 0.0, measured_hz: 60.0, frame_count: 500, dropped_frames: 0, p99_frametime_ms: Some(16.6), sync_mode: "GLX · SWAP".into() },
+            FrameSummary { refresh_hz: 144.0, measured_hz: 144.0, frame_count: 200, dropped_frames: 201, p99_frametime_ms: Some(7.0), sync_mode: "GLX · SWAP".into() },
+            FrameSummary { refresh_hz: 144.0, measured_hz: 144.0, frame_count: 200, dropped_frames: 0, p99_frametime_ms: None, sync_mode: "GLX · SWAP".into() },
+            FrameSummary { refresh_hz: 144.0, measured_hz: 144.0, frame_count: 200, dropped_frames: 0, p99_frametime_ms: Some(0.0), sync_mode: "GLX · SWAP".into() },
+        ] {
+            s.frames = Some(bad);
+            assert!(Payload::build(&s, "n", "", &Scrubber::default()).frames.is_none());
+        }
+        // Events per wakeup clamps cleanly into 1..=128.
+        s.input.events_per_wakeup = Some(0.5);
+        assert_eq!(Payload::build(&s, "n", "", &Scrubber::default()).events_per_wakeup, Some(1.0));
+        s.input.events_per_wakeup = Some(256.0);
+        assert_eq!(Payload::build(&s, "n", "", &Scrubber::default()).events_per_wakeup, Some(128.0));
     }
 
     #[test]

@@ -8,8 +8,8 @@
 
 use std::collections::VecDeque;
 
-/// Standard USB mouse report rates the tier detector snaps to (125 Hz up to 16 kHz).
-pub const POLL_TIERS: [u32; 8] = [125, 250, 500, 1000, 2000, 4000, 8000, 16000];
+/// Standard USB mouse report rates the tier detector snaps to (125 Hz up to 16 kHz, incl. 10 kHz).
+pub use nfua_probe_core::stats::{detect_tier, POLL_TIERS};
 /// Intervals kept for the average / P99 / sparkline.
 pub const INTERVAL_RING: usize = 512;
 /// Rolling window used for the live rate.
@@ -49,15 +49,6 @@ pub fn classify_interval(interval_ns: u64, target_ns: u64) -> IntervalClass {
     } else {
         IntervalClass::Tight
     }
-}
-
-/// Snap a measured rate to the nearest standard tier (log scale), `None` below ~90 Hz.
-pub fn detect_tier(hz: f64) -> Option<u32> {
-    if !hz.is_finite() || hz < 90.0 {
-        return None;
-    }
-    let idx = (hz / 125.0).log2().round().clamp(0.0, (POLL_TIERS.len() - 1) as f64) as usize;
-    Some(POLL_TIERS[idx])
 }
 
 /// Live polling-rate statistics from packet timestamps (nanoseconds on any monotonic clock).
@@ -377,7 +368,9 @@ mod tests {
         assert_eq!(detect_tier(60.0), None);
         assert_eq!(detect_tier(740.0), Some(1000));
         assert_eq!(detect_tier(20_000.0), Some(16000));
-        assert_eq!(detect_tier(9_000.0), Some(8000));
+        assert_eq!(detect_tier(8_600.0), Some(8000));
+        assert_eq!(detect_tier(10_000.0), Some(10000));
+        assert_eq!(detect_tier(9_900.0), Some(10000));
         assert_eq!(detect_tier(1e9), Some(16000));
         assert_eq!(detect_tier(f64::NAN), None);
         assert_eq!(detect_tier(130.0), Some(125));

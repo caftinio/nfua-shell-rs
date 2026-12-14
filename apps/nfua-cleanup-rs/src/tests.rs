@@ -927,3 +927,22 @@ fn test_kernel_rows_come_from_the_helpers_plan() {
     let refused = categories::scan_from_plan(&serde_json::json!({"refuse": {"code": "restore-pending", "text": "a restore is waiting"}}));
     assert!(!refused.available && refused.reason == "a restore is waiting");
 }
+
+#[test]
+fn scale_change_updates_metrics_and_wiring() {
+    use nfua_common_rs::monitor_scale::{WindowScale, WindowScaleValue};
+    let mut ws = WindowScale::detached(1, 2.0);
+    for &(pct, want) in &[(100u16, 1.0f32), (150, 1.5), (200, 2.0)] {
+        let ch = ws
+            .apply(WindowScaleValue { pct, gen: 1, monitor: 1 })
+            .expect("scale change");
+        assert!((ch.new - want).abs() < 1e-4);
+        let min_w = (460.0 * ch.new).round() as u32;
+        let min_h = (420.0 * ch.new).round() as u32;
+        assert_eq!(min_w, (460.0 * want).round() as u32);
+        assert_eq!(min_h, (420.0 * want).round() as u32);
+    }
+    let src = include_str!("ui.rs");
+    assert!(src.contains("WindowScale::attach(conn, win.root, win.window, scale)"));
+    assert!(src.contains("self.win_scale.on_event(conn, &ev)"));
+}

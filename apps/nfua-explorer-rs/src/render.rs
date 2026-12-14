@@ -2194,6 +2194,24 @@ pub(crate) fn size_cell_text(e: &DirEntryItem) -> String {
     }
 }
 
+/// The window manager owns the floating clip. Match its radius on the
+/// inside of Explorer's one-logical-pixel client border.
+pub fn render_window(
+    surf: &mut ShmSurface,
+    text: &mut TextEngine,
+    icons: &mut ExplorerIcons,
+    pal: &ExplorerPalette,
+    scale: f32,
+    st: &RenderState<'_>,
+    radius: i32,
+) -> LayoutOutput {
+    let layout = render_explorer(surf, text, icons, pal, scale, st);
+    if !st.native_frame && !st.maximized {
+        nfua_ui::math_ui::paint_csd_corners(surf, radius, sp(1, scale).max(1), pal.window_frame);
+    }
+    layout
+}
+
 pub fn render_explorer(
     surf: &mut ShmSurface,
     text: &mut TextEngine,
@@ -2275,37 +2293,43 @@ fn render_explorer_frame(
         if let Some(pix) = icons.load(&loc_icon, px16) {
             surf.blit_icon(ix + sp(4, scale), y + sp(6, scale), &pix);
         }
-        surf.fill_rect(ix + sp(25, scale), y + sp(7, scale), thick1, sp(14, scale), pal.qat_line);
+        let show_qat = tab.loc != Location::ThisPc;
+        let title_x = if show_qat {
+            surf.fill_rect(ix + sp(25, scale), y + sp(7, scale), thick1, sp(14, scale), pal.qat_line);
 
-        // QAT: Properties button
-        let q_props = (ix + sp(33, scale), y + sp(3, scale), sp(22, scale), sp(21, scale));
-        if st.hover_id == Some("qat:props") {
-            pal.fill_highlight(surf, q_props.0, q_props.1, q_props.2, q_props.3, pal.tab_hover, 6, 0, scale);
-        }
-        surf.fill_rect(ix + sp(38, scale), y + sp(7, scale), sp(11, scale), sp(13, scale), pal.qat_sheet);
-        let tt = sp(2, scale).max(1);
-        draw_line_simple(surf, ix + sp(40, scale), y + sp(13, scale), ix + sp(43, scale), y + sp(16, scale), tt, pal.qat_tick);
-        draw_line_simple(surf, ix + sp(43, scale), y + sp(16, scale), ix + sp(48, scale), y + sp(10, scale), tt, pal.qat_tick);
-        out.hits.push(HitRect { id: "qat:props".into(), x: q_props.0, y: q_props.1, w: q_props.2, h: q_props.3 });
+            // QAT: Properties button
+            let q_props = (ix + sp(33, scale), y + sp(3, scale), sp(22, scale), sp(21, scale));
+            if st.hover_id == Some("qat:props") {
+                pal.fill_highlight(surf, q_props.0, q_props.1, q_props.2, q_props.3, pal.tab_hover, 6, 0, scale);
+            }
+            surf.fill_rect(ix + sp(38, scale), y + sp(7, scale), sp(11, scale), sp(13, scale), pal.qat_sheet);
+            let tt = sp(2, scale).max(1);
+            draw_line_simple(surf, ix + sp(40, scale), y + sp(13, scale), ix + sp(43, scale), y + sp(16, scale), tt, pal.qat_tick);
+            draw_line_simple(surf, ix + sp(43, scale), y + sp(16, scale), ix + sp(48, scale), y + sp(10, scale), tt, pal.qat_tick);
+            out.hits.push(HitRect { id: "qat:props".into(), x: q_props.0, y: q_props.1, w: q_props.2, h: q_props.3 });
 
-        // QAT: New folder button
-        let can_new = tab.loc.as_dir().is_some();
-        let q_new = (ix + sp(55, scale), y + sp(3, scale), sp(22, scale), sp(21, scale));
-        if can_new && st.hover_id == Some("qat:newfolder") {
-            pal.fill_highlight(surf, q_new.0, q_new.1, q_new.2, q_new.3, pal.tab_hover, 6, 0, scale);
-        }
-        if let Some(pix) = icons.load("folder", px16) {
-            surf.blit_icon(ix + sp(58, scale), y + sp(6, scale), &pix);
-        }
-        out.hits.push(HitRect { id: "qat:newfolder".into(), x: q_new.0, y: q_new.1, w: q_new.2, h: q_new.3 });
+            // QAT: New folder button
+            let can_new = tab.loc.as_dir().is_some();
+            let q_new = (ix + sp(55, scale), y + sp(3, scale), sp(22, scale), sp(21, scale));
+            if can_new && st.hover_id == Some("qat:newfolder") {
+                pal.fill_highlight(surf, q_new.0, q_new.1, q_new.2, q_new.3, pal.tab_hover, 6, 0, scale);
+            }
+            if let Some(pix) = icons.load("folder", px16) {
+                surf.blit_icon(ix + sp(58, scale), y + sp(6, scale), &pix);
+            }
+            out.hits.push(HitRect { id: "qat:newfolder".into(), x: q_new.0, y: q_new.1, w: q_new.2, h: q_new.3 });
 
-        // QAT small dropdown glyph
-        surf.fill_rect(ix + sp(81, scale), y + sp(11, scale), sp(6, scale), thick1, fg);
-        draw_chevron(surf, ix + sp(84, scale), y + sp(15, scale), 'd', sp(3, scale), thick1, fg);
-        surf.fill_rect(ix + sp(98, scale), y + sp(7, scale), thick1, sp(14, scale), pal.qat_line);
+            // QAT small dropdown glyph
+            surf.fill_rect(ix + sp(81, scale), y + sp(11, scale), sp(6, scale), thick1, fg);
+            draw_chevron(surf, ix + sp(84, scale), y + sp(15, scale), 'd', sp(3, scale), thick1, fg);
+            surf.fill_rect(ix + sp(98, scale), y + sp(7, scale), thick1, sp(14, scale), pal.qat_line);
+
+            ix + sp(106, scale)
+        } else {
+            ix + sp(26, scale)
+        };
 
         // Title text
-        let title_x = ix + sp(106, scale);
         let btn_w = sp(46, scale);
         let title_max = (ix + iw - btn_w * 3 - sp(8, scale) - title_x).max(0);
         let title_str = text.elide_right(
@@ -2739,7 +2763,7 @@ fn render_explorer_frame(
         let nav_scroll = st.nav_scroll.clamp(0, out.nav_max_scroll);
         let need_nav_sb = out.nav_max_scroll > 0;
         let nav_sb_w = if need_nav_sb { sp(8, scale) } else { 0 };
-        let inner_nav_w = (nav_w - nav_sb_w).max(sp(40, scale));
+        let inner_nav_w = (nav_w - nav_sb_w).max(0);
 
         for r in &rows {
             let ry = body_y + r.y_off - nav_scroll;
@@ -3474,6 +3498,76 @@ fn render_quick_access_page(
     }
 }
 
+/// Computed horizontal column layout for Details view, strictly bounded by
+/// `content_right = rx + (rw - sb_w).max(0)` so zero header, highlight, or
+/// cell pixels can ever paint underneath or past the vertical scrollbar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DetailsColumnLayout {
+    pub content_x: i32,
+    pub usable_w: i32,
+    pub content_right: i32,
+    pub sb_w: i32,
+    pub c0: i32,
+    pub c1: i32,
+    pub c2: i32,
+    pub c3: i32,
+    pub c_tags: i32,
+    pub c_rating: i32,
+    pub c4: i32,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn compute_details_columns(
+    rx: i32,
+    rw: i32,
+    need_sb: bool,
+    col_widths_log: [i32; 4],
+    show_col_tags: bool,
+    show_col_rating: bool,
+    show_in_folder: bool,
+    scale: f32,
+) -> DetailsColumnLayout {
+    let sb_w = if need_sb { sp(17, scale) } else { 0 };
+    let usable_w = (rw - sb_w).max(0);
+    let content_right = rx + usable_w;
+
+    let mut c0 = sp(col_widths_log[0], scale);
+    let c1 = sp(col_widths_log[1], scale);
+    let c2 = sp(col_widths_log[2], scale);
+    let c3 = sp(col_widths_log[3], scale);
+    let c_tags = if show_col_tags { sp(130, scale) } else { 0 };
+    let c_rating = if show_col_rating { sp(92, scale) } else { 0 };
+    let extra_w = c_tags + c_rating + if show_in_folder { sp(180, scale) } else { 0 };
+
+    // Shrink the Name column (down to 150 lpx) whenever total columns exceed
+    // usable_w so Date Modified / Type / Size stay cleanly visible inside
+    // content_right with comfortable right padding before the scrollbar.
+    let overflow = (c0 + c1 + c2 + c3 + extra_w) - usable_w;
+    if overflow > 0 {
+        c0 = (c0 - overflow).max(sp(150, scale));
+    }
+
+    let c4 = if show_in_folder {
+        (usable_w - (c0 + c1 + c2 + c3 + c_tags + c_rating)).max(sp(140, scale))
+    } else {
+        0
+    };
+
+    DetailsColumnLayout {
+        content_x: rx,
+        usable_w,
+        content_right,
+        sb_w,
+        c0,
+        c1,
+        c2,
+        c3,
+        c_tags,
+        c_rating,
+        c4,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_details_view(
     surf: &mut ShmSurface,
@@ -3500,29 +3594,24 @@ fn render_details_view(
     out.visible_cols = 1;
     out.visible_rows = visible_rows;
     let need_sb = total_rows > visible_rows;
-    let sb_w = if need_sb { sp(17, scale) } else { 0 };
-    let usable_w = (rw - sb_w).max(sp(120, scale));
     out.max_scroll = (total_rows - visible_rows).max(0);
 
     let show_in_folder = matches!(tab.loc, Location::Search { .. } | Location::Recent);
-    let mut c0 = sp(st.col_widths_log[0], scale);
-    let c1 = sp(st.col_widths_log[1], scale);
-    let c2 = sp(st.col_widths_log[2], scale);
-    let c3 = sp(st.col_widths_log[3], scale);
-    let c_tags = if st.show_col_tags { sp(130, scale) } else { 0 };
-    let c_rating = if st.show_col_rating { sp(92, scale) } else { 0 };
-    let extra_w = c_tags + c_rating + if show_in_folder { sp(180, scale) } else { 0 };
-    if extra_w > 0 {
-        let overflow = (c0 + c1 + c2 + c3 + extra_w) - usable_w;
-        if overflow > 0 {
-            c0 = (c0 - overflow).max(sp(150, scale));
-        }
-    }
-    let c4 = if show_in_folder {
-        (usable_w - (c0 + c1 + c2 + c3 + c_tags + c_rating)).max(sp(140, scale))
-    } else {
-        0
-    };
+    let cl = compute_details_columns(
+        rx,
+        rw,
+        need_sb,
+        st.col_widths_log,
+        st.show_col_tags,
+        st.show_col_rating,
+        show_in_folder,
+        scale,
+    );
+    let sb_w = cl.sb_w;
+    let usable_w = cl.usable_w;
+    let content_right = cl.content_right;
+    let (c0, c1, c2, c3, c_tags, c_rating, c4) =
+        (cl.c0, cl.c1, cl.c2, cl.c3, cl.c_tags, cl.c_rating, cl.c4);
 
     let mut cols: Vec<(usize, &str, i32, bool)> = vec![
         (0, i18n::t(MsgKey::Name), c0, true),
@@ -3546,7 +3635,7 @@ fn render_details_view(
     for (ci, title, cw, sortable) in &cols {
         let ci = *ci;
         let cw = *cw;
-        let clamped_w = cw.min((rx + usable_w - hx).max(0));
+        let clamped_w = cw.min((content_right - hx).max(0));
         if clamped_w <= 0 {
             break;
         }
@@ -3554,33 +3643,47 @@ fn render_details_view(
         if st.hover_id == Some(hid.as_str()) {
             surf.fill_rect(hx, ry, clamped_w, head_h, pal.head_hover);
         }
-        draw_vcentered(surf, text, title, hx + sp(6, scale), ry, head_h, hx + clamped_w - sp(16, scale), scale, pal.head_text);
-        if *sortable && tab.sort as usize == ci {
+        let is_sorted = *sortable && tab.sort as usize == ci;
+        let hdr_tx = hx + sp(6, scale);
+        let hdr_right_pad = if is_sorted { sp(16, scale) } else { sp(6, scale) };
+        let hdr_clip = (hx + clamped_w - hdr_right_pad).min(content_right);
+        if hdr_clip > hdr_tx {
+            let hdr_el = text.elide_right(title, hdr_clip - hdr_tx, FONT_LOGICAL_PX, scale, FontRole::UiRegular);
+            draw_vcentered(surf, text, &hdr_el, hdr_tx, ry, head_h, hdr_clip, scale, pal.head_text);
+        }
+        if is_sorted {
             let sx = hx + clamped_w - sp(12, scale);
             let sy = ry + head_h / 2;
             let tri = sp(3, scale);
-            if tab.sort_desc {
-                for row in 0..=tri {
-                    surf.fill_rect(sx - row, sy - tri / 2 + row, row * 2 + 1, 1, pal.head_text);
-                }
-            } else {
-                for row in 0..=tri {
-                    surf.fill_rect(sx - (tri - row), sy - tri / 2 + row, (tri - row) * 2 + 1, 1, pal.head_text);
+            if sx - tri >= hx && sx + tri < content_right {
+                if tab.sort_desc {
+                    for row in 0..=tri {
+                        surf.fill_rect(sx - row, sy - tri / 2 + row, row * 2 + 1, 1, pal.head_text);
+                    }
+                } else {
+                    for row in 0..=tri {
+                        surf.fill_rect(sx - (tri - row), sy - tri / 2 + row, (tri - row) * 2 + 1, 1, pal.head_text);
+                    }
                 }
             }
         }
         surf.fill_rect(hx + clamped_w - thick1, ry + sp(2, scale), thick1, head_h - sp(4, scale), pal.head_line);
         out.hits.push(HitRect { id: hid, x: hx, y: ry, w: clamped_w, h: head_h });
         if ci < 4 {
-            // Draggable column divider hit zone centered on right edge of resizable columns 0..=3
+            // Draggable column divider hit zone centered on right edge of resizable columns 0..=3,
+            // strictly clamped to content_right so it never overlaps the vertical scrollbar.
             let div_w = sp(7, scale).max(6);
-            out.hits.push(HitRect {
-                id: format!("col_div:{ci}"),
-                x: hx + clamped_w - div_w / 2,
-                y: ry,
-                w: div_w,
-                h: head_h,
-            });
+            let div_x0 = (hx + clamped_w - div_w / 2).max(rx);
+            let div_x1 = (hx + clamped_w + (div_w - div_w / 2)).min(content_right);
+            if div_x1 > div_x0 {
+                out.hits.push(HitRect {
+                    id: format!("col_div:{ci}"),
+                    x: div_x0,
+                    y: ry,
+                    w: div_x1 - div_x0,
+                    h: head_h,
+                });
+            }
         }
         hx += clamped_w;
     }
@@ -3588,7 +3691,7 @@ fn render_details_view(
     if tab.filtered.is_empty() {
         let msg = tab.empty_message(st.search_loading);
         let mw = text.measure_width(msg.as_ref(), FONT_LOGICAL_PX, scale, FontRole::UiRegular);
-        draw_vcentered(surf, text, msg.as_ref(), rx + (usable_w - mw) / 2, ry + head_h + sp(20, scale), sp(24, scale), rx + usable_w, scale, pal.empty_text);
+        draw_vcentered(surf, text, msg.as_ref(), rx + (usable_w - mw) / 2, ry + head_h + sp(20, scale), sp(24, scale), content_right, scale, pal.empty_text);
         return;
     }
 
@@ -3613,59 +3716,68 @@ fn render_details_view(
             pal.fill_highlight(surf, rx, row_y, usable_w, row_h, pal.hover, 4, 0, scale);
         }
 
+        let name_col_right = (rx + c0).min(content_right);
         let chev_cx = rx + sp(8, scale) + indent_px;
         let is_expanded = e.is_dir && tab.is_expanded(&e.path);
-        if e.is_dir && tab.loc.has_tree() {
-            let dir_ch = if is_expanded { 'd' } else { 'r' };
-            let ccol = if st.hover_id == Some(exp_id.as_str()) {
-                let row_bg = if !is_sel {
-                    pal.hover
-                } else if st.active_window {
-                    pal.selfocus
+        if chev_cx + sp(3, scale) < name_col_right {
+            if e.is_dir && tab.loc.has_tree() {
+                let dir_ch = if is_expanded { 'd' } else { 'r' };
+                let ccol = if st.hover_id == Some(exp_id.as_str()) {
+                    let row_bg = if !is_sel {
+                        pal.hover
+                    } else if st.active_window {
+                        pal.selfocus
+                    } else {
+                        pal.sel
+                    };
+                    theme::ensure_visible_on_bg(pal.accent, row_bg, 3.0)
                 } else {
-                    pal.sel
+                    pal.chevron_closed
                 };
-                theme::ensure_visible_on_bg(pal.accent, row_bg, 3.0)
-            } else {
-                pal.chevron_closed
-            };
-            draw_chevron(surf, chev_cx, row_y + row_h / 2, dir_ch, sp(3, scale), thick1, ccol);
-        } else if e.is_dir {
-            draw_chevron(surf, chev_cx, row_y + row_h / 2, 'r', sp(3, scale), thick1, pal.chevron_closed);
+                draw_chevron(surf, chev_cx, row_y + row_h / 2, dir_ch, sp(3, scale), thick1, ccol);
+            } else if e.is_dir {
+                draw_chevron(surf, chev_cx, row_y + row_h / 2, 'r', sp(3, scale), thick1, pal.chevron_closed);
+            }
         }
 
         let ic_x = rx + sp(22, scale) + indent_px;
         if let Some(pix) = icons.load(&e.icon_name, px16) {
-            if ic_x + px16 as i32 <= rx + c0 {
+            if ic_x + px16 as i32 <= name_col_right {
                 surf.blit_icon(ic_x, row_y + (row_h - px16 as i32) / 2, &pix);
             }
         }
 
         let name_x = rx + sp(44, scale) + indent_px;
-        let name_max_w = (c0 - sp(50, scale) - indent_px).max(sp(30, scale));
-        let name_col_right = (rx + c0).min(rx + usable_w);
+        let name_clip_r = name_col_right - sp(4, scale);
+        let name_max_w = (name_clip_r - name_x).max(0);
         let drag_x0 = ic_x.min(name_col_right);
         let txt_col = if is_cut { pal.disabled } else { pal.text };
         let dim_col = if is_cut { pal.disabled } else { pal.dim };
 
         let drag_x1 = if let Some(ren) = active_rename(st, tab).filter(|r| r.idx == idx) {
-            let bw = name_max_w.max(sp(140, scale)).min((rx + usable_w - name_x).max(sp(60, scale)));
-            draw_inline_rename_box(
-                surf,
-                text,
-                pal,
-                scale,
-                ren,
-                (name_x - sp(2, scale), row_y + thick1, bw, row_h - thick1 * 2),
-                out,
-            );
+            let max_bw = (content_right - (name_x - sp(2, scale))).max(0);
+            let bw = name_max_w.max(sp(140, scale)).min(max_bw);
+            if bw > sp(16, scale) {
+                draw_inline_rename_box(
+                    surf,
+                    text,
+                    pal,
+                    scale,
+                    ren,
+                    (name_x - sp(2, scale), row_y + thick1, bw, row_h - thick1 * 2),
+                    out,
+                );
+            }
             (name_x + bw).min(name_col_right)
         } else {
-            let disp_name = display_entry_name(e, st.show_ext);
-            let n_e = text.elide_right(&disp_name, name_max_w, FONT_LOGICAL_PX, scale, FontRole::UiRegular);
-            draw_vcentered(surf, text, &n_e, name_x, row_y, row_h, rx + c0 - sp(4, scale), scale, txt_col);
-            let nw = text.measure_width(&n_e, FONT_LOGICAL_PX, scale, FontRole::UiRegular);
-            out.label_rects.push((idx, name_x - sp(2, scale), row_y, nw + sp(4, scale), row_h));
+            if name_clip_r > name_x {
+                let disp_name = display_entry_name(e, st.show_ext);
+                let n_e = text.elide_right(&disp_name, name_max_w, FONT_LOGICAL_PX, scale, FontRole::UiRegular);
+                draw_vcentered(surf, text, &n_e, name_x, row_y, row_h, name_clip_r, scale, txt_col);
+                let nw = text.measure_width(&n_e, FONT_LOGICAL_PX, scale, FontRole::UiRegular);
+                let lw = (nw + sp(4, scale)).min((name_col_right - (name_x - sp(2, scale))).max(0));
+                out.label_rects.push((idx, name_x - sp(2, scale), row_y, lw, row_h));
+            }
             name_col_right
         };
         if drag_x1 > drag_x0 {
@@ -3673,46 +3785,69 @@ fn render_details_view(
         }
 
         let x1 = rx + c0;
-        if x1 < rx + usable_w {
+        let col1_right = (x1 + c1).min(content_right);
+        let dt_tx = x1 + sp(6, scale);
+        let dt_clip_r = col1_right - sp(4, scale);
+        if dt_tx < dt_clip_r {
             let dt = fs_ops::fmt_mtime(e.mtime);
-            let dt_e = text.elide_right(&dt, (c1 - sp(10, scale)).max(0), FONT_LOGICAL_PX, scale, FontRole::UiRegular);
-            draw_vcentered(surf, text, &dt_e, x1 + sp(6, scale), row_y, row_h, x1 + c1 - sp(4, scale), scale, dim_col);
+            let dt_e = text.elide_right(&dt, dt_clip_r - dt_tx, FONT_LOGICAL_PX, scale, FontRole::UiRegular);
+            draw_vcentered(surf, text, &dt_e, dt_tx, row_y, row_h, dt_clip_r, scale, dim_col);
         }
 
         let x2 = x1 + c1;
-        if x2 < rx + usable_w {
+        let col2_right = (x2 + c2).min(content_right);
+        let ty_tx = x2 + sp(6, scale);
+        let ty_clip_r = col2_right - sp(4, scale);
+        if ty_tx < ty_clip_r {
             let kind_disp = i18n::tr_dyn(&e.kind_label);
-            let ty_e = text.elide_right(kind_disp.as_ref(), (c2 - sp(10, scale)).max(0), FONT_LOGICAL_PX, scale, FontRole::UiRegular);
-            draw_vcentered(surf, text, &ty_e, x2 + sp(6, scale), row_y, row_h, x2 + c2 - sp(4, scale), scale, dim_col);
+            let ty_e = text.elide_right(kind_disp.as_ref(), ty_clip_r - ty_tx, FONT_LOGICAL_PX, scale, FontRole::UiRegular);
+            draw_vcentered(surf, text, &ty_e, ty_tx, row_y, row_h, ty_clip_r, scale, dim_col);
         }
 
         let x3 = x2 + c2;
-        if x3 < rx + usable_w {
-            let sz_s = size_cell_text(e);
-            let sw_px = text.measure_width(&sz_s, FONT_LOGICAL_PX, scale, FontRole::UiRegular);
-            let sz_x = (x3 + c3 - sp(8, scale) - sw_px).max(x3 + sp(4, scale));
-            draw_vcentered(surf, text, &sz_s, sz_x, row_y, row_h, x3 + c3 - sp(4, scale), scale, dim_col);
+        let col3_right = (x3 + c3).min(content_right);
+        let sz_left = x3 + sp(4, scale);
+        let sz_clip_r = col3_right - sp(4, scale);
+        if sz_left < sz_clip_r {
+            let sz_raw = size_cell_text(e);
+            if !sz_raw.is_empty() {
+                let sz_avail = (col3_right - sp(8, scale) - sz_left).max(0);
+                let sz_s = text.elide_right(&sz_raw, sz_avail, FONT_LOGICAL_PX, scale, FontRole::UiRegular);
+                let sw_px = text.measure_width(&sz_s, FONT_LOGICAL_PX, scale, FontRole::UiRegular);
+                let sz_x = (col3_right - sp(8, scale) - sw_px).max(sz_left);
+                draw_vcentered(surf, text, &sz_s, sz_x, row_y, row_h, sz_clip_r, scale, dim_col);
+            }
         }
 
         let mut next_x = x3 + c3;
-        if st.show_col_tags && next_x < rx + usable_w {
-            let tags_s = fs_ops::get_tags(&e.path).join(", ");
-            if !tags_s.is_empty() {
-                let te = text.elide_right(&tags_s, (c_tags - sp(10, scale)).max(0), FONT_LOGICAL_PX, scale, FontRole::UiRegular);
-                draw_vcentered(surf, text, &te, next_x + sp(6, scale), row_y, row_h, next_x + c_tags - sp(4, scale), scale, dim_col);
+        if st.show_col_tags {
+            let col_t_right = (next_x + c_tags).min(content_right);
+            let t_tx = next_x + sp(6, scale);
+            let t_clip_r = col_t_right - sp(4, scale);
+            if t_tx < t_clip_r {
+                let tags_s = fs_ops::get_tags(&e.path).join(", ");
+                if !tags_s.is_empty() {
+                    let te = text.elide_right(&tags_s, t_clip_r - t_tx, FONT_LOGICAL_PX, scale, FontRole::UiRegular);
+                    draw_vcentered(surf, text, &te, t_tx, row_y, row_h, t_clip_r, scale, dim_col);
+                }
             }
             next_x += c_tags;
         }
-        if st.show_col_rating && next_x < rx + usable_w {
-            let r = fs_ops::get_rating(&e.path);
-            if r > 0 {
-                let stars = "\u{2605}".repeat(r as usize);
-                draw_vcentered(surf, text, &stars, next_x + sp(6, scale), row_y, row_h, next_x + c_rating - sp(4, scale), scale, (240, 185, 25));
+        if st.show_col_rating {
+            let col_r_right = (next_x + c_rating).min(content_right);
+            let r_tx = next_x + sp(6, scale);
+            let r_clip_r = col_r_right - sp(4, scale);
+            if r_tx < r_clip_r {
+                let r = fs_ops::get_rating(&e.path);
+                if r > 0 {
+                    let stars = "\u{2605}".repeat(r as usize);
+                    draw_vcentered(surf, text, &stars, r_tx, row_y, row_h, r_clip_r, scale, (240, 185, 25));
+                }
             }
             next_x += c_rating;
         }
         if show_in_folder {
-            let rem_w = (rx + usable_w - next_x).max(0);
+            let rem_w = (content_right - next_x).max(0);
             if rem_w > sp(20, scale) {
                 let par = e
                     .path
@@ -3720,7 +3855,7 @@ fn render_details_view(
                     .map(|p| p.display().to_string())
                     .unwrap_or_default();
                 let par_e = text.elide_right(&par, (rem_w - sp(10, scale)).max(0), FONT_LOGICAL_PX, scale, FontRole::UiRegular);
-                draw_vcentered(surf, text, &par_e, next_x + sp(6, scale), row_y, row_h, rx + usable_w - sp(4, scale), scale, dim_col);
+                draw_vcentered(surf, text, &par_e, next_x + sp(6, scale), row_y, row_h, content_right - sp(4, scale), scale, dim_col);
             }
         }
 
@@ -3812,7 +3947,8 @@ fn render_icon_view(
     let total_rows_probe = ((tab.filtered.len() as i32) + cols_no_sb - 1) / cols_no_sb;
     let need_sb = total_rows_probe > vis_rows;
     let sb_w = if need_sb { sb_w_full } else { 0 };
-    let usable_w = (rw - sb_w).max(sp(80, scale));
+    let usable_w = (rw - sb_w).max(0);
+    let content_right = rx + usable_w;
     let cols = ((usable_w - pad * 2) / cell_w).max(1);
     out.visible_cols = cols;
     out.visible_rows = vis_rows;
@@ -3848,7 +3984,11 @@ fn render_icon_view(
         let is_hov = st.hover_id == Some(rid.as_str());
         let is_cut = st.cut_paths.contains(&e.path);
         let txt_col = if is_cut { pal.disabled } else { pal.text };
-        let bw = (cell_w - sp(4, scale)).max(sp(32, scale));
+        let max_cell_w = (content_right - cx).max(0);
+        if max_cell_w <= 0 {
+            continue;
+        }
+        let bw = (cell_w - sp(4, scale)).min(max_cell_w).max(0);
         let bh = (cell_h - sp(4, scale)).max(sp(18, scale));
 
         if is_sel {
@@ -3929,7 +4069,7 @@ fn render_icon_view(
                 }
             }
         }
-        out.hits.push(HitRect { id: rid, x: cx, y: cy, w: cell_w, h: cell_h });
+        out.hits.push(HitRect { id: rid, x: cx, y: cy, w: cell_w.min(max_cell_w), h: cell_h });
         out.item_rects.push((idx, cx, cy, bw, bh));
     }
 
@@ -3999,7 +4139,8 @@ fn render_tiles_view(
     let total_rows_probe = ((tab.filtered.len() as i32) + cols_probe - 1) / cols_probe;
     let need_sb = total_rows_probe > vis_rows;
     let sb_w = if need_sb { sp(10, scale) } else { 0 };
-    let usable_w = (rw - sb_w).max(sp(80, scale));
+    let usable_w = (rw - sb_w).max(0);
+    let content_right = rx + usable_w;
     let cols = ((usable_w - pad * 2) / tile_w).max(1);
     out.visible_cols = cols;
     out.visible_rows = vis_rows;
@@ -4027,7 +4168,11 @@ fn render_tiles_view(
         let rid = format!("row:{idx}");
         let is_sel = tab.selected.contains(&idx);
         let is_hov = st.hover_id == Some(rid.as_str());
-        let bw = tile_w - sp(6, scale);
+        let max_tile_w = (content_right - cx).max(0);
+        if max_tile_w <= 0 {
+            continue;
+        }
+        let bw = (tile_w - sp(6, scale)).min(max_tile_w).max(0);
         let bh = tile_h - sp(6, scale);
         if is_sel {
             pal.fill_highlight(surf, cx, cy, bw, bh, if is_hov { pal.cell_sel_hover } else { pal.selfocus }, 6, 0, scale);
@@ -4077,7 +4222,7 @@ fn render_tiles_view(
             surf.draw_text(text, tx, cy + sp(40, scale) + (sp(16, scale) + asc - desc) / 2, cx + bw - sp(4, scale), &sz_s, 11.0, scale, FontRole::UiRegular, pal.dim);
         }
         // Use full tile pitch (tile_w x tile_h) to eliminate dead 6px hit-test gaps between tiles!
-        out.hits.push(HitRect { id: rid, x: cx, y: cy, w: tile_w, h: tile_h });
+        out.hits.push(HitRect { id: rid, x: cx, y: cy, w: tile_w.min(max_tile_w), h: tile_h });
         out.item_rects.push((idx, cx, cy, bw, bh));
     }
 

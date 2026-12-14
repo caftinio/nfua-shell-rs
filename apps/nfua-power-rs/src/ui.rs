@@ -4284,8 +4284,8 @@ fn render_buttons_page(
         }
         Some(power::XFPM) => (
             crate::tr_tpl(
-                "Xfce Power Manager still handles the power button: these settings take effect after the switch-over (install.py).",
-                "Менеджер живлення Xfce усе ще обробляє кнопку живлення: ці параметри запрацюють після перемикання (install.py).",
+                "Another power manager currently handles the power button: these settings take effect once Power Options takes over.",
+                "Інший менеджер живлення зараз обробляє кнопку живлення: ці параметри запрацюють, щойно «Електроживлення» перехопить керування.",
             )
             .to_string(),
             pal.cp_text,

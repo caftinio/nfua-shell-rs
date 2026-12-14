@@ -1432,10 +1432,22 @@ pub fn move_to_trash(src: &Path) -> std::io::Result<PathBuf> {
     Ok(dest)
 }
 
+const MAX_COPY_DEPTH: usize = 64;
+
 pub fn copy_recursive(src: &Path, dst: &Path) -> std::io::Result<()> {
+    copy_recursive_depth(src, dst, 0)
+}
+
+fn copy_recursive_depth(src: &Path, dst: &Path, depth: usize) -> std::io::Result<()> {
     use std::io::{Error, ErrorKind};
     use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 
+    if depth > MAX_COPY_DEPTH {
+        return Err(Error::new(
+            ErrorKind::InvalidInput,
+            "directory nesting exceeds maximum copy depth",
+        ));
+    }
     let sm = fs::symlink_metadata(src)?;
     let ft = sm.file_type();
     if ft.is_symlink() {
@@ -1460,7 +1472,7 @@ pub fn copy_recursive(src: &Path, dst: &Path) -> std::io::Result<()> {
         }
         for ent in fs::read_dir(src)? {
             let ent = ent?;
-            copy_recursive(&ent.path(), &dst.join(ent.file_name()))?;
+            copy_recursive_depth(&ent.path(), &dst.join(ent.file_name()), depth + 1)?;
         }
         return Ok(());
     }

@@ -13,6 +13,7 @@ use nfua_archive_core::client::ListError;
 use nfua_archive_core::job;
 use nfua_common_rs::dialogs::{show_confirm_dialog, ConfirmOpts};
 use nfua_common_rs::i18n;
+use nfua_common_rs::scrollbar::VScrollbar;
 use nfua_common_rs::shm_surface::{
     self, detect_scale_strict, PhysicalKeys, ShmSurface, XK_DOWN, XK_END, XK_ESCAPE, XK_HOME, XK_RETURN, XK_UP,
 };
@@ -117,6 +118,7 @@ pub struct Viewer {
     rows: Vec<usize>,
     sel: Option<usize>,
     scroll: usize,
+    sb_drag: Option<(VScrollbar, i32)>,
     tree_scroll: usize,
     expanded: HashSet<usize>,
     search: String,
@@ -205,6 +207,7 @@ impl Viewer {
             rows: Vec::new(),
             sel: None,
             scroll: 0,
+            sb_drag: None,
             tree_scroll: 0,
             expanded: HashSet::from([ROOT]),
             search: String::new(),
@@ -288,6 +291,7 @@ impl Viewer {
         // Nothing selected yet: the first ↓ picks the first row.
         self.sel = None;
         self.scroll = 0;
+        self.sb_drag = None;
         self.update_title();
         self.dirty = true;
     }
@@ -499,14 +503,9 @@ impl Viewer {
             let tw = text.measure_width(msg, 12.0, s, FontRole::UiRegular);
             text_mid(surf, text, r.0 + (r.2 - tw) / 2, r, r.0 + r.2, msg, 12.0, s, FontRole::UiRegular, pal.empty_text);
         }
-        // Scroll thumb when the rows do not fit.
-        if self.rows.len() > visible && visible > 0 {
-            let top = lay.list_row(0).1;
-            let track = lay.list.1 + lay.list.3 - top;
-            let th = ((track as f32 * visible as f32 / self.rows.len() as f32) as i32).max(snap(16.0, s));
-            let ty = top + ((track - th) as f32 * self.scroll as f32 / (self.rows.len() - visible) as f32) as i32;
-            let tw = snap(6.0, s);
-            surf.fill_rect(lay.list.0 + lay.list.2 - tw - b, ty, tw, th, pal.scroll_handle);
+        // Scrollbar when the rows do not fit.
+        if let Some(sb) = list_scrollbar_geom(&lay, self.rows.len(), self.scroll, s) {
+            surf.fill_rect(sb.track_x, sb.thumb_y, sb.track_w, sb.thumb_h, pal.scroll_handle);
         }
 
         // Status bar.
@@ -546,6 +545,7 @@ impl Viewer {
             self.h = h;
             self.surf.ensure_size(&self.conn, w as u32, h as u32);
             self.lay = Layout::new(w, h, self.scale, self.btn_w);
+            self.sb_drag = None;
             self.select(self.sel.unwrap_or(0));
             self.dirty = true;
         }
@@ -746,6 +746,10 @@ impl Viewer {
     // Input
     // -----------------------------------------------------------------------
 
+    fn list_scrollbar(&self) -> Option<VScrollbar> {
+        list_scrollbar_geom(&self.lay, self.rows.len(), self.scroll, self.scale)
+    }
+
     fn hover_at(&self, x: i32, y: i32) -> Hover {
         if let Some(i) = self.lay.buttons.iter().position(|&r| contains(r, x, y)) {
             return Hover::Button(i);
@@ -929,6 +933,14 @@ impl Viewer {
             Event::ConfigureNotify(c) if c.window == self.win => self.resize(i32::from(c.width), i32::from(c.height)),
             Event::ClientMessage(cm) if cm.window == self.win && cm.data.as_data32()[0] == self.wm_delete => self.running = false,
             Event::MotionNotify(m) if m.event == self.win => {
+                if let Some((sb, grab)) = self.sb_drag {
+                    let ns = sb.drag_scroll(i32::from(m.event_y), grab) as usize;
+                    if ns != self.scroll {
+                        self.scroll = ns;
+                        self.dirty = true;
+                    }
+                    return;
+                }
                 let h = self.hover_at(i32::from(m.event_x), i32::from(m.event_y));
                 if h != self.hover {
                     self.hover = h;
@@ -939,10 +951,27 @@ impl Viewer {
                 self.hover = Hover::None;
                 self.dirty = true;
             }
+            Event::ButtonRelease(br) if br.event == self.win && br.detail == 1 => {
+                if self.sb_drag.take().is_some() {
+                    self.dirty = true;
+                }
+            }
             Event::ButtonPress(bp) if bp.event == self.win => {
                 let (x, y) = (i32::from(bp.event_x), i32::from(bp.event_y));
                 match bp.detail {
-                    1 => self.click(x, y, text),
+                    1 => {
+                        if let Some((sb, (grab, jumped))) =
+                            self.list_scrollbar().and_then(|sb| sb.on_press(x, y).map(|res| (sb, res)))
+                        {
+                            self.sb_drag = Some((sb, grab));
+                            if let Some(ns) = jumped {
+                                self.scroll = ns as usize;
+                            }
+                            self.dirty = true;
+                        } else {
+                            self.click(x, y, text);
+                        }
+                    }
                     4 | 5 => self.wheel(x, y, bp.detail == 5),
                     _ => {}
                 }
@@ -960,6 +989,30 @@ impl Viewer {
 // ---------------------------------------------------------------------------
 // Drawing helpers (hard pixels, 90° corners)
 // ---------------------------------------------------------------------------
+
+fn list_scrollbar_geom(lay: &Layout, total: usize, scroll: usize, scale: f32) -> Option<VScrollbar> {
+    let visible = lay.list_rows();
+    if total <= visible || visible == 0 {
+        return None;
+    }
+    let b = snap(1.0, scale).max(1);
+    let top = lay.list_row(0).1;
+    let track_h = lay.list.1 + lay.list.3 - top;
+    let tw = snap(6.0, scale).max(4);
+    let hit_w = snap(14.0, scale).max(tw);
+    let min_thumb = snap(16.0, scale).max(8);
+    VScrollbar::from_counts(
+        lay.list.0 + lay.list.2 - tw - b,
+        top,
+        tw,
+        track_h,
+        visible as i32,
+        total as i32,
+        scroll as i32,
+        min_thumb,
+        hit_w,
+    )
+}
 
 fn fill(surf: &mut ShmSurface, r: R, c: Rgb) {
     surf.fill_rect(r.0, r.1, r.2, r.3, c);
@@ -1162,6 +1215,28 @@ mod tests {
             assert_eq!(px(&surf, 10, 14), WARN_RED, "apex");
             assert_eq!(px(&surf, 4, 26), WARN_RED, "base left");
             assert_eq!(px(&surf, 16, 26), WARN_RED, "base right");
+        }
+    }
+
+    #[test]
+    fn list_scrollbar_supports_thumb_drag_and_track_jump() {
+        for s in [1.0, 1.5, 2.0] {
+            let (w, h) = layout::window_size(s, layout::DEFAULT_W, layout::DEFAULT_H);
+            let lay = Layout::new(w, h, s, [90.0, 90.0, 70.0, 70.0]);
+            let vis = lay.list_rows();
+            assert!(list_scrollbar_geom(&lay, vis, 0, s).is_none());
+            let total = vis + 40;
+            let sb = list_scrollbar_geom(&lay, total, 0, s).expect("scrollbar when overflowing");
+            assert_eq!(sb.max_scroll, 40);
+            // Press on thumb: no jump, smooth drag to bottom and back to top.
+            let (grab, jumped) = sb.on_press(sb.track_x + 1, sb.thumb_y + 2).expect("thumb press");
+            assert_eq!(jumped, None);
+            assert_eq!(sb.drag_scroll(sb.track_y + sb.track_h + 40, grab), 40);
+            assert_eq!(sb.drag_scroll(sb.track_y - 40, grab), 0);
+            // Press on lower track: jumps directly and hands back a valid drag grab offset.
+            let (grab2, jumped2) = sb.on_press(sb.hit_x + 1, sb.track_y + sb.track_h - 4).expect("track press");
+            assert!(jumped2.unwrap() > 20);
+            assert_eq!(sb.drag_scroll(sb.track_y + sb.track_h, grab2), 40);
         }
     }
 }

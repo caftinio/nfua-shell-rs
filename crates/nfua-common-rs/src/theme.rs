@@ -97,6 +97,15 @@ impl FontSmoothing {
         matches!(self, Self::On)
     }
 
+    fn from_json(value: &Value) -> Option<Self> {
+        match value {
+            Value::Bool(true) => Some(Self::On),
+            Value::Bool(false) => Some(Self::Off),
+            Value::String(s) => Self::from_str_opt(s),
+            _ => None,
+        }
+    }
+
     pub fn from_str_opt(s: &str) -> Option<Self> {
         match s.trim().to_ascii_lowercase().as_str() {
             "off" => Some(Self::Off),
@@ -372,8 +381,7 @@ pub fn read_theme_from(path: &Path) -> (ThemeMode, ThemeMode, String) {
 pub fn read_smoothing_from(path: &Path, default: FontSmoothing) -> FontSmoothing {
     let map = config::read(path);
     map.get("smoothing")
-        .and_then(Value::as_str)
-        .and_then(FontSmoothing::from_str_opt)
+        .and_then(FontSmoothing::from_json)
         .unwrap_or(default)
 }
 
@@ -400,9 +408,8 @@ fn fontconfig_antialias_fallback(path: &Path) -> Option<FontSmoothing> {
     found
 }
 
-/// Font smoothing of a user who never chose: off. NFUA OS draws sharp, unsmoothed text
-/// system-wide; smoothing is an opt-in (Settings, Font Manager, Performance Options).
-pub const DEFAULT_FONT_SMOOTHING: FontSmoothing = FontSmoothing::Off;
+/// Antialias text unless the user has chosen otherwise.
+pub const DEFAULT_FONT_SMOOTHING: FontSmoothing = FontSmoothing::On;
 
 /// Current font smoothing setting (`$NFUA_SHELL_FONT_SMOOTHING` pin, else `fonts.json`,
 /// else user's `fonts.conf`, else [`DEFAULT_FONT_SMOOTHING`]).
@@ -413,13 +420,12 @@ pub fn font_smoothing() -> FontSmoothing {
 
 /// [`font_smoothing`] with explicit inputs.
 fn smoothing_of(pin: Option<&str>, fonts_json: &Path, fontconfig: &Path) -> FontSmoothing {
-    if let Some(pin) = pin.filter(|p| !p.is_empty()) {
-        return FontSmoothing::from_str_opt(pin).unwrap_or(FontSmoothing::Off);
+    if let Some(mode) = pin.and_then(FontSmoothing::from_str_opt) {
+        return mode;
     }
     if let Some(s) = config::read(fonts_json)
         .get("smoothing")
-        .and_then(Value::as_str)
-        .and_then(FontSmoothing::from_str_opt)
+        .and_then(FontSmoothing::from_json)
     {
         return s;
     }
@@ -654,6 +660,7 @@ pub struct ThemeCache {
     ui_style: UiStyle,
     modern_palette: crate::modern_ui::ModernPaletteId,
     modern_colors: Map<String, Value>,
+    glass: crate::glass::GlassConfig,
 }
 
 impl ThemeCache {
@@ -666,6 +673,7 @@ impl ThemeCache {
         let ui_style = ui_style();
         let modern_palette = crate::modern_ui::current_palette_id();
         let modern_colors = crate::modern_ui::current_custom_colors();
+        let glass = crate::glass::current_config();
         Self {
             theme_sig,
             fonts_sig,
@@ -675,6 +683,7 @@ impl ThemeCache {
             ui_style,
             modern_palette,
             modern_colors,
+            glass,
         }
     }
 
@@ -697,7 +706,10 @@ impl ThemeCache {
         let pinned = env::var_os("NFUA_SHELL_THEME").is_some()
             || env::var_os("NFUA_SHELL_ACCENT").is_some()
             || env::var_os("NFUA_SHELL_UI_STYLE").is_some()
-            || env::var_os("NFUA_SHELL_FONT_SMOOTHING").is_some();
+            || env::var_os("NFUA_SHELL_FONT_SMOOTHING").is_some()
+            || env::var_os("NFUA_SHELL_GLASS").is_some()
+            || env::var_os("NFUA_SHELL_GLASS_STRENGTH").is_some()
+            || env::var_os("NFUA_SHELL_GLASS_LIVE").is_some();
         if pinned || t_sig != self.theme_sig || f_sig != self.fonts_sig || roles_changed {
             self.theme_sig = t_sig;
             self.fonts_sig = f_sig;
@@ -706,16 +718,19 @@ impl ThemeCache {
             let next_style = ui_style();
             let next_palette = crate::modern_ui::current_palette_id();
             let next_colors = crate::modern_ui::current_custom_colors();
+            let next_glass = crate::glass::current_config();
             if next != self.snapshot
                 || next_style != self.ui_style
                 || next_palette != self.modern_palette
                 || next_colors != self.modern_colors
+                || next_glass != self.glass
                 || roles_changed
             {
                 self.snapshot = next;
                 self.ui_style = next_style;
                 self.modern_palette = next_palette;
                 self.modern_colors = next_colors;
+                self.glass = next_glass;
                 changed = true;
             }
         }
@@ -732,6 +747,10 @@ impl ThemeCache {
 
     pub fn modern_palette(&self) -> crate::modern_ui::ModernPaletteId {
         self.modern_palette
+    }
+
+    pub fn glass(&self) -> crate::glass::GlassConfig {
+        self.glass
     }
 }
 
@@ -809,26 +828,27 @@ mod tests {
         let _ = fs::remove_dir_all(f.parent().unwrap());
     }
 
-    /// A brand-new home (no `fonts.json`, no `fonts.conf`) gets sharp text, and the X resources
-    /// the session publishes for it say `Xft.antialias: 0`.
     #[test]
-    fn test_a_fresh_home_has_smoothing_off() {
+    fn fresh_home_smooths_text_and_explicit_choices_take_precedence() {
         let f = temp_file("fonts.json");
         let fc = f.parent().unwrap().join("fonts.conf");
-        assert_eq!(DEFAULT_FONT_SMOOTHING, FontSmoothing::Off);
-        assert_eq!(smoothing_of(None, &f, &fc), FontSmoothing::Off);
-        assert_eq!(smoothing_of(Some(""), &f, &fc), FontSmoothing::Off);
-        assert!(xft_resources(smoothing_of(None, &f, &fc).is_smooth()).starts_with("Xft.antialias: 0\n"));
-        // An own choice still wins: the user's fonts.conf, then fonts.json, then the pin.
-        fs::write(&fc, fontconfig_xml(true)).unwrap();
         assert_eq!(smoothing_of(None, &f, &fc), FontSmoothing::On);
+        assert_eq!(smoothing_of(Some(""), &f, &fc), FontSmoothing::On);
+        assert!(xft_resources(smoothing_of(None, &f, &fc).is_smooth()).starts_with("Xft.antialias: 1\n"));
+        fs::write(&f, "{}").unwrap();
+        fs::write(&fc, fontconfig_xml(false)).unwrap();
+        assert_eq!(smoothing_of(None, &f, &fc), FontSmoothing::Off);
+        fs::write(&f, r#"{"smoothing":true}"#).unwrap();
+        assert_eq!(smoothing_of(None, &f, &fc), FontSmoothing::On);
+        fs::write(&fc, fontconfig_xml(true)).unwrap();
+        fs::write(&f, r#"{"smoothing":false}"#).unwrap();
+        assert_eq!(smoothing_of(None, &f, &fc), FontSmoothing::Off);
         fs::write(&f, r#"{"smoothing":"off"}"#).unwrap();
         assert_eq!(smoothing_of(None, &f, &fc), FontSmoothing::Off);
         assert_eq!(smoothing_of(Some("on"), &f, &fc), FontSmoothing::On);
-        // A broken choice falls back to the default, never to smoothing.
         fs::write(&f, r#"{"smoothing":"bogus"}"#).unwrap();
         fs::write(&fc, "<fontconfig/>").unwrap();
-        assert_eq!(smoothing_of(None, &f, &fc), FontSmoothing::Off);
+        assert_eq!(smoothing_of(None, &f, &fc), FontSmoothing::On);
         let _ = fs::remove_dir_all(f.parent().unwrap());
     }
 

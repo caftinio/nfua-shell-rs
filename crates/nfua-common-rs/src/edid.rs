@@ -422,14 +422,14 @@ pub(crate) mod tests {
 
     /// The live 4K monitor's EDID (the same bytes the display settings tests use).
     const U32G4U: &str = "\
-        00ffffffffffff0005e383b445230100\
+        00ffffffffffff0005e383b4b5690f00\
         04230103804627782ec9f5ad5146a124\
         0c5054bfef00d1c081803168317c4568\
         457c0101010150d000a0f0703e803058\
-        8a00ba892100001a000000ff00303030\
-        30303030303030303031000000fc0055\
+        8a00ba892100001a000000ff00313332\
+        32313331323331323333000000fc0055\
         33324734550a202020202020000000fd\
-        0830a01e6996000a2020202020200166\
+        0830a01e6996000a2020202020200188\
         02034af1e278024f9004031f1301125d\
         5e5f60613f757623090707830100006d\
         030c00200038442000600102036dd85d\
@@ -450,7 +450,7 @@ pub(crate) mod tests {
         assert_eq!(e.len(), 256);
         assert_eq!(pnp_id(&e).as_deref(), Some("AOC"));
         assert_eq!(monitor_name(&e).as_deref(), Some("U32G4U"));
-        assert_eq!(edid_key(&e).as_deref(), Some("edid:AOC-b483-00012345"));
+        assert_eq!(edid_key(&e).as_deref(), Some("edid:AOC-b483-000f69b5"));
         let c = hdr_caps(&e).unwrap();
         assert!(c.static_metadata_block && c.eotf_pq && c.metadata_type1 && c.hdr10());
         assert!(c.eotf_sdr && c.eotf_hdr_gamma && !c.eotf_hlg);

@@ -31,6 +31,11 @@ impl SettingsAssets {
         }
     }
 
+    /// Release cached scale-dependent icon pixmaps (e.g. after a live per-monitor DPI switch).
+    pub fn clear_icons(&mut self) {
+        self.icons.clear();
+    }
+
     /// Find an SVG icon file in `settingsicons/<style>/<name>.svg`.
     pub fn find_svg(&self, style: &str, name: &str) -> Option<PathBuf> {
         let st = if style == "sharp" { "sharp" } else { "line" };

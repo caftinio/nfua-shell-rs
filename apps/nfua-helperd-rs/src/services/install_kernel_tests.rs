@@ -175,7 +175,7 @@ fn prune_and_run_share_the_job_slot() {
     let r = system("ik-slot");
     let g = rig_with(&r, runner("", |_| ok("")), None);
     let busy = Job {
-        token: "x".into(), uid: 1, method: "Run".into(), cancelled: false, phase: "download".into(), percent: 40.0,
+        token: "x".into(), uid: 1, method: "Run".into(), cancelled: false, phase: "download".into(), status: String::new(), percent: 40.0,
         started: 1.0, transfer: Some("{\"done\":1}".into()), touched: false, questions: None,
     };
     g.svc.jobs().running = Some(busy);

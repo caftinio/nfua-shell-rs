@@ -30,7 +30,7 @@ from PIL import Image, ImageDraw, ImageFont
 LAB_ROOT = Path(__file__).resolve().parent.parent
 OUT_DIR = LAB_ROOT / "bench" / "out" / "pilot10"
 REL = LAB_ROOT / "target" / "release"
-REF_TERM = Path.home() / "src" / "nfua-terminal" / "run.py"
+REF_TERM = Path.home() / "Claude" / "nfua-terminal" / "run.py"
 
 
 def pick_free_display(lo: int = 120, hi: int = 199) -> str:

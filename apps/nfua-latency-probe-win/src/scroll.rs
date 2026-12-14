@@ -105,6 +105,22 @@ impl Scroll {
     }
 }
 
+/// Accumulates fractional `WM_MOUSEWHEEL` deltas (`120` = one notch) for high-resolution wheels
+/// and Precision Touchpads, returning the whole physical pixels to scroll now.
+pub fn wheel_step(rem: &mut i32, delta: i32, step: i32) -> i32 {
+    if delta == 0 || step <= 0 {
+        return 0;
+    }
+    let add = -delta.saturating_mul(step);
+    if (*rem > 0 && add < 0) || (*rem < 0 && add > 0) {
+        *rem = 0;
+    }
+    *rem = rem.saturating_add(add);
+    let px = *rem / 120;
+    *rem %= 120;
+    px
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -139,5 +155,25 @@ mod tests {
         let mut fits = Scroll { y: 40, content_h: 100, view_w: 500, view_h: 500, top: 36, bar: 8 };
         assert!(fits.clamp());
         assert!(!fits.has_bar() && fits.bar_rects().is_none() && fits.y == 0);
+    }
+
+    #[test]
+    fn high_res_wheel_sub_notch_deltas_accumulate() {
+        let mut rem = 0;
+        // Standard full notch: -120 * 48 / 120 = +48 px down, 0 remainder.
+        assert_eq!(wheel_step(&mut rem, -120, 48), 48);
+        assert_eq!(rem, 0);
+        // Precision Touchpad micro-ticks (delta = -1 at step = 48): 48, 96 -> 0 px; 3rd -> 1 px (rem 24).
+        assert_eq!(wheel_step(&mut rem, -1, 48), 0);
+        assert_eq!(wheel_step(&mut rem, -1, 48), 0);
+        assert_eq!(wheel_step(&mut rem, -1, 48), 1);
+        assert_eq!(rem, 24);
+        // 120 micro-ticks of -1 total exactly 48 px.
+        let mut rem2 = 0;
+        let total: i32 = (0..120).map(|_| wheel_step(&mut rem2, -1, 48)).sum();
+        assert_eq!((total, rem2), (48, 0));
+        // Reversing direction clears stale remainder cleanly.
+        assert_eq!(wheel_step(&mut rem, 120, 48), -48);
+        assert_eq!(rem, 0);
     }
 }

@@ -174,8 +174,8 @@ mod tests {
 
     #[test]
     fn keys_prefer_the_edid_identity() {
-        let outs = [out("HDMI-0", edid_block(0xb483, 0x0001_2345)), out("DP-1", Vec::new())];
-        assert_eq!(keys_for("HDMI-0", &outs), ["edid:AOC-b483-00012345", "output:HDMI-0"]);
+        let outs = [out("HDMI-0", edid_block(0xb483, 0x000f_69b5)), out("DP-1", Vec::new())];
+        assert_eq!(keys_for("HDMI-0", &outs), ["edid:AOC-b483-000f69b5", "output:HDMI-0"]);
         assert_eq!(keys_for("DP-1", &outs), ["output:DP-1"]);
         assert_eq!(keys_for("DP-9", &outs), ["output:DP-9"]);
     }

@@ -468,7 +468,21 @@ fn __nfua_orig_main() -> ExitCode  {
     ExitCode::from((rc.clamp(0, 255)) as u8)
 }
 
+/// Prevent core dumps and non-root ptrace attachment from reading password buffers in memory.
+pub fn harden_process_memory() {
+    // SAFETY: `PR_SET_DUMPABLE` and `setrlimit(RLIMIT_CORE, 0)` only affect the current process.
+    unsafe {
+        libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0);
+        let lim = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        libc::setrlimit(libc::RLIMIT_CORE, &lim);
+    }
+}
+
 fn run_main(raw_args: &[String]) -> i32 {
+    harden_process_memory();
     let _ = i18n::reload_active_locale();
     if raw_args.first().map(String::as_str) == Some("-h")
         || raw_args.first().map(String::as_str) == Some("--help")

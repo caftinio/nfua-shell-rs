@@ -189,10 +189,10 @@ pub struct KeyStats {
     pub last_ns: Option<u64>,
     /// Press stamp of each key that is down (0 = up).
     down_at: Box<[u64; KEY_CODES]>,
-    /// Release stamp of each key, and the duration of the short tap that release ended (0 = the
-    /// tap was not short, or was already settled).
+    /// Release stamp of each key, and the duration of the short tap that release ended (`None` =
+    /// the tap was not short, or was already settled).
     up_at: Box<[u64; KEY_CODES]>,
-    up_short: Box<[u64; KEY_CODES]>,
+    up_short: Box<[Option<u64>; KEY_CODES]>,
 }
 
 impl Default for KeyStats {
@@ -253,7 +253,7 @@ impl KeyStats {
             last_ns: None,
             down_at: Box::new([0; KEY_CODES]),
             up_at: Box::new([0; KEY_CODES]),
-            up_short: Box::new([0; KEY_CODES]),
+            up_short: Box::new([None; KEY_CODES]),
         }
     }
 
@@ -271,7 +271,7 @@ impl KeyStats {
     fn break_pairing(&mut self) {
         self.down_at.fill(0);
         self.up_at.fill(0);
-        self.up_short.fill(0);
+        self.up_short.fill(None);
     }
 
     fn note_chatter(&mut self, gap_ns: u64) {
@@ -371,17 +371,16 @@ impl KeyStats {
                     chatter = true;
                     self.note_chatter(e.t_ns - up);
                     // The short tap in front of this bounce was the bounce too.
-                    let short = self.up_short[slot];
-                    if short != 0 {
+                    if let Some(short) = self.up_short[slot] {
                         self.retract_short_tap(short);
                     }
                 }
                 self.up_at[slot] = 0;
-                self.up_short[slot] = 0;
+                self.up_short[slot] = None;
                 self.down_at[slot] = e.t_ns.max(1);
             } else {
                 let down = self.down_at[slot];
-                let mut short = 0;
+                let mut short = None;
                 if down != 0 && e.t_ns >= down {
                     let d = e.t_ns - down;
                     if d == 0 && self.receipt_clock() {
@@ -391,7 +390,7 @@ impl KeyStats {
                         self.add_tap(d);
                         if d < CHATTER_NS {
                             suspect = true;
-                            short = d.max(1);
+                            short = Some(d);
                         }
                     }
                 }
@@ -676,6 +675,24 @@ mod tests {
         s.on_key(ev(T0 + 305_000_000, D, true));
         assert_eq!(s.chatter, 2);
         assert!(s.log.iter().filter(|l| l.chatter).count() >= 2);
+    }
+
+    #[test]
+    fn zero_ns_short_tap_is_retracted_on_kernel_bounce() {
+        // B12: a 0 ns press->release followed by a bounce within CHATTER_NS must retract cleanly.
+        let mut s = KeyStats::new(KeyClock::Kernel);
+        s.on_key(ev(T0, A, true));
+        s.on_key(ev(T0, A, false));
+        assert_eq!(s.suspected_chatter(), 1);
+        assert_eq!(s.fastest_tap_ns(), Some(0));
+        s.on_key(ev(T0 + 1_000_000, A, true));
+        assert_eq!(s.chatter, 1);
+        assert_eq!(s.suspected_chatter(), 0);
+        assert_eq!(s.taps, 0);
+        assert_eq!(s.fastest_tap_ns(), None);
+        s.on_key(ev(T0 + 40_000_000, A, false));
+        assert_eq!(s.taps, 1);
+        assert_eq!(s.fastest_tap_ns(), Some(39_000_000));
     }
 
     #[test]

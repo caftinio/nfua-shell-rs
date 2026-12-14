@@ -443,6 +443,33 @@ fn extra_uk(en: &str) -> Option<&'static str> {
         "Stored in: ~/.config/nfua/shell/theme.json → modern_palette   ·   Applied by: all running shell daemons switch live" => {
             "Зберігається в: ~/.config/nfua/shell/theme.json → modern_palette   ·   Застосовується: усі активні демони оболонки перемикаються наживо"
         }
+        "Glass Transparency (Uncomposited Blur)" => "Скляна прозорість (розмиття без композитора)",
+        "Translucent blurred taskbar, menus, and flyouts with zero compositor overhead. Auto-pauses in fullscreen games." => {
+            "Напівпрозоре розмиття панелі завдань, меню та спливних вікон без композитора. Автоматично зупиняється у повноекранних іграх."
+        }
+        "Glass Style" => "Стиль скла",
+        "Subtle" => "Легкий",
+        "Balanced" => "Збалансований",
+        "Frosted" => "Матовий",
+        "Live Wallpaper Glass" => "Скло живих шпалер",
+        "144 Hz Live" => "144 Гц наживо",
+        "Static Snapshot" => "Статичний знімок",
+        "Tracks live wallpapers smoothly; pauses in games" => {
+            "Плавно відстежує живі шпалери; пауза в іграх"
+        }
+        "Single blurred snapshot; 0% live-blur CPU load" => {
+            "Один розмитий знімок; 0% навантаження CPU"
+        }
+        "Stored in: ~/.config/nfua/shell/theme.json → glass_*   ·   Applied by: all running shell daemons switch live" => {
+            "Зберігається в: ~/.config/nfua/shell/theme.json → glass_*   ·   Застосовується: усі активні демони оболонки перемикаються наживо"
+        }
+        "Glass Transparency enabled." => "Скляну прозорість увімкнено.",
+        "Glass Transparency disabled." => "Скляну прозорість вимкнено.",
+        "Glass Style set to Subtle." => "Стиль скла встановлено: Легкий.",
+        "Glass Style set to Balanced." => "Стиль скла встановлено: Збалансований.",
+        "Glass Style set to Frosted." => "Стиль скла встановлено: Матовий.",
+        "Live Wallpaper Glass set to 144 Hz Live." => "Скло живих шпалер: 144 Гц наживо.",
+        "Live Wallpaper Glass set to Static Snapshot." => "Скло живих шпалер: Статичний знімок.",
         "No connected display output found for mode switching." => {
             "Не знайдено підключених відеовиходів для перемикання режиму."
         }

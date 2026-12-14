@@ -326,9 +326,16 @@ pub fn restart_shell_service(target: &str) -> ActionResult {
             message: "No service selected.".into(),
         };
     }
+    if t.starts_with('-') || t.contains('\0') {
+        return ActionResult {
+            ok: false,
+            refused: true,
+            message: "Invalid service name.".into(),
+        };
+    }
     if t.ends_with(".service") {
         return match Command::new("systemctl")
-            .args(["--user", "restart", t])
+            .args(["--user", "restart", "--", t])
             .output()
         {
             Ok(o) if o.status.success() => ActionResult {
@@ -602,4 +609,16 @@ pub fn build_support_report(data: &FullReportData) -> String {
     }
 
     format!("{}\n", privacy::scrub(&lines.join("\n"), &[]))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn restart_shell_service_rejects_option_injection() {
+        let res = restart_shell_service("--root=/tmp/evil.service");
+        assert!(!res.ok);
+        assert!(res.refused);
+    }
 }

@@ -20,9 +20,21 @@ pub fn cpu_from_cpuinfo(text: &str) -> String {
         .unwrap_or_default()
 }
 
+/// Reject generic NVIDIA open-driver placeholder names such as `NVIDIA GPU (0x2782)` or
+/// `GPU (0x2782)` so `gpu_model` resolves the marketing name from `pci.ids`.
+fn is_generic_gpu_placeholder(v: &str) -> bool {
+    let rest = v.strip_prefix("NVIDIA ").unwrap_or(v);
+    rest.strip_prefix("GPU (0x")
+        .and_then(|s| s.strip_suffix(')'))
+        .is_some_and(|hex| !hex.is_empty() && hex.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
 /// The `Model:` line of the NVIDIA driver's GPU information.
 pub fn nvidia_model(text: &str) -> Option<String> {
-    text.lines().find_map(|l| l.trim().strip_prefix("Model:")).map(|v| v.trim().to_string()).filter(|v| !v.is_empty())
+    text.lines()
+        .find_map(|l| l.trim().strip_prefix("Model:"))
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty() && !is_generic_gpu_placeholder(v))
 }
 
 /// Vendor and device name of `vendor:device` in a `pci.ids` text.
@@ -93,13 +105,15 @@ pub fn gpu_model(root: &Path) -> String {
         .filter(|p| p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with("card") && !n.contains('-')))
         .collect();
     cards.sort();
+    let mut fallback_pci: Option<(u16, u16)> = None;
     for c in cards {
         let (Some(v), Some(d)) = (hex(&c.join("device/vendor")), hex(&c.join("device/device"))) else { continue };
         if let Some(name) = pci_name(&ids, v, d) {
             return name;
         }
+        fallback_pci.get_or_insert((v, d));
     }
-    String::new()
+    fallback_pci.map_or_else(String::new, |(v, d)| format!("PCI {v:04x}:{d:04x}"))
 }
 
 #[cfg(test)]
@@ -116,5 +130,31 @@ mod tests {
         assert_eq!(pci_name(ids, 0x1002, 0x6900).as_deref(), Some("AMD Radeon HD 8670A/8670M/8750M"));
         assert_eq!(pci_name(ids, 0x8086, 0x46a6).as_deref(), Some("Intel Iris Xe Graphics"));
         assert_eq!(pci_name(ids, 0x8086, 0x1111), None);
+        // BUG-06: nvidia-driver-595-open placeholder must be rejected so pci.ids wins.
+        assert_eq!(nvidia_model("Model: \t\t NVIDIA GPU (0x2782)\nIRQ: 1\n"), None);
+        assert_eq!(nvidia_model("Model: GPU (0x2782)\n"), None);
+    }
+
+    #[test]
+    fn gpu_model_falls_back_from_generic_nvidia_to_pci_ids_and_pci_hex() {
+        // BUG-06 + B10: generic NVIDIA placeholder falls back to pci.ids, and missing pci.ids
+        // falls back to `PCI vendor:device` so gpu is never empty.
+        let root = std::env::temp_dir().join(format!("nfua-hwinfo-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let nv = root.join("proc/driver/nvidia/gpus/0000:01:00.0");
+        let card = root.join("sys/class/drm/card0/device");
+        let ids_dir = root.join("usr/share/misc");
+        std::fs::create_dir_all(&nv).unwrap();
+        std::fs::create_dir_all(&card).unwrap();
+        std::fs::create_dir_all(&ids_dir).unwrap();
+        std::fs::write(nv.join("information"), "Model: \t\t NVIDIA GPU (0x2782)\n").unwrap();
+        std::fs::write(card.join("vendor"), "0x10de\n").unwrap();
+        std::fs::write(card.join("device"), "0x2782\n").unwrap();
+        std::fs::write(ids_dir.join("pci.ids"), "10de  NVIDIA Corporation\n\t2782  AD104 [GeForce RTX 4070 Ti]\n").unwrap();
+        assert_eq!(gpu_model(&root), "NVIDIA GeForce RTX 4070 Ti");
+        // Without pci.ids, fall back to PCI hex.
+        std::fs::remove_file(ids_dir.join("pci.ids")).unwrap();
+        assert_eq!(gpu_model(&root), "PCI 10de:2782");
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

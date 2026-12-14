@@ -429,6 +429,17 @@ pub trait Exec {
     ) -> Result<(), String> {
         self.run_lines_timeout(prog, args, limit, line)
     }
+    /// Run multiple commands, concurrently in [`RealExec`] when `parallel && cmds.len() > 1`.
+    /// Results are returned in the exact input order of `cmds`.
+    fn run_batch(&mut self, cmds: &[(String, Vec<String>)], parallel: bool) -> Vec<Result<String, String>> {
+        let _ = parallel;
+        cmds.iter()
+            .map(|(prog, args)| {
+                let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+                self.run(prog, &refs, None)
+            })
+            .collect()
+    }
 }
 
 fn cmdline(prog: &str, args: &[&str]) -> String {
@@ -451,6 +462,56 @@ pub struct RealExec {
     pub cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
 }
 
+fn run_command_once(
+    prog: &str,
+    args: &[&str],
+    stdin: Option<&str>,
+    ok_codes: &[i32],
+    cancel: Option<&std::sync::Arc<std::sync::atomic::AtomicBool>>,
+) -> Result<(i32, String), String> {
+    if is_cancelled(cancel) {
+        return Err("Installation cancelled by signal".into());
+    }
+    let mut c = Command::new(prog);
+    c.args(args)
+        .env("LC_ALL", "C.UTF-8")
+        .env_remove("LANGUAGE")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .stdin(if stdin.is_some() { Stdio::piped() } else { Stdio::null() });
+    let mut child = c.spawn().map_err(|e| format!("{prog}: {e}"))?;
+    // Write stdin on a helper thread ignoring BrokenPipe so an early-exiting child never leaks
+    // a zombie or hides its real stderr, and large stdin never deadlocks against stdout/stderr.
+    let stdin_writer = stdin.and_then(|data| {
+        child.stdin.take().map(|mut si| {
+            let bytes = data.as_bytes().to_vec();
+            std::thread::spawn(move || -> Result<(), std::io::Error> {
+                match si.write_all(&bytes) {
+                    Ok(()) => Ok(()),
+                    Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => Ok(()),
+                    Err(e) => Err(e),
+                }
+            })
+        })
+    });
+    let out = child.wait_with_output().map_err(|e| format!("{prog}: {e}"));
+    let stdin_res = stdin_writer.map(|h| h.join().unwrap_or(Ok(())));
+    let out = out?;
+    let code = out.status.code().unwrap_or(-1);
+    let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+    if out.status.success() || (out.status.code().is_some() && ok_codes.contains(&code)) {
+        if let Some(Err(e)) = stdin_res {
+            return Err(format!("{prog}: stdin: {e}"));
+        }
+        Ok((code, stdout))
+    } else {
+        let err = String::from_utf8_lossy(&out.stderr);
+        let src = if err.trim().is_empty() { stdout.as_str() } else { err.as_ref() };
+        let tail: Vec<&str> = src.lines().rev().take(6).collect::<Vec<_>>().into_iter().rev().collect();
+        Err(format!("{} failed ({}): {}", cmdline(prog, args), out.status, tail.join(" | ")))
+    }
+}
+
 impl Exec for RealExec {
     fn run(&mut self, prog: &str, args: &[&str], stdin: Option<&str>) -> Result<String, String> {
         self.run_allow_codes(prog, args, stdin, &[0]).map(|(_, s)| s)
@@ -468,44 +529,43 @@ impl Exec for RealExec {
         }
         // never log a password fed on stdin
         self.commands.push(cmdline(prog, args));
-        let mut c = Command::new(prog);
-        c.args(args)
-            .env("LC_ALL", "C.UTF-8")
-            .env_remove("LANGUAGE")
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .stdin(if stdin.is_some() { Stdio::piped() } else { Stdio::null() });
-        let mut child = c.spawn().map_err(|e| format!("{prog}: {e}"))?;
-        // Write stdin on a helper thread ignoring BrokenPipe so an early-exiting child never leaks
-        // a zombie or hides its real stderr, and large stdin never deadlocks against stdout/stderr.
-        let stdin_writer = stdin.and_then(|data| {
-            child.stdin.take().map(|mut si| {
-                let bytes = data.as_bytes().to_vec();
-                std::thread::spawn(move || -> Result<(), std::io::Error> {
-                    match si.write_all(&bytes) {
-                        Ok(()) => Ok(()),
-                        Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => Ok(()),
-                        Err(e) => Err(e),
-                    }
+        run_command_once(prog, args, stdin, ok_codes, self.cancel.as_ref())
+    }
+
+    fn run_batch(&mut self, cmds: &[(String, Vec<String>)], parallel: bool) -> Vec<Result<String, String>> {
+        if !parallel || cmds.len() <= 1 {
+            return cmds
+                .iter()
+                .map(|(prog, args)| {
+                    let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+                    self.run(prog, &refs, None)
                 })
-            })
-        });
-        let out = child.wait_with_output().map_err(|e| format!("{prog}: {e}"));
-        let stdin_res = stdin_writer.map(|h| h.join().unwrap_or(Ok(())));
-        let out = out?;
-        let code = out.status.code().unwrap_or(-1);
-        let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
-        if out.status.success() || (out.status.code().is_some() && ok_codes.contains(&code)) {
-            if let Some(Err(e)) = stdin_res {
-                return Err(format!("{prog}: stdin: {e}"));
-            }
-            Ok((code, stdout))
-        } else {
-            let err = String::from_utf8_lossy(&out.stderr);
-            let src = if err.trim().is_empty() { stdout.as_str() } else { err.as_ref() };
-            let tail: Vec<&str> = src.lines().rev().take(6).collect::<Vec<_>>().into_iter().rev().collect();
-            Err(format!("{} failed ({}): {}", cmdline(prog, args), out.status, tail.join(" | ")))
+                .collect();
         }
+        if is_cancelled(self.cancel.as_ref()) {
+            return cmds.iter().map(|_| Err("Installation cancelled by signal".into())).collect();
+        }
+        for (prog, args) in cmds {
+            let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+            self.commands.push(cmdline(prog, &refs));
+        }
+        let cancel = self.cancel.clone();
+        std::thread::scope(|s| {
+            let handles: Vec<_> = cmds
+                .iter()
+                .map(|(prog, args)| {
+                    let cancel_ref = cancel.as_ref();
+                    s.spawn(move || {
+                        let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+                        run_command_once(prog, &refs, None, &[0], cancel_ref).map(|(_, out)| out)
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| h.join().unwrap_or_else(|_| Err("parallel command worker panicked".into())))
+                .collect()
+        })
     }
 
     fn run_lines(&mut self, prog: &str, args: &[&str], line: &mut dyn FnMut(&str)) -> Result<(), String> {
@@ -1063,8 +1123,28 @@ impl MountGuard {
                     .stderr(Stdio::null())
                     .status();
             }
-            // SAFETY: sync has no preconditions.
-            unsafe { libc::sync() };
+            // Flush mounted target filesystems (root, /boot, /boot/efi, /home, btrfs subvols)
+            // via syncfs(2) instead of global sync(2) so unrelated host/USB buffers are not stalled.
+            let mut synced_any = false;
+            for m in &self.mounts {
+                if let Some(rel) = self.target_root.as_deref().and_then(|tr| m.strip_prefix(tr).ok()) {
+                    let first = rel.components().next().and_then(|c| c.as_os_str().to_str()).unwrap_or("");
+                    if matches!(first, "proc" | "sys" | "dev" | "run") {
+                        continue;
+                    }
+                }
+                if let Ok(f) = std::fs::File::open(m) {
+                    use std::os::fd::AsRawFd as _;
+                    // SAFETY: `f` is a valid open directory fd for the lifetime of this call.
+                    if unsafe { libc::syncfs(f.as_raw_fd()) } == 0 {
+                        synced_any = true;
+                    }
+                }
+            }
+            if !synced_any {
+                // SAFETY: sync has no preconditions.
+                unsafe { libc::sync() };
+            }
         }
         let pending = std::mem::take(&mut self.mounts);
         let mut still_attached_rev: Vec<PathBuf> = Vec::new();
@@ -1196,6 +1276,8 @@ struct Ctx<'a> {
     quiet_stdout: bool,
     /// Cooperative cancellation flag (checked alongside process signal flag).
     cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    /// Set when host `os-prober` in `configure()` confirmed zero other OSes on non-steps runs.
+    os_prober_confirmed_empty: bool,
 }
 
 /// Devices the plan works with, after partitioning.
@@ -1269,21 +1351,26 @@ impl<'a> Ctx<'a> {
         self.target.join(rel.trim_start_matches('/'))
     }
 
+    fn chroot_cmd(&self, args: &[&str]) -> (String, Vec<String>) {
+        let mut all = vec![
+            self.target.to_string_lossy().into_owned(),
+            "env".into(),
+            "-u".into(),
+            "LANGUAGE".into(),
+            "DEBIAN_FRONTEND=noninteractive".into(),
+            "LC_ALL=C.UTF-8".into(),
+            "LANG=C.UTF-8".into(),
+        ];
+        all.extend(args.iter().map(|s| (*s).to_string()));
+        ("chroot".into(), all)
+    }
+
     /// Run inside the target (`chroot <target> env -u LANGUAGE DEBIAN_FRONTEND=noninteractive LC_ALL=C.UTF-8 LANG=C.UTF-8 ...`).
     fn chroot(&mut self, args: &[&str], stdin: Option<&str>) -> Result<String, String> {
         self.check_cancelled()?;
-        let t = self.target.to_string_lossy().to_string();
-        let mut all = vec![
-            t.as_str(),
-            "env",
-            "-u",
-            "LANGUAGE",
-            "DEBIAN_FRONTEND=noninteractive",
-            "LC_ALL=C.UTF-8",
-            "LANG=C.UTF-8",
-        ];
-        all.extend_from_slice(args);
-        self.ex.run("chroot", &all, stdin)
+        let (prog, all) = self.chroot_cmd(args);
+        let refs: Vec<&str> = all.iter().map(String::as_str).collect();
+        self.ex.run(&prog, &refs, stdin)
     }
 
     fn write_file(&mut self, rel: &str, data: &[u8], mode: u32) -> Result<(), String> {
@@ -1291,7 +1378,8 @@ impl<'a> Ctx<'a> {
         if self.dry() {
             return Ok(());
         }
-        pi::write_atomic_secure_under(&self.target, rel.trim_start_matches('/'), data, mode)
+        // Fresh-install batch write: atomic temp-file + renameat; MountGuard::release() syncs target.
+        pi::write_atomic_secure_under_sync(&self.target, rel.trim_start_matches('/'), data, mode, false)
     }
 
     fn read_target(&self, rel: &str) -> Option<String> {
@@ -1469,9 +1557,10 @@ pub fn run_install_with(plan: &InstallPlan, probe: &SystemProbe, opts: &RunOptio
         esp_preflight: PreflightEspState::NotChecked,
         quiet_stdout: opts.quiet_stdout,
         cancel: opts.cancel.clone(),
+        os_prober_confirmed_empty: false,
     };
     let result = install(&mut ctx, &mut guard);
-    // always: flush the log into the target, sync, unmount (reverse order)
+    // always: flush the log into the target, sync target filesystems inside MountGuard::release, unmount (reverse order)
     if !ctx.dry() && guard.mounted().iter().any(|m| m == &ctx.target) {
         use std::os::unix::fs::OpenOptionsExt as _;
         let log = ctx.report.log.join("\n") + "\n";
@@ -1484,12 +1573,6 @@ pub fn run_install_with(plan: &InstallPlan, probe: &SystemProbe, opts: &RunOptio
         {
             let _ = f.write_all(log.as_bytes());
         }
-    }
-    if !is_cancelled(opts.cancel.as_ref()) {
-        let _ = ctx.run("sync", &[]);
-    } else if !ctx.dry() {
-        // SAFETY: sync has no preconditions.
-        unsafe { libc::sync() };
     }
     let errs = guard.release(Some(&mut *ctx.ex));
     if !opts.dry_run {
@@ -2485,6 +2568,54 @@ fn probe_has_other_os(c: &Ctx) -> bool {
     crate::plan::other_os_present(c.plan, c.probe)
 }
 
+/// True when `EraseDisk` wiped the only disk holding any OS-capable or ESP partition
+/// (no other OS partitions exist outside the wiped target disk).
+fn no_other_os_possible(plan: &InstallPlan, probe: &SystemProbe) -> bool {
+    if crate::plan::other_os_present(plan, probe) {
+        return false;
+    }
+    match &plan.mode {
+        TargetMode::EraseDisk { disk } => !probe.target_disks().into_iter().any(|d| {
+            d.path != *disk
+                && d.partitions.iter().any(|p| {
+                    p.is_esp
+                        || !matches!(
+                            p.os_hint.as_deref(),
+                            Some(
+                                "Linux swap"
+                                    | "exFAT data"
+                                    | "FAT data"
+                                    | "BIOS boot"
+                                    | "Reserved (other system)"
+                            )
+                        )
+                })
+        }),
+        _ => false,
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum LocaleGenAction {
+    SkipPrebuilt,
+    KeepExisting(String),
+    FullRegen,
+}
+
+/// Skip `locale-gen` when the chosen locale is already pre-compiled into
+/// `/usr/lib/locale/locale-archive` (EN/UK from ISO build), or compile only the extra locale
+/// with `--keep-existing` so pre-built locales are never wiped and recompiled.
+fn decide_locale_gen(posix_locale: &str, archive_exists_nonempty: bool) -> LocaleGenAction {
+    if !archive_exists_nonempty || posix_locale.is_empty() {
+        return LocaleGenAction::FullRegen;
+    }
+    if matches!(posix_locale, "en_US.UTF-8" | "uk_UA.UTF-8") {
+        LocaleGenAction::SkipPrebuilt
+    } else {
+        LocaleGenAction::KeepExisting(posix_locale.to_string())
+    }
+}
+
 fn configure(c: &mut Ctx, d: &Devices) -> Result<(), String> {
     c.stage(6, "Writing the system configuration");
     // machine id (systemd + D-Bus link), as the shipped installer
@@ -2520,11 +2651,20 @@ fn configure(c: &mut Ctx, d: &Devices) -> Result<(), String> {
         Some(lp) => Some(c.blkid("UUID", lp)?),
         None => None,
     };
-    let os_prober_entries = if !c.dry() && !c.uses_steps() {
+    let no_other = no_other_os_possible(c.plan, c.probe);
+    let os_prober_entries = if !c.dry() && !c.uses_steps() && !no_other {
         crate::probe::parse_os_prober(&c.run("os-prober", &[]).unwrap_or_default())
     } else {
         Vec::new()
     };
+    if !c.dry()
+        && !c.uses_steps()
+        && os_prober_entries.is_empty()
+        && !probe_has_other_os(c)
+        && find_local_rtc_boot_manager(&c.t("/boot/efi")).is_none()
+    {
+        c.os_prober_confirmed_empty = true;
+    }
     let dual_boot = !os_prober_entries.is_empty() || probe_has_other_os(c);
     let fstab = FstabSpec { root_uuid, root_fstype: root_fstype(c, d)?, btrfs_subvols: uses_subvols(c, d), boot_uuid, efi_uuid, home };
     let greeter = if c.dry() { pi::GREETER.to_string() } else { pi::pick_greeter(&c.target) };
@@ -2538,10 +2678,6 @@ fn configure(c: &mut Ctx, d: &Devices) -> Result<(), String> {
             c.report.files.push(f.into());
         }
         c.report.files.push(format!("/var/lib/AccountsService/users/{}", c.plan.account.username));
-        if inp.fstab.root_fstype == "btrfs" && inp.fstab.btrfs_subvols {
-            c.report.files.push(format!("/{}", pi::RESTORE_CONF));
-            c.report.log.push(format!("restore.json:\n{}", pi::restore_settings()));
-        }
         if let Some(lu) = &inp.luks_uuid {
             c.report.files.push("/etc/crypttab".into());
             c.report.files.push("/etc/initramfs-tools/initramfs.conf".into());
@@ -2560,7 +2696,23 @@ fn configure(c: &mut Ctx, d: &Devices) -> Result<(), String> {
         c.report.files.extend(files);
     }
     c.emit("Generating locales", 0.5, None, None);
-    c.chroot(&["locale-gen"], None)?;
+    let posix_locale = pi::target_posix_locale(c.plan);
+    let archive_ready = !c.dry()
+        && std::fs::metadata(c.t("/usr/lib/locale/locale-archive"))
+            .is_ok_and(|m| m.is_file() && m.len() > 0);
+    match decide_locale_gen(&posix_locale, archive_ready) {
+        LocaleGenAction::SkipPrebuilt => {
+            c.report
+                .log
+                .push(format!("locale-gen: skipped ({posix_locale} already pre-compiled in locale-archive)"));
+        }
+        LocaleGenAction::KeepExisting(loc) => {
+            c.chroot(&["locale-gen", "--keep-existing", &loc], None)?;
+        }
+        LocaleGenAction::FullRegen => {
+            c.chroot(&["locale-gen"], None)?;
+        }
+    }
     // network connections made in the live session (Wi-Fi joined while installing)
     copy_network_connections(c);
     // hardware clock: write --utc only when no local-RTC OS is present; when a local-RTC OS is
@@ -2639,7 +2791,12 @@ fn find_local_rtc_boot_manager(esp_dir: &Path) -> Option<String> {
 
 fn clock(c: &mut Ctx, entries: &[crate::probe::OsProberEntry]) -> Result<(), String> {
     if c.uses_steps() {
-        return c.install_step("clock", 0.9);
+        let extra: &[(&str, &str)] = if no_other_os_possible(c.plan, c.probe) {
+            &[("NFUA_OTHER_OS_POSSIBLE", "0")]
+        } else {
+            &[]
+        };
+        return c.install_step_env("clock", 0.9, extra);
     }
     let mut found = pi::local_rtc_systems(entries);
     if found.is_empty() && !c.dry() {
@@ -2698,7 +2855,7 @@ pub(crate) fn copy_missing_skel_files(skel_dir: &Path, home_abs: &Path, uid: u32
                     continue;
                 }
                 let Ok(data) = std::fs::read(&p) else { continue };
-                if write_user_home_file_safe(home_abs, rel_str, &data, uid, gid).is_ok() {
+                if write_user_home_file_safe(home_abs, rel_str, &data, uid, gid, false).is_ok() {
                     copied.push(rel_str.to_string());
                 }
             }
@@ -2815,7 +2972,16 @@ fn create_user(c: &mut Ctx, g: &mut MountGuard, d: &Devices) -> Result<(), Strin
 
 /// Write `rel` inside `home_abs` using component-by-component `O_NOFOLLOW | O_DIRECTORY` traversal,
 /// checking every existing parent/target belongs to `uid` and atomically replacing only regular files.
-pub(crate) fn write_user_home_file_safe(home_abs: &Path, rel: &str, data: &[u8], uid: u32, gid: u32) -> Result<(), String> {
+/// Pass `sync_each = false` for fresh-install batch writes (flushed once before unmount) and `true`
+/// for runtime updates.
+pub(crate) fn write_user_home_file_safe(
+    home_abs: &Path,
+    rel: &str,
+    data: &[u8],
+    uid: u32,
+    gid: u32,
+    sync_each: bool,
+) -> Result<(), String> {
     use std::ffi::CString;
     use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
     use std::os::unix::ffi::OsStrExt as _;
@@ -2940,12 +3106,16 @@ pub(crate) fn write_user_home_file_safe(home_abs: &Path, rel: &str, data: &[u8],
         if unsafe { libc::fchown(tmp_file.as_fd().as_raw_fd(), uid, gid) } != 0 {
             return Err(format!("fchown {rel}: {}", std::io::Error::last_os_error()));
         }
-        tmp_file.sync_all().map_err(|e| format!("sync {rel}: {e}"))?;
+        if sync_each {
+            tmp_file.sync_all().map_err(|e| format!("sync {rel}: {e}"))?;
+        }
         drop(tmp_file);
         if unsafe { libc::renameat(cur.as_raw_fd(), c_tmp.as_ptr(), cur.as_raw_fd(), c_leaf.as_ptr()) } != 0 {
             return Err(format!("rename {rel}: {}", std::io::Error::last_os_error()));
         }
-        let _ = unsafe { libc::fsync(cur.as_raw_fd()) };
+        if sync_each {
+            let _ = unsafe { libc::fsync(cur.as_raw_fd()) };
+        }
         Ok(())
     })();
     if write_res.is_err() {
@@ -2975,7 +3145,7 @@ fn write_user_home_files(c: &mut Ctx, home: &str, home_exists: bool, keep_home: 
             c.report.log.push(format!("kept /home: preserving existing {home}/{rel}"));
             continue;
         }
-        match write_user_home_file_safe(&home_abs, &rel, data.as_bytes(), uid, gid) {
+        match write_user_home_file_safe(&home_abs, &rel, data.as_bytes(), uid, gid, false) {
             Ok(()) => c.report.files.push(format!("{home}/{rel}")),
             Err(e) if home_exists => {
                 c.note(&format!("warning: skipping optional config {home}/{rel} on kept /home ({e})"));
@@ -2984,6 +3154,94 @@ fn write_user_home_files(c: &mut Ctx, home: &str, home_exists: bool, keep_home: 
         }
     }
     Ok(())
+}
+
+/// Options passed to installer `apt-get` purge/pool calls: skip per-package dpkg fsyncs (target is
+/// flushed cleanly via `btrfs filesystem sync` / `syncfs` before unmount) and suppress snapshot
+/// hooks so `80-nfua-btrfs-snapshot` never snapshots the half-installed live tree.
+const FAST_APT_INSTALLER_OPTS: &[&str] = &[
+    "-o",
+    "Dpkg::Options::=--force-unsafe-io",
+    "-o",
+    "DPkg::Pre-Invoke::=",
+    "-o",
+    "DPkg::Pre-Install-Pkgs::=",
+    "-o",
+    "DPkg::Post-Invoke::=",
+];
+
+/// RAII bind-mount guard that temporarily masks `$target/usr/sbin/update-initramfs` with `/bin/true`
+/// during fallback package purges so `postrm`/triggers never build throwaway initrds before Stage 11.
+struct UpdateInitramfsMaskGuard {
+    target_path: PathBuf,
+    dry: bool,
+    mounted: bool,
+}
+
+impl UpdateInitramfsMaskGuard {
+    fn mount(c: &mut Ctx) -> Self {
+        let target_path = c.t("/usr/sbin/update-initramfs");
+        let dry = c.dry();
+        let can_mask = dry
+            || (std::fs::symlink_metadata(&target_path).is_ok_and(|m| m.file_type().is_file())
+                && Path::new("/bin/true").is_file());
+        if !can_mask {
+            return Self { target_path, dry, mounted: false };
+        }
+        let target_str = target_path.to_string_lossy().to_string();
+        match c.ex.run("mount", &["--bind", "/bin/true", &target_str], None) {
+            Ok(_) => Self { target_path, dry, mounted: true },
+            Err(e) => {
+                c.note(&format!("warning: could not bind-mask update-initramfs during purge ({e}); continuing"));
+                Self { target_path, dry, mounted: false }
+            }
+        }
+    }
+
+    fn release(mut self, ex: &mut dyn Exec) {
+        if !self.mounted {
+            return;
+        }
+        let target_str = self.target_path.to_string_lossy().to_string();
+        if ex.run("umount", &[&target_str], None).is_err() && !self.dry {
+            let _ = ex.run("umount", &["-l", &target_str], None);
+        }
+        self.mounted = false;
+    }
+}
+
+impl Drop for UpdateInitramfsMaskGuard {
+    fn drop(&mut self) {
+        if self.mounted && !self.dry {
+            let ok = Command::new("umount")
+                .arg(&self.target_path)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .is_ok_and(|s| s.success());
+            if !ok {
+                let _ = Command::new("umount")
+                    .args(["-l"])
+                    .arg(&self.target_path)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status();
+            }
+            self.mounted = false;
+        }
+    }
+}
+
+fn chroot_apt_purge_fast(c: &mut Ctx, pkgs: &[&str]) -> Result<String, String> {
+    let guard = UpdateInitramfsMaskGuard::mount(c);
+    let mut args = vec!["apt-get", "purge", "-y", "--no-download"];
+    args.extend_from_slice(FAST_APT_INSTALLER_OPTS);
+    args.extend_from_slice(pkgs);
+    let res = c.chroot(&args, None);
+    guard.release(c.ex);
+    res
 }
 
 fn remove_live(c: &mut Ctx) -> Result<(), String> {
@@ -3012,9 +3270,8 @@ fn remove_live(c: &mut Ctx) -> Result<(), String> {
         pi::live_removal_packages(list.as_deref(), &installed)
     };
     if !pkgs.is_empty() {
-        let mut args = vec!["apt-get", "purge", "-y", "--no-download"];
-        args.extend(pkgs.iter().map(String::as_str));
-        c.chroot(&args, None)?;
+        let refs: Vec<&str> = pkgs.iter().map(String::as_str).collect();
+        chroot_apt_purge_fast(c, &refs)?;
     }
     let files = pi::live_removal_files(std::fs::read_to_string(share.join("remove-files.list")).ok().as_deref());
     for f in files {
@@ -3082,7 +3339,7 @@ fn install_language_extras(c: &mut Ctx) -> Result<(), String> {
             let passwd = c.read_target("/etc/passwd").unwrap_or_default();
             let (uid, gid) = pi::passwd_ids(&passwd, &c.plan.account.username)
                 .ok_or_else(|| format!("{} is not in the new system's /etc/passwd", c.plan.account.username))?;
-            if let Err(e) = write_user_home_file_safe(&c.t(&home_rel), &rel, env_body.as_bytes(), uid, gid) {
+            if let Err(e) = write_user_home_file_safe(&c.t(&home_rel), &rel, env_body.as_bytes(), uid, gid, false) {
                 c.note(&format!(
                     "warning: skipping {home_rel}/{rel} ({e}); system-wide /etc/environment.d/{name} is still active"
                 ));
@@ -3147,9 +3404,8 @@ fn gpu_driver(c: &mut Ctx, share: &Path) -> Result<(), String> {
             let mut rec = format!("decision remove\nreason {reason}\n");
             let mut purged = true;
             if !pkgs.is_empty() {
-                let mut args = vec!["apt-get", "purge", "-y", "--no-download"];
-                args.extend(pkgs.iter().map(String::as_str));
-                if let Err(e) = c.chroot(&args, None) {
+                let refs: Vec<&str> = pkgs.iter().map(String::as_str).collect();
+                if let Err(e) = chroot_apt_purge_fast(c, &refs) {
                     purged = false;
                     c.note(&format!("warning: graphics driver: the purge failed, NVIDIA packages left in place: {e}"));
                     rec += "leftovers kept: the purge failed\n";
@@ -3295,9 +3551,7 @@ fn hardware_defaults(c: &mut Ctx) -> Result<(), String> {
             VM_GUEST_PKGS.iter().copied().filter(|p| installed.contains(*p)).collect()
         };
         if !vm_pkgs.is_empty() {
-            let mut args = vec!["apt-get", "purge", "-y", "--no-download"];
-            args.extend(vm_pkgs.iter().copied());
-            match c.chroot(&args, None) {
+            match chroot_apt_purge_fast(c, &vm_pkgs) {
                 Ok(_) => c.report.log.push(format!("guest agents: purged on bare metal ({})", vm_pkgs.join(" "))),
                 Err(e) => c.note(&format!("warning: guest agents: bare-metal purge failed (left installed): {e}")),
             }
@@ -3449,6 +3703,173 @@ fn enable_boot_health_units(c: &mut Ctx) {
     }
 }
 
+const MKINITRAMFS_TMPDIR: &str = "/run/nfua-mkinitramfs";
+const SKIP_OS_PROBER_DROPIN: &str = "/etc/default/grub.d/zz-nfua-install-skip-os-prober.cfg";
+
+struct TempDirCleanupGuard(PathBuf);
+
+impl Drop for TempDirCleanupGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+struct TempFileCleanupGuard(PathBuf);
+
+impl Drop for TempFileCleanupGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+/// Enumerate installed kernel versions from `<target>/boot/vmlinuz-*` (sorted deterministically).
+fn enumerate_boot_kernels(target: &Path) -> Vec<String> {
+    let mut versions = Vec::new();
+    let Ok(rd) = std::fs::read_dir(target.join("boot")) else {
+        return versions;
+    };
+    for e in rd.flatten() {
+        let name = e.file_name().to_string_lossy().into_owned();
+        if let Some(ver) = name.strip_prefix("vmlinuz-") {
+            if !ver.is_empty()
+                && !ver.ends_with(".old")
+                && !ver.ends_with(".bak")
+                && !ver.ends_with(".new")
+                && !ver.contains('/')
+            {
+                versions.push(ver.to_string());
+            }
+        }
+    }
+    versions.sort();
+    versions.dedup();
+    versions
+}
+
+/// Parallelize multi-kernel `mkinitramfs` (and concurrent `grub-install`) only when host RAM is
+/// at least 2.5 GiB so low-memory machines stay safe on a sequential fallback.
+fn should_parallelize_mkinitramfs(kernel_count: usize, ram_gb: f64) -> bool {
+    kernel_count > 1 && ram_gb >= 2.5
+}
+
+/// Build UEFI `grub-install` arguments: omits BIOS-only `--recheck` and passes `--no-nvram`
+/// upfront when `install-step finish` or `efi_finish` creates `"NFUA OS"` right after.
+fn uefi_grub_install_args(use_secure_boot: bool, preemptive_no_nvram: bool) -> Vec<String> {
+    let mut args = vec![
+        "grub-install".into(),
+        "--target=x86_64-efi".into(),
+        "--efi-directory=/boot/efi".into(),
+        format!("--bootloader-id={}", pi::EFI_BOOTLOADER_ID),
+        "--force".into(),
+    ];
+    if use_secure_boot {
+        args.push("--uefi-secure-boot".into());
+    }
+    if preemptive_no_nvram {
+        args.push("--no-nvram".into());
+    }
+    args
+}
+
+fn prepare_mkinitramfs_tmpdir(target: &Path) -> Result<TempDirCleanupGuard, String> {
+    use std::os::unix::fs::PermissionsExt as _;
+    let dir = target.join(MKINITRAMFS_TMPDIR.trim_start_matches('/'));
+    std::fs::create_dir_all(&dir).map_err(|e| format!("create {}: {e}", dir.display()))?;
+    let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+    Ok(TempDirCleanupGuard(dir))
+}
+
+fn cleanup_initrd_new_files(target: &Path, kernels: &[String]) {
+    for ver in kernels {
+        let _ = std::fs::remove_file(target.join(format!("boot/initrd.img-{ver}.new")));
+    }
+}
+
+/// Atomically rename `initrd.img-<ver>.new` -> `initrd.img-<ver>` (`0600`) and invoke
+/// `/etc/initramfs/post-update.d/` hooks when `/etc/nfua/boot.toml` exists.
+fn finalize_parallel_initrds(c: &mut Ctx, kernels: &[String]) -> Result<(), String> {
+    use std::os::unix::fs::PermissionsExt as _;
+    for ver in kernels {
+        let tmp = c.t(&format!("/boot/initrd.img-{ver}.new"));
+        let dst = c.t(&format!("/boot/initrd.img-{ver}"));
+        if tmp.is_file() {
+            std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))
+                .map_err(|e| format!("chmod 0600 {}: {e}", tmp.display()))?;
+            std::fs::rename(&tmp, &dst)
+                .map_err(|e| format!("rename {} -> {}: {e}", tmp.display(), dst.display()))?;
+        }
+    }
+    if c.t("/etc/nfua/boot.toml").is_file() && c.t("/etc/initramfs/post-update.d").is_dir() {
+        for ver in kernels {
+            let initrd = format!("/boot/initrd.img-{ver}");
+            c.chroot(
+                &[
+                    "run-parts",
+                    "--arg",
+                    ver.as_str(),
+                    "--arg",
+                    initrd.as_str(),
+                    "/etc/initramfs/post-update.d",
+                ],
+                None,
+            )?;
+        }
+    }
+    Ok(())
+}
+
+/// Build all kernel initrds using `mkinitramfs` in tmpfs (`/run/nfua-mkinitramfs`) in parallel
+/// when RAM >= 2.5 GiB, falling back to `update-initramfs -u -k all` when dry-running or when no
+/// `/boot/vmlinuz-*` files exist.
+fn build_initramfs_only(c: &mut Ctx, kernels: &[String]) -> Result<(), String> {
+    if c.dry() || kernels.is_empty() {
+        return c.chroot(&["update-initramfs", "-u", "-k", "all"], None).map(|_| ());
+    }
+    let _tmp_guard = prepare_mkinitramfs_tmpdir(&c.target)?;
+    let cmds: Vec<(String, Vec<String>)> = kernels
+        .iter()
+        .map(|ver| {
+            let out = format!("/boot/initrd.img-{ver}.new");
+            c.chroot_cmd(&[
+                "TMPDIR=/run/nfua-mkinitramfs",
+                "mkinitramfs",
+                "-o",
+                out.as_str(),
+                ver.as_str(),
+            ])
+        })
+        .collect();
+    let parallel = should_parallelize_mkinitramfs(kernels.len(), c.probe.ram_gb);
+    let results = c.ex.run_batch(&cmds, parallel);
+    if let Some(Err(e)) = results.into_iter().find(Result::is_err) {
+        cleanup_initrd_new_files(&c.target, kernels);
+        return Err(e);
+    }
+    finalize_parallel_initrds(c, kernels)
+}
+
+/// Run `update-grub` inside chroot, skipping `os-prober` ONLY for this Stage 11 invocation when
+/// no other OS exists (leaving `/etc/default/grub` at `GRUB_DISABLE_OS_PROBER=false`).
+fn run_update_grub(c: &mut Ctx, skip_os_prober: bool) -> Result<String, String> {
+    if !skip_os_prober {
+        return c.chroot(&["update-grub"], None);
+    }
+    // `grub-mkconfig` resets `GRUB_DISABLE_OS_PROBER="auto"` and sources `/etc/default/grub`
+    // (`false`) before sourcing `/etc/default/grub.d/*.cfg`, so pair the env var with a transient
+    // drop-in removed immediately on drop.
+    let _dropin_guard = if !c.dry() {
+        let p = c.t(SKIP_OS_PROBER_DROPIN);
+        if let Some(parent) = p.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let _ = std::fs::write(&p, b"GRUB_DISABLE_OS_PROBER=true\n");
+        Some(TempFileCleanupGuard(p))
+    } else {
+        None
+    };
+    c.chroot(&["GRUB_DISABLE_OS_PROBER=true", "update-grub"], None)
+}
+
 fn boot_loader(c: &mut Ctx, d: &Devices) -> Result<(), String> {
     c.stage(10, "Installing the boot loader");
     if !c.plan.uefi && !c.uses_steps() {
@@ -3475,6 +3896,7 @@ fn boot_loader(c: &mut Ctx, d: &Devices) -> Result<(), String> {
         if !debs.is_empty() {
             c.emit("Installing the BIOS boot packages", 0.05, None, None);
             let mut args = vec!["apt-get", "install", "-y"];
+            args.extend_from_slice(FAST_APT_INSTALLER_OPTS);
             args.extend(debs.iter().map(String::as_str));
             c.chroot(&args, None)?;
         }
@@ -3492,43 +3914,122 @@ fn boot_loader(c: &mut Ctx, d: &Devices) -> Result<(), String> {
     if boot_mode.is_some() {
         enable_boot_health_units(c);
     }
-    c.emit("Building the start-up image (initramfs)", 0.15, None, None);
-    if let Err(e) = c.chroot(&["update-initramfs", "-u", "-k", "all"], None) {
-        if boot_mode.is_none() {
-            return Err(e);
+
+    let preemptive_no_nvram = c.plan.uefi && (c.uses_steps() || d.efi.is_some());
+    let mut used_no_nvram = preemptive_no_nvram;
+    let grub_args: Vec<String> = if c.plan.uefi {
+        let use_sb = c.dry() || c.t("/usr/lib/grub/x86_64-efi-signed").is_dir();
+        uefi_grub_install_args(use_sb, preemptive_no_nvram)
+    } else {
+        vec![
+            "grub-install".into(),
+            "--target=i386-pc".into(),
+            "--recheck".into(),
+            "--force".into(),
+            d.disk.clone(),
+        ]
+    };
+
+    let kernels = if c.dry() { Vec::new() } else { enumerate_boot_kernels(&c.target) };
+    if !kernels.is_empty() {
+        c.emit("Building the start-up image (initramfs) and installing GRUB", 0.15, None, None);
+        let grub_res = {
+            let _tmp_guard = prepare_mkinitramfs_tmpdir(&c.target)?;
+            let mut batch: Vec<(String, Vec<String>)> = kernels
+                .iter()
+                .map(|ver| {
+                    let out = format!("/boot/initrd.img-{ver}.new");
+                    c.chroot_cmd(&[
+                        "TMPDIR=/run/nfua-mkinitramfs",
+                        "mkinitramfs",
+                        "-o",
+                        out.as_str(),
+                        ver.as_str(),
+                    ])
+                })
+                .collect();
+            let grub_refs: Vec<&str> = grub_args.iter().map(String::as_str).collect();
+            batch.push(c.chroot_cmd(&grub_refs));
+            let parallel = c.probe.ram_gb >= 2.5;
+            let mut results = c.ex.run_batch(&batch, parallel);
+            let grub_res = results
+                .pop()
+                .unwrap_or_else(|| Err("grub-install batch worker missing result".into()));
+            let initrd_err = results.into_iter().find_map(Result::err);
+            match initrd_err {
+                None => finalize_parallel_initrds(c, &kernels)?,
+                Some(e) => {
+                    cleanup_initrd_new_files(&c.target, &kernels);
+                    if boot_mode.is_none() {
+                        return Err(e);
+                    }
+                    c.note(&format!(
+                        "warning: the lean start-up image could not be built ({e}); using the broad start-up image and the GRUB menu"
+                    ));
+                    boot_mode = broad_boot_fallback(c, d);
+                    build_initramfs_only(c, &kernels)?;
+                }
+            }
+            grub_res
+        };
+        if matches!(boot_mode, Some(BootMode::GrubLean | BootMode::Bios)) {
+            grub_all_drivers_image(c);
         }
-        // the lean image could not be built: back to the broad start-up image and the GRUB menu
-        c.note(&format!("warning: the lean start-up image could not be built ({e}); using the broad start-up image and the GRUB menu"));
-        boot_mode = broad_boot_fallback(c, d);
-        c.chroot(&["update-initramfs", "-u", "-k", "all"], None)?;
-    }
-    if matches!(boot_mode, Some(BootMode::GrubLean | BootMode::Bios)) {
-        grub_all_drivers_image(c);
-    }
-    c.emit("Installing GRUB", 0.55, None, None);
-    let mut used_no_nvram = false;
-    if c.plan.uefi {
-        let id = format!("--bootloader-id={}", pi::EFI_BOOTLOADER_ID);
-        let mut args = vec!["grub-install", "--target=x86_64-efi", "--efi-directory=/boot/efi", id.as_str(), "--recheck", "--force"];
-        if c.dry() || c.t("/usr/lib/grub/x86_64-efi-signed").is_dir() {
-            args.push("--uefi-secure-boot");
+        if let Err(first_err) = grub_res {
+            if c.plan.uefi && !preemptive_no_nvram {
+                c.note(&format!(
+                    "warning: grub-install failed ({first_err}); retrying with --no-nvram for locked or full UEFI NVRAM"
+                ));
+                let mut retry_args: Vec<&str> = grub_args.iter().map(String::as_str).collect();
+                retry_args.push("--no-nvram");
+                c.chroot(&retry_args, None)?;
+                used_no_nvram = true;
+            } else {
+                return Err(first_err);
+            }
         }
-        if let Err(first_err) = c.chroot(&args, None) {
-            c.note(&format!(
-                "warning: grub-install failed ({first_err}); retrying with --no-nvram for locked or full UEFI NVRAM"
-            ));
-            args.push("--no-nvram");
-            c.chroot(&args, None)?;
-            used_no_nvram = true;
-        }
-        if !c.dry() {
+        if c.plan.uefi {
             find_installed_efi_loader(&c.t("/boot/efi"))?;
         }
     } else {
-        c.chroot(&["grub-install", "--target=i386-pc", "--recheck", "--force", &d.disk], None)?;
+        c.emit("Building the start-up image (initramfs)", 0.15, None, None);
+        if let Err(e) = c.chroot(&["update-initramfs", "-u", "-k", "all"], None) {
+            if boot_mode.is_none() {
+                return Err(e);
+            }
+            // the lean image could not be built: back to the broad start-up image and the GRUB menu
+            c.note(&format!(
+                "warning: the lean start-up image could not be built ({e}); using the broad start-up image and the GRUB menu"
+            ));
+            boot_mode = broad_boot_fallback(c, d);
+            c.chroot(&["update-initramfs", "-u", "-k", "all"], None)?;
+        }
+        if matches!(boot_mode, Some(BootMode::GrubLean | BootMode::Bios)) {
+            grub_all_drivers_image(c);
+        }
+        c.emit("Installing GRUB", 0.55, None, None);
+        let grub_refs: Vec<&str> = grub_args.iter().map(String::as_str).collect();
+        if let Err(first_err) = c.chroot(&grub_refs, None) {
+            if c.plan.uefi && !preemptive_no_nvram {
+                c.note(&format!(
+                    "warning: grub-install failed ({first_err}); retrying with --no-nvram for locked or full UEFI NVRAM"
+                ));
+                let mut retry_args = grub_refs;
+                retry_args.push("--no-nvram");
+                c.chroot(&retry_args, None)?;
+                used_no_nvram = true;
+            } else {
+                return Err(first_err);
+            }
+        }
+        if c.plan.uefi && !c.dry() {
+            find_installed_efi_loader(&c.t("/boot/efi"))?;
+        }
     }
+
+    let skip_os_prober = no_other_os_possible(c.plan, c.probe) || c.os_prober_confirmed_empty;
     c.emit("Writing the boot menu (other systems included)", 0.75, None, None);
-    c.chroot(&["update-grub"], None)?;
+    run_update_grub(c, skip_os_prober)?;
     if boot_mode == Some(BootMode::SdBoot) {
         // unified kernel images, the Canonical kernel copies, systemd-boot entries and the
         // Secure Boot router on the EFI partition (written last, after grub-install)
@@ -3546,15 +4047,24 @@ fn boot_loader(c: &mut Ctx, d: &Devices) -> Result<(), String> {
                     broad_boot_fallback(c, d)
                 }
             };
-            c.chroot(&["update-initramfs", "-u", "-k", "all"], None)?;
+            build_initramfs_only(c, &kernels)?;
             if boot_mode.is_some() {
                 grub_all_drivers_image(c);
             }
-            c.chroot(&["update-grub"], None)?;
+            run_update_grub(c, skip_os_prober)?;
         }
     }
     verify_grub_handoff(c, boot_mode)?;
     if uses_subvols(c, d) {
+        // O2: Write restore.json AFTER Stage 9-10 package purges so 80-nfua-btrfs-snapshot never
+        // creates bogus pre-install snapshots of the half-installed live tree during install.
+        if c.dry() {
+            c.report.files.push(format!("/{}", pi::RESTORE_CONF));
+            c.report.log.push(format!("restore.json:\n{}", pi::restore_settings()));
+        } else {
+            let path = pi::write_restore_config(&c.target)?;
+            c.report.files.push(path);
+        }
         // The boot guard: the ESP failed-start counter, the (empty) snapshot menu and the engine state,
         // and the boot step that promotes a snapshot from the boot menu. Never fatal: a computer that
         // starts without them still starts.
@@ -4029,10 +4539,17 @@ mod tests {
         assert!(has_cmd(&r, "apt-get purge -y --no-download"));
         assert!(has_cmd(&r, "nfua-hwsetup --distro --target /tmp/nfua-setup-root-test/target --ram-bytes 17179869184 --locale uk_UA.UTF-8 --timezone Europe/Kyiv"));
         assert!(idx("update-initramfs -u -k all") < idx("grub-install"));
-        assert!(has_cmd(&r, "grub-install --target=x86_64-efi --efi-directory=/boot/efi --bootloader-id=ubuntu --recheck --force --uefi-secure-boot"));
+        assert!(has_cmd(&r, "grub-install --target=x86_64-efi --efi-directory=/boot/efi --bootloader-id=ubuntu --force --uefi-secure-boot --no-nvram"));
+        assert!(!r.commands.iter().any(|c| c.contains("grub-install --target=x86_64-efi") && c.contains("--recheck")), "UEFI grub-install must omit BIOS-only --recheck");
         assert!(idx("grub-install") < idx("update-grub"));
         assert!(has_cmd(&r, "efibootmgr -q -c -d /dev/sda -p 1 -L 'NFUA OS' -l '\\EFI\\ubuntu\\shimx64.efi'"));
-        assert!(idx("update-grub") < idx("sync"));
+        assert!(!r.commands.iter().any(|c| c == "sync"), "O5: duplicate top-level sync removed (MountGuard::release flushes target)");
+        let final_umount = r
+            .commands
+            .iter()
+            .rposition(|c| c.starts_with("umount "))
+            .unwrap();
+        assert!(idx("update-grub") < final_umount);
         // another system on the second disk: GRUB-lean with its menu, lean start-up image
         let bc = idx("/usr/libexec/nfua/nfua-bootctl --root /tmp/nfua-setup-root-test/target install --mode grub-lean --esp /boot/efi --firmware uefi --root-uuid 00000000-0000-4000-8000-00000000d7e5 --root-fs btrfs --esp-uuid D7E5-0001 --dual-boot");
         assert!(bc < idx("update-initramfs -u -k all"), "the lean config must exist before the start-up images are built");
@@ -4138,6 +4655,7 @@ mod tests {
             esp_preflight: PreflightEspState::NotChecked,
             quiet_stdout: false,
             cancel: None,
+            os_prober_confirmed_empty: false,
         };
         let dev = Devices { root: "/dev/sda2".into(), efi: Some("/dev/sda1".into()), disk: "/dev/sda".into(), format_root: true, format_efi: true, ..Default::default() };
         boot_loader(&mut ctx, &dev).expect("a failed systemd-boot setup never fails the install");
@@ -4205,6 +4723,7 @@ mod tests {
             esp_preflight: PreflightEspState::NotChecked,
             quiet_stdout: false,
             cancel: None,
+            os_prober_confirmed_empty: false,
         };
         let dev = Devices { root: "/dev/sda2".into(), efi: Some("/dev/sda1".into()), disk: "/dev/sda".into(), format_root: true, format_efi: true, ..Default::default() };
         boot_loader(&mut ctx, &dev).expect("a failed lean image rolls back instead of failing the install");
@@ -4251,7 +4770,11 @@ mod tests {
         assert!(has_cmd(&r, "sfdisk --wipe always --wipe-partitions always /dev/sda"));
         assert!(has_cmd(&r, "mkfs.ext4 -F -q -L 'NFUA OS' /dev/sda1"));
         assert!(!has_cmd(&r, "btrfs subvolume") && !has_cmd(&r, "mkfs.vfat") && !has_cmd(&r, "efivarfs"));
-        assert!(has_cmd(&r, "apt-get install -y /var/cache/nfua-pool/"), "BIOS GRUB from the ISO pool");
+        assert!(
+            r.commands.iter().any(|c| c.contains("apt-get install -y") && c.contains("--force-unsafe-io") && c.contains("/var/cache/nfua-pool/")),
+            "BIOS GRUB from the ISO pool with fast dpkg options: {:?}",
+            r.commands
+        );
         assert!(has_cmd(&r, "grub-install --target=i386-pc --recheck --force /dev/sda"));
         assert!(!has_cmd(&r, "efibootmgr"));
         assert!(has_cmd(&r, "nfua-bootctl --root /tmp/nfua-setup-root-test/target install --mode bios --esp /boot/efi --firmware bios"));
@@ -4556,12 +5079,14 @@ mod tests {
         std::fs::create_dir(&elsewhere).unwrap();
         std::os::unix::fs::symlink(&elsewhere, home.join(".config")).unwrap();
         assert!(
-            write_user_home_file_safe(&home, ".config/nfua/locale.json", b"{\"locale\":\"en\"}", uid, gid).is_err(),
+            write_user_home_file_safe(&home, ".config/nfua/locale.json", b"{\"locale\":\"en\"}", uid, gid, false).is_err(),
             "symlink directory in kept /home must be refused"
         );
         std::fs::remove_file(home.join(".config")).unwrap();
-        write_user_home_file_safe(&home, ".config/nfua/locale.json", b"{\"locale\":\"uk\"}", uid, gid).unwrap();
+        write_user_home_file_safe(&home, ".config/nfua/locale.json", b"{\"locale\":\"uk\"}", uid, gid, false).unwrap();
         assert_eq!(std::fs::read_to_string(home.join(".config/nfua/locale.json")).unwrap(), "{\"locale\":\"uk\"}");
+        write_user_home_file_safe(&home, ".config/nfua/locale.json", b"{\"locale\":\"en\"}", uid, gid, true).unwrap();
+        assert_eq!(std::fs::read_to_string(home.join(".config/nfua/locale.json")).unwrap(), "{\"locale\":\"en\"}");
         assert_eq!(std::fs::read_dir(&elsewhere).unwrap().count(), 0);
     }
 
@@ -4572,11 +5097,15 @@ mod tests {
         let (rep, _) = dry(&p, &pr);
         let rep = rep.unwrap();
         assert!(
-            has_cmd(
-                &rep,
-                "apt-get purge -y --no-download open-vm-tools-desktop open-vm-tools spice-vdagent qemu-guest-agent"
-            ),
-            "fallback !uses_steps() must purge VM guest agents on bare metal: {:?}",
+            rep.commands.iter().any(|c| {
+                c.contains("apt-get purge -y --no-download")
+                    && c.contains("Dpkg::Options::=--force-unsafe-io")
+                    && c.contains("DPkg::Pre-Invoke::=")
+                    && c.contains("DPkg::Pre-Install-Pkgs::=")
+                    && c.contains("DPkg::Post-Invoke::=")
+                    && c.contains("open-vm-tools-desktop open-vm-tools spice-vdagent qemu-guest-agent")
+            }),
+            "fallback !uses_steps() must purge VM guest agents with fast dpkg opts & suppressed snapshot hooks: {:?}",
             rep.commands
         );
     }
@@ -4668,8 +5197,10 @@ mod tests {
             esp_preflight: PreflightEspState::NotChecked,
             quiet_stdout: false,
             cancel: None,
+            os_prober_confirmed_empty: false,
         };
-        let dev = Devices {
+        // Standard UEFI install with ESP passes --no-nvram directly (no throwaway "ubuntu" NVRAM write) and omits --recheck.
+        let dev_efi = Devices {
             root: "/dev/sda2".into(),
             efi: Some("/dev/sda1".into()),
             disk: "/dev/sda".into(),
@@ -4677,14 +5208,48 @@ mod tests {
             format_efi: true,
             ..Default::default()
         };
-        boot_loader(&mut ctx, &dev).expect("grub-install should succeed via --no-nvram fallback");
-        assert!(ctx.report.log.iter().any(|l| l.contains("--no-nvram")));
+        boot_loader(&mut ctx, &dev_efi).expect("UEFI grub-install with ESP should pass --no-nvram directly");
         drop(ctx);
-        assert!(ex.failed_once);
+        assert!(!ex.failed_once);
         let grub_calls: Vec<&String> = ex.commands.iter().filter(|c| c.contains("grub-install")).collect();
-        assert_eq!(grub_calls.len(), 2, "{grub_calls:?}");
-        assert!(!grub_calls[0].contains("--no-nvram"));
-        assert!(grub_calls[1].contains("--no-nvram"));
+        assert_eq!(grub_calls.len(), 1, "{grub_calls:?}");
+        assert!(grub_calls[0].contains("--no-nvram"));
+        assert!(!grub_calls[0].contains("--recheck"));
+
+        // Edge case without efi_finish (efi: None): still tries without --no-nvram first and retries with --no-nvram on failure.
+        let (tx2, _rx2) = channel();
+        let mut ex2 = FailFirstGrubExec { commands: Vec::new(), failed_once: false };
+        let mut ctx2 = Ctx {
+            plan: &p,
+            probe: &pr,
+            ex: &mut ex2,
+            tx: tx2,
+            target: PathBuf::from(TEST_TARGET),
+            step: 0,
+            report: RunReport::default(),
+            delay: Duration::ZERO,
+            steps: None,
+            esp_preflight: PreflightEspState::NotChecked,
+            quiet_stdout: false,
+            cancel: None,
+            os_prober_confirmed_empty: false,
+        };
+        let dev_no_efi = Devices {
+            root: "/dev/sda2".into(),
+            efi: None,
+            disk: "/dev/sda".into(),
+            format_root: true,
+            format_efi: false,
+            ..Default::default()
+        };
+        boot_loader(&mut ctx2, &dev_no_efi).expect("grub-install should succeed via --no-nvram fallback");
+        assert!(ctx2.report.log.iter().any(|l| l.contains("--no-nvram")));
+        drop(ctx2);
+        assert!(ex2.failed_once);
+        let grub_calls2: Vec<&String> = ex2.commands.iter().filter(|c| c.contains("grub-install")).collect();
+        assert_eq!(grub_calls2.len(), 2, "{grub_calls2:?}");
+        assert!(!grub_calls2[0].contains("--no-nvram"));
+        assert!(grub_calls2[1].contains("--no-nvram"));
     }
 
     #[test]
@@ -4708,6 +5273,7 @@ mod tests {
             esp_preflight: PreflightEspState::NotChecked,
             quiet_stdout: false,
             cancel: None,
+            os_prober_confirmed_empty: false,
         };
         let win = crate::probe::parse_os_prober("/dev/nvme0n1p1@/efi/Microsoft/Boot/bootmgfw.efi:Windows Boot Manager:Windows:efi\n");
         clock(&mut ctx, &win).unwrap();
@@ -4731,6 +5297,7 @@ mod tests {
             esp_preflight: PreflightEspState::NotChecked,
             quiet_stdout: false,
             cancel: None,
+            os_prober_confirmed_empty: false,
         };
         clock(&mut ctx2, &[]).unwrap();
         assert!(ex2.commands.iter().any(|c| c == "hwclock --systohc --utc"), "{:?}", ex2.commands);
@@ -4795,6 +5362,7 @@ mod tests {
             esp_preflight: PreflightEspState::NotChecked,
             quiet_stdout: false,
             cancel: None,
+            os_prober_confirmed_empty: false,
         };
         // Kept /home (home_exists == true): warns & skips symlinked .config without aborting
         write_user_home_files(&mut ctx, "/home/anna", true, false).expect("kept /home symlink must warn & skip");
@@ -4993,6 +5561,7 @@ mod tests {
             esp_preflight: PreflightEspState::NotChecked,
             quiet_stdout: false,
             cancel: None,
+            os_prober_confirmed_empty: false,
         };
         let dev = Devices {
             root: "/dev/nvme0n1p4".into(),
@@ -5082,7 +5651,7 @@ mod tests {
         let mut ctx1 = Ctx {
             plan: &p, probe: &pr, ex: &mut ex1, tx, target: td1.path().to_path_buf(),
             step: 10, report: RunReport::default(), delay: Duration::ZERO, steps: None,
-            esp_preflight: PreflightEspState::NotChecked, quiet_stdout: false, cancel: None,
+            esp_preflight: PreflightEspState::NotChecked, quiet_stdout: false, cancel: None, os_prober_confirmed_empty: false,
         };
         let err = boot_loader(&mut ctx1, &dev).unwrap_err();
         assert!(err.contains("UEFI boot setup failed"), "{err}");
@@ -5097,7 +5666,7 @@ mod tests {
         let mut ctx2 = Ctx {
             plan: &p, probe: &pr, ex: &mut ex2, tx, target: td2.path().to_path_buf(),
             step: 10, report: RunReport::default(), delay: Duration::ZERO, steps: None,
-            esp_preflight: PreflightEspState::NotChecked, quiet_stdout: false, cancel: None,
+            esp_preflight: PreflightEspState::NotChecked, quiet_stdout: false, cancel: None, os_prober_confirmed_empty: false,
         };
         boot_loader(&mut ctx2, &dev).expect("free fallback should allow --no-nvram install to succeed");
         assert!(td2.path().join("boot/efi/EFI/BOOT/BOOTX64.EFI").is_file());
@@ -5111,7 +5680,7 @@ mod tests {
         let mut ctx3 = Ctx {
             plan: &p, probe: &pr, ex: &mut ex3, tx, target: td3.path().to_path_buf(),
             step: 10, report: RunReport::default(), delay: Duration::ZERO, steps: None,
-            esp_preflight: PreflightEspState::NotChecked, quiet_stdout: false, cancel: None,
+            esp_preflight: PreflightEspState::NotChecked, quiet_stdout: false, cancel: None, os_prober_confirmed_empty: false,
         };
         let err3 = boot_loader(&mut ctx3, &dev).unwrap_err();
         assert!(err3.contains("neither shimx64.efi nor grubx64.efi"), "{err3}");
@@ -5126,7 +5695,7 @@ mod tests {
         let mut ctx4 = Ctx {
             plan: &p, probe: &pr, ex: &mut ex4, tx, target: td1.path().to_path_buf(),
             step: 10, report: RunReport::default(), delay: Duration::ZERO, steps: None,
-            esp_preflight: PreflightEspState::NotChecked, quiet_stdout: false, cancel: None,
+            esp_preflight: PreflightEspState::NotChecked, quiet_stdout: false, cancel: None, os_prober_confirmed_empty: false,
         };
         boot_loader(&mut ctx4, &dev).expect("verified NVRAM entry should succeed even with foreign fallback");
     }
@@ -5243,7 +5812,7 @@ mod tests {
         let mut ctx = Ctx {
             plan: &p, probe: &pr, ex: &mut ex, tx, target: td.path().to_path_buf(),
             step: 0, report: RunReport::default(), delay: Duration::ZERO, steps: None,
-            esp_preflight: PreflightEspState::NotChecked, quiet_stdout: false, cancel: None,
+            esp_preflight: PreflightEspState::NotChecked, quiet_stdout: false, cancel: None, os_prober_confirmed_empty: false,
         };
         // Pre-format inspection sees our own root UUID -> OwnedOrEmpty
         let (owner, stub_ids) = inspect_shared_esp(&mut ctx, &esp, Some("/dev/nvme0n1p4"));
@@ -5259,7 +5828,7 @@ mod tests {
             plan: &p, probe: &pr, ex: &mut ex, tx: tx2, target: td.path().to_path_buf(),
             step: 4, report: RunReport::default(), delay: Duration::ZERO, steps: None,
             esp_preflight: PreflightEspState::OwnedOrEmpty { stub_ids: vec![old_uuid.into()] },
-            quiet_stdout: false, cancel: None,
+            quiet_stdout: false, cancel: None, os_prober_confirmed_empty: false,
         };
         let dev = Devices { root: "/dev/nvme0n1p4".into(), efi: Some("/dev/nvme0n1p1".into()), format_efi: false, ..Default::default() };
         // Post-format esp_check MUST NOT falsely abort even though root's UUID changed!
@@ -5327,5 +5896,428 @@ mod tests {
         assert!(err.contains("cancelled"), "{err}");
         let last = rx.into_iter().last().unwrap();
         assert!(last.done && last.error.is_some());
+    }
+
+    #[test]
+    fn o1_o6_parallel_mkinitramfs_tmpfs_hooks_and_concurrent_grub_install() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        struct BatchInspectExec {
+            commands: Vec<String>,
+            root: PathBuf,
+            saw_parallel: Vec<bool>,
+            batch_sizes: Vec<usize>,
+            tmpdir_existed_during_batch: bool,
+        }
+        impl Exec for BatchInspectExec {
+            fn run(&mut self, prog: &str, args: &[&str], _stdin: Option<&str>) -> Result<String, String> {
+                self.commands.push(cmdline(prog, args));
+                if prog == "blkid" && args.contains(&"PARTUUID") {
+                    return Ok("2222bbbb-0000-0000-0000-000000000000\n".into());
+                }
+                if prog == "sha256sum" {
+                    return Ok("deadbeef  BOOTX64.EFI\n".into());
+                }
+                if prog == "efibootmgr" && args.contains(&"-v") {
+                    return Ok("Boot0001* NFUA OS\tHD(1,GPT,2222bbbb-0000-0000-0000-000000000000,0x800,0x100000)/File(\\EFI\\ubuntu\\shimx64.efi)\n".into());
+                }
+                Ok(String::new())
+            }
+            fn run_lines(&mut self, prog: &str, args: &[&str], _line: &mut dyn FnMut(&str)) -> Result<(), String> {
+                self.commands.push(cmdline(prog, args));
+                Ok(())
+            }
+            fn run_batch(&mut self, cmds: &[(String, Vec<String>)], parallel: bool) -> Vec<Result<String, String>> {
+                self.saw_parallel.push(parallel);
+                self.batch_sizes.push(cmds.len());
+                self.tmpdir_existed_during_batch = self.root.join("run/nfua-mkinitramfs").is_dir();
+                cmds.iter()
+                    .map(|(prog, args)| {
+                        let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+                        let line = cmdline(prog, &refs);
+                        self.commands.push(line.clone());
+                        if let Some(pos) = args.iter().position(|a| a == "-o") {
+                            if let Some(out_rel) = args.get(pos + 1) {
+                                let p = self.root.join(out_rel.trim_start_matches('/'));
+                                std::fs::write(&p, b"INITRD-DATA").unwrap();
+                            }
+                        }
+                        Ok(String::new())
+                    })
+                    .collect()
+            }
+            fn is_dry(&self) -> bool {
+                false
+            }
+            fn record(&self) -> &[String] {
+                &self.commands
+            }
+        }
+
+        let td = crate::testutil::TempDir::new("o1-o6-parallel");
+        let root = td.path();
+        std::fs::create_dir_all(root.join("boot/efi/EFI/ubuntu")).unwrap();
+        std::fs::write(root.join("boot/vmlinuz-7.3.8-nfua4"), b"kern1").unwrap();
+        std::fs::write(root.join("boot/vmlinuz-7.0.0-48-generic"), b"kern2").unwrap();
+        std::fs::write(root.join("boot/vmlinuz-7.0.0-48-generic.old"), b"ignored").unwrap();
+        std::fs::write(root.join("boot/efi/EFI/ubuntu/shimx64.efi"), b"SHIM").unwrap();
+        std::fs::write(root.join("boot/efi/EFI/ubuntu/grubx64.efi"), b"GRUB").unwrap();
+        std::fs::create_dir_all(root.join("etc/nfua")).unwrap();
+        std::fs::write(root.join("etc/nfua/boot.toml"), "mode = \"grub-lean\"\n").unwrap();
+        std::fs::create_dir_all(root.join("etc/initramfs/post-update.d")).unwrap();
+        assert_eq!(enumerate_boot_kernels(root), ["7.0.0-48-generic", "7.3.8-nfua4"]);
+        assert!(should_parallelize_mkinitramfs(2, 16.0));
+        assert!(!should_parallelize_mkinitramfs(2, 2.0));
+        assert!(!should_parallelize_mkinitramfs(1, 16.0));
+
+        // 16 GiB host: parallel=true, batch has 2 mkinitramfs + 1 grub-install concurrently!
+        let pr = live_probe();
+        let p = plan(TargetMode::EraseDisk { disk: "/dev/sda".into() });
+        let dev = Devices {
+            root: "/dev/sda2".into(),
+            efi: Some("/dev/sda1".into()),
+            disk: "/dev/sda".into(),
+            format_root: true,
+            format_efi: true,
+            ..Default::default()
+        };
+        let (tx, _rx) = channel();
+        let mut ex = BatchInspectExec {
+            commands: Vec::new(),
+            root: root.to_path_buf(),
+            saw_parallel: Vec::new(),
+            batch_sizes: Vec::new(),
+            tmpdir_existed_during_batch: false,
+        };
+        let mut ctx = Ctx {
+            plan: &p,
+            probe: &pr,
+            ex: &mut ex,
+            tx,
+            target: root.to_path_buf(),
+            step: 10,
+            report: RunReport::default(),
+            delay: Duration::ZERO,
+            steps: None,
+            esp_preflight: PreflightEspState::NotChecked,
+            quiet_stdout: false,
+            cancel: None,
+            os_prober_confirmed_empty: false,
+        };
+        boot_loader(&mut ctx, &dev).unwrap();
+        drop(ctx);
+        assert_eq!(ex.saw_parallel, vec![true]);
+        assert_eq!(ex.batch_sizes, vec![3], "2 mkinitramfs + 1 grub-install in one concurrent batch");
+        assert!(ex.tmpdir_existed_during_batch, "/run/nfua-mkinitramfs must exist during mkinitramfs");
+        assert!(!root.join("run/nfua-mkinitramfs").exists(), "/run/nfua-mkinitramfs must be cleaned up after");
+        for ver in ["7.0.0-48-generic", "7.3.8-nfua4"] {
+            let final_p = root.join(format!("boot/initrd.img-{ver}"));
+            assert!(final_p.is_file(), "atomic rename must produce {}", final_p.display());
+            assert!(!root.join(format!("boot/initrd.img-{ver}.new")).exists(), ".new must be renamed away");
+            assert_eq!(std::fs::metadata(&final_p).unwrap().permissions().mode() & 0o777, 0o600);
+            assert!(
+                ex.commands.iter().any(|c| c.contains("TMPDIR=/run/nfua-mkinitramfs mkinitramfs -o") && c.contains(ver)),
+                "missing tmpfs mkinitramfs for {ver}: {:?}",
+                ex.commands
+            );
+            assert!(
+                ex.commands.iter().any(|c| c.contains("run-parts --arg") && c.contains(&format!("/boot/initrd.img-{ver}")) && c.contains("/etc/initramfs/post-update.d")),
+                "missing post-update.d hook for {ver}: {:?}",
+                ex.commands
+            );
+        }
+        assert!(
+            ex.commands.iter().any(|c| c.contains("grub-install --target=x86_64-efi") && c.contains("--no-nvram") && !c.contains("--recheck")),
+            "UEFI grub-install must omit --recheck and pass --no-nvram: {:?}",
+            ex.commands
+        );
+
+        // Low-RAM (< 2.5 GiB) host: falls back to sequential (parallel=false)
+        let mut pr_low = live_probe();
+        pr_low.ram_gb = 2.0;
+        let (tx2, _rx2) = channel();
+        let mut ex2 = BatchInspectExec {
+            commands: Vec::new(),
+            root: root.to_path_buf(),
+            saw_parallel: Vec::new(),
+            batch_sizes: Vec::new(),
+            tmpdir_existed_during_batch: false,
+        };
+        let mut ctx2 = Ctx {
+            plan: &p,
+            probe: &pr_low,
+            ex: &mut ex2,
+            tx: tx2,
+            target: root.to_path_buf(),
+            step: 10,
+            report: RunReport::default(),
+            delay: Duration::ZERO,
+            steps: None,
+            esp_preflight: PreflightEspState::NotChecked,
+            quiet_stdout: false,
+            cancel: None,
+            os_prober_confirmed_empty: false,
+        };
+        boot_loader(&mut ctx2, &dev).unwrap();
+        drop(ctx2);
+        assert_eq!(ex2.saw_parallel, vec![false], "< 2.5 GiB RAM must fall back to sequential");
+
+        // RealExec::run_batch genuinely executes commands in parallel and preserves result ordering.
+        let mut real = RealExec::default();
+        let cmds = vec![
+            ("sh".into(), vec!["-c".into(), "sleep 0.15; echo first".into()]),
+            ("sh".into(), vec!["-c".into(), "sleep 0.15; echo second".into()]),
+        ];
+        let t0 = Instant::now();
+        let res = real.run_batch(&cmds, true);
+        let elapsed = t0.elapsed();
+        assert_eq!(res.len(), 2);
+        assert_eq!(res[0].as_deref(), Ok("first\n"));
+        assert_eq!(res[1].as_deref(), Ok("second\n"));
+        assert!(elapsed < Duration::from_millis(280), "expected parallel overlap (<280ms), took {elapsed:?}");
+    }
+
+    #[test]
+    fn o1_purge_bind_masks_update_initramfs_and_unmounts_on_error() {
+        struct FailPurgeExec {
+            commands: Vec<String>,
+        }
+        impl Exec for FailPurgeExec {
+            fn run(&mut self, prog: &str, args: &[&str], _stdin: Option<&str>) -> Result<String, String> {
+                let line = cmdline(prog, args);
+                self.commands.push(line.clone());
+                if prog == "chroot" && line.contains("apt-get purge") {
+                    return Err("simulated dpkg failure".into());
+                }
+                Ok(String::new())
+            }
+            fn run_lines(&mut self, prog: &str, args: &[&str], _line: &mut dyn FnMut(&str)) -> Result<(), String> {
+                self.commands.push(cmdline(prog, args));
+                Ok(())
+            }
+            fn is_dry(&self) -> bool {
+                false
+            }
+            fn record(&self) -> &[String] {
+                &self.commands
+            }
+        }
+        let td = crate::testutil::TempDir::new("o1-mask-guard");
+        let root = td.path();
+        std::fs::create_dir_all(root.join("usr/sbin")).unwrap();
+        std::fs::write(root.join("usr/sbin/update-initramfs"), "#!/bin/sh\n").unwrap();
+        let pr = live_probe();
+        let p = plan(TargetMode::EraseDisk { disk: "/dev/sda".into() });
+        let (tx, _rx) = channel();
+        let mut ex = FailPurgeExec { commands: Vec::new() };
+        let mut ctx = Ctx {
+            plan: &p,
+            probe: &pr,
+            ex: &mut ex,
+            tx,
+            target: root.to_path_buf(),
+            step: 8,
+            report: RunReport::default(),
+            delay: Duration::ZERO,
+            steps: None,
+            esp_preflight: PreflightEspState::NotChecked,
+            quiet_stdout: false,
+            cancel: None,
+            os_prober_confirmed_empty: false,
+        };
+        let err = chroot_apt_purge_fast(&mut ctx, &["casper"]).unwrap_err();
+        assert!(err.contains("simulated dpkg failure"));
+        drop(ctx);
+        let ui = root.join("usr/sbin/update-initramfs").display().to_string();
+        let m_idx = ex.commands.iter().position(|c| c == &format!("mount --bind /bin/true {ui}")).expect("bind mount");
+        let p_idx = ex.commands.iter().position(|c| {
+            c.contains("apt-get purge -y --no-download")
+                && c.contains("--force-unsafe-io")
+                && c.contains("DPkg::Pre-Invoke::=")
+                && c.contains("DPkg::Pre-Install-Pkgs::=")
+                && c.contains("DPkg::Post-Invoke::=")
+        }).expect("fast purge");
+        let u_idx = ex.commands.iter().position(|c| c == &format!("umount {ui}")).expect("guaranteed unmount");
+        assert!(m_idx < p_idx && p_idx < u_idx, "{:?}", ex.commands);
+    }
+
+    #[test]
+    fn o2_o3_o4_deferred_restore_json_prebuilt_locale_skip_and_single_disk_os_prober_skip() {
+        struct RecordingExec {
+            commands: Vec<String>,
+            step_envs: Vec<(String, Vec<(String, String)>)>,
+            dropin_seen_during_update_grub: bool,
+            root: PathBuf,
+        }
+        impl Exec for RecordingExec {
+            fn run(&mut self, prog: &str, args: &[&str], _stdin: Option<&str>) -> Result<String, String> {
+                let line = cmdline(prog, args);
+                self.commands.push(line.clone());
+                if prog == "blkid" && args.contains(&"UUID") {
+                    return Ok("11111111-2222-4000-8000-00000000aaaa\n".into());
+                }
+                if prog == "blkid" && args.contains(&"PARTUUID") {
+                    return Ok("2222bbbb-0000-0000-0000-000000000000\n".into());
+                }
+                if prog == "sha256sum" {
+                    return Ok("deadbeef  BOOTX64.EFI\n".into());
+                }
+                if prog == "efibootmgr" && args.contains(&"-v") {
+                    return Ok("Boot0001* NFUA OS\tHD(1,GPT,2222bbbb-0000-0000-0000-000000000000,0x800,0x100000)/File(\\EFI\\ubuntu\\shimx64.efi)\n".into());
+                }
+                if prog == "chroot" && line.contains("update-grub") {
+                    self.dropin_seen_during_update_grub =
+                        self.root.join("etc/default/grub.d/zz-nfua-install-skip-os-prober.cfg").is_file();
+                }
+                Ok(String::new())
+            }
+            fn run_lines(&mut self, prog: &str, args: &[&str], _line: &mut dyn FnMut(&str)) -> Result<(), String> {
+                self.commands.push(cmdline(prog, args));
+                Ok(())
+            }
+            fn run_lines_timeout_env(
+                &mut self,
+                prog: &str,
+                args: &[&str],
+                env: &[(&str, &str)],
+                _limit: Duration,
+                _line: &mut dyn FnMut(&str),
+            ) -> Result<(), String> {
+                self.commands.push(cmdline(prog, args));
+                self.step_envs.push((
+                    args.first().copied().unwrap_or("").to_string(),
+                    env.iter().map(|(k, v)| ((*k).to_string(), (*v).to_string())).collect(),
+                ));
+                Ok(())
+            }
+            fn is_dry(&self) -> bool {
+                false
+            }
+            fn record(&self) -> &[String] {
+                &self.commands
+            }
+        }
+
+        // O3 unit decision matrix
+        assert_eq!(decide_locale_gen("en_US.UTF-8", true), LocaleGenAction::SkipPrebuilt);
+        assert_eq!(decide_locale_gen("uk_UA.UTF-8", true), LocaleGenAction::SkipPrebuilt);
+        assert_eq!(decide_locale_gen("ja_JP.UTF-8", true), LocaleGenAction::KeepExisting("ja_JP.UTF-8".into()));
+        assert_eq!(decide_locale_gen("uk_UA.UTF-8", false), LocaleGenAction::FullRegen);
+
+        // Single-disk probe: EraseDisk wipes the only target disk -> no_other_os_possible == true
+        let mut pr_single = live_probe();
+        pr_single.disks.retain(|d| d.path != "/dev/nvme0n1");
+        let p_uk = plan(TargetMode::EraseDisk { disk: "/dev/sda".into() });
+        assert!(no_other_os_possible(&p_uk, &pr_single));
+        // Multi-disk probe with Windows on nvme0n1 -> no_other_os_possible == false
+        assert!(!no_other_os_possible(&p_uk, &live_probe()));
+
+        // Fake root with pre-built locale-archive & UEFI loader
+        let td = crate::testutil::TempDir::new("o2-o3-o4-fake");
+        let root = td.path();
+        std::fs::create_dir_all(root.join("usr/lib/locale")).unwrap();
+        std::fs::write(root.join("usr/lib/locale/locale-archive"), b"PREBUILT-ARCHIVE").unwrap();
+        std::fs::create_dir_all(root.join("etc/default/grub.d")).unwrap();
+        std::fs::write(root.join("etc/default/grub"), "GRUB_DEFAULT=0\n").unwrap();
+        std::fs::create_dir_all(root.join("boot/efi/EFI/ubuntu")).unwrap();
+        std::fs::write(root.join("boot/efi/EFI/ubuntu/shimx64.efi"), b"SHIM").unwrap();
+        std::fs::write(root.join("boot/efi/EFI/ubuntu/grubx64.efi"), b"GRUB").unwrap();
+
+        let dev = Devices {
+            root: "/dev/sda2".into(),
+            efi: Some("/dev/sda1".into()),
+            disk: "/dev/sda".into(),
+            format_root: true,
+            format_efi: true,
+            ..Default::default()
+        };
+
+        // 1. configure() with uk_UA.UTF-8 + steps mode on single disk:
+        //    - O2: does NOT write restore.json yet
+        //    - O3: skips locale-gen completely (0 ms)
+        //    - O4: passes NFUA_OTHER_OS_POSSIBLE=0 to install-step clock
+        let (tx, _rx) = channel();
+        let mut ex = RecordingExec {
+            commands: Vec::new(),
+            step_envs: Vec::new(),
+            dropin_seen_during_update_grub: false,
+            root: root.to_path_buf(),
+        };
+        let mut ctx = Ctx {
+            plan: &p_uk,
+            probe: &pr_single,
+            ex: &mut ex,
+            tx,
+            target: root.to_path_buf(),
+            step: 6,
+            report: RunReport::default(),
+            delay: Duration::ZERO,
+            steps: Some((PathBuf::from(STEP_COMMAND), step_timeouts(None))),
+            esp_preflight: PreflightEspState::NotChecked,
+            quiet_stdout: true,
+            cancel: None,
+            os_prober_confirmed_empty: false,
+        };
+        configure(&mut ctx, &dev).unwrap();
+        assert!(!root.join("etc/nfua-restore/restore.json").exists(), "O2: restore.json must NOT exist before purges");
+        assert!(ctx.report.log.iter().any(|l| l.contains("locale-gen: skipped")), "O3: expected skip log");
+        // Now run boot_loader(): writes restore.json AND skips os-prober during update-grub while keeping /etc/default/grub=false!
+        boot_loader(&mut ctx, &dev).unwrap();
+        assert!(root.join("etc/nfua-restore/restore.json").is_file(), "O2: restore.json must be written in Stage 11");
+        assert!(!root.join("etc/default/grub.d/zz-nfua-install-skip-os-prober.cfg").exists(), "O4: transient drop-in must be removed");
+        let grub_def = std::fs::read_to_string(root.join("etc/default/grub")).unwrap();
+        assert!(grub_def.contains("GRUB_DISABLE_OS_PROBER=false"), "O4: /etc/default/grub must keep os-prober enabled for installed system");
+        drop(ctx);
+        assert!(!ex.commands.iter().any(|c| c.contains("locale-gen")), "O3: pre-built uk_UA.UTF-8 must skip locale-gen");
+        assert!(
+            ex.step_envs.iter().any(|(s, env)| s == "clock" && env.iter().any(|(k, v)| k == "NFUA_OTHER_OS_POSSIBLE" && v == "0")),
+            "O4: single-disk EraseDisk must pass NFUA_OTHER_OS_POSSIBLE=0 to install-step clock: {:?}",
+            ex.step_envs
+        );
+        assert!(ex.dropin_seen_during_update_grub, "O4: transient drop-in must be active during Stage 11 update-grub");
+        assert!(
+            ex.commands.iter().any(|c| c.contains("GRUB_DISABLE_OS_PROBER=true update-grub")),
+            "O4: Stage 11 update-grub must pass GRUB_DISABLE_OS_PROBER=true when alone: {:?}",
+            ex.commands
+        );
+
+        // 2. Non-prebuilt locale (ja_JP.UTF-8) with locale-archive present -> uses --keep-existing ja_JP.UTF-8
+        let mut p_ja = p_uk.clone();
+        p_ja.locale_code = "ja".into();
+        p_ja.region = crate::system::region_for_locale("ja").unwrap();
+        let (tx2, _rx2) = channel();
+        let mut ex2 = RecordingExec {
+            commands: Vec::new(),
+            step_envs: Vec::new(),
+            dropin_seen_during_update_grub: false,
+            root: root.to_path_buf(),
+        };
+        let mut ctx2 = Ctx {
+            plan: &p_ja,
+            probe: &live_probe(),
+            ex: &mut ex2,
+            tx: tx2,
+            target: root.to_path_buf(),
+            step: 6,
+            report: RunReport::default(),
+            delay: Duration::ZERO,
+            steps: Some((PathBuf::from(STEP_COMMAND), step_timeouts(None))),
+            esp_preflight: PreflightEspState::NotChecked,
+            quiet_stdout: true,
+            cancel: None,
+            os_prober_confirmed_empty: false,
+        };
+        configure(&mut ctx2, &dev).unwrap();
+        drop(ctx2);
+        assert!(
+            ex2.commands.iter().any(|c| c.contains("locale-gen --keep-existing ja_JP.UTF-8")),
+            "O3: extra locale must use --keep-existing: {:?}",
+            ex2.commands
+        );
+        assert!(
+            ex2.step_envs.iter().any(|(s, env)| s == "clock" && env.is_empty()),
+            "O4: dual-boot probe must NOT pass NFUA_OTHER_OS_POSSIBLE=0: {:?}",
+            ex2.step_envs
+        );
     }
 }

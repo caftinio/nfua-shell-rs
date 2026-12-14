@@ -28,6 +28,10 @@ pub type Rgb = (u8, u8, u8);
 /// Default superellipse exponent: continuous-curvature squircle corners.
 pub const SQUIRCLE_N: f32 = 4.0;
 
+/// Floating window contour shared by the WM and client-painted borders.
+/// An exponent above two gives zero curvature at the straight-edge joins.
+pub const WINDOW_N: f32 = 3.10;
+
 /// WCAG 2.x AA contrast for normal text.
 pub const WCAG_AA: f32 = 4.5;
 
@@ -153,6 +157,33 @@ fn blend_px(buf: &mut [u8], idx: usize, col: Rgb, alpha: f32) {
     buf[idx + 1] = mix(buf[idx + 1], col.1);
     buf[idx + 2] = mix(buf[idx + 2], col.0);
     buf[idx + 3] = 255;
+}
+
+/// Continue an existing rectangular client border around the four corners.
+/// The WM clips the exterior and blends the outer rim, so only the inner
+/// edge needs coverage here. Never repaint the rest of the client.
+pub fn paint_csd_corners(surf: &mut ShmSurface, radius: i32, border: i32, color: Rgb) {
+    let (w, h) = (surf.width() as i32, surf.height() as i32);
+    let r = radius.min(w.min(h) / 2);
+    if r <= border || border <= 0 {
+        return;
+    }
+    let inner = (r - border) as f32;
+    let buf = surf.pixels_mut();
+    for y in border..r {
+        for x in border..r {
+            let px = (x - border) as f32 + 0.5;
+            let py = (y - border) as f32 + 0.5;
+            let d = sdf_squircle_box(px, py, inner, inner, inner, inner, inner, WINDOW_N);
+            if d > -0.5 {
+                for row in [y, h - 1 - y] {
+                    for col in [x, w - 1 - x] {
+                        blend_px(buf, (row * w + col) as usize * 4, color, aa_coverage(-d));
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// Clip `(x, y, w, h)` to the surface: `(x0, y0, x1, y1)` or `None` when nothing is visible.

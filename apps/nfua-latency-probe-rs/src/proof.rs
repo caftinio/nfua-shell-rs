@@ -132,16 +132,24 @@ pub struct ProofOutcome {
     pub ended: EndReason,
     pub warnings: Vec<Warning>,
     pub wall_ns: u64,
+    pub display_stack: Option<crate::display_stack::DisplayStack>,
 }
 
 impl ProofOutcome {
     /// How the proof's frames reached the screen: through a compositor (its warning, or a
-    /// composited display stack), flipped straight to scan-out, or copied.
+    /// composited display stack), flipped straight to scan-out (including uncomposited GLX with
+    /// real hardware VBlanks and no ForcePipeline/TearFree), or copied.
     pub fn scanout_path(&self, stack: Option<crate::display_stack::DisplayStack>) -> ScanoutPath {
         use crate::display_stack::DisplayStack;
+        let stack = stack.or(self.display_stack);
         if self.warnings.contains(&Warning::Compositor) || matches!(stack, Some(DisplayStack::X11Composited | DisplayStack::XWayland)) {
             ScanoutPath::Composited
-        } else if self.stats.flips > 0 && self.stats.copies == 0 {
+        } else if (self.stats.flips > 0 && self.stats.copies == 0)
+            || (self.backend == BackendKind::Glx
+                && self.stats.frames > self.stats.estimated
+                && !self.warnings.contains(&Warning::ForcePipeline)
+                && !self.warnings.contains(&Warning::TearFree))
+        {
             ScanoutPath::Direct
         } else {
             ScanoutPath::Copy
@@ -151,9 +159,10 @@ impl ProofOutcome {
     /// The proof ran its course: not aborted, real VBlank stamps, and at least
     /// [`crate::vblank::PROOF_MIN_NS`] of them (Esc or a close after that still counts).
     pub fn complete(&self) -> bool {
-        use crate::vblank::Verdict;
+        use crate::vblank::{Verdict, PROOF_MIN_NS};
         matches!(self.ended, EndReason::Done | EndReason::Escape | EndReason::Closed)
-            && matches!(self.stats.verdict(crate::vblank::PROOF_MIN_NS), Verdict::ZeroSkip | Verdict::Skips(_))
+            && self.stats.covered_ns() >= PROOF_MIN_NS
+            && matches!(self.stats.verdict(PROOF_MIN_NS), Verdict::ZeroSkip | Verdict::Skips(_))
     }
 
     /// What the frame-skip detector's badge and JSON must know about the whole proof: whether it
@@ -165,7 +174,7 @@ impl ProofOutcome {
     pub fn to_json(&self) -> serde_json::Value {
         let s = &self.stats;
         serde_json::json!({
-            "frame_skip": s.skip.to_json(self.scanout_path(None), self.context()),
+            "frame_skip": s.skip.to_json(self.scanout_path(self.display_stack), self.context()),
             "backend": self.backend.label(),
             "ended": format!("{:?}", self.ended),
             "complete": self.complete(),
@@ -231,6 +240,7 @@ fn atom(conn: &RustConnection, name: &str) -> u32 {
 pub struct ProofWindow<'c> {
     conn: &'c RustConnection,
     pub win: Window,
+    pub wm_delete_window: u32,
     cmap: Option<u32>,
     cursor_hidden: bool,
 }
@@ -315,20 +325,60 @@ pub fn create_proof_window<'c>(
         }
         return Err(e.to_string());
     }
-    let pw = ProofWindow { conn, win, cmap, cursor_hidden: false };
+    let delete = atom(conn, "WM_DELETE_WINDOW");
+    let pw = ProofWindow { conn, win, wm_delete_window: delete, cmap, cursor_hidden: false };
     let card = AtomEnum::CARDINAL;
     let _ = conn.change_property32(PropMode::REPLACE, win, atom(conn, "_NET_WM_BYPASS_COMPOSITOR"), card, &[1]);
     let state = atom(conn, "_NET_WM_STATE");
     let full = atom(conn, "_NET_WM_STATE_FULLSCREEN");
     let _ = conn.change_property32(PropMode::REPLACE, win, state, AtomEnum::ATOM, &[full]);
+    // B15: Pin position & target monitor via WM_NORMAL_HINTS (USPosition | PPosition) and
+    // _NET_WM_FULLSCREEN_MONITORS so dual-monitor EWMH WMs never fullscreen on the wrong screen.
+    nfua_common_rs::window_geom::apply_normal_hints(conn, win, crtc.x, crtc.y, crtc.w, crtc.h, crtc.w, crtc.h, Some((crtc.w, crtc.h)));
+    if let Some(mon_idx) = fullscreen_monitor_index(conn, screen, crtc) {
+        let fs_mon = atom(conn, "_NET_WM_FULLSCREEN_MONITORS");
+        if fs_mon != 0 {
+            let _ = conn.change_property32(PropMode::REPLACE, win, fs_mon, card, &[mon_idx, mon_idx, mon_idx, mon_idx]);
+        }
+    }
     let _ = conn.change_property8(PropMode::REPLACE, win, AtomEnum::WM_CLASS, AtomEnum::STRING, b"nfua-latency-probe\0nfua-latency-probe\0");
     let title = format!("{} — {}", crate::strings::tr("NFUA Latency Probe"), crate::strings::tr("Frame proof"));
     nfua_common_rs::window_geom::set_window_title(conn, win, &title);
     let protocols = atom(conn, "WM_PROTOCOLS");
-    let delete = atom(conn, "WM_DELETE_WINDOW");
     let _ = conn.change_property32(PropMode::REPLACE, win, protocols, AtomEnum::ATOM, &[delete]);
     conn.flush().map_err(|e| e.to_string())?;
     Ok(pw)
+}
+
+/// Xinerama/EWMH monitor index matching `crtc` for `_NET_WM_FULLSCREEN_MONITORS`.
+fn fullscreen_monitor_index(conn: &RustConnection, screen: usize, crtc: &CrtcRate) -> Option<u32> {
+    use x11rb::protocol::xinerama::ConnectionExt as _;
+    if let Ok(Ok(active)) = conn.xinerama_is_active().map(|c| c.reply()) {
+        if active.state != 0 {
+            if let Ok(Ok(screens)) = conn.xinerama_query_screens().map(|c| c.reply()) {
+                if let Some(idx) = screens.screen_info.iter().position(|s| {
+                    i32::from(s.x_org) == crtc.x
+                        && i32::from(s.y_org) == crtc.y
+                        && u32::from(s.width) == crtc.w
+                        && u32::from(s.height) == crtc.h
+                }) {
+                    return Some(idx as u32);
+                }
+            }
+        }
+    }
+    let crtcs = crtc_list(conn, screen);
+    if crtcs.len() > 1 {
+        crtcs.iter().position(|c| c.x == crtc.x && c.y == crtc.y && c.w == crtc.w && c.h == crtc.h).map(|i| i as u32)
+    } else {
+        None
+    }
+}
+
+/// Whether `ev` is a `WM_DELETE_WINDOW` message targeting `win` (ignoring `_NET_WM_PING` and other
+/// windows).
+pub fn is_wm_delete(ev: &Event, win: Window, wm_delete_window: u32) -> bool {
+    matches!(ev, Event::ClientMessage(c) if c.window == win && wm_delete_window != 0 && c.data.as_data32()[0] == wm_delete_window)
 }
 
 /// Next X event, waiting until `deadline` (monotonic ns; `None` = forever).
@@ -536,5 +586,75 @@ mod tests {
         assert_eq!(pick_crtc(&[c], 5), Some(c));
         assert_eq!(pick_crtc(&[], 0), None);
         assert_eq!(Warning::Vrr.key(), "vrr");
+    }
+
+    #[test]
+    fn glx_direct_scanout_and_early_abort_completeness() {
+        use crate::display_stack::DisplayStack;
+        use crate::vblank::{Completion, PROOF_MIN_NS};
+        let t = 6_944_444u64;
+        // B02: clean uncomposited GLX run with real VBlanks classifies as Direct scanout.
+        let mut s = VblankStats::new(t);
+        for m in 1..=1450u64 {
+            s.on_complete(Completion { target_msc: m, msc: m, ust_ns: m * t, submit_ns: m * t - 1_000_000, mode: Mode::Swap });
+        }
+        let mut out = ProofOutcome {
+            backend: BackendKind::Glx,
+            stats: s,
+            randr_period_ns: Some(t),
+            measured_period_ns: Some(t),
+            crtc: CrtcRate { x: 0, y: 0, w: 3840, h: 2160, period_ns: t },
+            ended: EndReason::Done,
+            warnings: vec![],
+            wall_ns: 10_100_000_000,
+            display_stack: Some(DisplayStack::X11Direct),
+        };
+        assert_eq!(out.scanout_path(None), ScanoutPath::Direct);
+        assert_eq!(out.to_json()["frame_skip"]["verdict"], "0 SKIPS · DIRECT SCANOUT");
+        // ForcePipeline / TearFree / XWayland still downgrade GLX out of Direct.
+        out.warnings.push(Warning::ForcePipeline);
+        assert_eq!(out.scanout_path(None), ScanoutPath::Copy);
+        out.warnings.clear();
+        out.display_stack = Some(DisplayStack::XWayland);
+        assert_eq!(out.scanout_path(None), ScanoutPath::Composited);
+        assert_eq!(out.to_json()["frame_skip"]["verdict"], "0 SKIPS · COMPOSITED");
+
+        // BUG-03: early Esc (< 10 s) with skips must have complete == false.
+        let mut short = VblankStats::new(t);
+        short.on_complete(Completion { target_msc: 1, msc: 1, ust_ns: t, submit_ns: t - 500_000, mode: Mode::Copy });
+        short.on_complete(Completion { target_msc: 2, msc: 4, ust_ns: 4 * t, submit_ns: 2 * t, mode: Mode::Copy });
+        assert!(short.covered_ns() < PROOF_MIN_NS);
+        assert!(short.skips() > 0);
+        let early = ProofOutcome {
+            backend: BackendKind::Present,
+            stats: short,
+            randr_period_ns: Some(t),
+            measured_period_ns: Some(t),
+            crtc: CrtcRate { x: 0, y: 0, w: 1920, h: 1080, period_ns: t },
+            ended: EndReason::Escape,
+            warnings: vec![],
+            wall_ns: 942_000_000,
+            display_stack: Some(DisplayStack::X11Direct),
+        };
+        assert!(!early.complete(), "early Esc under 10 s with skips is NOT complete");
+        assert_eq!(early.to_json()["complete"], false);
+    }
+
+    #[test]
+    fn wm_delete_filter_ignores_net_wm_ping_and_other_windows() {
+        use x11rb::protocol::xproto::{ClientMessageData, ClientMessageEvent};
+        let mk = |window: u32, atom0: u32| {
+            Event::ClientMessage(ClientMessageEvent {
+                response_type: 33,
+                format: 32,
+                sequence: 1,
+                window,
+                type_: 10,
+                data: ClientMessageData::from([atom0, 0, 0, 0, 0]),
+            })
+        };
+        assert!(is_wm_delete(&mk(42, 99), 42, 99));
+        assert!(!is_wm_delete(&mk(42, 77), 42, 99), "_NET_WM_PING must be ignored");
+        assert!(!is_wm_delete(&mk(43, 99), 42, 99), "other window's delete must be ignored");
     }
 }

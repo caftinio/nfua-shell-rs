@@ -21,6 +21,7 @@ use std::time::{Duration, Instant};
 
 use nfua_common_rs::i18n;
 use nfua_common_rs::inotify::FileWatcher;
+use nfua_common_rs::monitor_scale::WindowScale;
 use nfua_common_rs::scrollbar::{HScrollbar, VScrollbar};
 use nfua_common_rs::shm_surface::{
     self, detect_scale_strict, PhysicalKeys, ShmSurface, XK_DOWN, XK_END, XK_ESCAPE, XK_HOME,
@@ -330,28 +331,42 @@ impl AppState {
         let w = rgba_im.width().max(1);
         let h = rgba_im.height().max(1);
         let rgba = rgba_im.into_raw();
-        self.commit_pending(text_eng);
-        self.set_tool(ToolKind::Select, text_eng);
-        let before = self.canvas.snapshot();
-        if w > self.canvas.w || h > self.canvas.h {
-            self.canvas.resize_canvas(w.max(self.canvas.w), h.max(self.canvas.h), self.cfg.color2);
-        }
-        let rect = IRect::new(0, 0, w as i32, h as i32);
-        self.select.rect = Some(rect);
-        self.select.floating = Some(FloatingPiece {
-            x: 0,
-            y: 0,
-            w,
-            h,
-            rgba,
-            before_snapshot: before,
-            label: "Paste from file".into(),
-            is_pasted: true,
-        });
+        self.paste_rgba(w, h, rgba, "Paste from file", false, text_eng);
         self.status_note = format!(
             "Pasted {} ({w} × {h} px). Drag to place, C crops pasted image, Enter stamps.",
             p.file_name().and_then(|s| s.to_str()).unwrap_or("file")
         );
+    }
+
+    fn apply_scale_change(&mut self, new_scale: f32, win_w: i32, win_h: i32) {
+        let old_scale = self.scale.max(0.5);
+        self.scale = new_scale;
+        self.layers_scroll =
+            ((self.layers_scroll as f32) * (new_scale / old_scale)).round().max(0.0) as i32;
+        self.hover_action = None;
+        self.open_menu = None;
+        self.menu_hover_idx = None;
+        self.menu_armed = None;
+        self.menu_press = None;
+        self.modal_armed = None;
+        self.sb_drag = None;
+        self.zoom_slider_drag = false;
+        self.opacity_slider_drag = false;
+        self.pan_drag = None;
+        self.canvas_resize_drag = None;
+        self.canvas_resize_preview = None;
+        self.view.update_bounds(
+            win_w,
+            win_h,
+            self.scale,
+            self.cfg.statusbar,
+            self.layers_panel_open,
+        );
+        if self.view.fit_mode {
+            self.view.fit_or_actual(self.canvas.w, self.canvas.h, self.scale, Some(1.0));
+        } else {
+            self.view.clamp_offset(self.canvas.w, self.canvas.h, self.scale);
+        }
     }
 
     fn window_title(&self) -> String {
@@ -647,7 +662,14 @@ impl AppState {
             self.shape_drag = None;
             return;
         }
+        let undoing_full_stack = self.canvas.active_stroke.is_none()
+            && matches!(self.canvas.undo_stack.last(), Some(crate::canvas::UndoEntry::FullStack { .. }));
         if self.canvas.do_undo() {
+            if undoing_full_stack {
+                self.select.rect = None;
+                self.select.free_pts.clear();
+                self.select.lasso = None;
+            }
             self.view.clamp_offset(self.canvas.w, self.canvas.h, self.scale);
             self.status_note.clear();
             self.title_dirty = true;
@@ -697,17 +719,30 @@ impl AppState {
         self.status_note = format!("{} {} ({w} × {h} {})", i18n::tr("Copied"), i18n::tr(what), i18n::tr("px"));
     }
 
-    fn paste_clipboard(&mut self, text_eng: &mut TextEngine) {
-        let Some((w, h, rgba)) = read_clipboard_image() else {
-            self.status_note = i18n::tr("The clipboard holds no picture.").into();
-            return;
-        };
-        if self.canvas.untouched && !self.canvas.modified {
+    /// Paste an RGBA image onto the currently selected `active_layer` as a movable floating piece.
+    /// Captures the undo snapshot BEFORE any canvas expansion so Undo restores both the active
+    /// layer and original canvas dimensions in one atomic step.
+    pub(crate) fn paste_rgba(
+        &mut self,
+        w: u32,
+        h: u32,
+        rgba: Vec<u8>,
+        label: &str,
+        replace_if_untouched_bg: bool,
+        text_eng: &mut TextEngine,
+    ) {
+        self.open_menu = None;
+        if replace_if_untouched_bg
+            && self.canvas.untouched
+            && !self.canvas.modified
+            && self.canvas.layers.len() == 1
+            && self.canvas.active_layer == 0
+        {
             let before = self.canvas.snapshot();
             self.canvas = Canvas::from_rgba(w, h, rgba);
             let after = self.canvas.snapshot();
             self.canvas.push_undo(crate::canvas::UndoEntry::FullStack {
-                name: "Paste".into(),
+                name: label.into(),
                 before,
                 after,
             });
@@ -717,11 +752,15 @@ impl AppState {
             return;
         }
         self.commit_pending(text_eng);
-        if w > self.canvas.w || h > self.canvas.h {
-            self.canvas.resize_canvas(w.max(self.canvas.w), h.max(self.canvas.h), self.cfg.color2);
-        }
         self.set_tool(ToolKind::Select, text_eng);
         let before_snapshot = self.canvas.snapshot();
+        if w > self.canvas.w || h > self.canvas.h {
+            self.canvas
+                .expand_canvas_no_undo(w.max(self.canvas.w), h.max(self.canvas.h), self.cfg.color2);
+            self.view.clamp_offset(self.canvas.w, self.canvas.h, self.scale);
+        }
+        self.select.free_pts.clear();
+        self.select.lasso = None;
         self.select.floating = Some(FloatingPiece {
             x: 0,
             y: 0,
@@ -729,14 +768,24 @@ impl AppState {
             h,
             rgba,
             before_snapshot,
-            label: "Paste".into(),
+            label: label.into(),
             is_pasted: true,
         });
         self.select.rect = Some(IRect::new(0, 0, w as i32, h as i32));
         self.status_note = format!("{}: {w} × {h} {}", i18n::tr("Paste"), i18n::tr("px"));
+        self.title_dirty = true;
+    }
+
+    fn paste_clipboard(&mut self, text_eng: &mut TextEngine) {
+        let Some((w, h, rgba)) = read_clipboard_image() else {
+            self.status_note = i18n::tr("The clipboard holds no picture.").into();
+            return;
+        };
+        self.paste_rgba(w, h, rgba, "Paste", true, text_eng);
     }
 
     fn paste_as_new_layer(&mut self, text_eng: &mut TextEngine, win_w: i32, win_h: i32) {
+        self.open_menu = None;
         if let Some(fp) = self.select.floating.take() {
             self.select.rect = None;
             let idx = self.canvas.add_layer_from_rgba("Pasted Image".into(), fp.x, fp.y, fp.w, fp.h, &fp.rgba);
@@ -750,10 +799,21 @@ impl AppState {
             return;
         };
         self.commit_pending(text_eng);
+        let before = self.canvas.snapshot();
         if w > self.canvas.w || h > self.canvas.h {
-            self.canvas.resize_canvas(w.max(self.canvas.w), h.max(self.canvas.h), self.cfg.color2);
+            self.canvas
+                .expand_canvas_no_undo(w.max(self.canvas.w), h.max(self.canvas.h), self.cfg.color2);
+            self.view.clamp_offset(self.canvas.w, self.canvas.h, self.scale);
         }
-        let idx = self.canvas.add_layer_from_rgba("Pasted Image".into(), 0, 0, w, h, &rgba);
+        let idx = self.canvas.add_layer_from_rgba_with_before(
+            before,
+            "Pasted Image".into(),
+            0,
+            0,
+            w,
+            h,
+            &rgba,
+        );
         self.ensure_layers_panel_open(win_w, win_h);
         self.status_note = format!("Pasted {w} × {h} px onto new layer '{}' (#{}).", self.canvas.layers[idx].name, idx + 1);
         self.title_dirty = true;
@@ -1883,7 +1943,17 @@ fn query_outer_window_geometry(conn: &RustConnection, win: Window, root: Window)
     Some((tr.dst_x as i32 - fl, tr.dst_y as i32 - ft, geom.width as u32, geom.height as u32))
 }
 
-fn set_wm_normal_hints(conn: &RustConnection, win: Window, x: i32, y: i32, w: u32, h: u32, has_pos: bool) {
+#[allow(clippy::too_many_arguments)]
+fn set_wm_normal_hints(
+    conn: &RustConnection,
+    win: Window,
+    x: i32,
+    y: i32,
+    w: u32,
+    h: u32,
+    has_pos: bool,
+    scale: f32,
+) {
     // ICCCM WM_SIZE_HINTS: 18 x 32-bit fields
     // flags: USPosition=1, USSize=2, PPosition=4, PSize=8, PMinSize=16
     let flags: u32 = if has_pos { 1 | 2 | 4 | 8 | 16 } else { 2 | 8 | 16 };
@@ -1893,8 +1963,8 @@ fn set_wm_normal_hints(conn: &RustConnection, win: Window, x: i32, y: i32, w: u3
     hints[2] = y as u32;
     hints[3] = w;
     hints[4] = h;
-    hints[5] = 640; // min_width
-    hints[6] = 420; // min_height
+    hints[5] = ((320.0 * scale).round() as u32).clamp(320, w.max(320));
+    hints[6] = ((240.0 * scale).round() as u32).clamp(240, h.max(240));
     let _ = conn.change_property32(
         PropMode::REPLACE,
         win,
@@ -2017,7 +2087,15 @@ fn run_paint(opts: LaunchOpts) -> i32 {
     let root = screen.root;
     let scr_w = screen.width_in_pixels as i32;
     let scr_h = screen.height_in_pixels as i32;
-    let scale = detect_scale_strict(Some(&conn), screen_num);
+    let cfg_peek = PaintConfig::load(&config_path());
+    let pos_scale = detect_scale_strict(Some(&conn), screen_num);
+    let saved_centre = cfg_peek.geometry.map(|[gx, gy, gw, gh]| {
+        (
+            ((gx + gw / 2) as f32 * pos_scale).round() as i32,
+            ((gy + gh / 2) as f32 * pos_scale).round() as i32,
+        )
+    });
+    let mut scale = WindowScale::guess(&conn, screen_num, saved_centre);
     let mut pkeys = PhysicalKeys::from_connection(&conn);
     // XKB-aware connection: the active layout group arrives in key states, and keymap
     // changes (layout switch / setxkbmap) arrive as XKB notify events.
@@ -2038,7 +2116,6 @@ fn run_paint(opts: LaunchOpts) -> i32 {
     });
 
     // Restore saved outer window (x, y, w, h) unless --geometry override is passed
-    let cfg_peek = PaintConfig::load(&config_path());
     let (init_x, init_y, log_w, log_h, has_saved_pos) = if let Some((gw, gh)) = opts.geometry_override {
         (40, 40, gw, gh, false)
     } else if let Some([gx, gy, gw, gh]) = cfg_peek.geometry {
@@ -2098,9 +2175,10 @@ fn run_paint(opts: LaunchOpts) -> i32 {
         &aux,
     );
     let _ = conn.create_gc(gc, win, &CreateGCAux::new().graphics_exposures(0));
+    let mut win_scale = WindowScale::attach(&conn, root, win, scale);
     nfua_common_rs::window_geom::set_wm_class(&conn, win, "nfua-paint", "nfua-paint");
     nfua_common_rs::window_icon::set_window_icon(&conn, win, "nfua-paint");
-    set_wm_normal_hints(&conn, win, init_x, init_y, pw, ph, has_saved_pos);
+    set_wm_normal_hints(&conn, win, init_x, init_y, pw, ph, has_saved_pos, scale);
 
     let wm_protocols = conn.intern_atom(false, b"WM_PROTOCOLS").ok().and_then(|c| c.reply().ok()).map(|r| r.atom);
     let wm_delete = conn.intern_atom(false, b"WM_DELETE_WINDOW").ok().and_then(|c| c.reply().ok()).map(|r| r.atom);
@@ -2241,6 +2319,12 @@ fn run_paint(opts: LaunchOpts) -> i32 {
                     }
                 },
             };
+            if let Some(ch) = win_scale.on_event(&conn, &ev) {
+                scale = ch.new;
+                app.apply_scale_change(scale, pw as i32, ph as i32);
+                set_wm_normal_hints(&conn, win, init_x, init_y, pw, ph, false, scale);
+                need = true;
+            }
             match ev {
                 Event::MappingNotify(m) if m.request != Mapping::POINTER => {
                     pkeys = PhysicalKeys::from_connection(&conn);
@@ -2603,6 +2687,7 @@ fn run_paint(opts: LaunchOpts) -> i32 {
                                 }
                             }
                             HitAction::LayerMoveUp => {
+                                app.commit_pending(&mut text);
                                 let idx = app.canvas.active_layer;
                                 if app.canvas.move_layer_up(idx) {
                                     app.status_note = i18n::tr("Moved layer up (in front).").into();
@@ -2610,6 +2695,7 @@ fn run_paint(opts: LaunchOpts) -> i32 {
                                 }
                             }
                             HitAction::LayerMoveDown => {
+                                app.commit_pending(&mut text);
                                 let idx = app.canvas.active_layer;
                                 if app.canvas.move_layer_down(idx) {
                                     app.status_note = i18n::tr("Moved layer down (behind).").into();
@@ -4579,5 +4665,205 @@ mod tests {
         assert!(st.select.drag_mode.is_none());
         assert!(st.crop.as_ref().unwrap().drag_handle.is_none());
         assert!(st.canvas.active_stroke.is_none());
+    }
+
+    #[test]
+    fn test_scale_change_preserves_canvas_and_clears_transient_drags() {
+        use nfua_common_rs::monitor_scale::WindowScaleValue;
+        let mut st = test_app(128, 96);
+        st.active_tool = ToolKind::Brush;
+        st.canvas.begin_stroke(ToolKind::Pencil, 10.0, 12.0, 2, (200, 30, 40));
+        let before_px = st.canvas.get_rgba(10, 12);
+        st.hover_action = Some(HitAction::Tool(ToolKind::Brush));
+        st.zoom_slider_drag = true;
+        st.pan_drag = Some((1, 2, 0.0, 0.0));
+
+        let mut ws = WindowScale::detached(9, 2.0);
+        for &(pct, want) in &[(100u16, 1.0f32), (150, 1.5), (200, 2.0)] {
+            let ch = ws.apply(WindowScaleValue { pct, gen: 1, monitor: 1 }).expect("scale change");
+            assert!((ch.new - want).abs() < 1e-4);
+            let w = (1280.0 * ch.new).round() as i32;
+            let h = (820.0 * ch.new).round() as i32;
+            st.apply_scale_change(ch.new, w, h);
+            assert!((st.scale - ch.new).abs() < 1e-4);
+            assert!(st.hover_action.is_none());
+            assert!(!st.zoom_slider_drag);
+            assert!(st.pan_drag.is_none());
+            assert_eq!(st.active_tool, ToolKind::Brush);
+            assert_eq!(st.canvas.get_rgba(10, 12), before_px);
+        }
+        let src = include_str!("lib.rs");
+        let code = src.split("\n#[cfg(test)]").next().unwrap();
+        assert!(code.contains("WindowScale::attach(&conn, root, win, scale)"));
+        assert!(code.contains("win_scale.on_event(&conn, &ev)"));
+    }
+
+    #[test]
+    fn test_paste_onto_layer1_preserves_bg_thumbnail_opacity_alpha_and_undo() {
+        use nfua_common_rs::shm_surface::ShmSurface;
+        use nfua_common_rs::text::TextEngine;
+
+        let mut text = TextEngine::new(None).expect("text engine");
+        let mut st = test_app(64, 64);
+        // Paint Background solid red so it's distinct from the pasted 2nd image.
+        for px in st.canvas.layers[0].rgba.as_chunks_mut::<4>().0 {
+            *px = [220, 30, 30, 255];
+        }
+        st.canvas.untouched = false;
+        st.canvas.recomposite_all();
+
+        // Click '+' to add Layer 1 and select Layer 1.
+        let l1 = st.canvas.add_layer(None);
+        assert_eq!(l1, 1);
+        st.canvas.set_active_layer(l1);
+        assert_eq!(st.canvas.active_layer, 1);
+        assert!(st.canvas.layers[1].rgba.iter().all(|&b| b == 0));
+
+        // Build a 32x32 2nd image with opaque blue, semi-transparent green, and transparent pixels.
+        let pw = 32u32;
+        let ph = 32u32;
+        let mut img2 = vec![0u8; (pw * ph * 4) as usize];
+        for y in 0..ph {
+            for x in 0..pw {
+                let i = ((y * pw + x) * 4) as usize;
+                img2[i..i + 4].copy_from_slice(&[20, 80, 240, 255]);
+            }
+        }
+        // Pixel (1, 0): semi-transparent green; pixel (2, 0): fully transparent.
+        img2[4..8].copy_from_slice(&[0, 200, 0, 128]);
+        img2[8..12].copy_from_slice(&[0, 0, 0, 0]);
+
+        // Paste onto Layer 1!
+        st.paste_rgba(pw, ph, img2, "Paste", true, &mut text);
+        assert_eq!(st.canvas.active_layer, 1);
+        assert!(st.select.floating.is_some(), "paste must create floating piece on Layer 1");
+
+        // Thumbnail for Layer 1 MUST immediately show the pasted blue pixels even before commit!
+        let mut thumb_surf = ShmSurface::new_offscreen(64, 64);
+        ui::draw_layer_thumbnail(
+            &mut thumb_surf,
+            &st.canvas.layers[1],
+            st.select.floating.as_ref(),
+            st.canvas.w,
+            st.canvas.h,
+            0,
+            0,
+            32,
+            32,
+        );
+        // Top-left of 32x32 thumbnail maps into (0..32, 0..32) of 64x64 canvas -> BGR = (240, 80, 20).
+        let th_px = &thumb_surf.pixels()[0..4];
+        assert_eq!(th_px, &[240, 80, 20, 255], "Layer 1 thumbnail must update immediately on paste");
+
+        // Move floating piece to (16, 16) and commit onto Layer 1.
+        if let Some(ref mut fp) = st.select.floating {
+            fp.x = 16;
+            fp.y = 16;
+        }
+        st.commit_pending(&mut text);
+        assert!(st.select.floating.is_none());
+        assert_eq!(st.canvas.active_layer, 1);
+
+        // Verify Layer 1 received the 2nd image with full alpha fidelity.
+        let l1_at = |c: &Canvas, x: u32, y: u32| -> [u8; 4] {
+            let i = ((y * c.w + x) * 4) as usize;
+            let b = &c.layers[1].rgba;
+            [b[i], b[i + 1], b[i + 2], b[i + 3]]
+        };
+        assert_eq!(l1_at(&st.canvas, 16, 16), [20, 80, 240, 255]);
+        assert_eq!(l1_at(&st.canvas, 17, 16), [0, 200, 0, 128]);
+        assert_eq!(l1_at(&st.canvas, 18, 16), [0, 0, 0, 0]);
+        assert_eq!(l1_at(&st.canvas, 0, 0), [0, 0, 0, 0]);
+
+        // Verify Background remained 100% intact red everywhere!
+        for px in st.canvas.layers[0].rgba.as_chunks::<4>().0 {
+            assert_eq!(*px, [220, 30, 30, 255]);
+        }
+
+        // Verify composited output and Layer 1 opacity slider!
+        assert_eq!(st.canvas.get_rgba(16, 16), [20, 80, 240, 255]);
+        assert_eq!(st.canvas.get_rgba(0, 0), [220, 30, 30, 255]);
+        st.canvas.set_layer_opacity(1, 128);
+        let blended = st.canvas.get_rgba(16, 16);
+        assert!(blended[0] > 90 && blended[0] < 140, "expected ~50% red bleed: {blended:?}");
+        assert!(blended[2] > 110 && blended[2] < 160, "expected ~50% blue: {blended:?}");
+
+        // Undo restores empty Layer 1 while keeping Background intact!
+        st.do_undo();
+        assert_eq!(st.canvas.layers.len(), 2);
+        assert!(st.canvas.layers[1].rgba.iter().all(|&b| b == 0), "Undo must restore empty Layer 1");
+        assert_eq!(&st.canvas.layers[0].rgba[0..4], &[220, 30, 30, 255]);
+
+        // Redo brings pasted Layer 1 back!
+        st.do_redo(&mut text);
+        assert_eq!(l1_at(&st.canvas, 16, 16), [20, 80, 240, 255]);
+    }
+
+    #[test]
+    fn test_paste_oversized_image_onto_layer1_single_step_undo() {
+        use nfua_common_rs::text::TextEngine;
+
+        let mut text = TextEngine::new(None).expect("text engine");
+        let mut st = test_app(32, 32);
+        for px in st.canvas.layers[0].rgba.as_chunks_mut::<4>().0 {
+            *px = [200, 40, 40, 255];
+        }
+        st.canvas.untouched = false;
+        st.canvas.recomposite_all();
+
+        let l1 = st.canvas.add_layer(None);
+        assert_eq!(l1, 1);
+
+        // Paste a larger 96x64 image onto Layer 1.
+        let mut big = vec![0u8; 96 * 64 * 4];
+        for px in big.as_chunks_mut::<4>().0 {
+            *px = [30, 160, 250, 255];
+        }
+        st.paste_rgba(96, 64, big, "Paste", true, &mut text);
+        assert_eq!((st.canvas.w, st.canvas.h), (96, 64));
+        st.commit_pending(&mut text);
+        assert_eq!(st.canvas.get_rgba(90, 60), [30, 160, 250, 255]);
+        assert_eq!(&st.canvas.layers[0].rgba[0..4], &[200, 40, 40, 255]);
+
+        // A SINGLE Undo must restore BOTH empty Layer 1 AND original 32x32 canvas size!
+        st.do_undo();
+        assert_eq!((st.canvas.w, st.canvas.h), (32, 32));
+        assert_eq!(st.canvas.layers.len(), 2);
+        assert!(st.canvas.layers[1].rgba.iter().all(|&b| b == 0));
+        assert!(st.select.rect.is_none(), "undoing committed FullStack paste must clear stale select.rect");
+    }
+
+    #[test]
+    fn test_undo_committed_paste_clears_stale_select_rect() {
+        use nfua_common_rs::text::TextEngine;
+
+        let mut text = TextEngine::new(None).expect("text engine");
+        let mut st = test_app(64, 64);
+        st.canvas.untouched = false;
+        let patch = vec![255u8; 20 * 20 * 4];
+        st.paste_rgba(20, 20, patch, "Paste", false, &mut text);
+        st.commit_pending(&mut text);
+        assert_eq!(st.select.rect, Some(IRect::new(0, 0, 20, 20)));
+
+        // Undoing the committed FullStack paste clears the stale selection marquee.
+        st.do_undo();
+        assert!(st.select.rect.is_none());
+        assert!(st.select.lasso.is_none());
+        assert!(st.select.free_pts.is_empty());
+
+        // Undoing a regular Patch operation keeps an active user selection rect intact.
+        st.select.rect = Some(IRect::new(4, 4, 24, 24));
+        st.canvas.commit_shape(
+            ToolKind::Rect,
+            (6.0, 6.0),
+            (18.0, 18.0),
+            2,
+            (255, 0, 0),
+            (255, 255, 255),
+            ShapeMode::Outline,
+            false,
+        );
+        st.do_undo();
+        assert_eq!(st.select.rect, Some(IRect::new(4, 4, 24, 24)));
     }
 }

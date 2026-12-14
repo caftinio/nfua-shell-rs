@@ -5,6 +5,7 @@
 
 use std::collections::HashSet;
 
+use nfua_common_rs::glass::{GlassConfig, GlassLiveMode, GlassStrength};
 use nfua_common_rs::modern_ui::{ModernPaletteId, ModernTokens};
 use nfua_common_rs::scrollbar::VScrollbar;
 use nfua_common_rs::shm_surface::ShmSurface;
@@ -210,6 +211,7 @@ pub struct RenderView<'a> {
     pub apps_light: bool,
     pub custom_colour_mode: bool,
     pub ui_style: theme::UiStyle,
+    pub glass_cfg: GlassConfig,
     pub modern_palette: ModernPaletteId,
     pub accent_hex: &'a str,
     pub palette_target: &'a str,
@@ -2468,6 +2470,285 @@ fn render_custom_widget(
             y + s(10)
         }
 
+        CustomKind::GlassTransparency => {
+            y += s(8);
+            let (ha, _, hlh) = text.line_metrics(20.0, scale, FontRole::UiRegular);
+            if vis(y, hlh) {
+                surf.draw_text(
+                    text,
+                    x,
+                    y + ha,
+                    x + w,
+                    crate::l10n::tr_for(loc, "Glass Transparency (Uncomposited Blur)"),
+                    20.0,
+                    scale,
+                    FontRole::UiRegular,
+                    pal.text,
+                );
+            }
+            y += hlh + s(4);
+            y = draw_wrapped_dim(
+                surf,
+                text,
+                x,
+                y,
+                w,
+                ph,
+                crate::l10n::tr_for(
+                    loc,
+                    "Translucent blurred taskbar, menus, and flyouts with zero compositor overhead. Auto-pauses in fullscreen games.",
+                ),
+                13.0,
+                pal.dim,
+                scale,
+            );
+            y += s(8);
+
+            let glass_on = view.glass_cfg.glass_enabled;
+            let is_modern = view.ui_style == theme::UiStyle::Modern;
+
+            // Main OFF / ON toggle row
+            let sw_w = s(44);
+            let sw_h = s(22);
+            let tog_row_h = s(30);
+            if vis(y, tog_row_h) {
+                let sw_y = y + (tog_row_h - sw_h) / 2;
+                let hov = view.hover_id == Some("glass_enabled:toggle");
+                let sw_acc = if hov {
+                    blend_rgb(pal.accent, (255, 255, 255), 0.12)
+                } else {
+                    pal.accent
+                };
+                draw_toggle_switch(surf, x, sw_y, scale, glass_on, true, sw_acc, pal.text, pal.light);
+                let state_lbl = if glass_on {
+                    crate::l10n::tr_for(loc, "On")
+                } else {
+                    crate::l10n::tr_for(loc, "Off")
+                };
+                let (sa, _, slh) = text.line_metrics(14.0, scale, FontRole::UiBold);
+                surf.draw_text(
+                    text,
+                    x + sw_w + s(12),
+                    y + (tog_row_h - slh) / 2 + sa,
+                    x + w,
+                    state_lbl,
+                    14.0,
+                    scale,
+                    FontRole::UiBold,
+                    if glass_on { pal.text } else { pal.dim },
+                );
+                let hit_w = (sw_w + s(12) + text.measure_width(state_lbl, 14.0, scale, FontRole::UiBold) + s(16)).min(w);
+                hits.push(HitRect {
+                    id: "glass_enabled:toggle".into(),
+                    x,
+                    y,
+                    w: hit_w,
+                    h: tog_row_h,
+                    cursor: CursorKind::Pointer,
+                });
+            }
+            y += tog_row_h + s(10);
+
+            // Glass Style segmented selector: Subtle | Balanced | Frosted
+            let (la, _, llh) = text.line_metrics(13.5, scale, FontRole::UiBold);
+            if vis(y, llh) {
+                surf.draw_text(
+                    text,
+                    x,
+                    y + la,
+                    x + w,
+                    crate::l10n::tr_for(loc, "Glass Style"),
+                    13.5,
+                    scale,
+                    FontRole::UiBold,
+                    if glass_on { pal.text } else { pal.dim },
+                );
+            }
+            y += llh + s(6);
+
+            let seg_gap = s(8);
+            let seg_h = s(36);
+            let strength_opts = [
+                (GlassStrength::Subtle, "glass_strength:subtle", crate::l10n::tr_for(loc, "Subtle")),
+                (GlassStrength::Balanced, "glass_strength:balanced", crate::l10n::tr_for(loc, "Balanced")),
+                (GlassStrength::Frosted, "glass_strength:frosted", crate::l10n::tr_for(loc, "Frosted")),
+            ];
+            let seg_w = ((w - seg_gap * 2) / 3).max(s(96));
+            if vis(y, seg_h) {
+                let (ba, _, blh) = text.line_metrics(13.0, scale, FontRole::UiBold);
+                for (idx, (val, hid, lbl)) in strength_opts.iter().enumerate() {
+                    let bx = x + (idx as i32) * (seg_w + seg_gap);
+                    let active = view.glass_cfg.glass_strength == *val;
+                    let hov = view.hover_id == Some(*hid);
+                    let bg = if active && glass_on {
+                        blend_rgb(pal.accent, pal.card, if pal.light { 0.14 } else { 0.24 })
+                    } else if active || hov {
+                        pal.hover
+                    } else {
+                        pal.card
+                    };
+                    let bdr = if active && glass_on {
+                        pal.accent
+                    } else if hov {
+                        pal.field_hover
+                    } else {
+                        pal.popup_border
+                    };
+                    let bw = if active && glass_on { s(2).max(2) } else { s(1).max(1) };
+                    if is_modern {
+                        let r = s(8) as f32;
+                        fill_round_rect(surf, bx, y, seg_w, seg_h, r, bg, 255);
+                        stroke_round_rect(surf, bx, y, seg_w, seg_h, r, bw as f32, bdr);
+                    } else {
+                        surf.fill_rect(bx, y, seg_w, seg_h, bg);
+                        surf.stroke_rect(bx, y, seg_w, seg_h, bw, bdr);
+                    }
+                    let tw = text.measure_width(lbl, 13.0, scale, FontRole::UiBold);
+                    let tx = bx + ((seg_w - tw) / 2).max(s(6));
+                    let el = text.elide_right(lbl, (seg_w - s(12)).max(24), 13.0, scale, FontRole::UiBold);
+                    surf.draw_text(
+                        text,
+                        tx,
+                        y + (seg_h - blh) / 2 + ba,
+                        bx + seg_w - s(6),
+                        &el,
+                        13.0,
+                        scale,
+                        FontRole::UiBold,
+                        if glass_on || active { pal.text } else { pal.dim },
+                    );
+                    hits.push(HitRect {
+                        id: (*hid).into(),
+                        x: bx,
+                        y,
+                        w: seg_w,
+                        h: seg_h,
+                        cursor: CursorKind::Pointer,
+                    });
+                }
+            }
+            y += seg_h + s(12);
+
+            // Live Wallpaper Glass segmented selector: 144 Hz Live | Static Snapshot
+            if vis(y, llh) {
+                surf.draw_text(
+                    text,
+                    x,
+                    y + la,
+                    x + w,
+                    crate::l10n::tr_for(loc, "Live Wallpaper Glass"),
+                    13.5,
+                    scale,
+                    FontRole::UiBold,
+                    if glass_on { pal.text } else { pal.dim },
+                );
+            }
+            y += llh + s(6);
+
+            let live_opts = [
+                (
+                    GlassLiveMode::Live144Hz,
+                    "glass_live:live144hz",
+                    crate::l10n::tr_for(loc, "144 Hz Live"),
+                    crate::l10n::tr_for(loc, "Tracks live wallpapers smoothly; pauses in games"),
+                ),
+                (
+                    GlassLiveMode::StaticSnapshot,
+                    "glass_live:static_snapshot",
+                    crate::l10n::tr_for(loc, "Static Snapshot"),
+                    crate::l10n::tr_for(loc, "Single blurred snapshot; 0% live-blur CPU load"),
+                ),
+            ];
+            let lcard_w = ((w - seg_gap) / 2).max(s(140));
+            let lcard_h = s(54);
+            if vis(y, lcard_h) {
+                let (ta, _, tlh) = text.line_metrics(13.5, scale, FontRole::UiBold);
+                let (da, _, dlh) = text.line_metrics(11.5, scale, FontRole::UiRegular);
+                for (idx, (val, hid, title, sub)) in live_opts.iter().enumerate() {
+                    let bx = x + (idx as i32) * (lcard_w + seg_gap);
+                    let active = view.glass_cfg.glass_live_wallpaper == *val;
+                    let hov = view.hover_id == Some(*hid);
+                    let bg = if active && glass_on {
+                        blend_rgb(pal.accent, pal.card, if pal.light { 0.14 } else { 0.24 })
+                    } else if active || hov {
+                        pal.hover
+                    } else {
+                        pal.card
+                    };
+                    let bdr = if active && glass_on {
+                        pal.accent
+                    } else if hov {
+                        pal.field_hover
+                    } else {
+                        pal.popup_border
+                    };
+                    let bw = if active && glass_on { s(2).max(2) } else { s(1).max(1) };
+                    if is_modern {
+                        let r = s(8) as f32;
+                        fill_round_rect(surf, bx, y, lcard_w, lcard_h, r, bg, 255);
+                        stroke_round_rect(surf, bx, y, lcard_w, lcard_h, r, bw as f32, bdr);
+                    } else {
+                        surf.fill_rect(bx, y, lcard_w, lcard_h, bg);
+                        surf.stroke_rect(bx, y, lcard_w, lcard_h, bw, bdr);
+                    }
+                    let tx = bx + s(12);
+                    let max_tw = (lcard_w - s(24)).max(32);
+                    let el_t = text.elide_right(title, max_tw, 13.5, scale, FontRole::UiBold);
+                    let el_s = text.elide_right(sub, max_tw, 11.5, scale, FontRole::UiRegular);
+                    surf.draw_text(
+                        text,
+                        tx,
+                        y + s(9) + ta,
+                        bx + lcard_w - s(10),
+                        &el_t,
+                        13.5,
+                        scale,
+                        FontRole::UiBold,
+                        if glass_on || active { pal.text } else { pal.dim },
+                    );
+                    surf.draw_text(
+                        text,
+                        tx,
+                        y + s(9) + tlh + s(3) + da,
+                        bx + lcard_w - s(10),
+                        &el_s,
+                        11.5,
+                        scale,
+                        FontRole::UiRegular,
+                        pal.dim,
+                    );
+                    let _ = dlh;
+                    hits.push(HitRect {
+                        id: (*hid).into(),
+                        x: bx,
+                        y,
+                        w: lcard_w,
+                        h: lcard_h,
+                        cursor: CursorKind::Pointer,
+                    });
+                }
+            }
+            y += lcard_h + s(6);
+            if view.show_details {
+                y = draw_wrapped_dim(
+                    surf,
+                    text,
+                    x,
+                    y,
+                    w,
+                    ph,
+                    crate::l10n::tr_for(
+                        loc,
+                        "Stored in: ~/.config/nfua/shell/theme.json → glass_*   ·   Applied by: all running shell daemons switch live",
+                    ),
+                    12.0,
+                    pal.dim,
+                    scale,
+                );
+            }
+            y + s(10)
+        }
+
         CustomKind::ModernPalettePicker => {
             y += s(8);
             let (ha, _, hlh) = text.line_metrics(20.0, scale, FontRole::UiRegular);
@@ -2897,16 +3178,32 @@ fn render_custom_widget(
             }
             y += 4 * (sw + gap) + s(8);
 
-            // Reset to default button
+            // Custom color... + Reset to default buttons (wraps cleanly on narrow panes)
+            let custom_lbl = crate::l10n::tr_for(loc, "Custom color...");
+            let cbw = (text.measure_width(custom_lbl, 14.0, scale, FontRole::UiRegular) + s(28))
+                .max(s(144))
+                .min(w);
             let reset_lbl = crate::l10n::tr_for(loc, "Reset to default");
             let rbw = (text.measure_width(reset_lbl, 14.0, scale, FontRole::UiRegular) + s(28))
                 .max(s(156))
                 .min(w);
             let rbh = s(32);
             if vis(y, rbh) {
-                draw_flat_btn(surf, text, hits, pal, "accent_reset", reset_lbl, x, y, rbw, rbh, false, view.hover_id, view.armed_id, scale);
+                draw_flat_btn(surf, text, hits, pal, "accent_custom", custom_lbl, x, y, cbw, rbh, false, view.hover_id, view.armed_id, scale);
             }
-            y + rbh + s(12)
+            let gap_x = s(10);
+            if cbw + gap_x + rbw <= w {
+                if vis(y, rbh) {
+                    draw_flat_btn(surf, text, hits, pal, "accent_reset", reset_lbl, x + cbw + gap_x, y, rbw, rbh, false, view.hover_id, view.armed_id, scale);
+                }
+                y + rbh + s(12)
+            } else {
+                y += rbh + s(8);
+                if vis(y, rbh) {
+                    draw_flat_btn(surf, text, hits, pal, "accent_reset", reset_lbl, x, y, rbw, rbh, false, view.hover_id, view.armed_id, scale);
+                }
+                y + rbh + s(12)
+            }
         }
 
         CustomKind::LiveWallpapers => {

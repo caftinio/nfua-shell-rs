@@ -369,6 +369,20 @@ fn __nfua_orig_main() {
                 2
             }
         },
+        "--touch-ready" => {
+            if args.len() != 2 {
+                eprintln!("{APP}: --touch-ready requires a single file path");
+                2
+            } else {
+                match locker::touch_ready_file(std::path::Path::new(&args[1])) {
+                    Ok(()) => 0,
+                    Err(e) => {
+                        eprintln!("{APP}: --touch-ready failed: {e}");
+                        1
+                    }
+                }
+            }
+        }
         _ if args.len() != 1 => {
             eprintln!("{APP}: {first} takes no arguments");
             2
