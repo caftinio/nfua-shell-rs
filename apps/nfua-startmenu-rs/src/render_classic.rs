@@ -683,7 +683,7 @@ pub fn compute_classic_left_layout(
             rail_x1,
             rail_w,
             list_x: rail_x0,
-            list_y: p(12),
+            list_y: p(14),
             list_w: rail_w,
             list_bottom,
             icon_inset_from_pill: p(10),
@@ -2504,6 +2504,14 @@ mod tests {
                     icon_left_lpx >= 18.0,
                     "{preset}@{scale}x icon left clearance {icon_left_lpx:.2} lpx < 18 lpx"
                 );
+                if preset == "normal" && (scale - 2.0).abs() < f32::EPSILON {
+                    let top_icon_inset = lay.list_y + (30 * 2 - 24 * 2) / 2;
+                    let left_icon_inset = lay.list_x + lay.icon_inset_from_pill - 10;
+                    assert_eq!(
+                        top_icon_inset, left_icon_inset,
+                        "top_icon_inset ({top_icon_inset}) != left_icon_inset ({left_icon_inset})"
+                    );
+                }
 
                 // (b) All Programs / Back arrow inset inside pill + balanced gap to text
                 let tri_left_in_pill_lpx = (lay.allp_tri_x - lay.rail_x0) as f32 / scale;
