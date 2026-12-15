@@ -14,7 +14,9 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use x11rb::connection::Connection;
-use x11rb::protocol::xproto::{ConfigureWindowAux, ConnectionExt, EventMask, StackMode, Window};
+use x11rb::protocol::xproto::{
+    ChangeWindowAttributesAux, ConfigureWindowAux, ConnectionExt, EventMask, StackMode, Window,
+};
 use x11rb::protocol::Event;
 use x11rb::rust_connection::RustConnection;
 use x11rb::wrapper::ConnectionExt as WrapperConnectionExt;
@@ -294,18 +296,54 @@ pub fn render_menu_into_glass(
     light_override: Option<bool>,
     glass_bg: Option<&MenuGlassBackdrop>,
 ) {
+    let parts = glass_bg.map(|gb| (gb.width, gb.height, gb.card_ox, gb.card_oy, gb.bgra.as_slice()));
+    render_menu_into_glass_parts(surf, text, icons, items, geom, hovered, scale, light_override, parts);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_menu_into_glass_cache(
+    surf: &mut ShmSurface,
+    text: &mut TextEngine,
+    icons: &mut IconLoader,
+    items: &[MenuItem],
+    geom: &MenuGeometry,
+    hovered: Option<usize>,
+    scale: f32,
+    light_override: Option<bool>,
+    glass_cache: Option<&glass::PopupGlassCache>,
+) {
+    let parts = glass_cache.filter(|c| c.is_active()).map(|c| {
+        let (w, h) = c.window_size();
+        let (ox, oy) = c.card_offset();
+        (w, h, ox, oy, c.base_bgra())
+    });
+    render_menu_into_glass_parts(surf, text, icons, items, geom, hovered, scale, light_override, parts);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_menu_into_glass_parts(
+    surf: &mut ShmSurface,
+    text: &mut TextEngine,
+    icons: &mut IconLoader,
+    items: &[MenuItem],
+    geom: &MenuGeometry,
+    hovered: Option<usize>,
+    scale: f32,
+    light_override: Option<bool>,
+    glass_parts: Option<(u32, u32, i32, i32, &[u8])>,
+) {
     let s = |v: i32| ((v as f32) * scale).round() as i32;
     let th = theme::current_theme();
     let light = light_override.unwrap_or(th.shell_mode == ThemeMode::Light);
     let modern = theme::ui_style().is_modern();
     let tok = ModernTokens::from_mode_accent(light, &th.accent);
 
-    let (ox, oy, pw, ph, use_glass) = match glass_bg {
-        Some(gb) if gb.width == surf.width() && gb.height == surf.height() => {
-            let need = (gb.width as usize) * (gb.height as usize) * 4;
-            if gb.bgra.len() >= need {
-                surf.pixels_mut()[..need].copy_from_slice(&gb.bgra[..need]);
-                (gb.card_ox, gb.card_oy, geom.width as i32, geom.height as i32, true)
+    let (ox, oy, pw, ph, use_glass) = match glass_parts {
+        Some((gw, gh, card_ox, card_oy, bgra)) if gw == surf.width() && gh == surf.height() => {
+            let need = (gw as usize) * (gh as usize) * 4;
+            if bgra.len() >= need {
+                surf.pixels_mut()[..need].copy_from_slice(&bgra[..need]);
+                (card_ox, card_oy, geom.width as i32, geom.height as i32, true)
             } else {
                 (0, 0, surf.width() as i32, surf.height() as i32, false)
             }
@@ -598,19 +636,303 @@ pub fn save_menu_png(
 
 struct PopupMenuGuard<'a> {
     conn: &'a RustConnection,
+    root: Window,
     win: Window,
     gc: u32,
     surf: ShmSurface,
-    glass_bg: Option<MenuGlassBackdrop>,
+    glass_cache: Option<glass::PopupGlassCache>,
+    live_user_registered: bool,
 }
 
 impl Drop for PopupMenuGuard<'_> {
     fn drop(&mut self) {
+        if self.live_user_registered {
+            glass::unregister_glass_live_user(self.conn, self.root, self.win);
+        }
+        if let Some(ref mut gc) = self.glass_cache {
+            gc.clear();
+        }
         let _ = self.conn.unmap_window(self.win);
         self.surf.release(self.conn);
         let _ = self.conn.free_gc(self.gc);
         let _ = self.conn.destroy_window(self.win);
         let _ = self.conn.sync();
+    }
+}
+
+struct RootPropertyMaskGuard<'a> {
+    conn: &'a RustConnection,
+    root: Window,
+    prev_mask: Option<EventMask>,
+}
+
+impl<'a> RootPropertyMaskGuard<'a> {
+    fn acquire(conn: &'a RustConnection, root: Window) -> Self {
+        let prev_mask = conn
+            .get_window_attributes(root)
+            .ok()
+            .and_then(|c| c.reply().ok())
+            .and_then(|attr| {
+                if attr.your_event_mask.contains(EventMask::PROPERTY_CHANGE) {
+                    None
+                } else {
+                    let next = attr.your_event_mask | EventMask::PROPERTY_CHANGE;
+                    let _ = conn.change_window_attributes(
+                        root,
+                        &ChangeWindowAttributesAux::new().event_mask(next),
+                    );
+                    let _ = conn.flush();
+                    Some(attr.your_event_mask)
+                }
+            });
+        Self {
+            conn,
+            root,
+            prev_mask,
+        }
+    }
+}
+
+impl Drop for RootPropertyMaskGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(mask) = self.prev_mask {
+            let _ = self.conn.change_window_attributes(
+                self.root,
+                &ChangeWindowAttributesAux::new().event_mask(mask),
+            );
+            let _ = self.conn.flush();
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_live_menu_glass_cache_from_parts(
+    cap: &glass::BackdropCapture,
+    occluded: Vec<[i32; 4]>,
+    win_x: i32,
+    win_y: i32,
+    card_ox: i32,
+    card_oy: i32,
+    geom: &MenuGeometry,
+    scale: f32,
+    light_override: Option<bool>,
+    glass_cfg: GlassConfig,
+) -> Option<glass::PopupGlassCache> {
+    if !glass_cfg.glass_enabled {
+        return None;
+    }
+    let th = theme::current_theme();
+    let light = light_override.unwrap_or(th.shell_mode == ThemeMode::Light);
+    let modern = theme::ui_style().is_modern();
+    let corner_r = glass::popup_corner_radius(modern, geom.width as i32, geom.height as i32, scale);
+    let mut cache = glass::PopupGlassCache::new();
+    if cache.prepare_card_with_context(
+        cap,
+        win_x,
+        win_y,
+        card_ox,
+        card_oy,
+        geom.width,
+        geom.height,
+        corner_r,
+        scale,
+        light,
+        glass_cfg,
+        true,
+        occluded,
+    ) {
+        Some(cache)
+    } else {
+        None
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_live_menu_glass_cache(
+    conn: &RustConnection,
+    screen_num: usize,
+    root: Window,
+    win_x: i32,
+    win_y: i32,
+    win_w: u32,
+    win_h: u32,
+    card_ox: i32,
+    card_oy: i32,
+    geom: &MenuGeometry,
+    scale: f32,
+    light_override: Option<bool>,
+    glass_cfg: GlassConfig,
+) -> Option<glass::PopupGlassCache> {
+    if !glass_cfg.glass_enabled {
+        return None;
+    }
+    let cap = glass::capture_backdrop_before_map(conn, screen_num, win_x, win_y, win_w, win_h)?;
+    let occluded = glass::query_occluded_rects(conn, root, win_x, win_y, win_w, win_h, None);
+    build_live_menu_glass_cache_from_parts(
+        &cap,
+        occluded,
+        win_x,
+        win_y,
+        card_ox,
+        card_oy,
+        geom,
+        scale,
+        light_override,
+        glass_cfg,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compute_submenu_window_rect(
+    mx: i32,
+    my: i32,
+    parent_w: u32,
+    row_y: i32,
+    sub_w: u32,
+    sub_h: u32,
+    scr_w: i32,
+    scr_h: i32,
+    scale: f32,
+    shadow_pad: i32,
+    glass_modern: bool,
+) -> (i32, i32, glass::PaddedWindowRect) {
+    let gap = if glass_modern {
+        ((4.0 * scale).round() as i32).max(2)
+    } else {
+        0
+    };
+    let overlap = if glass_modern { 0 } else { 2 };
+    let open_right = mx + parent_w as i32 + gap + sub_w as i32 <= scr_w;
+    let sx = if open_right {
+        mx + parent_w as i32 + gap - overlap
+    } else {
+        (mx - sub_w as i32 - gap + overlap).max(2)
+    };
+    let sy = (my + row_y).min(scr_h - sub_h as i32 - 4).max(2);
+    let pr = if shadow_pad > 0 {
+        let (bx0, bx1) = if open_right {
+            (mx + parent_w as i32, scr_w)
+        } else {
+            (0, mx.max(sx + sub_w as i32))
+        };
+        glass::compute_padded_window_rect_in_bounds(sx, sy, sub_w, sub_h, bx0, 0, bx1, scr_h, shadow_pad)
+    } else {
+        glass::compute_padded_window_rect(sx, sy, sub_w, sub_h, scr_w, scr_h, 0)
+    };
+    (sx, sy, pr)
+}
+
+struct CleanSubmenuBackdrop {
+    x: i32,
+    y: i32,
+    cap: glass::BackdropCapture,
+    occluded_rects: Vec<[i32; 4]>,
+    live_seq_at_capture: u64,
+}
+
+impl CleanSubmenuBackdrop {
+    #[allow(clippy::too_many_arguments)]
+    fn capture_for_menu(
+        conn: &RustConnection,
+        screen_num: usize,
+        root: Window,
+        text: &mut TextEngine,
+        items: &[MenuItem],
+        geom: &MenuGeometry,
+        mx: i32,
+        my: i32,
+        scr_w: i32,
+        scr_h: i32,
+        scale: f32,
+        shadow_pad: i32,
+        glass_modern: bool,
+    ) -> Option<Self> {
+        let mut union: Option<(i32, i32, i32, i32)> = None;
+        for (it, &(ry, _)) in items.iter().zip(geom.row_rects.iter()) {
+            if let MenuItem::Submenu { items: sub_items, .. } = it {
+                if sub_items.is_empty() {
+                    continue;
+                }
+                let sg = measure_menu(sub_items, text, scale);
+                let (_, _, pr) = compute_submenu_window_rect(
+                    mx,
+                    my,
+                    geom.width,
+                    ry,
+                    sg.width,
+                    sg.height,
+                    scr_w,
+                    scr_h,
+                    scale,
+                    shadow_pad,
+                    glass_modern,
+                );
+                let rx1 = pr.win_x + pr.win_w as i32;
+                let ry1 = pr.win_y + pr.win_h as i32;
+                union = Some(match union {
+                    Some((ux0, uy0, ux1, uy1)) => (
+                        ux0.min(pr.win_x),
+                        uy0.min(pr.win_y),
+                        ux1.max(rx1),
+                        uy1.max(ry1),
+                    ),
+                    None => (pr.win_x, pr.win_y, rx1, ry1),
+                });
+            }
+        }
+        let (ux0, uy0, ux1, uy1) = union?;
+        let uw = (ux1 - ux0).max(1) as u32;
+        let uh = (uy1 - uy0).max(1) as u32;
+        let live_seq_at_capture = glass::DesktopLiveReader::new().peek_seq().unwrap_or(0);
+        let cap = glass::capture_backdrop_before_map(conn, screen_num, ux0, uy0, uw, uh)?;
+        let occluded_rects = glass::query_occluded_rects(conn, root, ux0, uy0, uw, uh, None);
+        Some(Self {
+            x: ux0,
+            y: uy0,
+            cap,
+            occluded_rects,
+            live_seq_at_capture,
+        })
+    }
+
+    fn crop(&self, pr: glass::PaddedWindowRect) -> Option<(glass::BackdropCapture, Vec<[i32; 4]>)> {
+        let ox = pr.win_x - self.x;
+        let oy = pr.win_y - self.y;
+        if ox < 0
+            || oy < 0
+            || ox + pr.win_w as i32 > self.cap.width as i32
+            || oy + pr.win_h as i32 > self.cap.height as i32
+        {
+            return None;
+        }
+        let src_stride = (self.cap.width as usize) * 4;
+        let dst_stride = (pr.win_w as usize) * 4;
+        let mut bgra = vec![0u8; dst_stride * (pr.win_h as usize)];
+        let ox_bytes = (ox as usize) * 4;
+        for row in 0..pr.win_h as usize {
+            let s_off = ((oy as usize) + row) * src_stride + ox_bytes;
+            let d_off = row * dst_stride;
+            bgra[d_off..d_off + dst_stride]
+                .copy_from_slice(&self.cap.bgra[s_off..s_off + dst_stride]);
+        }
+        let mut sub_occluded = Vec::new();
+        for &[rx0, ry0, rx1, ry1] in &self.occluded_rects {
+            let lx0 = (rx0 - ox).max(0);
+            let ly0 = (ry0 - oy).max(0);
+            let lx1 = (rx1 - ox).min(pr.win_w as i32);
+            let ly1 = (ry1 - oy).min(pr.win_h as i32);
+            if lx0 < lx1 && ly0 < ly1 {
+                sub_occluded.push([lx0, ly0, lx1, ly1]);
+            }
+        }
+        Some((
+            glass::BackdropCapture {
+                width: pr.win_w,
+                height: pr.win_h,
+                bgra,
+            },
+            sub_occluded,
+        ))
     }
 }
 
@@ -1244,13 +1566,31 @@ fn menubar_menu_loop<'a>(
     let my = root_y.min(scr_h - geom.height as i32 - 4).max(2);
 
     let glass_cfg = glass::current_config();
-    let glass_allowed = glass::should_refresh_glass(
-        glass_cfg.glass_enabled,
-        glass::is_fullscreen_active(conn, screen.root),
-    );
+    let mut fullscreen_active = glass::is_fullscreen_active(conn, screen.root);
+    let glass_allowed = glass::should_refresh_glass(glass_cfg.glass_enabled, fullscreen_active);
     let modern_style = theme::ui_style().is_modern();
+    let glass_modern = glass_allowed && modern_style;
     let shadow_pad = glass::shadow_pad_px(scale, modern_style, glass_allowed);
-    let (wx, wy, win_w, win_h, glass_bg) = if glass_allowed {
+    let clean_submenu_backdrop = if glass_allowed {
+        CleanSubmenuBackdrop::capture_for_menu(
+            conn,
+            screen_num,
+            screen.root,
+            text,
+            items,
+            &geom,
+            mx,
+            my,
+            scr_w,
+            scr_h,
+            scale,
+            shadow_pad,
+            glass_modern,
+        )
+    } else {
+        None
+    };
+    let (wx, wy, win_w, win_h, glass_cache) = if glass_allowed {
         let pr = glass::compute_padded_window_rect(
             mx,
             my,
@@ -1260,12 +1600,22 @@ fn menubar_menu_loop<'a>(
             scr_h,
             shadow_pad,
         );
-        if let Some(cap) = glass::capture_backdrop_before_map(conn, screen_num, pr.win_x, pr.win_y, pr.win_w, pr.win_h) {
-            if let Some(gb) = build_menu_glass_backdrop(&cap, pr.card_ox, pr.card_oy, &geom, scale, light_override, glass_cfg) {
-                (pr.win_x, pr.win_y, pr.win_w, pr.win_h, Some(gb))
-            } else {
-                (mx, my, geom.width, geom.height, None)
-            }
+        if let Some(cache) = build_live_menu_glass_cache(
+            conn,
+            screen_num,
+            screen.root,
+            pr.win_x,
+            pr.win_y,
+            pr.win_w,
+            pr.win_h,
+            pr.card_ox,
+            pr.card_oy,
+            &geom,
+            scale,
+            light_override,
+            glass_cfg,
+        ) {
+            (pr.win_x, pr.win_y, pr.win_w, pr.win_h, Some(cache))
         } else {
             (mx, my, geom.width, geom.height, None)
         }
@@ -1288,19 +1638,38 @@ fn menubar_menu_loop<'a>(
     ) else {
         return MenuOutcome::Closed;
     };
-    let _ = conn.change_window_attributes(win, &x11rb::protocol::xproto::ChangeWindowAttributesAux::new().save_under(1));
+    let _ = conn.change_window_attributes(win, &ChangeWindowAttributesAux::new().save_under(1));
     let mut surf = ShmSurface::new(conn);
     surf.ensure_size(conn, win_w, win_h);
+    let want_live_glass = glass_allowed
+        && glass_cfg.glass_live_wallpaper == glass::GlassLiveMode::Live144Hz
+        && glass_cache.is_some();
+    let _root_prop_mask = want_live_glass.then(|| RootPropertyMaskGuard::acquire(conn, screen.root));
+    let live_user_registered = want_live_glass
+        && glass::register_glass_live_user(conn, screen.root, win);
     let mut popup = PopupMenuGuard {
         conn,
+        root: screen.root,
         win,
         gc,
         surf,
-        glass_bg,
+        glass_cache,
+        live_user_registered,
     };
 
+    let intern_atom = |name: &[u8]| -> u32 {
+        conn.intern_atom(false, name)
+            .ok()
+            .and_then(|c| c.reply().ok())
+            .map(|r| r.atom)
+            .unwrap_or(0)
+    };
+    let atom_blur_seq = if want_live_glass { intern_atom(glass::ATOM_WALLPAPER_BLUR_SEQ) } else { 0 };
+    let atom_glass_gen = if want_live_glass { intern_atom(glass::ATOM_GLASS_BACKDROP_GEN) } else { 0 };
+    let atom_fs_active = if want_live_glass { intern_atom(glass::ATOM_FULLSCREEN_ACTIVE) } else { 0 };
+
     let mut hovered: Option<usize> = None;
-    render_menu_into_glass(
+    render_menu_into_glass_cache(
         &mut popup.surf,
         text,
         icons,
@@ -1309,9 +1678,9 @@ fn menubar_menu_loop<'a>(
         hovered,
         scale,
         light_override,
-        popup.glass_bg.as_ref(),
+        popup.glass_cache.as_ref(),
     );
-    let shape_r = if popup.glass_bg.is_none() && theme::ui_style().is_modern() {
+    let shape_r = if popup.glass_cache.is_none() && theme::ui_style().is_modern() {
         let tok = ModernTokens::current(ThemeTarget::Shell);
         ModernTokens::radius_px(tok.r_window, geom.width as i32, geom.height as i32, scale)
     } else {
@@ -1424,30 +1793,61 @@ fn menubar_menu_loop<'a>(
             return;
         }
         let sg = measure_menu(sub_items, text, scale);
-        let sx = if mx + geom.width as i32 + sg.width as i32 <= scr_w {
-            mx + geom.width as i32 - 2
-        } else {
-            (mx - sg.width as i32 + 2).max(2)
-        };
-        let sy = (my + geom.row_rects[parent_idx].0)
-            .min(scr_h - sg.height as i32 - 4)
-            .max(2);
-        let (swx, swy, sww, swh, sub_glass_bg) = if glass_allowed {
-            let pr = glass::compute_padded_window_rect(
-                sx,
-                sy,
-                sg.width,
-                sg.height,
-                scr_w,
-                scr_h,
-                shadow_pad,
-            );
-            if let Some(cap) = glass::capture_backdrop_before_map(conn, screen_num, pr.win_x, pr.win_y, pr.win_w, pr.win_h) {
-                if let Some(gb) = build_menu_glass_backdrop(&cap, pr.card_ox, pr.card_oy, &sg, scale, light_override, glass_cfg) {
-                    (pr.win_x, pr.win_y, pr.win_w, pr.win_h, Some(gb))
-                } else {
-                    (sx, sy, sg.width, sg.height, None)
-                }
+        let (sx, sy, pr) = compute_submenu_window_rect(
+            mx,
+            my,
+            geom.width,
+            geom.row_rects[parent_idx].0,
+            sg.width,
+            sg.height,
+            scr_w,
+            scr_h,
+            scale,
+            shadow_pad,
+            glass_modern,
+        );
+        let (swx, swy, sww, swh, sub_glass_cache) = if glass_allowed {
+            let mut cache_opt = clean_submenu_backdrop
+                .as_ref()
+                .and_then(|clean| {
+                    let (sub_cap, sub_occ) = clean.crop(pr)?;
+                    let mut c = build_live_menu_glass_cache_from_parts(
+                        &sub_cap,
+                        sub_occ,
+                        pr.win_x,
+                        pr.win_y,
+                        pr.card_ox,
+                        pr.card_oy,
+                        &sg,
+                        scale,
+                        light_override,
+                        glass_cfg,
+                    )?;
+                    if glass_cfg.glass_live_wallpaper == glass::GlassLiveMode::Live144Hz {
+                        c.set_live_baseline_seq(clean.live_seq_at_capture);
+                        let _ = c.refresh_from_live_shm(glass_cfg);
+                    }
+                    Some(c)
+                })
+                .or_else(|| {
+                    build_live_menu_glass_cache(
+                        conn,
+                        screen_num,
+                        screen.root,
+                        pr.win_x,
+                        pr.win_y,
+                        pr.win_w,
+                        pr.win_h,
+                        pr.card_ox,
+                        pr.card_oy,
+                        &sg,
+                        scale,
+                        light_override,
+                        glass_cfg,
+                    )
+                });
+            if let Some(cache) = cache_opt.take() {
+                (pr.win_x, pr.win_y, pr.win_w, pr.win_h, Some(cache))
             } else {
                 (sx, sy, sg.width, sg.height, None)
             }
@@ -1465,7 +1865,7 @@ fn menubar_menu_loop<'a>(
         ) {
             let _ = conn.change_window_attributes(
                 swin,
-                &x11rb::protocol::xproto::ChangeWindowAttributesAux::new().save_under(1),
+                &ChangeWindowAttributesAux::new().save_under(1),
             );
             let _ = conn.configure_window(
                 swin,
@@ -1473,14 +1873,20 @@ fn menubar_menu_loop<'a>(
             );
             let mut ssurf = ShmSurface::new(conn);
             ssurf.ensure_size(conn, sww, swh);
+            let sub_live_registered = glass_allowed
+                && glass_cfg.glass_live_wallpaper == glass::GlassLiveMode::Live144Hz
+                && sub_glass_cache.is_some()
+                && glass::register_glass_live_user(conn, screen.root, swin);
             let mut sp = PopupMenuGuard {
                 conn,
+                root: screen.root,
                 win: swin,
                 gc: sgc,
                 surf: ssurf,
-                glass_bg: sub_glass_bg,
+                glass_cache: sub_glass_cache,
+                live_user_registered: sub_live_registered,
             };
-            render_menu_into_glass(
+            render_menu_into_glass_cache(
                 &mut sp.surf,
                 text,
                 icons,
@@ -1489,9 +1895,9 @@ fn menubar_menu_loop<'a>(
                 init_hov,
                 scale,
                 light_override,
-                sp.glass_bg.as_ref(),
+                sp.glass_cache.as_ref(),
             );
-            let sub_shape_r = if sp.glass_bg.is_none() && theme::ui_style().is_modern() {
+            let sub_shape_r = if sp.glass_cache.is_none() && theme::ui_style().is_modern() {
                 let tok = ModernTokens::current(ThemeTarget::Shell);
                 ModernTokens::radius_px(tok.r_window, sg.width as i32, sg.height as i32, scale)
             } else {
@@ -1542,6 +1948,7 @@ fn menubar_menu_loop<'a>(
         let mut need_repaint = false;
         let mut need_sub_repaint = false;
         let mut need_host_expose = false;
+        let mut need_live_glass_check = false;
         loop {
             let ev = match conn.poll_for_event() {
                 Ok(Some(ev)) => ev,
@@ -1599,7 +2006,7 @@ fn menubar_menu_loop<'a>(
                             let nh = hit_row(ry - sy, sgeom).filter(|&i| sitems[i].is_selectable());
                             if nh != *shov {
                                 *shov = nh;
-                                render_menu_into_glass(
+                                render_menu_into_glass_cache(
                                     &mut sp.surf,
                                     text,
                                     icons,
@@ -1608,7 +2015,7 @@ fn menubar_menu_loop<'a>(
                                     *shov,
                                     scale,
                                     light_override,
-                                    sp.glass_bg.as_ref(),
+                                    sp.glass_cache.as_ref(),
                                 );
                                 let _ = sp.surf.present(conn, sp.win, sp.gc, depth);
                                 let _ = conn.flush();
@@ -1634,7 +2041,7 @@ fn menubar_menu_loop<'a>(
                         } else if let Some((ref mut sp, _, ref sitems, ref sgeom, _, _, ref mut shov)) = sub_popup {
                             if shov.is_some() {
                                 *shov = None;
-                                render_menu_into_glass(
+                                render_menu_into_glass_cache(
                                     &mut sp.surf,
                                     text,
                                     icons,
@@ -1643,7 +2050,7 @@ fn menubar_menu_loop<'a>(
                                     None,
                                     scale,
                                     light_override,
-                                    sp.glass_bg.as_ref(),
+                                    sp.glass_cache.as_ref(),
                                 );
                                 let _ = sp.surf.present(conn, sp.win, sp.gc, depth);
                                 let _ = conn.flush();
@@ -1714,7 +2121,7 @@ fn menubar_menu_loop<'a>(
                                 let idx = (start + step) % sitems.len();
                                 if sitems[idx].is_selectable() {
                                     *shov = Some(idx);
-                                    render_menu_into_glass(
+                                    render_menu_into_glass_cache(
                                     &mut sp.surf,
                                     text,
                                     icons,
@@ -1723,7 +2130,7 @@ fn menubar_menu_loop<'a>(
                                     *shov,
                                     scale,
                                     light_override,
-                                    sp.glass_bg.as_ref(),
+                                    sp.glass_cache.as_ref(),
                                 );
                                     let _ = sp.surf.present(conn, sp.win, sp.gc, depth);
                                     let _ = conn.flush();
@@ -1748,7 +2155,7 @@ fn menubar_menu_loop<'a>(
                                 let idx = (start + sitems.len() - step) % sitems.len();
                                 if sitems[idx].is_selectable() {
                                     *shov = Some(idx);
-                                    render_menu_into_glass(
+                                    render_menu_into_glass_cache(
                                     &mut sp.surf,
                                     text,
                                     icons,
@@ -1757,7 +2164,7 @@ fn menubar_menu_loop<'a>(
                                     *shov,
                                     scale,
                                     light_override,
-                                    sp.glass_bg.as_ref(),
+                                    sp.glass_cache.as_ref(),
                                 );
                                     let _ = sp.surf.present(conn, sp.win, sp.gc, depth);
                                     let _ = conn.flush();
@@ -1807,6 +2214,25 @@ fn menubar_menu_loop<'a>(
                     result = None;
                     break 'modal;
                 }
+                Event::PropertyNotify(pn) => {
+                    if pn.window == screen.root {
+                        if atom_fs_active != 0 && pn.atom == atom_fs_active {
+                            fullscreen_active = glass::is_fullscreen_active(conn, screen.root);
+                        } else if (atom_blur_seq != 0 && pn.atom == atom_blur_seq)
+                            || (atom_glass_gen != 0 && pn.atom == atom_glass_gen)
+                        {
+                            need_live_glass_check = true;
+                        }
+                    }
+                    let sub_win = sub_popup.as_ref().map(|(sp, ..)| sp.win);
+                    defer_if_non_menu(
+                        &Event::PropertyNotify(pn),
+                        popup.win,
+                        sub_win,
+                        on_host_event.is_none(),
+                        &mut deferred_events,
+                    );
+                }
                 other => {
                     let sub_win = sub_popup.as_ref().map(|(sp, ..)| sp.win);
                     defer_if_non_menu(
@@ -1829,7 +2255,7 @@ fn menubar_menu_loop<'a>(
             }
         }
         if need_repaint {
-            render_menu_into_glass(
+            render_menu_into_glass_cache(
                 &mut popup.surf,
                 text,
                 icons,
@@ -1838,14 +2264,14 @@ fn menubar_menu_loop<'a>(
                 hovered,
                 scale,
                 light_override,
-                popup.glass_bg.as_ref(),
+                popup.glass_cache.as_ref(),
             );
             let _ = popup.surf.present(conn, popup.win, popup.gc, depth);
             let _ = conn.flush();
         }
         if need_sub_repaint {
             if let Some((ref mut sp, _, ref sitems, ref sgeom, _, _, shov)) = sub_popup {
-                render_menu_into_glass(
+                render_menu_into_glass_cache(
                     &mut sp.surf,
                     text,
                     icons,
@@ -1854,7 +2280,7 @@ fn menubar_menu_loop<'a>(
                     shov,
                     scale,
                     light_override,
-                    sp.glass_bg.as_ref(),
+                    sp.glass_cache.as_ref(),
                 );
                 let _ = sp.surf.present(conn, sp.win, sp.gc, depth);
                 let _ = conn.flush();
@@ -1862,16 +2288,66 @@ fn menubar_menu_loop<'a>(
         }
         // A tick that came due while events were handled fires now; then sleep until the next
         // event or tick (a tick due on wake-up fires right after `poll` times out).
-        ticker.fire_if_due(Instant::now(), || {
+        let mut tick_fired = ticker.fire_if_due(Instant::now(), || {
             if let Some(cb) = on_host_event.as_deref_mut() {
                 cb(PopupHostEvent::Tick, text, icons);
             }
         });
-        poll_fd_then_tick(x11_fd, &mut ticker, deadline, || {
-            if let Some(cb) = on_host_event.as_deref_mut() {
-                cb(PopupHostEvent::Tick, text, icons);
+        if !tick_fired && !need_live_glass_check {
+            poll_fd_then_tick(x11_fd, &mut ticker, deadline, || {
+                tick_fired = true;
+                if let Some(cb) = on_host_event.as_deref_mut() {
+                    cb(PopupHostEvent::Tick, text, icons);
+                }
+            });
+        }
+        if (tick_fired || need_live_glass_check) && want_live_glass {
+            let gcfg = glass::current_config();
+            if glass::should_refresh_glass(gcfg.glass_enabled, fullscreen_active)
+                && gcfg.glass_live_wallpaper == glass::GlassLiveMode::Live144Hz
+            {
+                let mut refreshed = false;
+                if let Some(ref mut gc_cache) = popup.glass_cache {
+                    if gc_cache.refresh_from_live_shm(gcfg) {
+                        render_menu_into_glass_cache(
+                            &mut popup.surf,
+                            text,
+                            icons,
+                            items,
+                            &geom,
+                            hovered,
+                            scale,
+                            light_override,
+                            Some(gc_cache),
+                        );
+                        let _ = popup.surf.present(conn, popup.win, popup.gc, depth);
+                        refreshed = true;
+                    }
+                }
+                if let Some((ref mut sp, _, ref sitems, ref sgeom, _, _, shov)) = sub_popup {
+                    if let Some(ref mut sgc_cache) = sp.glass_cache {
+                        if sgc_cache.refresh_from_live_shm(gcfg) {
+                            render_menu_into_glass_cache(
+                                &mut sp.surf,
+                                text,
+                                icons,
+                                sitems,
+                                sgeom,
+                                shov,
+                                scale,
+                                light_override,
+                                Some(sgc_cache),
+                            );
+                            let _ = sp.surf.present(conn, sp.win, sp.gc, depth);
+                            refreshed = true;
+                        }
+                    }
+                }
+                if refreshed {
+                    let _ = conn.flush();
+                }
             }
-        });
+        }
     }
 
     // Click-through guard: if the menu closed on a ButtonPress (outside click),
@@ -1893,6 +2369,7 @@ fn menubar_menu_loop<'a>(
     // Explicitly tear down submenu + main popup BEFORE returning and immediately restore host window!
     drop(sub_popup);
     drop(popup);
+    drop(_root_prop_mask);
     replay_deferred_events(conn, deferred_events);
     if let Some(cb) = on_host_event {
         cb(PopupHostEvent::Expose, text, icons);
@@ -2186,5 +2663,368 @@ mod tests {
         assert!(!items[1].is_selectable());
         assert!(items[2].is_selectable());
         assert!(!items[3].is_selectable());
+    }
+
+    #[test]
+    fn test_context_menu_live_glass_hybrid_refresh_preserves_occlusion_and_zero_seam() {
+        let dir = std::env::temp_dir().join(format!("nfua-ctx-glass-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let shm_path = dir.join("desktop-live.shm");
+
+        let (scr_w, scr_h) = (640u32, 480u32);
+        let frame_a = vec![24u8; (scr_w as usize) * (scr_h as usize) * 4];
+        let mut frame_b = vec![0u8; (scr_w as usize) * (scr_h as usize) * 4];
+        for px in frame_b.as_chunks_mut::<4>().0 {
+            px[0] = 210; // B
+            px[1] = 235; // G
+            px[2] = 16;  // R
+            px[3] = 255;
+        }
+
+        let scale = 2.0f32;
+        let mut text = TextEngine::new(None).expect("TextEngine");
+        let mut icons = IconLoader::new();
+        let items = vec![
+            MenuItem::action("open", "Open"),
+            MenuItem::Separator,
+            MenuItem::action("props", "Properties"),
+        ];
+        let geom = measure_menu(&items, &mut text, scale);
+        let pad = glass::shadow_pad_px(scale, true, true);
+        let pr = glass::compute_padded_window_rect(120, 120, geom.width, geom.height, scr_w as i32, scr_h as i32, pad);
+
+        // Initial capture: left half Frame A desktop, right half opaque white window.
+        let split_lx = (pr.win_w / 2) as i32;
+        let mut init_bgra = vec![0u8; (pr.win_w as usize) * (pr.win_h as usize) * 4];
+        for y in 0..pr.win_h as i32 {
+            for x in 0..pr.win_w as i32 {
+                let o = ((y as usize) * (pr.win_w as usize) + (x as usize)) * 4;
+                if x < split_lx {
+                    init_bgra[o..o + 4].copy_from_slice(&[24, 24, 24, 255]);
+                } else {
+                    init_bgra[o..o + 4].copy_from_slice(&[255, 255, 255, 255]);
+                }
+            }
+        }
+        let cap = glass::BackdropCapture {
+            width: pr.win_w,
+            height: pr.win_h,
+            bgra: init_bgra,
+        };
+        let cfg = GlassConfig {
+            glass_enabled: true,
+            glass_strength: glass::GlassStrength::Balanced,
+            glass_live_wallpaper: glass::GlassLiveMode::Live144Hz,
+        };
+        let corner_r = glass::popup_corner_radius(true, geom.width as i32, geom.height as i32, scale);
+
+        let mut live_pub = glass::DesktopLivePublisher::at_path(shm_path.clone());
+        live_pub.publish(&frame_a, scr_w, scr_h, glass::DESKTOP_LIVE_FLAG_LIVE).unwrap();
+
+        let mut cache = glass::PopupGlassCache::new();
+        assert!(cache.prepare_card_with_context(
+            &cap,
+            pr.win_x,
+            pr.win_y,
+            pr.card_ox,
+            pr.card_oy,
+            geom.width,
+            geom.height,
+            corner_r,
+            scale,
+            false,
+            cfg,
+            true,
+            vec![[split_lx, 0, pr.win_w as i32, pr.win_h as i32]],
+        ));
+        cache.set_live_shm_path(shm_path);
+
+        live_pub.publish(&frame_b, scr_w, scr_h, glass::DESKTOP_LIVE_FLAG_LIVE).unwrap();
+        assert!(cache.refresh_from_live_shm(cfg));
+
+        let mut surf = ShmSurface::new_offscreen(pr.win_w, pr.win_h);
+        render_menu_into_glass_cache(
+            &mut surf,
+            &mut text,
+            &mut icons,
+            &items,
+            &geom,
+            Some(0),
+            scale,
+            Some(false),
+            Some(&cache),
+        );
+
+        let px_at = |x: u32, y: u32| -> (u8, u8, u8) {
+            let o = ((y * pr.win_w + x) * 4) as usize;
+            let p = surf.pixels();
+            (p[o + 2], p[o + 1], p[o])
+        };
+        assert_eq!(px_at(2, 0), (16, 235, 210), "left outer shadow_pad perimeter must match Frame B to 0 LSB");
+        assert_eq!(px_at(pr.win_w - 2, 0), (255, 255, 255), "right outer shadow_pad perimeter over occluded window must stay pure white");
+
+        live_pub.cleanup();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_submenu_glass_zero_parent_overlap_and_zero_ghost_switch_on_xvfb() {
+        use std::process::{Child, Command, Stdio};
+        use x11rb::protocol::xproto::{CreateGCAux, CreateWindowAux, ImageFormat, StackMode, WindowClass};
+
+        // SAFETY: `rlimit` is POD and `RLIMIT_CORE` is a standard POSIX resource limit.
+        unsafe {
+            let lim = libc::rlimit {
+                rlim_cur: 1,
+                rlim_max: 1,
+            };
+            let _ = libc::setrlimit(libc::RLIMIT_CORE, &lim);
+        }
+
+        struct XvfbGuard(Option<Child>);
+        impl Drop for XvfbGuard {
+            fn drop(&mut self) {
+                if let Some(mut ch) = self.0.take() {
+                    let _ = ch.kill();
+                    let _ = ch.wait();
+                }
+            }
+        }
+
+        let (scr_w, scr_h) = (1280u32, 720u32);
+        let mut guard = XvfbGuard(None);
+        let mut disp = String::new();
+        for d in 170..198 {
+            if !Path::new(&format!("/tmp/.X{d}-lock")).exists()
+                && !Path::new(&format!("/tmp/.X11-unix/X{d}")).exists()
+            {
+                if let Ok(ch) = Command::new("Xvfb")
+                    .args([
+                        &format!(":{d}"),
+                        "-screen",
+                        "0",
+                        &format!("{scr_w}x{scr_h}x24"),
+                        "-noreset",
+                    ])
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn()
+                {
+                    guard.0 = Some(ch);
+                    disp = format!(":{d}");
+                    break;
+                }
+            }
+        }
+        assert!(guard.0.is_some(), "failed to spawn hidden Xvfb >= :170");
+
+        let t_wait = Instant::now();
+        let (conn, screen_num) = loop {
+            if let Ok(c) = RustConnection::connect(Some(&disp)) {
+                break c;
+            }
+            assert!(
+                t_wait.elapsed() < Duration::from_secs(3),
+                "Xvfb {disp} failed to accept connections"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        let screen = &conn.setup().roots[screen_num];
+        let root = screen.root;
+        let depth = screen.root_depth;
+
+        let scale = 2.0f32;
+        let shadow_pad = glass::shadow_pad_px(scale, true, true);
+        let mut text = TextEngine::new(None).expect("TextEngine");
+        let items = vec![
+            MenuItem::submenu("Taskbar size", vec![MenuItem::action("s", "Small"), MenuItem::action("m", "Medium")]),
+            MenuItem::submenu("Icon position", vec![MenuItem::action("c", "Centered"), MenuItem::action("l", "Left"), MenuItem::action("r", "Right")]),
+        ];
+        let geom = measure_menu(&items, &mut text, scale);
+        let mx = 200i32;
+        let my = 160i32;
+
+        // 1. Check submenu geometry on BOTH right and left sides: padded window NEVER overlaps parent card!
+        let sg0 = measure_menu(
+            match &items[0] {
+                MenuItem::Submenu { items: s, .. } => s,
+                _ => unreachable!(),
+            },
+            &mut text,
+            scale,
+        );
+        let (sx_r, _, pr_r) = compute_submenu_window_rect(
+            mx,
+            my,
+            geom.width,
+            geom.row_rects[0].0,
+            sg0.width,
+            sg0.height,
+            scr_w as i32,
+            scr_h as i32,
+            scale,
+            shadow_pad,
+            true,
+        );
+        assert!(
+            pr_r.win_x >= mx + geom.width as i32,
+            "right-side submenu padded win_x={} must never overlap parent right edge {}",
+            pr_r.win_x,
+            mx + geom.width as i32
+        );
+        assert!(sx_r > mx + geom.width as i32, "right-side submenu card must start past parent right edge with gap");
+
+        let right_edge_mx = scr_w as i32 - geom.width as i32 - 20;
+        let (sx_l, _, pr_l) = compute_submenu_window_rect(
+            right_edge_mx,
+            my,
+            geom.width,
+            geom.row_rects[0].0,
+            sg0.width,
+            sg0.height,
+            scr_w as i32,
+            scr_h as i32,
+            scale,
+            shadow_pad,
+            true,
+        );
+        assert!(
+            pr_l.win_x + pr_l.win_w as i32 <= right_edge_mx,
+            "left-side submenu padded right edge {} must never overlap parent left edge {}",
+            pr_l.win_x + pr_l.win_w as i32,
+            right_edge_mx
+        );
+        assert!(sx_l + sg0.width as i32 <= right_edge_mx);
+
+        // 2. Paint a clean white background window (simulating Chrome) behind the submenu zone.
+        let bg_win = conn.generate_id().unwrap();
+        let bg_gc = conn.generate_id().unwrap();
+        conn.create_window(
+            depth,
+            bg_win,
+            root,
+            0,
+            0,
+            scr_w as u16,
+            scr_h as u16,
+            0,
+            WindowClass::INPUT_OUTPUT,
+            screen.root_visual,
+            &CreateWindowAux::new(),
+        )
+        .unwrap();
+        conn.create_gc(bg_gc, bg_win, &CreateGCAux::new().graphics_exposures(0))
+            .unwrap();
+        conn.map_window(bg_win).unwrap();
+        let white_row = vec![255u8; (scr_w as usize) * 4];
+        for y in 0..scr_h {
+            conn.put_image(
+                ImageFormat::Z_PIXMAP,
+                bg_win,
+                bg_gc,
+                scr_w as u16,
+                1,
+                0,
+                y as i16,
+                0,
+                depth,
+                &white_row,
+            )
+            .unwrap();
+        }
+        conn.sync().unwrap();
+
+        // Capture CleanSubmenuBackdrop BEFORE any submenu maps.
+        let clean = CleanSubmenuBackdrop::capture_for_menu(
+            &conn,
+            screen_num,
+            root,
+            &mut text,
+            &items,
+            &geom,
+            mx,
+            my,
+            scr_w as i32,
+            scr_h as i32,
+            scale,
+            shadow_pad,
+            true,
+        )
+        .expect("CleanSubmenuBackdrop");
+
+        // Map a bright RED "Submenu A corpse" window right over Submenu B's area (without repainting bg_win!),
+        // simulating an unrepainted X11 window ghost during fast submenu switching.
+        let (_, _, pr_b) = compute_submenu_window_rect(
+            mx,
+            my,
+            geom.width,
+            geom.row_rects[1].0,
+            sg0.width,
+            sg0.height,
+            scr_w as i32,
+            scr_h as i32,
+            scale,
+            shadow_pad,
+            true,
+        );
+        let ghost_win = conn.generate_id().unwrap();
+        let ghost_gc = conn.generate_id().unwrap();
+        conn.create_window(
+            depth,
+            ghost_win,
+            root,
+            pr_b.win_x as i16,
+            pr_b.win_y as i16,
+            pr_b.win_w as u16,
+            pr_b.win_h as u16,
+            0,
+            WindowClass::INPUT_OUTPUT,
+            screen.root_visual,
+            &CreateWindowAux::new().override_redirect(1),
+        )
+        .unwrap();
+        conn.create_gc(ghost_gc, ghost_win, &CreateGCAux::new().graphics_exposures(0))
+            .unwrap();
+        conn.map_window(ghost_win).unwrap();
+        conn.configure_window(ghost_win, &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE))
+            .unwrap();
+        let mut red_row = vec![0u8; (pr_b.win_w as usize) * 4];
+        for px in red_row.as_chunks_mut::<4>().0 {
+            px[0] = 0;   // B
+            px[1] = 0;   // G
+            px[2] = 255; // R
+            px[3] = 255;
+        }
+        for y in 0..pr_b.win_h {
+            conn.put_image(
+                ImageFormat::Z_PIXMAP,
+                ghost_win,
+                ghost_gc,
+                pr_b.win_w as u16,
+                1,
+                0,
+                y as i16,
+                0,
+                depth,
+                &red_row,
+            )
+            .unwrap();
+        }
+        conn.sync().unwrap();
+
+        // Cropping Submenu B from `clean` MUST return pure white (ZERO red ghost pixels from Submenu A)!
+        let (sub_b_cap, _) = clean.crop(pr_b).expect("crop Submenu B");
+        for (i, px) in sub_b_cap.bgra.as_chunks::<4>().0.iter().enumerate() {
+            assert_eq!(
+                (px[2], px[1], px[0]),
+                (255, 255, 255),
+                "Submenu B crop pixel {i} must contain ZERO ghost pixels from Submenu A"
+            );
+        }
+
+        let _ = conn.destroy_window(ghost_win);
+        let _ = conn.destroy_window(bg_win);
+        let _ = conn.sync();
     }
 }

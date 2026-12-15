@@ -17,9 +17,7 @@
 use crate::client::Client;
 use crate::frame::{self, Rgb, ShadowSpec};
 use crate::geom::Rect;
-use nfua_ui::math_ui::{
-    t91_edge_fade_factor, t91_edge_fade_px, t91_shadow_alpha,
-};
+use nfua_ui::math_ui::{t91_edge_fade_factor, t91_edge_fade_px};
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 use x11rb::connection::Connection;
@@ -76,6 +74,7 @@ pub struct MaskKey {
     pub inset_t: i32,
     pub inset_b: i32,
     pub r_milli: i32,
+    pub g2: bool,
     pub active: bool,
     pub scale_milli: i32,
 }
@@ -88,6 +87,7 @@ impl MaskKey {
             inset_t: spec.inset_t,
             inset_b: spec.inset_b,
             r_milli: (spec.r_f * 1000.0).round() as i32,
+            g2: spec.g2,
             active: spec.active,
             scale_milli: (spec.scale.max(1.0) * 1000.0).round() as i32,
         }
@@ -114,10 +114,12 @@ pub fn build_a8_strip_masks(spec: &ShadowSpec, pad8_bytes: usize) -> [A8MaskBuf;
     let wf = local_outer.w as f32;
     let hf = local_outer.h as f32;
     let rf = spec.r_f;
+    let g2 = spec.g2;
     let (pl, pr, pt, _pb) = spec.pads;
     let dy1_px = (p.dy1_lpx * spec.scale).ceil() as i32;
-    let corner_span_x = (rf.ceil() as i32 + 2).max(fade_px);
-    let corner_span_y = (rf.ceil() as i32 + dy1_px + 2).max(fade_px);
+    let corner_ext = frame::corner_patch_side_for_f(rf, g2).max(2);
+    let corner_span_x = corner_ext.max(fade_px);
+    let corner_span_y = (corner_ext + dy1_px).max(fade_px);
 
     let alloc = |r: Rect| -> A8MaskBuf {
         let w = r.w.max(1);
@@ -144,12 +146,32 @@ pub fn build_a8_strip_masks(spec: &ShadowSpec, pad8_bytes: usize) -> [A8MaskBuf;
             for (px, dst) in row[..left_2d_end as usize].iter_mut().enumerate() {
                 let pxi = px as i32;
                 let fade = t91_edge_fade_factor(py.min(pxi), fade_px);
-                let a = t91_shadow_alpha((gr.x + pxi) as f32 + 0.5, ly, wf, hf, rf, spec.scale, spec.active, fade);
+                let a = frame::t91_shadow_alpha_for(
+                    (gr.x + pxi) as f32 + 0.5,
+                    ly,
+                    wf,
+                    hf,
+                    rf,
+                    spec.scale,
+                    spec.active,
+                    fade,
+                    g2,
+                );
                 *dst = t91_mask_u8(a, pxi, py);
             }
             if py < pt {
                 let fade_y = t91_edge_fade_factor(py, fade_px);
-                let straight_a = t91_shadow_alpha(wf * 0.5, ly, wf, hf, rf, spec.scale, spec.active, fade_y);
+                let straight_a = frame::t91_shadow_alpha_for(
+                    wf * 0.5,
+                    ly,
+                    wf,
+                    hf,
+                    rf,
+                    spec.scale,
+                    spec.active,
+                    fade_y,
+                    g2,
+                );
                 if straight_a > 0.0005 {
                     let pat = [
                         t91_mask_u8(straight_a, 0, py),
@@ -165,7 +187,17 @@ pub fn build_a8_strip_masks(spec: &ShadowSpec, pad8_bytes: usize) -> [A8MaskBuf;
             for (off, dst) in row[right_2d_start as usize..gr.w as usize].iter_mut().enumerate() {
                 let pxi = right_2d_start + off as i32;
                 let fade = t91_edge_fade_factor(py.min(gr.w - 1 - pxi), fade_px);
-                let a = t91_shadow_alpha((gr.x + pxi) as f32 + 0.5, ly, wf, hf, rf, spec.scale, spec.active, fade);
+                let a = frame::t91_shadow_alpha_for(
+                    (gr.x + pxi) as f32 + 0.5,
+                    ly,
+                    wf,
+                    hf,
+                    rf,
+                    spec.scale,
+                    spec.active,
+                    fade,
+                    g2,
+                );
                 *dst = t91_mask_u8(a, pxi, py);
             }
         }
@@ -183,12 +215,32 @@ pub fn build_a8_strip_masks(spec: &ShadowSpec, pad8_bytes: usize) -> [A8MaskBuf;
             for (px, dst) in row[..left_2d_end as usize].iter_mut().enumerate() {
                 let pxi = px as i32;
                 let fade = t91_edge_fade_factor(dist_bot.min(pxi), fade_px);
-                let a = t91_shadow_alpha((gr.x + pxi) as f32 + 0.5, ly, wf, hf, rf, spec.scale, spec.active, fade);
+                let a = frame::t91_shadow_alpha_for(
+                    (gr.x + pxi) as f32 + 0.5,
+                    ly,
+                    wf,
+                    hf,
+                    rf,
+                    spec.scale,
+                    spec.active,
+                    fade,
+                    g2,
+                );
                 *dst = t91_mask_u8(a, pxi, py);
             }
             if py >= spec.inset_b {
                 let fade_y = t91_edge_fade_factor(dist_bot, fade_px);
-                let straight_a = t91_shadow_alpha(wf * 0.5, ly, wf, hf, rf, spec.scale, spec.active, fade_y);
+                let straight_a = frame::t91_shadow_alpha_for(
+                    wf * 0.5,
+                    ly,
+                    wf,
+                    hf,
+                    rf,
+                    spec.scale,
+                    spec.active,
+                    fade_y,
+                    g2,
+                );
                 if straight_a > 0.0005 {
                     let pat = [
                         t91_mask_u8(straight_a, 0, py),
@@ -204,7 +256,17 @@ pub fn build_a8_strip_masks(spec: &ShadowSpec, pad8_bytes: usize) -> [A8MaskBuf;
             for (off, dst) in row[right_2d_start as usize..gr.w as usize].iter_mut().enumerate() {
                 let pxi = right_2d_start + off as i32;
                 let fade = t91_edge_fade_factor(dist_bot.min(gr.w - 1 - pxi), fade_px);
-                let a = t91_shadow_alpha((gr.x + pxi) as f32 + 0.5, ly, wf, hf, rf, spec.scale, spec.active, fade);
+                let a = frame::t91_shadow_alpha_for(
+                    (gr.x + pxi) as f32 + 0.5,
+                    ly,
+                    wf,
+                    hf,
+                    rf,
+                    spec.scale,
+                    spec.active,
+                    fade,
+                    g2,
+                );
                 *dst = t91_mask_u8(a, pxi, py);
             }
         }
@@ -218,8 +280,17 @@ pub fn build_a8_strip_masks(spec: &ShadowSpec, pad8_bytes: usize) -> [A8MaskBuf;
         for px in 0..gr.w {
             let d_out = if is_left { px } else { gr.w - 1 - px };
             let fade = t91_edge_fade_factor(d_out, fade_px);
-            straight_alphas[px as usize] =
-                t91_shadow_alpha((gr.x + px) as f32 + 0.5, mid_y, wf, hf, rf, spec.scale, spec.active, fade);
+            straight_alphas[px as usize] = frame::t91_shadow_alpha_for(
+                (gr.x + px) as f32 + 0.5,
+                mid_y,
+                wf,
+                hf,
+                rf,
+                spec.scale,
+                spec.active,
+                fade,
+                g2,
+            );
         }
         let top_2d_end = (corner_span_y - spec.inset_t).clamp(0, gr.h);
         let bot_2d_start = (gr.h - (corner_span_y - spec.inset_b).max(0)).max(top_2d_end);
@@ -231,7 +302,17 @@ pub fn build_a8_strip_masks(spec: &ShadowSpec, pad8_bytes: usize) -> [A8MaskBuf;
                     let pxi = px as i32;
                     let d_out = if is_left { pxi } else { gr.w - 1 - pxi };
                     let fade = t91_edge_fade_factor(d_out, fade_px);
-                    let a = t91_shadow_alpha((gr.x + pxi) as f32 + 0.5, ly, wf, hf, rf, spec.scale, spec.active, fade);
+                    let a = frame::t91_shadow_alpha_for(
+                        (gr.x + pxi) as f32 + 0.5,
+                        ly,
+                        wf,
+                        hf,
+                        rf,
+                        spec.scale,
+                        spec.active,
+                        fade,
+                        g2,
+                    );
                     *dst = t91_mask_u8(a, pxi, py);
                 }
             } else {
@@ -316,6 +397,8 @@ struct HaloWindow {
     backing: [Option<StripSurface>; 4],
     bg_bound: [Pixmap; 4],
     dirty: [bool; 4],
+    pending_holes: [Vec<Rect>; 4],
+    applied_holes: [Vec<Rect>; 4],
 }
 
 impl Default for HaloWindow {
@@ -329,6 +412,8 @@ impl Default for HaloWindow {
             backing: [None, None, None, None],
             bg_bound: [x11rb::NONE; 4],
             dirty: [false; 4],
+            pending_holes: [Vec::new(), Vec::new(), Vec::new(), Vec::new()],
+            applied_holes: [Vec::new(), Vec::new(), Vec::new(), Vec::new()],
         }
     }
 }
@@ -435,6 +520,92 @@ enum DamageTarget {
     Underlay(Window),
 }
 
+/// Subtract `cut` from every rectangle in `rects` (preserving non-empty remainders).
+fn subtract_rect_from_slice(rects: &mut Vec<Rect>, cut: Rect) {
+    let mut next = Vec::with_capacity(rects.len() + 3);
+    for r in rects.drain(..) {
+        let Some(h) = r.intersect(cut) else {
+            next.push(r);
+            continue;
+        };
+        if h.y > r.y {
+            next.push(Rect::new(r.x, r.y, r.w, h.y - r.y));
+        }
+        if h.bottom() < r.bottom() {
+            next.push(Rect::new(r.x, h.bottom(), r.w, r.bottom() - h.bottom()));
+        }
+        if h.x > r.x {
+            next.push(Rect::new(r.x, h.y, h.x - r.x, h.h));
+        }
+        if h.right() < r.right() {
+            next.push(Rect::new(h.right(), h.y, r.right() - h.right(), h.h));
+        }
+    }
+    *rects = next;
+}
+
+/// Subtract all `holes` from `full`, returning the remaining visible bounding rectangles.
+pub fn subtract_rects(full: Rect, holes: &[Rect]) -> Vec<Rect> {
+    let mut kept = vec![full];
+    for &hole in holes {
+        if kept.is_empty() {
+            break;
+        }
+        subtract_rect_from_slice(&mut kept, hole);
+    }
+    kept
+}
+
+/// Apply strip bounding shape when unleased bypass holes exist, or clear to full rectangle when empty.
+fn apply_strip_holes(
+    conn: &RustConnection,
+    sw: Window,
+    geom: Rect,
+    pending: &[Rect],
+    applied: &mut Vec<Rect>,
+    force_reapply: bool,
+) {
+    if sw == x11rb::NONE {
+        return;
+    }
+    if !force_reapply && pending == applied.as_slice() {
+        return;
+    }
+    if pending.is_empty() {
+        if !applied.is_empty() {
+            let _ = shape::mask(conn, SO::SET, SK::BOUNDING, sw, 0, 0, x11rb::NONE);
+        }
+    } else {
+        let full = Rect::new(0, 0, geom.w.max(1), geom.h.max(1));
+        let kept = subtract_rects(full, pending);
+        let xrects: Vec<Rectangle> = kept
+            .into_iter()
+            .map(|r| Rectangle {
+                x: r.x as i16,
+                y: r.y as i16,
+                width: r.w.max(1) as u16,
+                height: r.h.max(1) as u16,
+            })
+            .collect();
+        let _ = shape::rectangles(conn, SO::SET, SK::BOUNDING, ClipOrdering::UNSORTED, sw, 0, 0, &xrects);
+    }
+    applied.clear();
+    applied.extend_from_slice(pending);
+}
+
+/// Unified lower-window underlay eligibility predicate shared between `reconcile_underlays` and
+/// `compose_rect_into`.
+#[inline]
+pub fn is_underlay_eligible(c: &Client, monitors: &[Rect]) -> bool {
+    c.shown
+        && c.client_mapped
+        && !c.state.hidden
+        && c.kind != crate::client::WinType::Desktop
+        && !c.state.fullscreen
+        && !c.bypass
+        && !crate::wm::is_borderless_fullscreen_on(c, monitors)
+}
+
 /// Pure overlap predicate: true when `b` should be leased as a clean GPU underlay for upper
 /// shadow-bearing windows. `A` (topmost) is never leased for its own shadow.
 #[inline]
@@ -508,7 +679,9 @@ pub struct HaloEngine {
     desktop_probe_failed: bool,
     underlays: HashMap<Window, UnderlayEntry>,
     damage_map: HashMap<u32, DamageTarget>,
+    pending_damage_ids: HashSet<u32>,
 
+    strip_scratch: Option<StripSurface>,
     corner_scratch: Option<StripSurface>,
 
     halo_epoch: u64,
@@ -629,6 +802,8 @@ impl HaloEngine {
             desktop_probe_failed: false,
             underlays: HashMap::new(),
             damage_map: HashMap::new(),
+            pending_damage_ids: HashSet::new(),
+            strip_scratch: None,
             corner_scratch: None,
             halo_epoch: 0,
             fullscreen_suspended: false,
@@ -748,6 +923,9 @@ impl HaloEngine {
                 }
             }
             self.release_all_leases(conn);
+            if let Some(ss) = self.strip_scratch.take() {
+                ss.free(conn);
+            }
             if let Some(cs) = self.corner_scratch.take() {
                 cs.free(conn);
             }
@@ -760,6 +938,7 @@ impl HaloEngine {
     }
 
     fn release_all_leases(&mut self, conn: &RustConnection) {
+        self.pending_damage_ids.clear();
         self.damage_map.clear();
         for (_, u) in self.underlays.drain() {
             u.release(conn);
@@ -772,6 +951,7 @@ impl HaloEngine {
     /// Release all GPU resources for `win` when unmanaged.
     pub fn remove_window(&mut self, conn: &RustConnection, win: Window) {
         if let Some(u) = self.underlays.remove(&win) {
+            self.pending_damage_ids.remove(&u.damage);
             self.damage_map.remove(&u.damage);
             u.release(conn);
         }
@@ -782,6 +962,7 @@ impl HaloEngine {
         if let Some(DesktopSource::Clients(list)) = &mut self.desktop {
             if let Some(idx) = list.iter().position(|d| d.win == win) {
                 let lease = list.swap_remove(idx);
+                self.pending_damage_ids.remove(&lease.damage);
                 self.damage_map.remove(&lease.damage);
                 lease.release(conn);
                 removed_desktop = true;
@@ -829,16 +1010,17 @@ impl HaloEngine {
         }
     }
 
-    /// Mark all upper windows' shadow strips intersecting `area` as dirty.
+    /// Mark all upper windows' shadow strips intersecting `area` as dirty. Returns `true` if any
+    /// strip was marked dirty.
     pub fn mark_overlapping_dirty(
         &mut self,
         area: Rect,
         skip_win: Option<Window>,
         stacked: &[Window],
         min_pos: Option<usize>,
-    ) {
+    ) -> bool {
         if self.fullscreen_suspended || !self.enabled {
-            return;
+            return false;
         }
         let mut any = false;
         for (&win, hw) in &mut self.windows {
@@ -861,6 +1043,7 @@ impl HaloEngine {
         if any {
             self.arm_flush();
         }
+        any
     }
 
     pub fn mark_all_dirty(&mut self) {
@@ -894,6 +1077,8 @@ impl HaloEngine {
     }
 
     /// Handle an incoming X11 `DamageNotify` event. Returns `true` if consumed by the halo engine.
+    /// Defers `damage::subtract` into `flush_dirty` so XDamage coalesces to at most 1 notify per
+    /// VBlank under continuous 144 Hz video/animation (`0/s` at idle).
     pub fn on_damage(
         &mut self,
         conn: &RustConnection,
@@ -906,11 +1091,11 @@ impl HaloEngine {
         let Some(&target) = self.damage_map.get(&damage_id) else {
             return false;
         };
-        let _ = damage::subtract(conn, damage_id, x11rb::NONE, x11rb::NONE);
         if self.fullscreen_suspended || !self.enabled {
+            let _ = damage::subtract(conn, damage_id, x11rb::NONE, x11rb::NONE);
             return true;
         }
-        match target {
+        let hit_any = match target {
             DamageTarget::Desktop(d_win) => {
                 let d_rect = match &self.desktop {
                     Some(DesktopSource::Clients(list)) => list
@@ -930,7 +1115,7 @@ impl HaloEngine {
                 } else {
                     d_rect
                 };
-                self.mark_overlapping_dirty(hit, None, stacked, None);
+                self.mark_overlapping_dirty(hit, None, stacked, None)
             }
             DamageTarget::Underlay(b_win) => {
                 let b_pos = stacked.iter().position(|&w| w == b_win);
@@ -949,9 +1134,16 @@ impl HaloEngine {
                     } else {
                         outer
                     };
-                    self.mark_overlapping_dirty(hit, Some(b_win), stacked, b_pos);
+                    self.mark_overlapping_dirty(hit, Some(b_win), stacked, b_pos)
+                } else {
+                    false
                 }
             }
+        };
+        if hit_any {
+            self.pending_damage_ids.insert(damage_id);
+        } else {
+            let _ = damage::subtract(conn, damage_id, x11rb::NONE, x11rb::NONE);
         }
         true
     }
@@ -982,6 +1174,7 @@ impl HaloEngine {
                 || old.inset_t != spec.inset_t
                 || old.inset_b != spec.inset_b
                 || (old.r_f - spec.r_f).abs() > 0.01
+                || old.g2 != spec.g2
                 || old.active != spec.active
                 || (old.scale - spec.scale).abs() > 0.001
         });
@@ -1122,6 +1315,14 @@ impl HaloEngine {
                     hw.bg_bound[i] = back.pixmap;
                 }
             }
+            apply_strip_holes(
+                conn,
+                sw,
+                geoms[i],
+                &hw.pending_holes[i],
+                &mut hw.applied_holes[i],
+                !was_shown || configure_geom,
+            );
             if !was_shown {
                 let _ = conn.map_window(sw);
             }
@@ -1152,24 +1353,38 @@ impl HaloEngine {
 
     /// Flush all pending dirty strips (from underlay `DamageNotify` or stack/visibility changes)
     /// when `now >= flush_due` (or unconditionally if `force` is true).
-    pub fn flush_dirty(
+    /// Returns the list of windows whose strips were updated.
+    pub fn flush_dirty_with_wins(
         &mut self,
         conn: &RustConnection,
         now: Instant,
         force: bool,
         scene: HaloScene<'_>,
-    ) -> bool {
+    ) -> Vec<Window> {
         if !self.enabled || self.fullscreen_suspended {
             self.flush_due = None;
-            return false;
+            return Vec::new();
         }
-        let Some(due) = self.flush_due else {
-            return false;
-        };
-        if !force && due > now {
-            return false;
+        if !force {
+            let Some(due) = self.flush_due else {
+                return Vec::new();
+            };
+            if due > now {
+                return Vec::new();
+            }
         }
         self.flush_due = None;
+
+        // P5: Coalesced damage subtraction right before recomposing dirty strips.
+        if !self.pending_damage_ids.is_empty() {
+            let ids: Vec<u32> = self.pending_damage_ids.drain().collect();
+            for dmg_id in ids {
+                if self.damage_map.contains_key(&dmg_id) {
+                    let _ = damage::subtract(conn, dmg_id, x11rb::NONE, x11rb::NONE);
+                }
+            }
+        }
+
         let dirty_wins: Vec<Window> = self
             .windows
             .iter()
@@ -1177,24 +1392,35 @@ impl HaloEngine {
             .collect();
         if dirty_wins.is_empty() {
             self.reconcile_underlays(conn, scene.clients, scene.stacked, scene.monitors, None);
-            return false;
+            return Vec::new();
         }
 
         self.reconcile_underlays(conn, scene.clients, scene.stacked, scene.monitors, None);
         if self.ensure_shared_resources(conn).is_err() {
-            return false;
+            self.flush_due = Some(now + self.frame_period);
+            return Vec::new();
         }
 
-        let mut flushed = false;
+        let mut flushed_wins = Vec::new();
+        let mut any_err = false;
         for win in dirty_wins {
             if self.compose_dirty_strips(conn, win, scene).is_ok() {
                 if let Some(hw) = self.windows.get_mut(&win) {
                     if hw.shown {
+                        let mut win_flushed = false;
                         for i in 0..4 {
                             let sw = hw.strips[i];
                             if sw != x11rb::NONE && hw.dirty[i] {
+                                let g = hw.geoms[i];
+                                apply_strip_holes(
+                                    conn,
+                                    sw,
+                                    g,
+                                    &hw.pending_holes[i],
+                                    &mut hw.applied_holes[i],
+                                    false,
+                                );
                                 if let (Some(ref back), Some(gc)) = (&hw.backing[i], self.gc24) {
-                                    let g = hw.geoms[i];
                                     let _ = conn.copy_area(
                                         back.pixmap,
                                         sw,
@@ -1206,19 +1432,37 @@ impl HaloEngine {
                                         g.w.max(1) as u16,
                                         g.h.max(1) as u16,
                                     );
-                                    flushed = true;
+                                    win_flushed = true;
                                 }
                                 hw.dirty[i] = false;
                             }
                         }
+                        if win_flushed {
+                            flushed_wins.push(win);
+                        }
                     }
                 }
+            } else {
+                any_err = true;
             }
         }
-        if flushed {
+        if any_err {
+            self.flush_due = Some(now + self.frame_period);
+        }
+        if !flushed_wins.is_empty() {
             self.last_flush_at = Some(now);
         }
-        flushed
+        flushed_wins
+    }
+
+    pub fn flush_dirty(
+        &mut self,
+        conn: &RustConnection,
+        now: Instant,
+        force: bool,
+        scene: HaloScene<'_>,
+    ) -> bool {
+        !self.flush_dirty_with_wins(conn, now, force, scene).is_empty()
     }
 
     /// Reconcile `UnderlayPool` after stack order or visibility changed without moving a frame.
@@ -1352,6 +1596,9 @@ impl HaloEngine {
         }
         for (_, m) in self.masks.drain() {
             m.free(conn);
+        }
+        if let Some(ss) = self.strip_scratch.take() {
+            ss.free(conn);
         }
         if let Some(cs) = self.corner_scratch.take() {
             cs.free(conn);
@@ -1519,12 +1766,14 @@ impl HaloEngine {
         // which holds 0 redirects and 0 damage watches).
         if upper_halos.is_empty() && extra_halo.is_none() {
             for (_, u) in self.underlays.drain() {
+                self.pending_damage_ids.remove(&u.damage);
                 self.damage_map.remove(&u.damage);
                 u.release(conn);
             }
             if matches!(self.desktop, Some(DesktopSource::Clients(_))) {
                 if let Some(DesktopSource::Clients(list)) = self.desktop.take() {
                     for lease in list {
+                        self.pending_damage_ids.remove(&lease.damage);
                         self.damage_map.remove(&lease.damage);
                         lease.release(conn);
                     }
@@ -1538,12 +1787,7 @@ impl HaloEngine {
         let mut needed: HashSet<Window> = HashSet::new();
         for (b_pos, &b_win) in stacked.iter().enumerate() {
             let Some(c) = clients.get(&b_win) else { continue };
-            let b_eligible = c.shown
-                && c.client_mapped
-                && c.kind != crate::client::WinType::Desktop
-                && !c.state.fullscreen
-                && !c.bypass
-                && !crate::wm::is_borderless_fullscreen_on(c, monitors);
+            let b_eligible = is_underlay_eligible(c, monitors);
             if underlay_needed_by_any(b_win, c.outer, b_eligible, b_pos, &upper_halos) {
                 needed.insert(b_win);
             }
@@ -1557,6 +1801,7 @@ impl HaloEngine {
             .collect();
         for w in stale {
             if let Some(u) = self.underlays.remove(&w) {
+                self.pending_damage_ids.remove(&u.damage);
                 self.damage_map.remove(&u.damage);
                 u.release(conn);
             }
@@ -1627,6 +1872,14 @@ impl HaloEngine {
                 None
             };
             self.damage_map.insert(dmg, DamageTarget::Underlay(b_win));
+            // P1: Trigger a clean repaint of any previously-occluded region into B's backing pixmap.
+            let _ = conn.clear_area(true, c.win, 0, 0, 0, 0);
+            if c.extents != crate::geom::Extents::NONE {
+                let _ = conn.clear_area(false, c.frame, 0, 0, 0, 0);
+                if c.title != x11rb::NONE {
+                    let _ = conn.clear_area(true, c.title, 0, 0, 0, 0);
+                }
+            }
             self.underlays.insert(
                 b_win,
                 UnderlayEntry {
@@ -1674,6 +1927,7 @@ impl HaloEngine {
                     updated.rect = rect;
                     kept.push(updated);
                 } else {
+                    self.pending_damage_ids.remove(&lease.damage);
                     self.damage_map.remove(&lease.damage);
                     lease.release(conn);
                 }
@@ -1730,6 +1984,7 @@ impl HaloEngine {
         if matches!(self.desktop, Some(DesktopSource::Clients(_))) {
             if let Some(DesktopSource::Clients(list)) = self.desktop.take() {
                 for lease in list {
+                    self.pending_damage_ids.remove(&lease.damage);
                     self.damage_map.remove(&lease.damage);
                     lease.release(conn);
                 }
@@ -1741,7 +1996,8 @@ impl HaloEngine {
             return;
         }
 
-        // Fallback 1: root wallpaper Pixmap property (_XROOTPMAP_ID / ESETROOT_PMAP_ID).
+        // Fallback 1: validated root wallpaper Pixmap property (_XROOTPMAP_ID / ESETROOT_PMAP_ID).
+        // P3: Never snapshot root with windows on it; fall back cleanly to solid theme background.
         for atom in [self.atom_xrootpmap, self.atom_esetroot] {
             if atom == 0 {
                 continue;
@@ -1770,6 +2026,7 @@ impl HaloEngine {
                                         });
                                         return;
                                     }
+                                    let _ = render::free_picture(conn, pic);
                                 }
                             }
                         }
@@ -1778,95 +2035,7 @@ impl HaloEngine {
             }
         }
 
-        // Fallback 2: off-screen ParentRelative + Composite::MANUAL probe window (0 GetImage!).
-        if let Some(src) = self.create_root_probe(conn) {
-            self.desktop = Some(src);
-        } else {
-            self.desktop_probe_failed = true;
-        }
-    }
-
-    fn create_root_probe(&mut self, conn: &RustConnection) -> Option<DesktopSource> {
-        let _ = self.ensure_shared_resources(conn);
-        let gc = self.gc24?;
-        let w = self.screen_rect.w.max(1) as u16;
-        let h = self.screen_rect.h.max(1) as u16;
-        let win = conn.generate_id().ok()?;
-        let aux = CreateWindowAux::new()
-            .override_redirect(1u32)
-            .background_pixmap(BackPixmap::PARENT_RELATIVE)
-            .event_mask(EventMask::NO_EVENT);
-        conn.create_window(
-            x11rb::COPY_DEPTH_FROM_PARENT,
-            win,
-            self.root,
-            0,
-            0,
-            w,
-            h,
-            0,
-            WindowClass::INPUT_OUTPUT,
-            x11rb::COPY_FROM_PARENT,
-            &aux,
-        )
-        .ok()?;
-        let _ = shape::rectangles(conn, SO::SET, SK::INPUT, ClipOrdering::UNSORTED, win, 0, 0, &[]);
-        // Stack at the very bottom of root (no sibling) so the temporary probe window can NEVER
-        // obscure any client frame or emit VisibilityNotify(FULLY_OBSCURED) feedback loops.
-        let _ = conn.configure_window(
-            win,
-            &ConfigureWindowAux::new().stack_mode(StackMode::BELOW),
-        );
-        if composite::redirect_window(conn, win, CompositeRedirect::MANUAL).is_err() {
-            let _ = conn.destroy_window(win);
-            return None;
-        }
-        let _ = conn.map_window(win);
-        let _ = conn.clear_area(false, win, 0, 0, 0, 0);
-        let Ok(named_pm) = conn.generate_id() else {
-            let _ = composite::unredirect_window(conn, win, CompositeRedirect::MANUAL);
-            let _ = conn.destroy_window(win);
-            return None;
-        };
-        if composite::name_window_pixmap(conn, win, named_pm)
-            .ok()
-            .and_then(|c| c.check().ok())
-            .is_none()
-        {
-            let _ = composite::unredirect_window(conn, win, CompositeRedirect::MANUAL);
-            let _ = conn.destroy_window(win);
-            return None;
-        }
-        let Ok(own_pm) = conn.generate_id() else {
-            let _ = conn.free_pixmap(named_pm);
-            let _ = composite::unredirect_window(conn, win, CompositeRedirect::MANUAL);
-            let _ = conn.destroy_window(win);
-            return None;
-        };
-        if conn.create_pixmap(self.root_depth, own_pm, self.root, w, h).is_err() {
-            let _ = conn.free_pixmap(named_pm);
-            let _ = composite::unredirect_window(conn, win, CompositeRedirect::MANUAL);
-            let _ = conn.destroy_window(win);
-            return None;
-        }
-        let _ = conn.copy_area(named_pm, own_pm, gc, 0, 0, 0, 0, w, h);
-        let _ = conn.free_pixmap(named_pm);
-        let _ = composite::unredirect_window(conn, win, CompositeRedirect::MANUAL);
-        let _ = conn.destroy_window(win);
-
-        let Ok(pic) = conn.generate_id() else {
-            let _ = conn.free_pixmap(own_pm);
-            return None;
-        };
-        if render::create_picture(conn, pic, own_pm, self.rgb24_format, &CreatePictureAux::new()).is_err() {
-            let _ = conn.free_pixmap(own_pm);
-            return None;
-        }
-        Some(DesktopSource::RootPixmap {
-            owned_pixmap: Some(own_pm),
-            pic,
-            rect: Rect::new(0, 0, i32::from(w), i32::from(h)),
-        })
+        self.desktop_probe_failed = true;
     }
 
     fn ensure_lower_masks(&mut self, conn: &RustConnection, stacked: &[Window], limit: usize) {
@@ -1912,31 +2081,78 @@ impl HaloEngine {
         };
         let a_mask_pics = mask_entry.pics;
         let black_pic = self.black_pic.ok_or_else(|| "missing black_pic".to_string())?;
-        let Some(hw) = self.windows.get(&win) else {
-            return Ok(());
+        let gc24 = self.gc24.ok_or_else(|| "missing gc24".to_string())?;
+        let (dirty, geoms, back_pms, max_w, max_h) = {
+            let Some(hw) = self.windows.get(&win) else {
+                return Ok(());
+            };
+            let mut mw = 1i32;
+            let mut mh = 1i32;
+            for (i, g) in hw.geoms.iter().enumerate() {
+                if hw.dirty[i] {
+                    mw = mw.max(g.w.max(1));
+                    mh = mh.max(g.h.max(1));
+                }
+            }
+            (
+                hw.dirty,
+                hw.geoms,
+                [
+                    hw.backing[0].as_ref().map(|b| b.pixmap),
+                    hw.backing[1].as_ref().map(|b| b.pixmap),
+                    hw.backing[2].as_ref().map(|b| b.pixmap),
+                    hw.backing[3].as_ref().map(|b| b.pixmap),
+                ],
+                mw,
+                mh,
+            )
         };
-        let dirty = hw.dirty;
-        let geoms = hw.geoms;
-        let back_pics = [
-            hw.backing[0].as_ref().map(|b| b.pic),
-            hw.backing[1].as_ref().map(|b| b.pic),
-            hw.backing[2].as_ref().map(|b| b.pic),
-            hw.backing[3].as_ref().map(|b| b.pic),
-        ];
+        if !dirty.iter().any(|&d| d) {
+            return Ok(());
+        }
 
+        let need_scratch = self
+            .strip_scratch
+            .as_ref()
+            .is_none_or(|s| s.cap_w < max_w || s.cap_h < max_h);
+        if need_scratch {
+            if let Some(old) = self.strip_scratch.take() {
+                old.free(conn);
+            }
+            self.strip_scratch = Some(StripSurface::create(
+                conn,
+                self.root,
+                self.root_depth,
+                self.rgb24_format,
+                max_w,
+                max_h,
+            )?);
+        }
+        let (scratch_pm, scratch_pic) = {
+            let s = self
+                .strip_scratch
+                .as_ref()
+                .ok_or_else(|| "missing strip_scratch".to_string())?;
+            (s.pixmap, s.pic)
+        };
+
+        let mut new_holes: [Option<Vec<Rect>>; 4] = [None, None, None, None];
         for i in 0..4 {
             if !dirty[i] {
                 continue;
             }
-            let Some(dst_pic) = back_pics[i] else { continue };
+            let Some(dst_pm) = back_pms[i] else { continue };
             let g = geoms[i];
-            self.compose_rect_into(conn, dst_pic, (0, 0), g, (win, win_pos), scene);
-            let _ = render::composite(
+            // P4: Compose 100% offscreen into strip_scratch before a single atomic CopyArea into
+            // hw.backing[i] (which is bound as background_pixmap), preventing mid-compose Expose
+            // from ever flashing unshadowed/partial pixels.
+            let holes = self.compose_rect_into(conn, scratch_pic, (0, 0), g, (win, win_pos), scene);
+            render::composite(
                 conn,
                 PictOp::OVER,
                 black_pic,
                 a_mask_pics[i],
-                dst_pic,
+                scratch_pic,
                 0,
                 0,
                 0,
@@ -1945,8 +2161,29 @@ impl HaloEngine {
                 0,
                 g.w.max(1) as u16,
                 g.h.max(1) as u16,
-            );
+            )
+            .map_err(|e| format!("halo mask composite: {e}"))?;
+            conn.copy_area(
+                scratch_pm,
+                dst_pm,
+                gc24,
+                0,
+                0,
+                0,
+                0,
+                g.w.max(1) as u16,
+                g.h.max(1) as u16,
+            )
+            .map_err(|e| format!("halo scratch blit: {e}"))?;
+            new_holes[i] = Some(holes);
             self.compose_count += 1;
+        }
+        if let Some(hw) = self.windows.get_mut(&win) {
+            for (i, slot) in new_holes.into_iter().enumerate() {
+                if let Some(h) = slot {
+                    hw.pending_holes[i] = h;
+                }
+            }
         }
         Ok(())
     }
@@ -1959,11 +2196,12 @@ impl HaloEngine {
         screen_rect: Rect,
         upper: (Window, Option<usize>),
         scene: HaloScene<'_>,
-    ) {
+    ) -> Vec<Rect> {
         let (dst_off_x, dst_off_y) = dst_off;
         let (upper_win, upper_pos) = upper;
         let (clients, stacked, fallback_bg) = (scene.clients, scene.stacked, scene.fallback_bg);
-        let Some(black_pic) = self.black_pic else { return };
+        let mut holes: Vec<Rect> = Vec::new();
+        let Some(black_pic) = self.black_pic else { return holes };
         let fill_color = Color {
             red: u16::from(fallback_bg.0) * 257,
             green: u16::from(fallback_bg.1) * 257,
@@ -2040,14 +2278,14 @@ impl HaloEngine {
         }
 
         let Some(limit) = upper_pos else {
-            return;
+            return holes;
         };
         for &b_win in &stacked[..limit] {
             if b_win == upper_win {
                 continue;
             }
             let Some(bc) = clients.get(&b_win) else { continue };
-            if !bc.shown || !bc.client_mapped || bc.kind == crate::client::WinType::Desktop {
+            if !bc.shown || !bc.client_mapped || bc.state.hidden || bc.kind == crate::client::WinType::Desktop {
                 continue;
             }
 
@@ -2082,10 +2320,18 @@ impl HaloEngine {
             }
 
             // (b) B's frame content clipped to B's exact bounding shape (if rounded/shaped).
+            // P2: If B is unleased/bypass/unmanaged, record the strip-local intersection so it is
+            // XShape-subtracted from the strip instead of letting deeper windows bleed through B.
             if let Some(inter) = bc.outer.intersect(screen_rect) {
+                let local_inter = Rect::new(
+                    inter.x - screen_rect.x,
+                    inter.y - screen_rect.y,
+                    inter.w,
+                    inter.h,
+                );
                 if let Some(u) = self.underlays.get(&b_win) {
-                    let dx = (dst_off_x + (inter.x - screen_rect.x)) as i16;
-                    let dy = (dst_off_y + (inter.y - screen_rect.y)) as i16;
+                    let dx = (dst_off_x + local_inter.x) as i16;
+                    let dy = (dst_off_y + local_inter.y) as i16;
                     let sx = (inter.x - bc.outer.x) as i16;
                     let sy = (inter.y - bc.outer.y) as i16;
                     if let Some(reg) = u.shape_region {
@@ -2128,10 +2374,16 @@ impl HaloEngine {
                             inter.w as u16,
                             inter.h as u16,
                         );
+                        if !holes.is_empty() {
+                            subtract_rect_from_slice(&mut holes, local_inter);
+                        }
                     }
+                } else {
+                    holes.push(local_inter);
                 }
             }
         }
+        holes
     }
 }
 
@@ -2159,7 +2411,7 @@ pub fn xrender_over_black_a8(bg: Rgb, a8: u8) -> Rgb {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use nfua_ui::math_ui::{t91_apply_shadow_rgb, t91_shadow_pads};
+    use nfua_ui::math_ui::{t91_apply_shadow_rgb, t91_shadow_alpha, t91_shadow_pads};
 
     #[test]
     fn t91_a8_masks_match_math_ui_within_1_lsb_and_hit_zero_at_outer_edges() {
@@ -2174,6 +2426,7 @@ mod tests {
                 inset_t: patch.min(outer.h / 2 - 1),
                 inset_b: patch.min(outer.h / 2 - 1),
                 r_f,
+                g2: false,
                 active: true,
                 scale,
             };
@@ -2244,6 +2497,7 @@ mod tests {
             inset_t: 48,
             inset_b: 48,
             r_f: 47.2,
+            g2: false,
             active: true,
             scale: 2.0,
         });
@@ -2253,10 +2507,21 @@ mod tests {
             inset_t: 48,
             inset_b: 48,
             r_f: 47.2,
+            g2: false,
             active: true,
             scale: 2.0,
         });
         assert_eq!(k1, k2, "pure translation must reuse the exact same A8 masks");
+    }
+
+    #[test]
+    fn g2_patch_side_and_hole_subtraction_match_spec() {
+        assert_eq!(frame::corner_patch_side_for_f(23.6 * 2.0, true), 77);
+        let full = Rect::new(0, 0, 100, 40);
+        let hole = Rect::new(20, 0, 50, 40);
+        let kept = subtract_rects(full, &[hole]);
+        assert_eq!(kept, vec![Rect::new(0, 0, 20, 40), Rect::new(70, 0, 30, 40)]);
+        assert!(subtract_rects(full, &[full]).is_empty());
     }
 
     #[test]

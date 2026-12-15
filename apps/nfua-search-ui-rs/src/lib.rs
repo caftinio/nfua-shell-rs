@@ -316,6 +316,92 @@ struct BoxState {
     monitor: [i32; 4],
 }
 
+const GLASS_LIVE_REFRESH_INTERVAL: Duration = Duration::from_millis(33);
+
+#[derive(Debug, Clone)]
+struct LiveGlassCoalescer {
+    cfg: glass::GlassConfig,
+    backdrop_dirty: bool,
+    config_dirty: bool,
+    last_refresh: Option<Instant>,
+}
+
+impl LiveGlassCoalescer {
+    fn new(cfg: glass::GlassConfig) -> Self {
+        Self {
+            cfg,
+            backdrop_dirty: false,
+            config_dirty: false,
+            last_refresh: None,
+        }
+    }
+
+    fn sync_config(&mut self, cfg: glass::GlassConfig) {
+        self.cfg = cfg;
+        self.config_dirty = false;
+    }
+
+    fn mark_refreshed_now(&mut self, now: Instant) {
+        self.backdrop_dirty = false;
+        self.last_refresh = Some(now);
+    }
+
+    fn reset_on_hide(&mut self) {
+        self.backdrop_dirty = false;
+        self.config_dirty = false;
+        self.last_refresh = None;
+    }
+
+    /// Coalesce `_NFUA_GLASS_BACKDROP_GEN` / `_NFUA_WALLPAPER_BLUR_SEQ` with 0 I/O and 0 paints.
+    fn on_property_notify(&mut self, is_glass_gen: bool, is_blur_seq: bool) {
+        if is_glass_gen {
+            self.config_dirty = true;
+            self.backdrop_dirty = true;
+        } else if is_blur_seq {
+            self.backdrop_dirty = true;
+        }
+    }
+
+    fn poll_timeout_ms(&self, visible: bool, active: bool, now: Instant) -> Option<libc::c_int> {
+        if !visible || !active || !self.backdrop_dirty {
+            return None;
+        }
+        let rem = match self.last_refresh {
+            None => Duration::ZERO,
+            Some(last) => GLASS_LIVE_REFRESH_INTERVAL.saturating_sub(now.saturating_duration_since(last)),
+        };
+        Some(rem.as_millis().clamp(1, 33) as libc::c_int)
+    }
+
+    fn take_due_refresh(
+        &mut self,
+        visible: bool,
+        active: bool,
+        fullscreen_active: bool,
+        now: Instant,
+    ) -> bool {
+        if !visible || !active || !self.backdrop_dirty {
+            return false;
+        }
+        if self.config_dirty {
+            self.cfg = glass::current_config();
+            self.config_dirty = false;
+        }
+        if !glass::should_refresh_glass(self.cfg.glass_enabled, fullscreen_active) {
+            self.backdrop_dirty = false;
+            return false;
+        }
+        if let Some(last) = self.last_refresh {
+            if now.saturating_duration_since(last) < GLASS_LIVE_REFRESH_INTERVAL {
+                return false;
+            }
+        }
+        self.backdrop_dirty = false;
+        self.last_refresh = Some(now);
+        true
+    }
+}
+
 struct FlyoutApp {
     cfg: UiConfig,
     scr_w: i32,
@@ -390,6 +476,7 @@ struct FlyoutApp {
     // Subsystems
     theme_cache: ThemeCache,
     glass_cache: PopupGlassCache,
+    glass_coalescer: LiveGlassCoalescer,
     card_surface: Option<ShmSurface>,
     theme_file_sig: Option<common_cfg::FileSig>,
     locale_file_sig: Option<common_cfg::FileSig>,
@@ -469,6 +556,7 @@ impl FlyoutApp {
             query_ms: 0.0,
             theme_cache: ThemeCache::new(),
             glass_cache: PopupGlassCache::new(),
+            glass_coalescer: LiveGlassCoalescer::new(glass::current_config()),
             card_surface: None,
             theme_file_sig: common_cfg::signature(&theme::theme_file()),
             locale_file_sig: common_cfg::signature(&i18n::locale_file()),
@@ -497,6 +585,7 @@ impl FlyoutApp {
         let cache_changed = self.theme_cache.refresh();
         if file_changed || cache_changed || loc_changed {
             self.theme_file_sig = sig;
+            self.glass_coalescer.sync_config(glass::current_config());
             self.custom_colors = read_theme_custom_colors();
             if self.pill_rect.is_some() {
                 let (bg_ov, ph_txt) = read_taskbar_pill_style();
@@ -1855,6 +1944,7 @@ fn run_event_loop(standalone: Option<StandaloneOpts>) -> i32 {
             let _ = conn.flush();
         }
         app.reset_on_hide();
+        app.glass_coalescer.reset_on_hide();
         app.glass_cache.clear();
         app.card_surface = None;
         surface.release(conn);
@@ -1927,6 +2017,8 @@ fn run_event_loop(standalone: Option<StandaloneOpts>) -> i32 {
         // + Gaussian outer drop shadow (strict 90° sharp in Classic; skipped in fullscreen_suspend).
         let (wx, wy, ww, wh) = if !app.visible {
             let gcfg = glass::current_config();
+            app.glass_coalescer.sync_config(gcfg);
+            app.glass_coalescer.mark_refreshed_now(Instant::now());
             let is_light = app
                 .light_override
                 .unwrap_or(app.theme_cache.snapshot().shell_mode == ThemeMode::Light);
@@ -2150,20 +2242,13 @@ fn run_event_loop(standalone: Option<StandaloneOpts>) -> i32 {
                         && app.visible
                         && app.glass_cache.is_active()
                     {
-                        let gcfg = glass::current_config();
-                        if glass::should_refresh_glass(gcfg.glass_enabled, fullscreen_active)
-                            && app.glass_cache.refresh_from_wallpaper_shm(
-                                &mut blur_reader,
-                                app.win_x,
-                                app.win_y,
-                                gcfg,
-                            )
-                        {
-                            need_repaint = true;
-                        }
+                        app.glass_coalescer.on_property_notify(
+                            pn.atom == atom_glass_gen,
+                            pn.atom == atom_blur_seq,
+                        );
                     }
                 }
-                Event::Expose(e) if app.visible => {
+                Event::Expose(e) if app.visible && e.count == 0 => {
                     if e.window == win {
                         let _ = surface.present(&conn, win, gc, depth);
                         let _ = conn.flush();
@@ -3082,6 +3167,19 @@ fn run_event_loop(standalone: Option<StandaloneOpts>) -> i32 {
         }
 
         // 3. Poll flyout IPC server socket
+        if app.glass_coalescer.take_due_refresh(
+            app.visible,
+            app.glass_cache.is_active(),
+            fullscreen_active,
+            Instant::now(),
+        ) && app.glass_cache.refresh_from_wallpaper_shm(
+            &mut blur_reader,
+            app.win_x,
+            app.win_y,
+            app.glass_coalescer.cfg,
+        ) {
+            need_repaint = true;
+        }
         let mut quit_now = false;
         let mut cfg_dirty = false;
         if let Some(ref mut srv) = server {
@@ -3337,6 +3435,8 @@ fn run_event_loop(standalone: Option<StandaloneOpts>) -> i32 {
                         let ph = app.phys_h();
                         let (wx, wy, ww, wh) = if !app.visible {
                             let gcfg = glass::current_config();
+                            app.glass_coalescer.sync_config(gcfg);
+                            app.glass_coalescer.mark_refreshed_now(Instant::now());
                             let is_light = app
                                 .light_override
                                 .unwrap_or(app.theme_cache.snapshot().shell_mode == ThemeMode::Light);
@@ -3698,7 +3798,7 @@ fn run_event_loop(standalone: Option<StandaloneOpts>) -> i32 {
             kbd_grab.is_some(),
             ptr_grab.is_some(),
         );
-        let timeout_ms = compute_poll_timeout_ms(
+        let mut timeout_ms = compute_poll_timeout_ms(
             app.link.has_pending_local(),
             app.visible,
             app.owns_input(),
@@ -3706,6 +3806,13 @@ fn run_event_loop(standalone: Option<StandaloneOpts>) -> i32 {
             last_grab_retry.elapsed(),
             app.last_blink.elapsed(),
         );
+        if let Some(gt) = app.glass_coalescer.poll_timeout_ms(
+            app.visible,
+            app.glass_cache.is_active(),
+            Instant::now(),
+        ) {
+            timeout_ms = if timeout_ms < 0 { gt } else { timeout_ms.min(gt) };
+        }
         unsafe {
             libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, timeout_ms);
         }

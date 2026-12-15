@@ -5,13 +5,15 @@
 //! disconnect warning), VPN/WireGuard cards, `Network & Internet settings` link, and Wi-Fi /
 //! Airplane mode quick tiles onto an offscreen MIT-SHM surface at any HiDPI scale (100–200%).
 
+use nfua_common_rs::glass::{self, PopupGlassCache};
 use nfua_common_rs::i18n;
+use nfua_common_rs::modern_ui::{self, mix_rgb, ModernTokens};
 use nfua_common_rs::scrollbar::VScrollbar;
 use nfua_common_rs::shm_surface::{
     ShmSurface, XK_DELETE, XK_DOWN, XK_END, XK_ESCAPE, XK_HOME, XK_LEFT, XK_RETURN, XK_RIGHT, XK_UP,
 };
 use nfua_common_rs::text::{FontRole, TextEngine};
-use nfua_common_rs::theme::{self, ThemeMode};
+use nfua_common_rs::theme::{self, ThemeMode, UiStyle};
 use nfua_common_rs::xcursor::CursorKind;
 use serde_json::{json, Value};
 
@@ -252,6 +254,141 @@ impl Default for FlyoutView {
     }
 }
 
+#[derive(Clone, Copy)]
+struct FlyoutLook {
+    modern: bool,
+    use_glass: bool,
+    tok: ModernTokens,
+}
+
+impl FlyoutLook {
+    fn from(light: bool, accent: (u8, u8, u8), ui_style: UiStyle, use_glass: bool) -> Self {
+        let hex = format!("#{:02x}{:02x}{:02x}", accent.0, accent.1, accent.2);
+        Self {
+            modern: ui_style.is_modern(),
+            use_glass,
+            tok: ModernTokens::from_mode_accent(light, &hex),
+        }
+    }
+
+    fn card_fill_rgba(self) -> (u8, u8, u8, u8) {
+        if self.tok.is_light {
+            (255, 255, 255, 134)
+        } else {
+            (255, 255, 255, 18)
+        }
+    }
+
+    fn card_border_rgba(self) -> (u8, u8, u8, u8) {
+        if self.tok.is_light {
+            (20, 28, 40, 36)
+        } else {
+            (255, 255, 255, 34)
+        }
+    }
+
+    fn tile_fill_rgba(self) -> (u8, u8, u8, u8) {
+        if self.tok.is_light {
+            (255, 255, 255, 152)
+        } else {
+            (255, 255, 255, 24)
+        }
+    }
+
+    fn tile_border_rgba(self) -> (u8, u8, u8, u8) {
+        if self.tok.is_light {
+            (20, 28, 40, 42)
+        } else {
+            (255, 255, 255, 38)
+        }
+    }
+
+    fn subtile_fill_rgba(self) -> (u8, u8, u8, u8) {
+        if self.tok.is_light {
+            (255, 255, 255, 118)
+        } else {
+            (255, 255, 255, 14)
+        }
+    }
+
+    fn text_col(self, pal: &FlyoutPalette) -> (u8, u8, u8) {
+        if self.use_glass {
+            if self.tok.is_light { (16, 18, 24) } else { (255, 255, 255) }
+        } else if self.modern {
+            self.tok.text
+        } else {
+            pal.text
+        }
+    }
+
+    fn dim_col(self, pal: &FlyoutPalette) -> (u8, u8, u8) {
+        if self.use_glass {
+            if self.tok.is_light { (68, 74, 88) } else { (198, 206, 220) }
+        } else if self.modern {
+            self.tok.muted
+        } else {
+            pal.dim
+        }
+    }
+
+    fn accent_col(self, pal: &FlyoutPalette) -> (u8, u8, u8) {
+        if self.modern { self.tok.accent } else { pal.accent }
+    }
+
+    fn link_col(self, pal: &FlyoutPalette, hovered: bool) -> (u8, u8, u8) {
+        if self.use_glass || self.modern {
+            let acc = self.tok.accent;
+            if hovered {
+                if self.tok.is_light { mix_rgb(acc, (0, 0, 0), 0.30) } else { mix_rgb(acc, (255, 255, 255), 0.55) }
+            } else if self.use_glass && !self.tok.is_light {
+                mix_rgb(acc, (255, 255, 255), 0.42)
+            } else if self.use_glass && self.tok.is_light {
+                mix_rgb(acc, (0, 0, 0), 0.18)
+            } else {
+                acc
+            }
+        } else if hovered {
+            pal.link_hover
+        } else {
+            pal.link
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn fill_box(self, surf: &mut ShmSurface, x: i32, y: i32, w: i32, h: i32, r: i32, rgba: (u8, u8, u8, u8), solid: (u8, u8, u8)) {
+        if self.use_glass {
+            let eff_r = if self.modern { r } else { 0 };
+            glass::blend_rounded_rect_rgba(surf, x, y, w, h, eff_r, rgba);
+        } else if self.modern && r > 0 {
+            modern_ui::fill_rounded_rect(surf, x, y, w, h, r, solid);
+        } else {
+            surf.fill_rect(x, y, w, h, solid);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn stroke_box(self, surf: &mut ShmSurface, x: i32, y: i32, w: i32, h: i32, r: i32, thickness: i32, rgba: (u8, u8, u8, u8), solid: (u8, u8, u8)) {
+        if self.use_glass {
+            let eff_r = if self.modern { r } else { 0 };
+            glass::stroke_rounded_rect_rgba(surf, x, y, w, h, eff_r, thickness.max(1) as f32, rgba);
+        } else if self.modern && r > 0 {
+            modern_ui::stroke_rounded_rect(surf, x, y, w, h, r, thickness.max(1), solid);
+        } else {
+            surf.stroke_rect(x, y, w, h, thickness.max(1), solid);
+        }
+    }
+
+    fn draw_sep(self, surf: &mut ShmSurface, x: i32, y: i32, w: i32, h: i32, pal: &FlyoutPalette) {
+        if self.use_glass {
+            glass::blend_rect_rgba(surf, x, y, w, h, glass::glass_separator_rgba(self.tok.is_light));
+        } else if self.modern {
+            surf.fill_rect(x, y, w, h, self.tok.border);
+        } else {
+            surf.fill_rect(x, y, w, h, pal.line);
+        }
+    }
+}
+
 impl FlyoutView {
     pub fn new() -> Self {
         Self {
@@ -336,12 +473,14 @@ impl FlyoutView {
     }
 
     /// Measure required physical `(width, height)` for the current `NetState`, capped to `max_h_px`.
-    pub fn measure(
+    /// Measure required physical `(width, height)` for the given `UiStyle`, capped to `max_h_px`.
+    pub fn measure_styled(
         &mut self,
         state: &NetState,
         text: &mut TextEngine,
         scale: f32,
         max_h_px: i32,
+        ui_style: UiStyle,
     ) -> (u32, u32) {
         let s = |v: i32| ((v as f32) * scale).round() as i32;
         let w = s(FLYOUT_LOGICAL_W);
@@ -407,7 +546,11 @@ impl FlyoutView {
             footer_h += s(1) + pad_y * 2 + link_lh + s(2) + dim_lh;
         }
         if state.wifi_hw {
-            footer_h += s(8) + s(64);
+            footer_h += if ui_style.is_modern() {
+                s(8) + s(64) + s(6)
+            } else {
+                s(8) + s(64)
+            };
         }
 
         let border = s(1).max(1);
@@ -467,16 +610,24 @@ impl FlyoutView {
         h
     }
 
-    /// Render the complete 1:1 flyout onto `surf`, populating all hit regions & snapshots.
-    pub fn render(
+    /// Render the flyout with explicit [`UiStyle`] and optional Tier 1 [`PopupGlassCache`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_styled(
         &mut self,
         surf: &mut ShmSurface,
         text: &mut TextEngine,
         state: &NetState,
         scale: f32,
         override_light: Option<bool>,
+        ui_style: UiStyle,
+        glass_bg: Option<&PopupGlassCache>,
     ) {
         let pal = FlyoutPalette::current(override_light);
+        let use_glass = glass_bg.is_some_and(|g| g.blit_into(surf));
+        let look = FlyoutLook::from(pal.light, pal.accent, ui_style, use_glass);
+        let text_col = look.text_col(&pal);
+        let dim_col = look.dim_col(&pal);
+        let accent_col = look.accent_col(&pal);
         let s = |v: i32| ((v as f32) * scale).round() as i32;
         let pw = surf.width() as i32;
         let ph = surf.height() as i32;
@@ -486,6 +637,11 @@ impl FlyoutView {
         let icon_sz = s(24);
         let icon_gap = s(12);
         let btn_h = s(28);
+        let r_win = if look.modern {
+            ModernTokens::radius_px(look.tok.r_window, pw, ph, scale)
+        } else {
+            0
+        };
 
         let (title_asc, _, title_lh) = text.line_metrics(14.67, scale, FontRole::UiRegular);
         let (dim_asc, _, dim_lh) = text.line_metrics(12.0, scale, FontRole::UiRegular);
@@ -503,10 +659,17 @@ impl FlyoutView {
         self.ping_btn_rect = None;
         self.ping_card_rect = None;
 
-        surf.clear(pal.bg);
+        if !use_glass {
+            if look.modern {
+                surf.clear(look.tok.canvas);
+                modern_ui::fill_rounded_rect(surf, 0, 0, pw, ph, r_win, look.tok.card);
+            } else {
+                surf.clear(pal.bg);
+            }
+        }
 
         // --- 1. Network rows list (clipped to list_viewport_h) ---
-        let list_top = border;
+        let list_top = if look.modern { s(6) } else { border };
         let list_bottom = list_top + self.list_viewport_h;
         self.list_area_rect = PhysRect {
             x: border,
@@ -516,6 +679,7 @@ impl FlyoutView {
         };
         let scroll_bar_w = if self.max_scroll_px > 0 { s(6) } else { 0 };
         let content_right = pw - border - scroll_bar_w;
+        let row_inset = if look.modern { s(8) } else { 0 };
 
         let mut y = list_top - self.scroll_px;
         let mut drew_rows = false;
@@ -536,18 +700,31 @@ impl FlyoutView {
             if y + rh > list_top && y < list_bottom {
                 let selected = self.selected.as_deref() == Some(rid.as_str());
                 let hovered = self.hover_xy.is_some_and(|(hx, hy)| rrect.contains(hx, hy));
-                let bg = if selected {
-                    pal.row_sel
-                } else if hovered {
-                    pal.row_hover
-                } else {
-                    pal.bg
-                };
-                if bg != pal.bg {
+                if selected || hovered {
                     let cy0 = rrect.y.max(list_top);
                     let cy1 = (rrect.y + rrect.h).min(list_bottom);
                     if cy1 > cy0 {
-                        surf.fill_rect(rrect.x, cy0, rrect.w, cy1 - cy0, bg);
+                        let hx = rrect.x + row_inset;
+                        let hw = (rrect.w - row_inset * 2).max(8);
+                        let hh = cy1 - cy0;
+                        let hr = if look.modern {
+                            ModernTokens::radius_px(8, hw, hh, scale)
+                        } else {
+                            0
+                        };
+                        let rgba = if selected {
+                            glass::glass_pressed_pill_rgba(look.tok.is_light, accent_col)
+                        } else {
+                            glass::glass_hover_pill_rgba(look.tok.is_light, accent_col)
+                        };
+                        let solid = if look.modern {
+                            if selected { look.tok.accent_soft } else { look.tok.hover }
+                        } else if selected {
+                            pal.row_sel
+                        } else {
+                            pal.row_hover
+                        };
+                        look.fill_box(surf, hx, cy0, hw, hh, hr, rgba, solid);
                     }
                 }
                 let word = if up {
@@ -576,13 +753,13 @@ impl FlyoutView {
                 };
 
                 if y >= list_top && y + base_row_h <= list_bottom {
-                    draw_net_icon(surf, icon, border + pad_x, y + pad_y, icon_sz, pal.text, pal.light);
+                    draw_net_icon(surf, icon, border + pad_x, y + pad_y, icon_sz, text_col, pal.light);
                     let tx = border + pad_x + icon_sz + icon_gap;
                     let max_tw = (content_right - pad_x - tx).max(s(40));
                     let tel = text.elide_right(&title, max_tw, 14.67, scale, FontRole::UiRegular);
                     let sel = text.elide_right(&sub, max_tw, 12.0, scale, FontRole::UiRegular);
-                    surf.draw_text(text, tx, y + pad_y + title_asc, content_right - pad_x, &tel, 14.67, scale, FontRole::UiRegular, pal.text);
-                    surf.draw_text(text, tx, y + pad_y + title_lh + s(2) + dim_asc, content_right - pad_x, &sel, 12.0, scale, FontRole::UiRegular, pal.dim);
+                    surf.draw_text(text, tx, y + pad_y + title_asc, content_right - pad_x, &tel, 14.67, scale, FontRole::UiRegular, text_col);
+                    surf.draw_text(text, tx, y + pad_y + title_lh + s(2) + dim_asc, content_right - pad_x, &sel, 12.0, scale, FontRole::UiRegular, dim_col);
                 }
 
                 let mut row_btns = Vec::new();
@@ -597,7 +774,7 @@ impl FlyoutView {
                         }
                         ey += s(12);
                         let (r_yes, r_no) = self.draw_two_buttons(
-                            surf, text, &pal, content_right - pad_x, ey, btn_h, scale,
+                            surf, text, &pal, content_right - pad_x, ey, btn_h, scale, look,
                             i18n::tr("Disconnect anyway"), i18n::tr("Cancel"),
                         );
                         self.hits.push(HitRegion { rect: r_yes, target: HitTarget::ConfirmYes });
@@ -611,7 +788,7 @@ impl FlyoutView {
                         } else {
                             (i18n::tr("Connect"), "connect", HitTarget::RowConnect(rid.clone()))
                         };
-                        let br = self.draw_single_button(surf, text, &pal, content_right - pad_x, ey, btn_h, scale, lbl);
+                        let br = self.draw_single_button(surf, text, &pal, look, content_right - pad_x, ey, btn_h, scale, lbl);
                         self.hits.push(HitRegion { rect: br, target });
                         row_btns.push((name.into(), br));
                     }
@@ -664,18 +841,31 @@ impl FlyoutView {
                 if y + rh > list_top && y < list_bottom {
                     let selected = self.selected.as_deref() == Some(rid.as_str());
                     let hovered = self.hover_xy.is_some_and(|(hx, hy)| rrect.contains(hx, hy));
-                    let bg = if selected {
-                        pal.row_sel
-                    } else if hovered {
-                        pal.row_hover
-                    } else {
-                        pal.bg
-                    };
-                    if bg != pal.bg {
+                    if selected || hovered {
                         let cy0 = rrect.y.max(list_top);
                         let cy1 = (rrect.y + rrect.h).min(list_bottom);
                         if cy1 > cy0 {
-                            surf.fill_rect(rrect.x, cy0, rrect.w, cy1 - cy0, bg);
+                            let hx = rrect.x + row_inset;
+                            let hw = (rrect.w - row_inset * 2).max(8);
+                            let hh = cy1 - cy0;
+                            let hr = if look.modern {
+                                ModernTokens::radius_px(8, hw, hh, scale)
+                            } else {
+                                0
+                            };
+                            let rgba = if selected {
+                                glass::glass_pressed_pill_rgba(look.tok.is_light, accent_col)
+                            } else {
+                                glass::glass_hover_pill_rgba(look.tok.is_light, accent_col)
+                            };
+                            let solid = if look.modern {
+                                if selected { look.tok.accent_soft } else { look.tok.hover }
+                            } else if selected {
+                                pal.row_sel
+                            } else {
+                                pal.row_hover
+                            };
+                            look.fill_box(surf, hx, cy0, hw, hh, hr, rgba, solid);
                         }
                     }
 
@@ -703,13 +893,13 @@ impl FlyoutView {
                     };
 
                     if y >= list_top - s(4) && y + base_row_h <= list_bottom + s(4) {
-                        draw_net_icon(surf, icon, border + pad_x, y + pad_y, icon_sz, pal.text, pal.light);
+                        draw_net_icon(surf, icon, border + pad_x, y + pad_y, icon_sz, text_col, pal.light);
                         let tx = border + pad_x + icon_sz + icon_gap;
                         let max_tw = (content_right - pad_x - tx).max(s(40));
                         let tel = text.elide_right(&ap.ssid, max_tw, 14.67, scale, FontRole::UiRegular);
                         let sel = text.elide_right(&sub, max_tw, 12.0, scale, FontRole::UiRegular);
-                        surf.draw_text(text, tx, y + pad_y + title_asc, content_right - pad_x, &tel, 14.67, scale, FontRole::UiRegular, pal.text);
-                        surf.draw_text(text, tx, y + pad_y + title_lh + s(2) + dim_asc, content_right - pad_x, &sel, 12.0, scale, FontRole::UiRegular, pal.dim);
+                        surf.draw_text(text, tx, y + pad_y + title_asc, content_right - pad_x, &tel, 14.67, scale, FontRole::UiRegular, text_col);
+                        surf.draw_text(text, tx, y + pad_y + title_lh + s(2) + dim_asc, content_right - pad_x, &sel, 12.0, scale, FontRole::UiRegular, dim_col);
                     }
 
                     let mut row_btns = Vec::new();
@@ -726,7 +916,7 @@ impl FlyoutView {
                             }
                             ey += s(12);
                             let (r_yes, r_no) = self.draw_two_buttons(
-                                surf, text, &pal, content_right - pad_x, ey, btn_h, scale,
+                                surf, text, &pal, content_right - pad_x, ey, btn_h, scale, look,
                                 i18n::tr("Disconnect anyway"), i18n::tr("Cancel"),
                             );
                             self.hits.push(HitRegion { rect: r_yes, target: HitTarget::ConfirmYes });
@@ -750,12 +940,30 @@ impl FlyoutView {
                             let eye_w = s(30);
                             let entry_rect = PhysRect { x: ex, y: ey, w: ew, h: eh };
                             let eye_rect = PhysRect { x: ex + ew - eye_w - s(2), y: ey + s(2), w: eye_w, h: eh - s(4) };
-                            surf.fill_rect(ex, ey, ew, eh, pal.entry_bg);
-                            surf.stroke_rect(ex, ey, ew, eh, s(2).max(1), pal.entry_focus);
+                            let er = if look.modern {
+                                ModernTokens::radius_px(look.tok.r_input, ew, eh, scale)
+                            } else {
+                                0
+                            };
+                            let entry_rgba = if look.tok.is_light { (255, 255, 255, 220) } else { (12, 16, 24, 185) };
+                            let entry_solid = if look.modern { look.tok.canvas } else { pal.entry_bg };
+                            let entry_bd = if look.modern { accent_col } else { pal.entry_focus };
+                            look.fill_box(surf, ex, ey, ew, eh, er, entry_rgba, entry_solid);
+                            look.stroke_box(
+                                surf,
+                                ex,
+                                ey,
+                                ew,
+                                eh,
+                                er,
+                                s(2).max(1),
+                                (entry_bd.0, entry_bd.1, entry_bd.2, 220),
+                                entry_bd,
+                            );
 
                             let text_x = ex + s(8);
                             let text_max_x = eye_rect.x - s(4);
-                            let ty = ey + (eh - dim_lh) / 2 + dim_asc;
+                            let ty = text.optical_baseline_y(ey, eh, 12.0, scale, FontRole::UiRegular);
                             if self.password.is_empty() {
                                 let ph_txt = text.elide_right(
                                     i18n::tr("Enter the network security key"),
@@ -764,20 +972,20 @@ impl FlyoutView {
                                     scale,
                                     FontRole::UiRegular,
                                 );
-                                surf.draw_text(text, text_x, ty, text_max_x, &ph_txt, 12.0, scale, FontRole::UiRegular, pal.dim);
+                                surf.draw_text(text, text_x, ty, text_max_x, &ph_txt, 12.0, scale, FontRole::UiRegular, dim_col);
                                 // Caret at start
-                                surf.fill_rect(text_x, ey + s(6), s(1).max(1), eh - s(12), pal.entry_focus);
+                                surf.fill_rect(text_x, ey + s(6), s(1).max(1), eh - s(12), text_col);
                             } else {
                                 let shown: String = if self.password_visible {
                                     self.password.as_str().to_string()
                                 } else {
                                     "●".repeat(self.password.char_len().min(48))
                                 };
-                                surf.draw_text(text, text_x, ty, text_max_x, &shown, 12.0, scale, FontRole::UiRegular, pal.text);
+                                surf.draw_text(text, text_x, ty, text_max_x, &shown, 12.0, scale, FontRole::UiRegular, text_col);
                                 let before_cur: String = shown.chars().take(self.password_cursor).collect();
                                 let cw = text.measure_width(&before_cur, 12.0, scale, FontRole::UiRegular);
                                 let cx = (text_x + cw).min(text_max_x - s(2));
-                                surf.fill_rect(cx, ey + s(6), s(1).max(1), eh - s(12), pal.entry_focus);
+                                surf.fill_rect(cx, ey + s(6), s(1).max(1), eh - s(12), text_col);
                             }
 
                             // Show-password eye button
@@ -787,7 +995,7 @@ impl FlyoutView {
                                 eye_rect.x + (eye_rect.w - eye_sz) / 2,
                                 eye_rect.y + (eye_rect.h - eye_sz) / 2,
                                 eye_sz,
-                                pal.text,
+                                text_col,
                                 self.password_visible,
                             );
 
@@ -798,7 +1006,7 @@ impl FlyoutView {
 
                             ey += eh + s(12);
                             let (r_next, r_can) = self.draw_two_buttons(
-                                surf, text, &pal, content_right - pad_x, ey, btn_h, scale,
+                                surf, text, &pal, content_right - pad_x, ey, btn_h, scale, look,
                                 i18n::tr("Next"), i18n::tr("Cancel"),
                             );
                             self.hits.push(HitRegion {
@@ -815,18 +1023,19 @@ impl FlyoutView {
                             let cb_x = border + pad_x + icon_sz + icon_gap;
                             let cb_y = ey + (s(18) - cb_sz) / 2;
                             let checked = if ap.known { ap.autoconnect } else { self.pending_autoconnect };
-                            draw_checkbox(surf, (cb_x, cb_y), cb_sz, checked, true, pal.accent, pal.light);
+                            draw_checkbox(surf, (cb_x, cb_y), cb_sz, checked, true, accent_col, pal.light);
                             let lbl_x = cb_x + cb_sz + s(8);
+                            let ac_y = text.optical_baseline_y(ey, s(18), 12.0, scale, FontRole::UiRegular);
                             surf.draw_text(
                                 text,
                                 lbl_x,
-                                ey + (s(18) - dim_lh) / 2 + dim_asc,
+                                ac_y,
                                 content_right - pad_x,
                                 i18n::tr("Connect automatically"),
                                 12.0,
                                 scale,
                                 FontRole::UiRegular,
-                                pal.text,
+                                text_col,
                             );
                             let cb_hit = PhysRect {
                                 x: cb_x,
@@ -851,7 +1060,7 @@ impl FlyoutView {
                             };
                             if ap.known {
                                 let (r_pri, r_fgt) = self.draw_two_buttons(
-                                    surf, text, &pal, content_right - pad_x, ey, btn_h, scale,
+                                    surf, text, &pal, content_right - pad_x, ey, btn_h, scale, look,
                                     primary_lbl, i18n::tr("Forget"),
                                 );
                                 self.hits.push(HitRegion { rect: r_pri, target: primary_target });
@@ -863,7 +1072,7 @@ impl FlyoutView {
                                 row_btns.push(("forget".into(), r_fgt));
                             } else {
                                 let br = self.draw_single_button(
-                                    surf, text, &pal, content_right - pad_x, ey, btn_h, scale,
+                                    surf, text, &pal, look, content_right - pad_x, ey, btn_h, scale,
                                     primary_lbl,
                                 );
                                 self.hits.push(HitRegion { rect: br, target: primary_target });
@@ -918,7 +1127,7 @@ impl FlyoutView {
                 12.0,
                 scale,
                 FontRole::UiRegular,
-                pal.dim,
+                dim_col,
             );
         }
 
@@ -944,14 +1153,31 @@ impl FlyoutView {
                 || self.hover_xy.is_some_and(|(hx, hy)| sb.hit_track(hx, hy));
             let vis_w = if active { s(5).max(4) } else { s(3).max(2) };
             let vis_x = pw - border - vis_w - s(2);
-            let col = if active { pal.text } else { pal.btn_hover_border };
-            surf.fill_rect(vis_x, sb.thumb_y, vis_w, sb.thumb_h, col);
+            let sb_r = if look.modern { vis_w / 2 } else { 0 };
+            let rgba = if active {
+                if look.tok.is_light { (20, 28, 40, 175) } else { (255, 255, 255, 190) }
+            } else if look.tok.is_light {
+                (20, 28, 40, 90)
+            } else {
+                (255, 255, 255, 95)
+            };
+            let solid = if active { text_col } else { pal.btn_hover_border };
+            look.fill_box(surf, vis_x, sb.thumb_y, vis_w, sb.thumb_h, sb_r, rgba, solid);
         }
 
-        // Paint clean footer backdrop over any scrolled list overflow below list_bottom
+        // Paint clean backdrop over any scrolled list overflow below list_bottom
         let mut fy = list_bottom;
         if fy < ph - border {
-            surf.fill_rect(border, fy, pw - border * 2, ph - border - fy, pal.bg);
+            if let Some(g) = glass_bg.filter(|_| use_glass) {
+                g.blit_rect_into(surf, 0, fy, pw, ph - fy);
+            } else if look.modern {
+                let clear_h = (ph - r_win - fy).max(0);
+                if clear_h > 0 {
+                    surf.fill_rect(border, fy, pw - border * 2, clear_h, look.tok.card);
+                }
+            } else {
+                surf.fill_rect(border, fy, pw - border * 2, ph - border - fy, pal.bg);
+            }
         }
 
         // --- 2. Flyout-level error notice ---
@@ -970,7 +1196,19 @@ impl FlyoutView {
             if self.selected.is_none() {
                 let lines = Self::wrap_lines(text, msg, pw - border * 2 - pad_x * 2, 12.0, scale, FontRole::UiRegular);
                 let box_h = pad_y * 2 + (lines.len() as i32) * (dim_lh + s(2)) + s(12) + btn_h;
-                surf.fill_rect(border, fy, pw - border * 2, box_h, pal.row_sel);
+                let bx = border + row_inset;
+                let bw = (pw - border * 2 - row_inset * 2).max(16);
+                let br = if look.modern { ModernTokens::radius_px(10, bw, box_h, scale) } else { 0 };
+                look.fill_box(
+                    surf,
+                    bx,
+                    fy,
+                    bw,
+                    box_h,
+                    br,
+                    glass::glass_pressed_pill_rgba(look.tok.is_light, accent_col),
+                    if look.modern { look.tok.accent_soft } else { pal.row_sel },
+                );
                 let mut cy = fy + pad_y;
                 for ln in &lines {
                     surf.draw_text(text, border + pad_x, cy + dim_asc, pw - border - pad_x, ln, 12.0, scale, FontRole::UiRegular, pal.note);
@@ -978,7 +1216,7 @@ impl FlyoutView {
                 }
                 cy += s(12);
                 let (r_yes, r_no) = self.draw_two_buttons(
-                    surf, text, &pal, pw - border - pad_x, cy, btn_h, scale,
+                    surf, text, &pal, pw - border - pad_x, cy, btn_h, scale, look,
                     i18n::tr("Disconnect anyway"), i18n::tr("Cancel"),
                 );
                 self.hits.push(HitRegion { rect: r_yes, target: HitTarget::ConfirmYes });
@@ -989,17 +1227,47 @@ impl FlyoutView {
 
         // --- 4. VPN / WireGuard cards ---
         if !state.vpns.is_empty() {
-            surf.fill_rect(border, fy, pw - border * 2, s(1).max(1), pal.line);
+            let sep_x = if look.modern { border + s(12) } else { border };
+            let sep_w = if look.modern { pw - border * 2 - s(24) } else { pw - border * 2 };
+            look.draw_sep(surf, sep_x, fy, sep_w, s(1).max(1), &pal);
             fy += s(1).max(1) + s(8);
             let card_x = border + s(12);
             let card_w = pw - border * 2 - s(24);
             let card_h = s(16) + title_lh + s(1) + dim_lh;
+            let vpn_r = if look.modern {
+                ModernTokens::radius_px(look.tok.r_tile, card_w, card_h, scale)
+            } else {
+                0
+            };
             for (idx, v) in state.vpns.iter().enumerate() {
                 let crect = PhysRect { x: card_x, y: fy, w: card_w, h: card_h };
-                let cbg = if v.active { pal.tile_on } else { pal.tile_bg };
-                let cfg = if v.active { pal.on_tile_on } else { pal.text };
-                let cdim = if v.active { pal.on_tile_on } else { pal.dim };
-                surf.fill_rect(crect.x, crect.y, crect.w, crect.h, cbg);
+                let (c_rgba, c_solid) = if v.active {
+                    let a = accent_col;
+                    (
+                        (a.0, a.1, a.2, if look.tok.is_light { 195 } else { 185 }),
+                        if look.modern { accent_col } else { pal.tile_on },
+                    )
+                } else {
+                    (
+                        look.card_fill_rgba(),
+                        if look.modern { look.tok.card2 } else { pal.tile_bg },
+                    )
+                };
+                let cfg = if v.active {
+                    if look.modern { look.tok.accent_ink } else { pal.on_tile_on }
+                } else {
+                    text_col
+                };
+                let cdim = if v.active { cfg } else { dim_col };
+                look.fill_box(surf, crect.x, crect.y, crect.w, crect.h, vpn_r, c_rgba, c_solid);
+                if look.modern {
+                    let bd_rgba = if v.active {
+                        (accent_col.0, accent_col.1, accent_col.2, 210)
+                    } else {
+                        look.card_border_rgba()
+                    };
+                    look.stroke_box(surf, crect.x, crect.y, crect.w, crect.h, vpn_r, s(1).max(1), bd_rgba, look.tok.border);
+                }
 
                 let v_ico = s(16);
                 draw_net_icon(
@@ -1020,20 +1288,46 @@ impl FlyoutView {
                 let by = crect.y + (crect.h - bh) / 2;
                 let brect = PhysRect { x: bx, y: by, w: bw, h: bh };
                 let b_hov = self.hover_xy.is_some_and(|(hx, hy)| brect.contains(hx, hy));
-                surf.fill_rect(bx, by, bw, bh, pal.btn_bg);
-                if b_hov {
-                    surf.stroke_rect(bx, by, bw, bh, s(2).max(1), pal.btn_hover_border);
+                let br = if look.modern {
+                    ModernTokens::radius_px(look.tok.r_pill, bw, bh, scale)
+                } else {
+                    0
+                };
+                let btn_rgba = if b_hov {
+                    glass::glass_pressed_pill_rgba(look.tok.is_light, accent_col)
+                } else {
+                    look.tile_fill_rgba()
+                };
+                let btn_solid = if look.modern {
+                    if b_hov { look.tok.hover } else { look.tok.card }
+                } else {
+                    pal.btn_bg
+                };
+                look.fill_box(surf, bx, by, bw, bh, br, btn_rgba, btn_solid);
+                if look.modern || b_hov {
+                    look.stroke_box(
+                        surf,
+                        bx,
+                        by,
+                        bw,
+                        bh,
+                        br,
+                        if b_hov && !look.modern { s(2).max(1) } else { s(1).max(1) },
+                        look.tile_border_rgba(),
+                        if look.modern { look.tok.border_strong } else { pal.btn_hover_border },
+                    );
                 }
+                let btn_ty = text.optical_baseline_y(by, bh, 12.0, scale, FontRole::UiRegular);
                 surf.draw_text(
                     text,
                     bx + (bw - blw) / 2,
-                    by + (bh - dim_lh) / 2 + dim_asc,
+                    btn_ty,
                     bx + bw - s(4),
                     btn_lbl,
                     12.0,
                     scale,
                     FontRole::UiRegular,
-                    pal.text,
+                    text_col,
                 );
 
                 let tx = crect.x + s(10) + v_ico + s(8);
@@ -1074,12 +1368,14 @@ impl FlyoutView {
 
         // --- 5. Live multi-server ping & link card ---
         if let Some(card) = self.ping.clone() {
-            fy = self.draw_ping_card(surf, text, &pal, &card, fy, pw, border, scale);
+            fy = self.draw_ping_card(surf, text, &pal, look, &card, fy, pw, border, scale);
         }
 
         // --- 6. "Network & Internet settings" link ---
         if state.settings_ok {
-            surf.fill_rect(border, fy, pw - border * 2, s(1).max(1), pal.line);
+            let sep_x = if look.modern { border + s(12) } else { border };
+            let sep_w = if look.modern { pw - border * 2 - s(24) } else { pw - border * 2 };
+            look.draw_sep(surf, sep_x, fy, sep_w, s(1).max(1), &pal);
             fy += s(1).max(1);
             let lrect = PhysRect {
                 x: border,
@@ -1089,9 +1385,25 @@ impl FlyoutView {
             };
             let l_hov = self.hover_xy.is_some_and(|(hx, hy)| lrect.contains(hx, hy));
             if l_hov {
-                surf.fill_rect(lrect.x, lrect.y, lrect.w, lrect.h, pal.row_hover);
+                let hx = lrect.x + row_inset;
+                let hw = (lrect.w - row_inset * 2).max(8);
+                let hr = if look.modern {
+                    ModernTokens::radius_px(8, hw, lrect.h, scale)
+                } else {
+                    0
+                };
+                look.fill_box(
+                    surf,
+                    hx,
+                    lrect.y + s(2),
+                    hw,
+                    (lrect.h - s(4)).max(8),
+                    hr,
+                    glass::glass_hover_pill_rgba(look.tok.is_light, accent_col),
+                    if look.modern { look.tok.hover } else { pal.row_hover },
+                );
             }
-            let lcol = if l_hov { pal.link_hover } else { pal.link };
+            let lcol = look.link_col(&pal, l_hov);
             surf.draw_text(
                 text,
                 border + pad_x,
@@ -1119,7 +1431,7 @@ impl FlyoutView {
                 12.0,
                 scale,
                 FontRole::UiRegular,
-                pal.dim,
+                dim_col,
             );
             self.link_rect = Some(lrect);
             self.hits.push(HitRegion {
@@ -1131,22 +1443,24 @@ impl FlyoutView {
 
         // --- 7. Wi-Fi & Airplane mode Quick Tiles ---
         if state.wifi_hw {
-            let tm = s(4);
+            let tm = if look.modern { s(12) } else { s(4) };
+            let gap = if look.modern { s(8) } else { s(4) };
             let wifi_lbl = i18n::tr("Wi-Fi");
             let air_lbl = i18n::tr("Airplane mode");
             let air_w = text.measure_width(air_lbl, 11.5, scale, FontRole::UiRegular) + s(18);
             let wifi_w = text.measure_width(wifi_lbl, 11.5, scale, FontRole::UiRegular) + s(18);
             let tile_w = s(86).max(air_w).max(wifi_w);
             let tile_h = s(64);
-            let ty = fy + tm;
+            let ty = fy + if look.modern { s(6) } else { s(4) };
 
             let wifi_rect = PhysRect { x: border + tm, y: ty, w: tile_w, h: tile_h };
-            let air_rect = PhysRect { x: border + tm + tile_w + tm, y: ty, w: tile_w, h: tile_h };
+            let air_rect = PhysRect { x: border + tm + tile_w + gap, y: ty, w: tile_w, h: tile_h };
 
             self.draw_tile(
                 surf,
                 text,
                 &pal,
+                look,
                 wifi_rect,
                 NetIcon::Wifi { bars: 4, locked: false, warn: false },
                 wifi_lbl,
@@ -1157,6 +1471,7 @@ impl FlyoutView {
                 surf,
                 text,
                 &pal,
+                look,
                 air_rect,
                 NetIcon::Airplane,
                 air_lbl,
@@ -1169,8 +1484,14 @@ impl FlyoutView {
             self.hits.push(HitRegion { rect: air_rect, target: HitTarget::TileAirplane });
         }
 
-        // Crisp 1 logical px outer border matching `.net-flyout`
-        surf.stroke_rect(0, 0, pw, ph, border, pal.edge);
+        // Outer border (Fresnel rim is drawn by PopupGlassCache when glass is active)
+        if !use_glass {
+            if look.modern {
+                modern_ui::stroke_rounded_rect(surf, 0, 0, pw, ph, r_win, border, look.tok.border_strong);
+            } else {
+                surf.stroke_rect(0, 0, pw, ph, border, pal.edge);
+            }
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1179,6 +1500,7 @@ impl FlyoutView {
         surf: &mut ShmSurface,
         text: &mut TextEngine,
         pal: &FlyoutPalette,
+        look: FlyoutLook,
         rect: PhysRect,
         icon: NetIcon,
         label: &str,
@@ -1187,14 +1509,54 @@ impl FlyoutView {
     ) {
         let s = |v: i32| ((v as f32) * scale).round() as i32;
         let hov = self.hover_xy.is_some_and(|(hx, hy)| rect.contains(hx, hy));
-        let bg = match (on, hov) {
-            (true, true) => pal.tile_on_hover,
-            (true, false) => pal.tile_on,
-            (false, true) => pal.tile_hover,
-            (false, false) => pal.tile_bg,
+        let acc = look.accent_col(pal);
+        let r_tile = if look.modern {
+            ModernTokens::radius_px(look.tok.r_tile, rect.w, rect.h, scale)
+        } else {
+            0
         };
-        let ink = if on { pal.on_tile_on } else { pal.text };
-        surf.fill_rect(rect.x, rect.y, rect.w, rect.h, bg);
+        let (rgba, solid) = match (on, hov) {
+            (true, true) => (
+                (acc.0, acc.1, acc.2, 225),
+                if look.modern { mix_rgb(acc, (255, 255, 255), 0.14) } else { pal.tile_on_hover },
+            ),
+            (true, false) => (
+                (acc.0, acc.1, acc.2, 195),
+                if look.modern { acc } else { pal.tile_on },
+            ),
+            (false, true) => (
+                glass::glass_hover_pill_rgba(look.tok.is_light, acc),
+                if look.modern { look.tok.hover } else { pal.tile_hover },
+            ),
+            (false, false) => (
+                look.tile_fill_rgba(),
+                if look.modern { look.tok.card2 } else { pal.tile_bg },
+            ),
+        };
+        let ink = if on {
+            if look.modern { look.tok.accent_ink } else { pal.on_tile_on }
+        } else {
+            look.text_col(pal)
+        };
+        look.fill_box(surf, rect.x, rect.y, rect.w, rect.h, r_tile, rgba, solid);
+        if look.modern {
+            let bd_rgba = if on {
+                (acc.0, acc.1, acc.2, 220)
+            } else {
+                look.tile_border_rgba()
+            };
+            look.stroke_box(
+                surf,
+                rect.x,
+                rect.y,
+                rect.w,
+                rect.h,
+                r_tile,
+                s(1).max(1),
+                bd_rgba,
+                if on { acc } else { look.tok.border },
+            );
+        }
         let pad = s(8);
         let isz = s(16);
         draw_net_icon(surf, icon, rect.x + pad, rect.y + pad, isz, ink, pal.light);
@@ -1219,6 +1581,7 @@ impl FlyoutView {
         surf: &mut ShmSurface,
         text: &mut TextEngine,
         pal: &FlyoutPalette,
+        look: FlyoutLook,
         right_x: i32,
         y: i32,
         h: i32,
@@ -1229,7 +1592,7 @@ impl FlyoutView {
         let lw = text.measure_width(label, 12.5, scale, FontRole::UiRegular);
         let w = (lw + s(44)).max(s(88));
         let rect = PhysRect { x: right_x - w, y, w, h };
-        self.paint_button(surf, text, pal, rect, label, scale);
+        self.paint_button(surf, text, pal, look, rect, label, scale);
         rect
     }
 
@@ -1243,6 +1606,7 @@ impl FlyoutView {
         y: i32,
         h: i32,
         scale: f32,
+        look: FlyoutLook,
         left_lbl: &str,
         right_lbl: &str,
     ) -> (PhysRect, PhysRect) {
@@ -1251,38 +1615,69 @@ impl FlyoutView {
         let lw = (text.measure_width(left_lbl, 12.5, scale, FontRole::UiRegular) + s(44)).max(s(84));
         let r_rect = PhysRect { x: right_x - rw, y, w: rw, h };
         let l_rect = PhysRect { x: r_rect.x - s(8) - lw, y, w: lw, h };
-        self.paint_button(surf, text, pal, l_rect, left_lbl, scale);
-        self.paint_button(surf, text, pal, r_rect, right_lbl, scale);
+        self.paint_button(surf, text, pal, look, l_rect, left_lbl, scale);
+        self.paint_button(surf, text, pal, look, r_rect, right_lbl, scale);
         (l_rect, r_rect)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn paint_button(
         &self,
         surf: &mut ShmSurface,
         text: &mut TextEngine,
         pal: &FlyoutPalette,
+        look: FlyoutLook,
         rect: PhysRect,
         label: &str,
         scale: f32,
     ) {
         let s = |v: i32| ((v as f32) * scale).round() as i32;
         let hov = self.hover_xy.is_some_and(|(hx, hy)| rect.contains(hx, hy));
-        surf.fill_rect(rect.x, rect.y, rect.w, rect.h, pal.btn_bg);
-        if hov {
-            surf.stroke_rect(rect.x, rect.y, rect.w, rect.h, s(2).max(1), pal.btn_hover_border);
+        let r_btn = if look.modern {
+            ModernTokens::radius_px(look.tok.r_pill, rect.w, rect.h, scale)
+        } else {
+            0
+        };
+        let rgba = if hov {
+            glass::glass_pressed_pill_rgba(look.tok.is_light, look.accent_col(pal))
+        } else {
+            look.tile_fill_rgba()
+        };
+        let solid = if look.modern {
+            if hov { look.tok.hover } else { look.tok.card2 }
+        } else {
+            pal.btn_bg
+        };
+        look.fill_box(surf, rect.x, rect.y, rect.w, rect.h, r_btn, rgba, solid);
+        if look.modern || hov {
+            look.stroke_box(
+                surf,
+                rect.x,
+                rect.y,
+                rect.w,
+                rect.h,
+                r_btn,
+                if hov && !look.modern { s(2).max(1) } else { s(1).max(1) },
+                look.tile_border_rgba(),
+                if look.modern {
+                    if hov { look.tok.accent } else { look.tok.border_strong }
+                } else {
+                    pal.btn_hover_border
+                },
+            );
         }
         let lw = text.measure_width(label, 12.5, scale, FontRole::UiRegular);
-        let (asc, _, lh) = text.line_metrics(12.5, scale, FontRole::UiRegular);
+        let ty = text.optical_baseline_y(rect.y, rect.h, 12.5, scale, FontRole::UiRegular);
         surf.draw_text(
             text,
             rect.x + (rect.w - lw) / 2,
-            rect.y + (rect.h - lh) / 2 + asc,
+            ty,
             rect.x + rect.w - s(4),
             label,
             12.5,
             scale,
             FontRole::UiRegular,
-            pal.text,
+            look.text_col(pal),
         );
     }
 
@@ -1314,6 +1709,7 @@ impl FlyoutView {
         surf: &mut ShmSurface,
         text: &mut TextEngine,
         pal: &FlyoutPalette,
+        look: FlyoutLook,
         card: &PingCardData,
         top: i32,
         pw: i32,
@@ -1322,25 +1718,54 @@ impl FlyoutView {
     ) -> i32 {
         let s = |v: i32| ((v as f32) * scale).round() as i32;
         let one = s(1).max(1);
+        let text_col = look.text_col(pal);
+        let dim_col = look.dim_col(pal);
+        let acc = look.accent_col(pal);
         let tier_col = |t: Option<Tier>| match t {
             Some(Tier::Good) => pal.good,
             Some(Tier::Fair) => pal.fair,
             Some(Tier::Bad) => pal.bad,
-            None => pal.dim,
+            None => dim_col,
         };
-        surf.fill_rect(border, top, pw - border * 2, one, pal.line);
+        let sep_x = if look.modern { border + s(12) } else { border };
+        let sep_w = if look.modern { pw - border * 2 - s(24) } else { pw - border * 2 };
+        look.draw_sep(surf, sep_x, top, sep_w, one, pal);
         let cx = border + s(12);
         let cw = pw - border * 2 - s(24);
         let cy = top + one + s(PING_MARGIN);
         let ch = Self::ping_card_h(scale);
+        let r_card = if look.modern {
+            ModernTokens::radius_px(look.tok.r_card, cw, ch, scale)
+        } else {
+            0
+        };
         self.ping_card_rect = Some(PhysRect { x: cx, y: cy, w: cw, h: ch });
-        surf.fill_rect(cx, cy, cw, ch, pal.card_bg);
-        surf.stroke_rect(cx, cy, cw, ch, one, pal.line);
+        look.fill_box(
+            surf,
+            cx,
+            cy,
+            cw,
+            ch,
+            r_card,
+            look.card_fill_rgba(),
+            if look.modern { look.tok.card2 } else { pal.card_bg },
+        );
+        look.stroke_box(
+            surf,
+            cx,
+            cy,
+            cw,
+            ch,
+            r_card,
+            one,
+            look.card_border_rgba(),
+            if look.modern { look.tok.border } else { pal.line },
+        );
         let pad = s(PING_PAD);
         let ix = cx + pad;
         let iw = cw - pad * 2;
 
-        // Header: link square + "Ethernet · 1000 Mbps" + Re-ping button (sharp corners).
+        // Header: link status dot/square + "Ethernet · 1000 Mbps" + Re-ping pill button.
         let hy = cy + pad;
         let hh = s(PING_HEAD_H);
         let bh = s(24);
@@ -1355,8 +1780,11 @@ impl FlyoutView {
         let link_sq = s(8).max(4);
         let link_ok = !card.link.starts_with("No ");
         let sq_col = if link_ok { pal.good } else { pal.bad };
-        surf.fill_rect(ix, hy + (hh - link_sq) / 2, link_sq, link_sq, sq_col);
-        let (hasc, hdesc, _) = text.line_metrics(12.5, scale, FontRole::UiBold);
+        if look.modern {
+            modern_ui::fill_rounded_rect(surf, ix, hy + (hh - link_sq) / 2, link_sq, link_sq, link_sq / 2, sq_col);
+        } else {
+            surf.fill_rect(ix, hy + (hh - link_sq) / 2, link_sq, link_sq, sq_col);
+        }
         let lx = ix + link_sq + s(8);
         let disp_link = if card.link == "No default route" {
             i18n::tr("No default route").to_string()
@@ -1366,40 +1794,70 @@ impl FlyoutView {
             card.link.clone()
         };
         let link_txt = text.elide_right(&disp_link, brect.x - s(8) - lx, 12.5, scale, FontRole::UiBold);
+        let link_ty = text.optical_baseline_y(hy, hh, 12.5, scale, FontRole::UiBold);
         surf.draw_text(
             text,
             lx,
-            hy + (hh - hasc - hdesc) / 2 + hasc,
+            link_ty,
             brect.x - s(4),
             &link_txt,
             12.5,
             scale,
             FontRole::UiBold,
-            pal.text,
+            text_col,
         );
 
         let hov = self.hover_xy.is_some_and(|(x, y)| brect.contains(x, y));
         // Dragged off the button: drawn released (and the release does nothing).
         let down = self.ping_pressed && hov;
-        let (bbg, bbd, bfg) = if card.running {
-            (pal.card_bg, pal.line, pal.dim)
-        } else if down {
-            (pal.accent, pal.accent, theme::contrast_ink(pal.accent))
-        } else if hov {
-            (pal.btn_bg, pal.accent, pal.text)
+        let r_btn = if look.modern {
+            ModernTokens::radius_px(look.tok.r_pill, brect.w, brect.h, scale)
         } else {
-            (pal.btn_bg, pal.btn_hover_border, pal.text)
+            0
         };
-        surf.fill_rect(brect.x, brect.y, brect.w, brect.h, bbg);
-        surf.stroke_rect(brect.x, brect.y, brect.w, brect.h, one, bbd);
+        let (bbg, bbd, bfg, b_rgba, bd_rgba) = if card.running {
+            (
+                if look.modern { look.tok.card } else { pal.card_bg },
+                if look.modern { look.tok.border } else { pal.line },
+                dim_col,
+                look.subtile_fill_rgba(),
+                look.card_border_rgba(),
+            )
+        } else if down {
+            (
+                acc,
+                acc,
+                if look.modern { look.tok.accent_ink } else { theme::contrast_ink(pal.accent) },
+                (acc.0, acc.1, acc.2, 235),
+                (acc.0, acc.1, acc.2, 240),
+            )
+        } else if hov {
+            (
+                if look.modern { look.tok.hover } else { pal.btn_bg },
+                acc,
+                text_col,
+                glass::glass_hover_pill_rgba(look.tok.is_light, acc),
+                (acc.0, acc.1, acc.2, 200),
+            )
+        } else {
+            (
+                if look.modern { look.tok.card } else { pal.btn_bg },
+                if look.modern { look.tok.border_strong } else { pal.btn_hover_border },
+                text_col,
+                look.tile_fill_rgba(),
+                look.tile_border_rgba(),
+            )
+        };
+        look.fill_box(surf, brect.x, brect.y, brect.w, brect.h, r_btn, b_rgba, bbg);
+        look.stroke_box(surf, brect.x, brect.y, brect.w, brect.h, r_btn, one, bd_rgba, bbd);
         let btn_tr = i18n::tr(card.button);
         let btw = text.measure_width(btn_tr, blpx, scale, FontRole::UiBold);
-        let (basc, bdesc, _) = text.line_metrics(blpx, scale, FontRole::UiBold);
         let off = if down { one } else { 0 };
+        let btn_ty = text.optical_baseline_y(brect.y, brect.h, blpx, scale, FontRole::UiBold) + off;
         surf.draw_text(
             text,
             brect.x + (brect.w - btw) / 2,
-            brect.y + (brect.h - basc - bdesc) / 2 + basc + off,
+            btn_ty,
             brect.x + brect.w - s(2),
             btn_tr,
             blpx,
@@ -1414,18 +1872,39 @@ impl FlyoutView {
         let by = hy + hh + s(6);
         let bdh = s(PING_BADGE_H);
         let blab = 11.5;
-        let (dasc, ddesc, _) = text.line_metrics(blab, scale, FontRole::UiBold);
         let (btxt, bcol) = match &card.summary {
             Some((t, tier)) => (t.as_str(), tier_col(Some(*tier))),
-            None => (i18n::tr("Jitter … · probing"), pal.dim),
+            None => (i18n::tr("Jitter … · probing"), dim_col),
         };
         let btw = text.measure_width(btxt, blab, scale, FontRole::UiBold).min(iw - s(12));
-        surf.fill_rect(ix, by, btw + s(14), bdh, pal.bg);
-        surf.fill_rect(ix, by, s(3).max(2), bdh, bcol);
+        let bw_badge = btw + s(16);
+        let r_badge = if look.modern {
+            ModernTokens::radius_px(6, bw_badge, bdh, scale)
+        } else {
+            0
+        };
+        look.fill_box(
+            surf,
+            ix,
+            by,
+            bw_badge,
+            bdh,
+            r_badge,
+            look.subtile_fill_rgba(),
+            if look.modern { look.tok.card } else { pal.bg },
+        );
+        if look.modern {
+            let bar_w = s(3).max(2);
+            let bar_h = (bdh - s(6)).max(6);
+            modern_ui::fill_rounded_rect(surf, ix + s(4), by + (bdh - bar_h) / 2, bar_w, bar_h, bar_w / 2, bcol);
+        } else {
+            surf.fill_rect(ix, by, s(3).max(2), bdh, bcol);
+        }
+        let b_ty = text.optical_baseline_y(by, bdh, blab, scale, FontRole::UiBold);
         surf.draw_text(
             text,
-            ix + s(9),
-            by + (bdh - dasc - ddesc) / 2 + dasc,
+            ix + s(11),
+            b_ty,
             ix + iw,
             btxt,
             blab,
@@ -1437,17 +1916,17 @@ impl FlyoutView {
         let vlab = 11.0;
         let vw = text.measure_width(via, vlab, scale, FontRole::UiRegular);
         if btw + s(26) + vw <= iw {
-            let (vasc, vdesc, _) = text.line_metrics(vlab, scale, FontRole::UiRegular);
+            let v_ty = text.optical_baseline_y(by, bdh, vlab, scale, FontRole::UiRegular);
             surf.draw_text(
                 text,
                 ix + iw - vw,
-                by + (bdh - vasc - vdesc) / 2 + vasc,
+                v_ty,
                 ix + iw,
                 via,
                 vlab,
                 scale,
                 FontRole::UiRegular,
-                pal.dim,
+                dim_col,
             );
         }
 
@@ -1480,23 +1959,54 @@ impl FlyoutView {
             avail * need_l / (need_l + need_r).max(1)
         };
         let right_w = avail - left_w;
-        let (nasc, ndesc, _) = text.line_metrics(glpx, scale, FontRole::UiRegular);
-        let (vasc, vdesc, _) = text.line_metrics(glpx, scale, FontRole::UiBold);
+        let name_ty_off = text.optical_baseline_y(0, rh, glpx, scale, FontRole::UiRegular);
+        let val_ty_off = text.optical_baseline_y(0, rh, glpx, scale, FontRole::UiBold);
         for (i, row) in card.rows.iter().enumerate().take(6) {
             let col = (i % 2) as i32;
             let r = (i / 2) as i32;
             let x = if col == 0 { ix } else { ix + left_w + col_gap };
             let col_w = if col == 0 { left_w } else { right_w };
             let y = gy + r * (rh + s(PING_ROW_GAP));
-            surf.fill_rect(x, y, col_w, rh, pal.bg);
+            let r_tile = if look.modern {
+                ModernTokens::radius_px(8, col_w, rh, scale)
+            } else {
+                0
+            };
+            look.fill_box(
+                surf,
+                x,
+                y,
+                col_w,
+                rh,
+                r_tile,
+                look.subtile_fill_rgba(),
+                if look.modern { look.tok.card } else { pal.bg },
+            );
+            if look.modern {
+                look.stroke_box(
+                    surf,
+                    x,
+                    y,
+                    col_w,
+                    rh,
+                    r_tile,
+                    one,
+                    (255, 255, 255, if look.tok.is_light { 72 } else { 20 }),
+                    look.tok.border,
+                );
+            }
             let c = tier_col(row.tier);
-            draw_dot(surf, x + s(6), y + (rh - dot) / 2, dot, c);
+            if look.modern {
+                modern_ui::fill_rounded_rect(surf, x + s(6), y + (rh - dot) / 2, dot, dot, dot / 2, c);
+            } else {
+                draw_dot(surf, x + s(6), y + (rh - dot) / 2, dot, c);
+            }
             let vw = text.measure_width(&row.value, glpx, scale, FontRole::UiBold);
             let vx = x + col_w - s(6) - vw;
             surf.draw_text(
                 text,
                 vx,
-                y + (rh - vasc - vdesc) / 2 + vasc,
+                y + val_ty_off,
                 x + col_w,
                 &row.value,
                 glpx,
@@ -1509,13 +2019,13 @@ impl FlyoutView {
             surf.draw_text(
                 text,
                 nx,
-                y + (rh - nasc - ndesc) / 2 + nasc,
+                y + name_ty_off,
                 vx - s(2),
                 &name,
                 glpx,
                 scale,
                 FontRole::UiRegular,
-                pal.text,
+                text_col,
             );
         }
         top + Self::ping_block_h(scale)

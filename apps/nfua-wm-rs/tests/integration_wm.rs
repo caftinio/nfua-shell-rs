@@ -54,6 +54,7 @@ x11rb::atom_manager! {
         _NET_WM_STATE_MAXIMIZED_VERT, _NET_WM_STATE_HIDDEN, _NET_WM_STATE_ABOVE, _NET_WM_STATE_BELOW,
         _NET_WM_STATE_FOCUSED, _NET_WM_STATE_SKIP_TASKBAR, _NET_WM_STATE_SKIP_PAGER,
         _NFUA_CSD_RADIUS, _NFUA_SHELL_POPUP, _NFUA_WM_SNAP_RECT, _NFUA_FULLSCREEN_ACTIVE, _NFUA_FULLSCREEN_PID,
+        _NFUA_WALLPAPER_BLUR_SEQ,
     }
 }
 
@@ -2892,13 +2893,22 @@ fn modern_soft_corners_blend_8bit_aa_drag_shape_and_clear_on_classic_or_fullscre
     fs::create_dir_all(theme_path.parent().unwrap()).unwrap();
     fs::write(
         &theme_path,
-        r##"{"apps":"dark","shell":"dark","ui_style":"modern","accent":"#38bdf8"}"##,
+        r##"{"apps":"dark","shell":"dark","ui_style":"modern","window_shadows":true,"accent":"#38bdf8"}"##,
     )
     .unwrap();
 
     // Paint a vivid orange root backdrop (`0xf04818`) so any 8-bit AA blend against the dark
     // Titanium Neon border (`#263852` / `#38bdf8`) produces unmistakable intermediate RGB values.
     let backdrop_rgb: u32 = 0xf04818;
+    let pm = lab.conn.generate_id().unwrap();
+    let depth = lab.conn.setup().roots[0].root_depth;
+    lab.conn.create_pixmap(depth, pm, lab.root, 64, 64).unwrap();
+    let gc = lab.conn.generate_id().unwrap();
+    lab.conn.create_gc(gc, pm, &CreateGCAux::new().foreground(backdrop_rgb)).unwrap();
+    lab.conn.poly_fill_rectangle(pm, gc, &[Rectangle { x: 0, y: 0, width: 64, height: 64 }]).unwrap();
+    lab.conn.free_gc(gc).unwrap();
+    let xroot = lab.conn.intern_atom(false, b"_XROOTPMAP_ID").unwrap().reply().unwrap().atom;
+    lab.conn.change_property32(PropMode::REPLACE, lab.root, xroot, AtomEnum::PIXMAP, &[pm]).unwrap();
     lab.conn
         .change_window_attributes(lab.root, &ChangeWindowAttributesAux::new().background_pixel(backdrop_rgb))
         .unwrap();
@@ -3012,4 +3022,276 @@ fn modern_soft_corners_blend_8bit_aa_drag_shape_and_clear_on_classic_or_fullscre
     let frame = lab.parent(win);
     let (_, _, cfw, cfh) = lab.outer(win);
     assert_eq!(lab.bounding(frame), [(0, 0, cfw, cfh)], "classic frame is crisp 90° square");
+
+    // 6. Modern mode with default window_shadows=false (omitted) keeps G2 rounded corners with 0/4 shadow strips!
+    fs::write(
+        &theme_path,
+        r##"{"apps":"dark","shell":"dark","ui_style":"modern","accent":"#0078d7"}"##,
+    )
+    .unwrap();
+    assert!(lab.cli(&["--reload"]).status.success());
+    until("modern mode without window_shadows has G2 rounding and 0 shadow strips", || {
+        lab.rounded(win).is_some()
+            && corner_phase(&lab, win) == "modern_settled_aa"
+            && lab.status()["clients"]
+                .as_array()
+                .is_some_and(|arr| arr.iter().all(|c| c["shadows_shown"] == false && c["shadow_strips"] == 0))
+    });
+}
+
+// -------------------------------------------------------------------------------------------------
+// Uncomposited Frosted Glass Titlebars + Gate 4 PNG Verification
+// -------------------------------------------------------------------------------------------------
+
+#[test]
+fn glass_titlebar_renders_screen_aligned_backdrop_focus_hierarchy_and_live_sync() {
+    use nfua_common_rs::glass::{GlassStrength, WallpaperBlurPublisher, WALLPAPER_BLUR_FLAG_LIVE};
+    use std::io::BufWriter;
+
+    let mut lab = Lab::bare("glass-titlebar");
+    fs::write(
+        lab.dir.join("config/nfua/shell/theme.json"),
+        r##"{"apps":"dark","shell":"dark","ui_style":"modern","glass_enabled":true,"glass_strength":"balanced","glass_live_wallpaper":"live144hz","accent":"#38bdf8"}"##,
+    )
+    .unwrap();
+    fs::create_dir_all(lab.dir.join("config/nfua/frames")).unwrap();
+    fs::write(
+        lab.dir.join("config/nfua/frames/config.json"),
+        r#"{"button_style":"modern","corner_radius":10}"#,
+    )
+    .unwrap();
+
+    // Build a 3840x2160 vivid Northern Lights (cyan / emerald / violet aurora curtains) backdrop.
+    let (sw, sh) = (3840u32, 2160u32);
+    let make_aurora = |phase: f32| -> Vec<u8> {
+        let mut bgra = vec![0u8; (sw as usize) * (sh as usize) * 4];
+        for y in 0..sh {
+            let v = y as f32 / (sh - 1) as f32;
+            for x in 0..sw {
+                let u = x as f32 / (sw - 1) as f32;
+                let wave = ((u * 5.2 + phase).sin() * 0.5 + 0.5).powf(1.2);
+                let curtain = (1.0 - ((v - (0.28 + 0.18 * (u * 3.1 + phase).cos())).abs() * 2.2)).clamp(0.0, 1.0);
+                // Sweep electric cyan -> emerald aurora -> violet-magenta -> sapphire across 4K width.
+                let (ar, ag, ab) = if u < 0.34 {
+                    let k = u / 0.34;
+                    (10.0 * (1.0 - k) + 28.0 * k, 185.0 * (1.0 - k) + 255.0 * k, 255.0 * (1.0 - k) + 120.0 * k)
+                } else if u < 0.68 {
+                    let k = (u - 0.34) / 0.34;
+                    (28.0 * (1.0 - k) + 220.0 * k, 255.0 * (1.0 - k) + 56.0 * k, 120.0 * (1.0 - k) + 250.0 * k)
+                } else {
+                    let k = (u - 0.68) / 0.32;
+                    (220.0 * (1.0 - k) + 16.0 * k, 56.0 * (1.0 - k) + 225.0 * k, 250.0 * (1.0 - k) + 255.0 * k)
+                };
+                let glow = 0.35 + 0.65 * (0.55 * curtain + 0.45 * wave);
+                let base_r = 10.0 * (1.0 - v);
+                let base_g = 18.0 * (1.0 - v);
+                let base_b = 34.0 * (1.0 - v * 0.5);
+                let r = (base_r + ar * glow).clamp(0.0, 255.0) as u8;
+                let g = (base_g + ag * glow).clamp(0.0, 255.0) as u8;
+                let b = (base_b + ab * glow).clamp(0.0, 255.0) as u8;
+                let o = ((y as usize) * (sw as usize) + (x as usize)) * 4;
+                bgra[o] = b;
+                bgra[o + 1] = g;
+                bgra[o + 2] = r;
+                bgra[o + 3] = 255;
+            }
+        }
+        bgra
+    };
+
+    let aurora0 = make_aurora(0.0);
+    let shm_dir = lab.dir.join("run/nfua");
+    fs::create_dir_all(&shm_dir).unwrap();
+    fs::set_permissions(&shm_dir, fs::Permissions::from_mode(0o700)).unwrap();
+    let mut publisher = WallpaperBlurPublisher::at_path(shm_dir.join("wallpaper-blur.shm"));
+    publisher
+        .publish_full(&aurora0, sw, sh, GlassStrength::Balanced, WALLPAPER_BLUR_FLAG_LIVE)
+        .unwrap();
+
+    // Paint the exact Northern Lights backdrop onto Xvfb root + _XROOTPMAP_ID so HaloEngine & X11 capture match.
+    let depth = lab.conn.setup().roots[0].root_depth;
+    let pm = lab.conn.generate_id().unwrap();
+    lab.conn.create_pixmap(depth, pm, lab.root, sw as u16, sh as u16).unwrap();
+    let gc = lab.conn.generate_id().unwrap();
+    lab.conn.create_gc(gc, pm, &CreateGCAux::new().graphics_exposures(0)).unwrap();
+    let chunk_rows = 64u32;
+    let stride = (sw as usize) * 4;
+    for y0 in (0..sh).step_by(chunk_rows as usize) {
+        let rows = (sh - y0).min(chunk_rows);
+        let slice = &aurora0[(y0 as usize) * stride..((y0 + rows) as usize) * stride];
+        lab.conn
+            .put_image(ImageFormat::Z_PIXMAP, pm, gc, sw as u16, rows as u16, 0, y0 as i16, 0, depth, slice)
+            .unwrap();
+    }
+    lab.conn.free_gc(gc).unwrap();
+    lab.conn
+        .change_window_attributes(lab.root, &ChangeWindowAttributesAux::new().background_pixmap(pm))
+        .unwrap();
+    let xroot = lab.conn.intern_atom(false, b"_XROOTPMAP_ID").unwrap().reply().unwrap().atom;
+    lab.conn.change_property32(PropMode::REPLACE, lab.root, xroot, AtomEnum::PIXMAP, &[pm]).unwrap();
+    lab.conn.clear_area(false, lab.root, 0, 0, sw as u16, sh as u16).unwrap();
+    lab.conn.flush().unwrap();
+
+    lab.start_wm(&[]);
+
+    // Helper to create a clean dark-themed app window so the showcase PNG looks crisp.
+    let make_app = |x: i16, y: i16, w: u16, h: u16, title: &str, bg: u32| -> Window {
+        let win = lab.conn.generate_id().unwrap();
+        let mask = EventMask::STRUCTURE_NOTIFY | EventMask::BUTTON_PRESS | EventMask::PROPERTY_CHANGE;
+        lab.conn
+            .create_window(
+                x11rb::COPY_DEPTH_FROM_PARENT,
+                win,
+                lab.root,
+                x,
+                y,
+                w,
+                h,
+                0,
+                WindowClass::INPUT_OUTPUT,
+                x11rb::COPY_FROM_PARENT,
+                &CreateWindowAux::new().background_pixel(bg).event_mask(mask),
+            )
+            .unwrap();
+        lab.user_position(win, x.into(), y.into());
+        lab.title(win, title);
+        lab.map_managed(win);
+        win
+    };
+
+    // Unfocused left window (cyan -> emerald aurora span), focused right window (emerald -> violet span).
+    let win_unfocused = make_app(260, 260, 1460, 880, "Files — Файли (Inactive)", 0x00_10_16_20);
+    let win_focused = make_app(1560, 420, 1520, 900, "NFUA Terminal — Вікно (Focused)", 0x00_0c_11_1a);
+
+    // Ensure win_focused is strictly focused and ModernSettledAa corners are settled.
+    lab.message(win_focused, lab.a._NET_ACTIVE_WINDOW, [2, 0, 0, 0, 0]);
+    until("focused window is active and corners settled", || {
+        lab.active() == win_focused
+            && lab.status()["clients"]
+                .as_array()
+                .is_some_and(|arr| arr.iter().all(|c| c["corner_phase"] == "modern_settled_aa"))
+    });
+    lab.settle();
+
+    type Rgb = (u8, u8, u8);
+    let rgb_at = |x: i32, y: i32| -> Rgb {
+        let p = lab.pixel(x, y);
+        (((p >> 16) & 0xff) as u8, ((p >> 8) & 0xff) as u8, (p & 0xff) as u8)
+    };
+    let titlebar_samples = |win: Window| -> [Rgb; 3] {
+        let (ox, oy, ow, _) = lab.outer(win);
+        // Sample inside the clear upper glass band (oy + 10, above centered text & away from right buttons).
+        let y = oy + 10;
+        [rgb_at(ox + (ow * 16) / 100, y), rgb_at(ox + (ow * 46) / 100, y), rgb_at(ox + (ow * 76) / 100, y)]
+    };
+
+    // 1. Verify screen-aligned gradient across focused and unfocused glass titlebars.
+    let [fl, fm, fr] = titlebar_samples(win_focused);
+    let f_span = (fl.0 as i32 - fr.0 as i32)
+        .abs()
+        .max((fl.1 as i32 - fr.1 as i32).abs())
+        .max((fl.2 as i32 - fr.2 as i32).abs());
+    assert!(
+        f_span >= 12,
+        "focused glass titlebar must reflect aurora backdrop gradient (not flat): L={fl:?} M={fm:?} R={fr:?}"
+    );
+
+    let [ul, um, ur] = titlebar_samples(win_unfocused);
+    let u_span = (ul.0 as i32 - ur.0 as i32)
+        .abs()
+        .max((ul.1 as i32 - ur.1 as i32).abs())
+        .max((ul.2 as i32 - ur.2 as i32).abs());
+    assert!(
+        u_span >= 8,
+        "unfocused glass titlebar must still carry blurred backdrop gradient: L={ul:?} M={um:?} R={ur:?}"
+    );
+
+    // 2. Verify active vs inactive hierarchy at the exact same window (win_unfocused focused vs unfocused).
+    lab.message(win_unfocused, lab.a._NET_ACTIVE_WINDOW, [2, 0, 0, 0, 0]);
+    until("win_unfocused becomes active", || lab.active() == win_unfocused);
+    lab.settle();
+    let [ul_active, _, ur_active] = titlebar_samples(win_unfocused);
+    let luma = |c: (u8, u8, u8)| 0.299 * f32::from(c.0) + 0.587 * f32::from(c.1) + 0.114 * f32::from(c.2);
+    assert!(
+        luma(ul_active) > luma(ul) + 3.0 || (ul_active.2 as i32 - ul.2 as i32).abs() >= 4,
+        "focused vs unfocused titlebar at same screen coords must be visually distinct: active={ul_active:?} vs inactive={ul:?} (right active={ur_active:?} vs {ur:?})"
+    );
+
+    // Restore focus to win_focused before move/live checks.
+    lab.message(win_focused, lab.a._NET_ACTIVE_WINDOW, [2, 0, 0, 0, 0]);
+    until("win_focused re-activated", || lab.active() == win_focused);
+    lab.settle();
+
+    // 3. Moving win_focused horizontally shifts the sampled titlebar backdrop to match new screen (x, y).
+    let (fx0, fy0, _, _) = lab.outer(win_focused);
+    let [before_l, _, _] = titlebar_samples(win_focused);
+    lab.drag((fx0 + 400, fy0 + 30), (fx0 + 160, fy0 + 30));
+    lab.settle();
+    let (fx1, _, _, _) = lab.outer(win_focused);
+    assert!(fx1 < fx0 - 150, "win_focused moved left: {fx0} -> {fx1}");
+    let [after_l, _, _] = titlebar_samples(win_focused);
+    let move_delta = (before_l.0 as i32 - after_l.0 as i32)
+        .abs()
+        .max((before_l.1 as i32 - after_l.1 as i32).abs())
+        .max((before_l.2 as i32 - after_l.2 as i32).abs());
+    assert!(
+        move_delta >= 6,
+        "moving window horizontally must shift glass backdrop sample: before={before_l:?} after={after_l:?}"
+    );
+
+    // Move win_focused back to showcase position (1560, 420).
+    lab.drag((fx1 + 400, fy0 + 30), (1560 + 400, 420 + 30));
+    until("win_focused settled after drag back", || {
+        lab.status()["clients"]
+            .as_array()
+            .is_some_and(|arr| arr.iter().all(|c| c["corner_phase"] == "modern_settled_aa"))
+    });
+    lab.settle();
+
+    // 4. Live _NFUA_WALLPAPER_BLUR_SEQ tick repaints glass titlebar.
+    let [pre_live_l, _, _] = titlebar_samples(win_focused);
+    let aurora1 = make_aurora(2.35);
+    let seq = publisher
+        .publish_full(&aurora1, sw, sh, GlassStrength::Balanced, WALLPAPER_BLUR_FLAG_LIVE)
+        .unwrap();
+    WallpaperBlurPublisher::notify_x11_seq(&lab.conn, lab.root, lab.a._NFUA_WALLPAPER_BLUR_SEQ, seq);
+    lab.settle();
+    let [post_live_l, _, _] = titlebar_samples(win_focused);
+    let live_delta = (pre_live_l.0 as i32 - post_live_l.0 as i32)
+        .abs()
+        .max((pre_live_l.1 as i32 - post_live_l.1 as i32).abs())
+        .max((pre_live_l.2 as i32 - post_live_l.2 as i32).abs());
+    assert!(
+        live_delta >= 4,
+        "_NFUA_WALLPAPER_BLUR_SEQ tick must refresh visible glass titlebars: before={pre_live_l:?} after={post_live_l:?}"
+    );
+
+    // Restore aurora0 for crisp Gate 4 showcase PNG `/tmp/wm_glass_titlebar_verify.png`.
+    let seq2 = publisher
+        .publish_full(&aurora0, sw, sh, GlassStrength::Balanced, WALLPAPER_BLUR_FLAG_LIVE)
+        .unwrap();
+    WallpaperBlurPublisher::notify_x11_seq(&lab.conn, lab.root, lab.a._NFUA_WALLPAPER_BLUR_SEQ, seq2);
+    lab.settle();
+
+    // Capture full 3840x2160 200% lossless PNG in 128-row chunks (zero resizing).
+    let mut rgba = Vec::with_capacity((sw as usize) * (sh as usize) * 4);
+    for y0 in (0..sh).step_by(128) {
+        let rows = (sh - y0).min(128);
+        let img = lab
+            .conn
+            .get_image(ImageFormat::Z_PIXMAP, lab.root, 0, y0 as i16, sw as u16, rows as u16, !0)
+            .unwrap()
+            .reply()
+            .unwrap();
+        for px in img.data.as_chunks::<4>().0 {
+            rgba.extend_from_slice(&[px[2], px[1], px[0], 255]);
+        }
+    }
+    let out_path = Path::new("/tmp/wm_glass_titlebar_verify.png");
+    let file = fs::File::create(out_path).unwrap();
+    let mut enc = png::Encoder::new(BufWriter::new(file), sw, sh);
+    enc.set_color(png::ColorType::Rgba);
+    enc.set_depth(png::BitDepth::Eight);
+    let mut writer = enc.write_header().unwrap();
+    writer.write_image_data(&rgba).unwrap();
 }

@@ -46,6 +46,9 @@ x11rb::atom_manager! {
         // Root CARDINAL: monotonic counter bumped on behind-window stack/geometry changes when
         // Glass Transparency is enabled and fullscreen_suspend is false.
         _NFUA_GLASS_BACKDROP_GEN,
+        // Root CARDINAL: monotonic sequence bumped by `nfua-desktop` when `wallpaper-blur.shm`
+        // receives a new live frame while Glass Transparency is enabled.
+        _NFUA_WALLPAPER_BLUR_SEQ,
         // Selection owned by `nfua-sessiond` while its XI2 raw key hooks are active.
         _NFUA_SESSION_RAW_HOOKS,
         // Root CARDINAL (1/0): set by `nfua-wm` while its XI2 raw watcher is suspended in fullscreen
@@ -59,6 +62,12 @@ x11rb::atom_manager! {
         _NFUA_DPI_AWARE, _NFUA_WINDOW_SCALE,
         // Physical radius of the WM-owned floating CSD clip.
         _NFUA_CSD_RADIUS,
+        // Advertised in `_NET_SUPPORTED` when WM owns unified T91 halo shadows.
+        _NFUA_HALO_SHADOWS,
+        // Client->WM CARDINAL[3] opt-in: `[radius_milli_px, shadow_enable (0/1), g2_enable (0/1)]`.
+        _NFUA_WINDOW_SHAPE,
+        // Client->WM CARDINAL: nonzero disables WM shadow strips for this window.
+        _NFUA_NO_WM_SHADOW,
         // RandR output property with the monitor's EDID bytes.
         EDID,
         _NET_SUPPORTED, _NET_SUPPORTING_WM_CHECK,
@@ -94,6 +103,7 @@ impl Atoms {
     pub fn supported(&self) -> Vec<u32> {
         vec![
             self._NET_SUPPORTED, self._NET_SUPPORTING_WM_CHECK, self._NFUA_CSD_RADIUS,
+            self._NFUA_HALO_SHADOWS, self._NFUA_WINDOW_SHAPE, self._NFUA_NO_WM_SHADOW,
             self._NET_CLIENT_LIST, self._NET_CLIENT_LIST_STACKING, self._NET_ACTIVE_WINDOW,
             self._NET_NUMBER_OF_DESKTOPS, self._NET_CURRENT_DESKTOP, self._NET_DESKTOP_NAMES,
             self._NET_DESKTOP_GEOMETRY, self._NET_DESKTOP_VIEWPORT, self._NET_WORKAREA,

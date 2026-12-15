@@ -26,7 +26,7 @@ use std::time::{Duration, Instant};
 
 use nfua_common_rs::inotify::FileWatcher;
 use nfua_common_rs::ipc::{self, AskResult, LineServer};
-use nfua_common_rs::{cli, config as store, lockwatch, paths};
+use nfua_common_rs::{cli, config as store, lockwatch, paths, themes_gallery};
 use serde_json::{json, Map, Value};
 use x11rb::connection::Connection;
 use x11rb::protocol::xinput::KeyEventFlags;
@@ -1434,6 +1434,9 @@ fn run_daemon(mode: Mode, replace: bool) -> Result<i32, AnyError> {
     let signals = install_signals()?;
     let (desktops, activation) = if mode == Mode::Session {
         let list = apply_environment(&cfg);
+        if let Err(e) = themes_gallery::seed_fresh_install_defaults() {
+            log(&format!("fresh-install defaults: {e}"));
+        }
         (list, ActivationSync::start())
     } else {
         (Vec::new(), ActivationSync::default())

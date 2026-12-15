@@ -794,7 +794,7 @@ impl Wizard {
             scale,
             recommended_scale: nearest_pill(recommended),
             light: false,
-            modern: false,
+            modern: true,
             apply_live_display: !monitors.is_empty(),
             monitors,
             timezone: r.timezone.clone(),

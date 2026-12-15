@@ -10,6 +10,29 @@ use std::path::{Path, PathBuf};
 
 pub const DEFAULT_ACCENT: &str = "#0078d7";
 
+/// Read `window_shadows` boolean from an explicit `theme.json` path (default: `false`).
+///
+/// Upgrade-safe: missing keys, missing files, or malformed values default to `false`.
+pub fn window_shadows_from(path: &Path) -> bool {
+    config::read(path)
+        .get("window_shadows")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+}
+
+/// Whether `nfua-wm` outer window drop shadows are enabled (`NFUA_WM_SHADOWS` env override,
+/// otherwise `window_shadows` in `theme.json`, defaulting to `false`).
+pub fn window_shadows_enabled() -> bool {
+    if let Ok(pin) = env::var("NFUA_WM_SHADOWS") {
+        match pin.trim().to_ascii_lowercase().as_str() {
+            "1" | "true" | "on" | "yes" => return true,
+            "0" | "false" | "off" | "no" => return false,
+            _ => {}
+        }
+    }
+    window_shadows_from(&theme_file())
+}
+
 /// Dark or light mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ThemeMode {
@@ -1072,5 +1095,25 @@ mod tests {
         restore(crate::a11y::A11Y_FILE_ENV, prev_a);
         crate::a11y::apply_config_to_gate(&crate::a11y::A11yConfig::default());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_window_shadows_defaults_off_and_respects_explicit_bool() {
+        let f = temp_file("theme.json");
+        assert!(!window_shadows_from(&f), "missing file defaults window_shadows=false");
+
+        fs::write(&f, r#"{"apps":"dark","shell":"dark"}"#).unwrap();
+        assert!(!window_shadows_from(&f), "legacy theme.json without key keeps window_shadows=false");
+
+        fs::write(&f, r#"{"window_shadows":true}"#).unwrap();
+        assert!(window_shadows_from(&f));
+
+        fs::write(&f, r#"{"window_shadows":false}"#).unwrap();
+        assert!(!window_shadows_from(&f));
+
+        fs::write(&f, "not json").unwrap();
+        assert!(!window_shadows_from(&f));
+
+        let _ = fs::remove_dir_all(f.parent().unwrap());
     }
 }

@@ -464,6 +464,7 @@ fn status(wm: &Wm) -> Map<String, Value> {
     m.insert("halo_underlays".into(), json!(wm.halo.underlay_count()));
     m.insert("halo_damage_watches".into(), json!(wm.halo.damage_watch_count()));
     m.insert("halo_flush_pending".into(), json!(wm.halo.next_flush_due().is_some()));
+    m.insert("halo_compose_count".into(), json!(wm.halo.compose_count));
     m.insert("key_conflicts".into(), json!(wm.keys.conflicts));
     m.insert("keys_left_to_hotkeys".into(), json!(wm.keys.yielded));
     m.insert("raw_input".into(), json!(wm.raw.is_some()));
@@ -499,7 +500,11 @@ fn status(wm: &Wm) -> Map<String, Value> {
                     "responding": c.life != client::Life::Hung,
                     "rounded": c.rounding.applied.map(|(_, _, r)| r),
                     "corner_phase": c.rounding.phase.as_str(),
-                    "shadow_strips": c.shadows.strips.iter().filter(|&&w| w != x11rb::NONE).count(),
+                    "shadow_strips": if c.shadows.shown {
+                        c.shadows.strips.iter().filter(|&&w| w != x11rb::NONE).count()
+                    } else {
+                        0
+                    },
                     "shadows_shown": c.shadows.shown,
                     "gliding": wm.physics.contains(c.win),
                     "scale": c.dpi.scale,

@@ -226,7 +226,7 @@ pub fn demo_mock_live() -> MonitorDelta {
         uid: 1000,
         proto: proto.into(),
         family: if remote.contains(':') { 6 } else { 4 },
-        local: if remote.contains(':') { "2001:db8::10".into() } else { "192.168.1.10".into() },
+        local: if remote.contains(':') { "2001:db8::10".into() } else { "198.51.100.10".into() },
         lport: 40000 + (pid % 1000) as u16,
         remote: remote.into(),
         rport,

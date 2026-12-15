@@ -28,13 +28,18 @@ use std::time::{Duration, Instant};
 use nfua_common_rs::cli::{self, KeySpec, KeyTable};
 use nfua_common_rs::config;
 use nfua_common_rs::context_menu::{self, MenuItem, MenuMark};
+use nfua_common_rs::glass::{
+    self, PopupGlassCache, WallpaperBlurReader, ATOM_FULLSCREEN_ACTIVE, ATOM_GLASS_BACKDROP_GEN,
+    ATOM_WALLPAPER_BLUR_SEQ,
+};
 use nfua_common_rs::icon_loader::IconLoader;
 use nfua_common_rs::ipc::{self, AskResult, InstanceLock, LineServer};
 use nfua_common_rs::lockwatch;
+use nfua_common_rs::modern_ui::ModernTokens;
 use nfua_common_rs::paths::{self, XdgKind};
 use nfua_common_rs::shm_surface::{self, create_popup_window, detect_scale_strict, ShmSurface};
 use nfua_common_rs::text::{TextEngine, TextMode};
-use nfua_common_rs::theme::{self, FontSmoothing};
+use nfua_common_rs::theme::{self, FontSmoothing, ThemeMode};
 use nfua_common_rs::wheel::WheelCoalescer;
 use nfua_common_rs::window_geom;
 use nfua_common_rs::x11::{KeyboardGrabGuard, PointerGrabGuard};
@@ -47,6 +52,7 @@ use x11rb::protocol::xproto::{
 };
 use x11rb::protocol::Event;
 use x11rb::rust_connection::RustConnection;
+use x11rb::wrapper::ConnectionExt as _;
 
 use crate::flyout::{FlyoutView, RightClickTarget};
 use crate::pingcard::{Notify, PingBoard};
@@ -322,8 +328,25 @@ fn run_loop(opts: RuntimeOpts) -> i32 {
         }
     };
     let screen = &conn.setup().roots[screen_num];
+    let root_win = screen.root;
     let depth = screen.root_depth;
     let scale = detect_scale_strict(Some(&conn), screen_num);
+    let _ = conn.change_window_attributes(
+        root_win,
+        &x11rb::protocol::xproto::ChangeWindowAttributesAux::new()
+            .event_mask(EventMask::PROPERTY_CHANGE),
+    );
+    let intern_atom = |name: &[u8]| -> u32 {
+        conn.intern_atom(false, name)
+            .ok()
+            .and_then(|c| c.reply().ok())
+            .map_or(0, |r| r.atom)
+    };
+    let atom_glass_gen = intern_atom(ATOM_GLASS_BACKDROP_GEN);
+    let atom_blur_seq = intern_atom(ATOM_WALLPAPER_BLUR_SEQ);
+    let atom_fs_active = intern_atom(ATOM_FULLSCREEN_ACTIVE);
+    let mut fullscreen_active = glass::is_fullscreen_active(&conn, root_win);
+    let mut blur_reader = WallpaperBlurReader::new();
     // XKB-aware connection: the active layout group arrives in key states; keymap read lazily
     // on the first key press and dropped on every keymap change.
     let xkb_first_event = xkb::enable_xkb_text_input(&conn);
@@ -406,6 +429,17 @@ fn run_loop(opts: RuntimeOpts) -> i32 {
     let mut modal: Option<SecretModalView> = None;
     let mut modal_grab_deadline: Option<Instant> = None;
     let mut active_view = ActiveView::Hidden;
+    let mut flyout_glass = PopupGlassCache::new();
+    let mut flyout_glass_cfg = glass::current_config();
+    let mut flyout_blur_dirty = false;
+    let mut last_flyout_blur_at: Option<Instant> = None;
+    const BLUR_REFRESH_MIN_INTERVAL: Duration = Duration::from_millis(33);
+    let mut flyout_card_surf: Option<ShmSurface> = None;
+    let mut flyout_shaped_r = 0i32;
+    let mut card_x = 0i32;
+    let mut card_y = 0i32;
+    let mut card_w = 1u32;
+    let mut card_h = 1u32;
     let mut win_x = 0i32;
     let mut win_y = 0i32;
     let mut win_w = 1u32;
@@ -419,6 +453,10 @@ fn run_loop(opts: RuntimeOpts) -> i32 {
 
     let hide_all = |conn: &RustConnection,
                     surface: &mut ShmSurface,
+                    flyout_glass: &mut PopupGlassCache,
+                    flyout_card_surf: &mut Option<ShmSurface>,
+                    flyout_shaped_r: &mut i32,
+                    blur_reader: &mut WallpaperBlurReader,
                     kb_grab: &mut Option<KeyboardGrabGuard<'_, RustConnection>>,
                     ptr_grab: &mut Option<PointerGrabGuard<'_, RustConnection>>,
                     cursors: &mut Option<CursorManager>,
@@ -438,6 +476,10 @@ fn run_loop(opts: RuntimeOpts) -> i32 {
             *active_view = ActiveView::Hidden;
         }
         flyout.clear_secrets();
+        flyout_glass.clear();
+        *flyout_card_surf = None;
+        *flyout_shaped_r = 0;
+        blur_reader.unmap();
         if let Some(mut m) = modal.take() {
             m.clear_secrets();
             if let Some(rep) = cancel_modal_reason {
@@ -450,44 +492,83 @@ fn run_loop(opts: RuntimeOpts) -> i32 {
         shm_surface::trim_heap();
     };
 
-    // Helper closure to render & map the active flyout
-    let present_flyout = |surface: &mut ShmSurface,
-                          text_engine: &mut Option<TextEngine>,
-                          flyout: &mut FlyoutView,
-                          net_state: &NetState,
-                          active_view: &mut ActiveView,
-                          win_x: &mut i32,
-                          win_y: &mut i32,
-                          win_w: &mut u32,
-                          win_h: &mut u32,
-                          open_ms: &mut f64,
-                          theme_override: Option<bool>,
-                          standalone: bool|
-     -> (
-        Option<KeyboardGrabGuard<'_, RustConnection>>,
-        Option<PointerGrabGuard<'_, RustConnection>>,
+    let render_flyout_to_surface = |surface: &mut ShmSurface,
+                                    flyout_glass: &PopupGlassCache,
+                                    flyout_card_surf: &mut Option<ShmSurface>,
+                                    flyout: &mut FlyoutView,
+                                    te: &mut TextEngine,
+                                    net_state: &NetState,
+                                    theme_override: Option<bool>,
+                                    ui_style: theme::UiStyle| {
+        if flyout_glass.is_active() {
+            let (cw, ch) = flyout_glass.card_size();
+            let cs = flyout_card_surf.get_or_insert_with(|| ShmSurface::new_offscreen(cw, ch));
+            if cs.width() != cw || cs.height() != ch {
+                *cs = ShmSurface::new_offscreen(cw, ch);
+            }
+            flyout.render_styled(cs, te, net_state, scale, theme_override, ui_style, Some(flyout_glass));
+            let (ww, wh) = flyout_glass.window_size();
+            surface.ensure_size(&conn, ww, wh);
+            flyout_glass.composite_card_into(cs, surface);
+        } else {
+            *flyout_card_surf = None;
+            flyout.render_styled(surface, te, net_state, scale, theme_override, ui_style, None);
+        }
+    };
+
+    #[allow(clippy::too_many_arguments)]
+    fn present_flyout_fn<'c>(
+        conn: &'c RustConnection,
+        screen_num: usize,
+        win: u32,
+        gc: u32,
+        depth: u8,
+        scale: f32,
+        surface: &mut ShmSurface,
+        flyout_glass: &mut PopupGlassCache,
+        flyout_card_surf: &mut Option<ShmSurface>,
+        flyout_shaped_r: &mut i32,
+        text_engine: &mut Option<TextEngine>,
+        flyout: &mut FlyoutView,
+        net_state: &NetState,
+        active_view: &mut ActiveView,
+        card_x: &mut i32,
+        card_y: &mut i32,
+        card_w: &mut u32,
+        card_h: &mut u32,
+        win_x: &mut i32,
+        win_y: &mut i32,
+        win_w: &mut u32,
+        win_h: &mut u32,
+        open_ms: &mut f64,
+        theme_override: Option<bool>,
+        fullscreen_active: bool,
+        flyout_glass_cfg: &mut glass::GlassConfig,
+        kb_grab: &mut Option<KeyboardGrabGuard<'c, RustConnection>>,
+        ptr_grab: &mut Option<PointerGrabGuard<'c, RustConnection>>,
+        standalone: bool,
     ) {
         if !standalone && lockwatch::is_session_locked() {
-            return (None, None);
+            return;
         }
         if *active_view != ActiveView::Flyout {
             nfua_common_rs::i18n::reload_active_locale();
         }
         let t0 = Instant::now();
         ensure_text_engine(text_engine);
-        let (wx, wy, ww, wh) = workarea_rect(&conn, screen_num, scale);
-        let max_h = (wh - (8.0 * scale).round() as i32).max(200);
-        let Some(ref mut te) = text_engine else {
-            return (None, None);
+        let (wx, wy, ww, wh) = workarea_rect(conn, screen_num, scale);
+        let ui_style = theme::ui_style();
+        let modern = ui_style.is_modern();
+        let margin = if modern { (6.0 * scale).round() as i32 } else { 0 };
+        let max_h = (wh - (if modern { 16.0 } else { 8.0 } * scale).round() as i32).max(200);
+        let Some(te) = text_engine.as_mut() else {
+            return;
         };
-        let (mw, mh) = flyout.measure(net_state, te, scale, max_h);
-        surface.ensure_size(&conn, mw, mh);
-        flyout.render(surface, te, net_state, scale, theme_override);
-
-        let target_x = (wx + ww - mw as i32).max(wx);
-        let target_y = (wy + wh - mh as i32).max(wy);
+        let (mw, mh) = flyout.measure_styled(net_state, te, scale, max_h, ui_style);
+        let target_x = (wx + ww - mw as i32 - margin).max(wx);
+        let target_y = (wy + wh - mh as i32 - margin).max(wy);
         let (cx, cy, cw, ch) = window_geom::clamp_to_workarea(
-            &conn,
+            conn,
             screen_num,
             target_x,
             target_y,
@@ -496,47 +577,126 @@ fn run_loop(opts: RuntimeOpts) -> i32 {
             mw,
             mh,
         );
-        *win_x = cx;
-        *win_y = cy;
-        *win_w = cw;
-        *win_h = ch;
+
+        let gcfg = glass::current_config();
+        *flyout_glass_cfg = gcfg;
+        let th = theme::current_theme();
+        let is_light = theme_override.unwrap_or(th.shell_mode == ThemeMode::Light);
+        let glass_wanted = glass::should_refresh_glass(gcfg.glass_enabled, fullscreen_active);
+        let g_r = glass::popup_corner_radius(modern, cw as i32, ch as i32, scale);
+        let was_mapped = *active_view == ActiveView::Flyout;
+        let same_card = was_mapped && (*card_x, *card_y, *card_w, *card_h) == (cx, cy, cw, ch);
+
+        let mut unmapped_for_recapture = false;
+        let (final_wx, final_wy, final_ww, final_wh) = if glass_wanted {
+            if same_card && flyout_glass.is_active() && flyout_glass.corner_radius() == g_r {
+                let (gox, goy) = flyout_glass.card_offset();
+                let (gw, gh) = flyout_glass.window_size();
+                (cx - gox, cy - goy, gw, gh)
+            } else {
+                if was_mapped {
+                    kb_grab.take();
+                    ptr_grab.take();
+                    let _ = conn.unmap_window(win);
+                    let _ = conn.sync();
+                    unmapped_for_recapture = true;
+                }
+                match flyout_glass.capture_card_with_pad(
+                    conn,
+                    screen_num,
+                    cx,
+                    cy,
+                    cw,
+                    ch,
+                    modern,
+                    g_r,
+                    scale,
+                    is_light,
+                    gcfg,
+                ) {
+                    Some(pr) => (pr.win_x, pr.win_y, pr.win_w, pr.win_h),
+                    None => (cx, cy, cw, ch),
+                }
+            }
+        } else {
+            flyout_glass.clear();
+            (cx, cy, cw, ch)
+        };
+
+        *card_x = cx;
+        *card_y = cy;
+        *card_w = cw;
+        *card_h = ch;
+        *win_x = final_wx;
+        *win_y = final_wy;
+        *win_w = final_ww;
+        *win_h = final_wh;
+
+        surface.ensure_size(conn, final_ww, final_wh);
+        if flyout_glass.is_active() {
+            let (gcw, gch) = flyout_glass.card_size();
+            let cs = flyout_card_surf.get_or_insert_with(|| ShmSurface::new_offscreen(gcw, gch));
+            if cs.width() != gcw || cs.height() != gch {
+                *cs = ShmSurface::new_offscreen(gcw, gch);
+            }
+            flyout.render_styled(cs, te, net_state, scale, theme_override, ui_style, Some(flyout_glass));
+            flyout_glass.composite_card_into(cs, surface);
+        } else {
+            *flyout_card_surf = None;
+            flyout.render_styled(surface, te, net_state, scale, theme_override, ui_style, None);
+        }
+
         let _ = conn.configure_window(
             win,
             &ConfigureWindowAux::new()
-                .x(cx)
-                .y(cy)
-                .width(cw)
-                .height(ch)
+                .x(final_wx)
+                .y(final_wy)
+                .width(final_ww)
+                .height(final_wh)
                 .stack_mode(StackMode::ABOVE),
         );
-        if *active_view != ActiveView::Flyout {
-            window_geom::set_wm_class(&conn, win, APP, "NfuaNetworkAgent");
-            window_geom::set_window_title(&conn, win, "Network");
+        let want_shape_r = if flyout_glass.is_active() || !modern {
+            0
+        } else {
+            let tok = ModernTokens::from_mode_accent(is_light, &th.accent);
+            ModernTokens::radius_px(tok.r_window, cw as i32, ch as i32, scale)
+        };
+        if want_shape_r != *flyout_shaped_r || (!was_mapped && want_shape_r > 0) {
+            window_geom::apply_rounded_window_shape(conn, win, final_ww, final_wh, want_shape_r);
+            *flyout_shaped_r = want_shape_r;
+        }
+        if !was_mapped || unmapped_for_recapture {
+            window_geom::set_wm_class(conn, win, APP, "NfuaNetworkAgent");
+            window_geom::set_window_title(conn, win, "Network");
             let _ = conn.map_window(win);
             *active_view = ActiveView::Flyout;
         }
-        let _ = surface.present(&conn, win, gc, depth);
+        let _ = surface.present(conn, win, gc, depth);
         let _ = conn.flush();
         *open_ms = (t0.elapsed().as_secs_f64() * 1000.0 * 100.0).round() / 100.0;
 
-        if standalone {
-            (None, None)
-        } else {
-            let kg = KeyboardGrabGuard::acquire(&conn, win, true).ok().flatten();
-            let pg = PointerGrabGuard::acquire(
-                &conn,
-                win,
-                true,
-                EventMask::BUTTON_PRESS | EventMask::BUTTON_RELEASE | EventMask::POINTER_MOTION,
-            )
-            .ok()
-            .flatten();
-            (kg, pg)
+        if !standalone {
+            if kb_grab.is_none() {
+                *kb_grab = KeyboardGrabGuard::acquire(conn, win, true).ok().flatten();
+            }
+            if ptr_grab.is_none() {
+                *ptr_grab = PointerGrabGuard::acquire(
+                    conn,
+                    win,
+                    true,
+                    EventMask::BUTTON_PRESS | EventMask::BUTTON_RELEASE | EventMask::POINTER_MOTION,
+                )
+                .ok()
+                .flatten();
+            }
         }
-    };
+    }
 
     // Helper closure to render & map the active SecretModal
     let present_modal = |surface: &mut ShmSurface,
+                         flyout_glass: &mut PopupGlassCache,
+                         flyout_card_surf: &mut Option<ShmSurface>,
+                         flyout_shaped_r: &mut i32,
                          text_engine: &mut Option<TextEngine>,
                          modal: &mut SecretModalView,
                          active_view: &mut ActiveView,
@@ -573,6 +733,12 @@ fn run_loop(opts: RuntimeOpts) -> i32 {
         *win_y = cy;
         *win_w = cw;
         *win_h = ch;
+        if *flyout_shaped_r != 0 {
+            window_geom::apply_rounded_window_shape(&conn, win, cw, ch, 0);
+            *flyout_shaped_r = 0;
+        }
+        flyout_glass.clear();
+        *flyout_card_surf = None;
         window_geom::set_window_title(&conn, win, modal.req.kind.window_title());
         let _ = conn.configure_window(
             win,
@@ -615,7 +781,8 @@ fn run_loop(opts: RuntimeOpts) -> i32 {
         if let Some((ref name, ref user, retry)) = opts.mock_vpn {
             let mut mv = SecretModalView::new(SecretReq::mock_vpn(name, user, retry));
             let _ = present_modal(
-                &mut surface, &mut text_engine, &mut mv, &mut active_view,
+                &mut surface, &mut flyout_glass, &mut flyout_card_surf, &mut flyout_shaped_r,
+                &mut text_engine, &mut mv, &mut active_view,
                 &mut win_x, &mut win_y, &mut win_w, &mut win_h, &mut open_ms,
                 theme_override, true,
             );
@@ -623,7 +790,8 @@ fn run_loop(opts: RuntimeOpts) -> i32 {
         } else if let Some((ref ssid, retry)) = opts.mock_secret {
             let mut mv = SecretModalView::new(SecretReq::mock_wifi(ssid, retry));
             let _ = present_modal(
-                &mut surface, &mut text_engine, &mut mv, &mut active_view,
+                &mut surface, &mut flyout_glass, &mut flyout_card_surf, &mut flyout_shaped_r,
+                &mut text_engine, &mut mv, &mut active_view,
                 &mut win_x, &mut win_y, &mut win_w, &mut win_h, &mut open_ms,
                 theme_override, true,
             );
@@ -642,10 +810,15 @@ fn run_loop(opts: RuntimeOpts) -> i32 {
                 flyout.selected = Some(format!("wifi:{ask}"));
                 flyout.ask_password = Some(ask.clone());
             }
-            let _ = present_flyout(
-                &mut surface, &mut text_engine, &mut flyout, &net_state,
-                &mut active_view, &mut win_x, &mut win_y, &mut win_w, &mut win_h,
-                &mut open_ms, theme_override, true,
+            let mut kb_dummy = None;
+            let mut ptr_dummy = None;
+            present_flyout_fn(
+                &conn, screen_num, win, gc, depth, scale,
+                &mut surface, &mut flyout_glass, &mut flyout_card_surf, &mut flyout_shaped_r,
+                &mut text_engine, &mut flyout, &net_state,
+                &mut active_view, &mut card_x, &mut card_y, &mut card_w, &mut card_h,
+                &mut win_x, &mut win_y, &mut win_w, &mut win_h,
+                &mut open_ms, theme_override, fullscreen_active, &mut flyout_glass_cfg, &mut kb_dummy, &mut ptr_dummy, true,
             );
         }
 
@@ -671,7 +844,8 @@ fn run_loop(opts: RuntimeOpts) -> i32 {
                     cm.release(&conn);
                 }
                 hide_all(
-                    &conn, &mut surface, &mut kb_grab, &mut ptr_grab,
+                    &conn, &mut surface, &mut flyout_glass, &mut flyout_card_surf,
+                    &mut flyout_shaped_r, &mut blur_reader, &mut kb_grab, &mut ptr_grab,
                     &mut cursors, &mut flyout, &mut modal, &mut active_view, None, &queue,
                 );
                 return 0;
@@ -717,7 +891,8 @@ fn run_loop(opts: RuntimeOpts) -> i32 {
                 if matches_active {
                     drop(g);
                     hide_all(
-                        &conn, &mut surface, &mut kb_grab, &mut ptr_grab,
+                        &conn, &mut surface, &mut flyout_glass, &mut flyout_card_surf,
+                        &mut flyout_shaped_r, &mut blur_reader, &mut kb_grab, &mut ptr_grab,
                         &mut cursors, &mut flyout, &mut modal, &mut active_view, None, &queue,
                     );
                     g = queue.lock().unwrap_or_else(|p| p.into_inner());
@@ -738,7 +913,8 @@ fn run_loop(opts: RuntimeOpts) -> i32 {
                     kb_grab.take();
                     ptr_grab.take();
                     kb_grab = present_modal(
-                        &mut surface, &mut text_engine, &mut mv, &mut active_view,
+                        &mut surface, &mut flyout_glass, &mut flyout_card_surf, &mut flyout_shaped_r,
+                        &mut text_engine, &mut mv, &mut active_view,
                         &mut win_x, &mut win_y, &mut win_w, &mut win_h, &mut open_ms,
                         theme_override, opts.standalone,
                     );
@@ -771,10 +947,36 @@ fn run_loop(opts: RuntimeOpts) -> i32 {
                 Event::Expose(_) if active_view != ActiveView::Hidden => {
                     need_repaint = true;
                 }
+                Event::PropertyNotify(pn) if pn.window == root_win => {
+                    if pn.atom == atom_fs_active && atom_fs_active != 0 {
+                        let next_fs = glass::is_fullscreen_active(&conn, root_win);
+                        if next_fs != fullscreen_active {
+                            fullscreen_active = next_fs;
+                            if active_view == ActiveView::Flyout {
+                                need_relayout = true;
+                            }
+                        }
+                    } else if (pn.atom == atom_glass_gen || pn.atom == atom_blur_seq)
+                        && active_view == ActiveView::Flyout
+                        && flyout_glass.is_active()
+                    {
+                        flyout_blur_dirty = true;
+                    }
+                }
                 Event::MotionNotify(m) if active_view != ActiveView::Hidden => {
-                    let px = m.event_x as i32;
-                    let py = m.event_y as i32;
-                    let inside = px >= 0 && py >= 0 && px < win_w as i32 && py < win_h as i32;
+                    let (gox, goy) = if active_view == ActiveView::Flyout {
+                        flyout_glass.card_offset()
+                    } else {
+                        (0, 0)
+                    };
+                    let (cw, ch) = if active_view == ActiveView::Flyout {
+                        (card_w as i32, card_h as i32)
+                    } else {
+                        (win_w as i32, win_h as i32)
+                    };
+                    let px = m.event_x as i32 - gox;
+                    let py = m.event_y as i32 - goy;
+                    let inside = px >= 0 && py >= 0 && px < cw && py < ch;
                     match active_view {
                         ActiveView::Flyout => {
                             if flyout.dragging_scrollbar.is_some() {
@@ -833,25 +1035,28 @@ fn run_loop(opts: RuntimeOpts) -> i32 {
                     need_repaint = true;
                 }
                 Event::ButtonRelease(br) if active_view == ActiveView::Flyout && br.detail == 1 => {
+                    let (gox, goy) = flyout_glass.card_offset();
                     if flyout.on_scrollbar_release() {
                         need_repaint = true;
                     }
                     if flyout.ping_pressed {
                         // Mouse-up on the button fires it; released elsewhere = cancelled.
                         flyout.ping_pressed = false;
-                        if flyout.ping_button_at(br.event_x as i32, br.event_y as i32) {
+                        if flyout.ping_button_at(br.event_x as i32 - gox, br.event_y as i32 - goy) {
                             ping_board.start_round(&ping_notify);
                         }
                         need_repaint = true;
                     }
                 }
                 Event::ButtonPress(bp) if active_view == ActiveView::Flyout => {
-                    let px = bp.event_x as i32;
-                    let py = bp.event_y as i32;
-                    let inside = px >= 0 && py >= 0 && px < win_w as i32 && py < win_h as i32;
+                    let (gox, goy) = flyout_glass.card_offset();
+                    let px = bp.event_x as i32 - gox;
+                    let py = bp.event_y as i32 - goy;
+                    let inside = px >= 0 && py >= 0 && px < card_w as i32 && py < card_h as i32;
                     if !inside {
                         hide_all(
-                            &conn, &mut surface, &mut kb_grab, &mut ptr_grab,
+                            &conn, &mut surface, &mut flyout_glass, &mut flyout_card_surf,
+                            &mut flyout_shaped_r, &mut blur_reader, &mut kb_grab, &mut ptr_grab,
                             &mut cursors, &mut flyout, &mut modal, &mut active_view, None, &queue,
                         );
                         continue;
@@ -882,7 +1087,8 @@ fn run_loop(opts: RuntimeOpts) -> i32 {
                         }
                         if close {
                             hide_all(
-                                &conn, &mut surface, &mut kb_grab, &mut ptr_grab,
+                                &conn, &mut surface, &mut flyout_glass, &mut flyout_card_surf,
+                                &mut flyout_shaped_r, &mut blur_reader, &mut kb_grab, &mut ptr_grab,
                                 &mut cursors, &mut flyout, &mut modal, &mut active_view, None,
                                 &queue,
                             );
@@ -927,8 +1133,8 @@ fn run_loop(opts: RuntimeOpts) -> i32 {
                                         te,
                                         &mut icons,
                                         &items,
-                                        win_x + px,
-                                        win_y + py,
+                                        card_x + px,
+                                        card_y + py,
                                         scale,
                                         Some(Duration::from_secs(15)),
                                         theme_override,
@@ -971,7 +1177,8 @@ fn run_loop(opts: RuntimeOpts) -> i32 {
                                                 fenced,
                                             );
                                             hide_all(
-                                                &conn, &mut surface, &mut kb_grab,
+                                                &conn, &mut surface, &mut flyout_glass, &mut flyout_card_surf,
+                                                &mut flyout_shaped_r, &mut blur_reader, &mut kb_grab,
                                                 &mut ptr_grab, &mut cursors, &mut flyout,
                                                 &mut modal, &mut active_view, None, &queue,
                                             );
@@ -1014,14 +1221,16 @@ fn run_loop(opts: RuntimeOpts) -> i32 {
                                         g.respond(&cp, &sn, reply);
                                     }
                                     hide_all(
-                                        &conn, &mut surface, &mut kb_grab,
+                                        &conn, &mut surface, &mut flyout_glass, &mut flyout_card_surf,
+                                        &mut flyout_shaped_r, &mut blur_reader, &mut kb_grab,
                                         &mut ptr_grab, &mut cursors, &mut flyout, &mut modal,
                                         &mut active_view, None, &queue,
                                     );
                                 }
                                 ModalOutcome::Cancel => {
                                     hide_all(
-                                        &conn, &mut surface, &mut kb_grab,
+                                        &conn, &mut surface, &mut flyout_glass, &mut flyout_card_surf,
+                                        &mut flyout_shaped_r, &mut blur_reader, &mut kb_grab,
                                         &mut ptr_grab, &mut cursors, &mut flyout, &mut modal,
                                         &mut active_view, Some(SecretReply::UserCanceled), &queue,
                                     );
@@ -1057,7 +1266,8 @@ fn run_loop(opts: RuntimeOpts) -> i32 {
                             }
                             if close {
                                 hide_all(
-                                    &conn, &mut surface, &mut kb_grab,
+                                    &conn, &mut surface, &mut flyout_glass, &mut flyout_card_surf,
+                                    &mut flyout_shaped_r, &mut blur_reader, &mut kb_grab,
                                     &mut ptr_grab, &mut cursors, &mut flyout, &mut modal,
                                     &mut active_view, None, &queue,
                                 );
@@ -1080,14 +1290,16 @@ fn run_loop(opts: RuntimeOpts) -> i32 {
                                             g.respond(&cp, &sn, reply);
                                         }
                                         hide_all(
-                                            &conn, &mut surface, &mut kb_grab,
+                                            &conn, &mut surface, &mut flyout_glass, &mut flyout_card_surf,
+                                            &mut flyout_shaped_r, &mut blur_reader, &mut kb_grab,
                                             &mut ptr_grab, &mut cursors, &mut flyout, &mut modal,
                                             &mut active_view, None, &queue,
                                         );
                                     }
                                     ModalOutcome::Cancel => {
                                         hide_all(
-                                            &conn, &mut surface, &mut kb_grab,
+                                            &conn, &mut surface, &mut flyout_glass, &mut flyout_card_surf,
+                                            &mut flyout_shaped_r, &mut blur_reader, &mut kb_grab,
                                             &mut ptr_grab, &mut cursors, &mut flyout, &mut modal,
                                             &mut active_view, Some(SecretReply::UserCanceled),
                                             &queue,
@@ -1149,7 +1361,7 @@ fn run_loop(opts: RuntimeOpts) -> i32 {
                         st.insert("network".into(), net_state.to_status_json());
                         st.insert("ping".into(), ping_board.status_json(&net_state));
                         if active_view == ActiveView::Flyout {
-                            st.insert("flyout".into(), flyout.state_json(win_x, win_y));
+                            st.insert("flyout".into(), flyout.state_json(card_x, card_y));
                         }
                         if active_view == ActiveView::SecretModal {
                             if let Some(ref mv) = modal {
@@ -1173,7 +1385,8 @@ fn run_loop(opts: RuntimeOpts) -> i32 {
                         }
                         if active_view == ActiveView::SecretModal {
                             hide_all(
-                                &conn, &mut surface, &mut kb_grab, &mut ptr_grab,
+                                &conn, &mut surface, &mut flyout_glass, &mut flyout_card_surf,
+                                &mut flyout_shaped_r, &mut blur_reader, &mut kb_grab, &mut ptr_grab,
                                 &mut cursors, &mut flyout, &mut modal, &mut active_view,
                                 Some(SecretReply::UserCanceled), &queue,
                             );
@@ -1183,19 +1396,25 @@ fn run_loop(opts: RuntimeOpts) -> i32 {
                         flyout.ping = Some(ping_board.card(&net_state));
                         kb_grab.take();
                         ptr_grab.take();
-                        let (kg, pg) = present_flyout(
-                            &mut surface, &mut text_engine, &mut flyout, &net_state,
-                            &mut active_view, &mut win_x, &mut win_y, &mut win_w, &mut win_h,
-                            &mut open_ms, theme_override, false,
+                        present_flyout_fn(
+                            &conn, screen_num, win, gc, depth, scale,
+                            &mut surface, &mut flyout_glass, &mut flyout_card_surf, &mut flyout_shaped_r,
+                            &mut text_engine, &mut flyout, &net_state,
+                            &mut active_view, &mut card_x, &mut card_y, &mut card_w, &mut card_h,
+                            &mut win_x, &mut win_y, &mut win_w, &mut win_h,
+                            &mut open_ms, theme_override, fullscreen_active,
+                            &mut flyout_glass_cfg, &mut kb_grab, &mut ptr_grab, false,
                         );
-                        kb_grab = kg;
-                        ptr_grab = pg;
+                        flyout_blur_dirty = false;
+                        last_flyout_blur_at = Some(Instant::now());
                         Some("OK".into())
                     }
                     "TOGGLE" => {
                         if active_view == ActiveView::Flyout {
+                            flyout_blur_dirty = false;
                             hide_all(
-                                &conn, &mut surface, &mut kb_grab, &mut ptr_grab,
+                                &conn, &mut surface, &mut flyout_glass, &mut flyout_card_surf,
+                                &mut flyout_shaped_r, &mut blur_reader, &mut kb_grab, &mut ptr_grab,
                                 &mut cursors, &mut flyout, &mut modal, &mut active_view, None,
                                 &queue,
                             );
@@ -1208,19 +1427,24 @@ fn run_loop(opts: RuntimeOpts) -> i32 {
                             flyout.ping = Some(ping_board.card(&net_state));
                             kb_grab.take();
                             ptr_grab.take();
-                            let (kg, pg) = present_flyout(
-                                &mut surface, &mut text_engine, &mut flyout, &net_state,
-                                &mut active_view, &mut win_x, &mut win_y, &mut win_w, &mut win_h,
-                                &mut open_ms, theme_override, false,
+                            present_flyout_fn(
+                                &conn, screen_num, win, gc, depth, scale,
+                                &mut surface, &mut flyout_glass, &mut flyout_card_surf, &mut flyout_shaped_r,
+                                &mut text_engine, &mut flyout, &net_state,
+                                &mut active_view, &mut card_x, &mut card_y, &mut card_w, &mut card_h,
+                                &mut win_x, &mut win_y, &mut win_w, &mut win_h,
+                                &mut open_ms, theme_override, fullscreen_active,
+                                &mut flyout_glass_cfg, &mut kb_grab, &mut ptr_grab, false,
                             );
-                            kb_grab = kg;
-                            ptr_grab = pg;
+                            flyout_blur_dirty = false;
+                            last_flyout_blur_at = Some(Instant::now());
                         }
                         Some("OK".into())
                     }
                     "HIDE" => {
                         hide_all(
-                            &conn, &mut surface, &mut kb_grab, &mut ptr_grab,
+                            &conn, &mut surface, &mut flyout_glass, &mut flyout_card_surf,
+                            &mut flyout_shaped_r, &mut blur_reader, &mut kb_grab, &mut ptr_grab,
                             &mut cursors, &mut flyout, &mut modal, &mut active_view,
                             Some(SecretReply::UserCanceled), &queue,
                         );
@@ -1279,7 +1503,8 @@ fn run_loop(opts: RuntimeOpts) -> i32 {
                         kb_grab.take();
                         ptr_grab.take();
                         kb_grab = present_modal(
-                            &mut surface, &mut text_engine, &mut mv, &mut active_view,
+                            &mut surface, &mut flyout_glass, &mut flyout_card_surf, &mut flyout_shaped_r,
+                            &mut text_engine, &mut mv, &mut active_view,
                             &mut win_x, &mut win_y, &mut win_w, &mut win_h, &mut open_ms,
                             theme_override, false,
                         );
@@ -1293,7 +1518,8 @@ fn run_loop(opts: RuntimeOpts) -> i32 {
                         kb_grab.take();
                         ptr_grab.take();
                         kb_grab = present_modal(
-                            &mut surface, &mut text_engine, &mut mv, &mut active_view,
+                            &mut surface, &mut flyout_glass, &mut flyout_card_surf, &mut flyout_shaped_r,
+                            &mut text_engine, &mut mv, &mut active_view,
                             &mut win_x, &mut win_y, &mut win_w, &mut win_h, &mut open_ms,
                             theme_override, false,
                         );
@@ -1307,7 +1533,8 @@ fn run_loop(opts: RuntimeOpts) -> i32 {
                         kb_grab.take();
                         ptr_grab.take();
                         kb_grab = present_modal(
-                            &mut surface, &mut text_engine, &mut mv, &mut active_view,
+                            &mut surface, &mut flyout_glass, &mut flyout_card_surf, &mut flyout_shaped_r,
+                            &mut text_engine, &mut mv, &mut active_view,
                             &mut win_x, &mut win_y, &mut win_w, &mut win_h, &mut open_ms,
                             theme_override, false,
                         );
@@ -1322,7 +1549,8 @@ fn run_loop(opts: RuntimeOpts) -> i32 {
                     }
                     "QUIT" => {
                         hide_all(
-                            &conn, &mut surface, &mut kb_grab, &mut ptr_grab,
+                            &conn, &mut surface, &mut flyout_glass, &mut flyout_card_surf,
+                            &mut flyout_shaped_r, &mut blur_reader, &mut kb_grab, &mut ptr_grab,
                             &mut cursors, &mut flyout, &mut modal, &mut active_view,
                             Some(SecretReply::AgentCanceled), &queue,
                         );
@@ -1338,6 +1566,31 @@ fn run_loop(opts: RuntimeOpts) -> i32 {
             break;
         }
 
+        // Drain coalesced live-wallpaper SHM blur notifications strictly AFTER all X11
+        // input events, rate-capped to >=33 ms (~30 Hz) using cached `flyout_glass_cfg`.
+        if flyout_blur_dirty {
+            let glass_active = active_view == ActiveView::Flyout
+                && flyout_glass.is_active()
+                && glass::should_refresh_glass(flyout_glass_cfg.glass_enabled, fullscreen_active);
+            let now = Instant::now();
+            let (do_drain, _wait_ms) =
+                drain_blur_refresh_due(flyout_blur_dirty, glass_active, last_flyout_blur_at, now, BLUR_REFRESH_MIN_INTERVAL);
+            if !glass_active {
+                flyout_blur_dirty = false;
+            } else if do_drain {
+                flyout_blur_dirty = false;
+                last_flyout_blur_at = Some(now);
+                if flyout_glass.refresh_from_wallpaper_shm(
+                    &mut blur_reader,
+                    card_x,
+                    card_y,
+                    flyout_glass_cfg,
+                ) {
+                    need_repaint = true;
+                }
+            }
+        }
+
         if active_view == ActiveView::Flyout && (need_relayout || need_repaint) {
             flyout.ping = Some(ping_board.card(&net_state));
         }
@@ -1345,39 +1598,32 @@ fn run_loop(opts: RuntimeOpts) -> i32 {
         if need_relayout {
             match active_view {
                 ActiveView::Flyout => {
-                    let keep_grabs = kb_grab.is_some() && ptr_grab.is_some();
-                    if !keep_grabs && !opts.standalone {
-                        let (kg, pg) = present_flyout(
-                            &mut surface, &mut text_engine, &mut flyout, &net_state,
-                            &mut active_view, &mut win_x, &mut win_y, &mut win_w, &mut win_h,
-                            &mut open_ms, theme_override, false,
-                        );
-                        if kb_grab.is_none() {
-                            kb_grab = kg;
-                        }
-                        if ptr_grab.is_none() {
-                            ptr_grab = pg;
-                        }
-                    } else {
-                        let _ = present_flyout(
-                            &mut surface, &mut text_engine, &mut flyout, &net_state,
-                            &mut active_view, &mut win_x, &mut win_y, &mut win_w, &mut win_h,
-                            &mut open_ms, theme_override, true,
-                        );
-                    }
+                    present_flyout_fn(
+                        &conn, screen_num, win, gc, depth, scale,
+                        &mut surface, &mut flyout_glass, &mut flyout_card_surf, &mut flyout_shaped_r,
+                        &mut text_engine, &mut flyout, &net_state,
+                        &mut active_view, &mut card_x, &mut card_y, &mut card_w, &mut card_h,
+                        &mut win_x, &mut win_y, &mut win_w, &mut win_h,
+                        &mut open_ms, theme_override, fullscreen_active,
+                        &mut flyout_glass_cfg, &mut kb_grab, &mut ptr_grab, opts.standalone,
+                    );
+                    flyout_blur_dirty = false;
+                    last_flyout_blur_at = Some(Instant::now());
                 }
                 ActiveView::SecretModal => {
                     if let Some(ref mut mv) = modal {
                         let keep_kb = kb_grab.is_some();
                         if !keep_kb && !opts.standalone {
                             kb_grab = present_modal(
-                                &mut surface, &mut text_engine, mv, &mut active_view,
+                                &mut surface, &mut flyout_glass, &mut flyout_card_surf, &mut flyout_shaped_r,
+                                &mut text_engine, mv, &mut active_view,
                                 &mut win_x, &mut win_y, &mut win_w, &mut win_h, &mut open_ms,
                                 theme_override, false,
                             );
                         } else {
                             let _ = present_modal(
-                                &mut surface, &mut text_engine, mv, &mut active_view,
+                                &mut surface, &mut flyout_glass, &mut flyout_card_surf, &mut flyout_shaped_r,
+                                &mut text_engine, mv, &mut active_view,
                                 &mut win_x, &mut win_y, &mut win_w, &mut win_h, &mut open_ms,
                                 theme_override, true,
                             );
@@ -1391,7 +1637,17 @@ fn run_loop(opts: RuntimeOpts) -> i32 {
             if let Some(ref mut te) = text_engine {
                 match active_view {
                     ActiveView::Flyout => {
-                        flyout.render(&mut surface, te, &net_state, scale, theme_override);
+                        let ui_style = theme::ui_style();
+                        render_flyout_to_surface(
+                            &mut surface,
+                            &flyout_glass,
+                            &mut flyout_card_surf,
+                            &mut flyout,
+                            te,
+                            &net_state,
+                            theme_override,
+                            ui_style,
+                        );
                         let _ = surface.present(&conn, win, gc, depth);
                         let _ = conn.flush();
                     }
@@ -1452,6 +1708,10 @@ fn run_loop(opts: RuntimeOpts) -> i32 {
                             hide_all(
                                 &conn,
                                 &mut surface,
+                                &mut flyout_glass,
+                                &mut flyout_card_surf,
+                                &mut flyout_shaped_r,
+                                &mut blur_reader,
                                 &mut kb_grab,
                                 &mut ptr_grab,
                                 &mut cursors,
@@ -1524,6 +1784,15 @@ fn run_loop(opts: RuntimeOpts) -> i32 {
                 let ms = ms.max(1);
                 timeout_ms = if timeout_ms < 0 { ms } else { timeout_ms.min(ms) };
             }
+            if let (_, Some(rem_ms)) = drain_blur_refresh_due(
+                flyout_blur_dirty,
+                flyout_glass.is_active(),
+                last_flyout_blur_at,
+                Instant::now(),
+                BLUR_REFRESH_MIN_INTERVAL,
+            ) {
+                timeout_ms = if timeout_ms < 0 { rem_ms } else { timeout_ms.min(rem_ms) };
+            }
         }
         unsafe {
             libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, timeout_ms);
@@ -1540,7 +1809,8 @@ fn run_loop(opts: RuntimeOpts) -> i32 {
         cm.release(&conn);
     }
     hide_all(
-        &conn, &mut surface, &mut kb_grab, &mut ptr_grab, &mut cursors,
+        &conn, &mut surface, &mut flyout_glass, &mut flyout_card_surf,
+        &mut flyout_shaped_r, &mut blur_reader, &mut kb_grab, &mut ptr_grab, &mut cursors,
         &mut flyout, &mut modal, &mut active_view, Some(SecretReply::AgentCanceled), &queue,
     );
     if wake_r >= 0 {
@@ -1618,6 +1888,30 @@ fn send_ipc_or_exit(sock: &Path, cmd: &str) -> ! {
             std::process::exit(0);
         }
         _ => std::process::exit(1),
+    }
+}
+
+fn drain_blur_refresh_due(
+    dirty: bool,
+    glass_active: bool,
+    last_at: Option<Instant>,
+    now: Instant,
+    min_interval: Duration,
+) -> (bool, Option<i32>) {
+    if !dirty || !glass_active {
+        return (false, None);
+    }
+    match last_at {
+        None => (true, None),
+        Some(prev) => {
+            let elapsed = now.saturating_duration_since(prev);
+            if elapsed >= min_interval {
+                (true, None)
+            } else {
+                let rem = (min_interval - elapsed).as_millis().clamp(1, i32::MAX as u128) as i32;
+                (false, Some(rem))
+            }
+        }
     }
 }
 
@@ -1811,5 +2105,87 @@ mod tests {
         assert!(should_accept_modal_key(false, true, 'a' as u32));
         // Standalone preview mode: allow typing.
         assert!(should_accept_modal_key(true, false, 'a' as u32));
+    }
+
+    #[test]
+    fn test_flyout_modern_glass_shadow_pad_and_hit_offset() {
+        let mut st = NetState::mock_fixture();
+        let mut fv = FlyoutView::new();
+        fv.ping = Some(PingBoard::new(true).card(&st));
+        let Some(mut te) = TextEngine::new(None) else { return };
+        let scale = 2.0f32;
+        let (cw, ch) = fv.measure_styled(&st, &mut te, scale, 1800, theme::UiStyle::Modern);
+        let pad = glass::shadow_pad_px(scale, true, true);
+        assert!(pad > 0, "Modern glass must add outer shadow_pad");
+        let ww = cw + (pad as u32) * 2;
+        let wh = ch + (pad as u32) * 2;
+        let mut cap_bgra = vec![0u8; (ww as usize) * (wh as usize) * 4];
+        for (i, px) in cap_bgra.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            px[0] = ((i * 3) % 255) as u8;
+            px[1] = 180;
+            px[2] = 60;
+            px[3] = 255;
+        }
+        let cap = glass::BackdropCapture {
+            width: ww,
+            height: wh,
+            bgra: cap_bgra,
+        };
+        let corner_r = glass::popup_corner_radius(true, cw as i32, ch as i32, scale);
+        let mut gcache = PopupGlassCache::new();
+        assert!(gcache.prepare_card_from_capture(
+            &cap,
+            pad,
+            pad,
+            cw,
+            ch,
+            corner_r,
+            scale,
+            false,
+            glass::GlassConfig {
+                glass_enabled: true,
+                glass_strength: glass::GlassStrength::Balanced,
+                ..glass::GlassConfig::default()
+            },
+        ));
+        assert_eq!(gcache.card_offset(), (pad, pad));
+
+        let mut card_surf = ShmSurface::new_offscreen(cw, ch);
+        fv.render_styled(
+            &mut card_surf,
+            &mut te,
+            &st,
+            scale,
+            Some(false),
+            theme::UiStyle::Modern,
+            Some(&gcache),
+        );
+        let mut win_surf = ShmSurface::new_offscreen(ww, wh);
+        assert!(gcache.composite_card_into(&card_surf, &mut win_surf));
+
+        // Window-local pointer coordinates must subtract card_offset (pad, pad) before hit-testing.
+        let pbtn = fv.ping_btn_rect.expect("ping button rect");
+        let win_px = pbtn.x + pbtn.w / 2 + pad;
+        let win_py = pbtn.y + pbtn.h / 2 + pad;
+        let (gox, goy) = gcache.card_offset();
+        assert!(!fv.ping_button_at(win_px, win_py), "raw padded window coords must not falsely hit");
+        assert!(fv.ping_button_at(win_px - gox, win_py - goy), "offset-adjusted coords must hit Re-ping");
+
+        let link = fv.link_rect.expect("settings link rect");
+        let l_win_x = link.x + link.w / 2 + pad;
+        let l_win_y = link.y + link.h / 2 + pad;
+        let (_, act, close) = fv.handle_click(&mut st, l_win_x - gox, l_win_y - goy);
+        assert!(close);
+        assert!(matches!(act, Some(NetAction::OpenSettings { .. })));
+    }
+
+    #[test]
+    fn test_blur_refresh_coalesces_and_rate_limits_to_33ms() {
+        let min_iv = Duration::from_millis(33);
+        let t0 = Instant::now();
+        assert_eq!(drain_blur_refresh_due(false, true, Some(t0), t0 + Duration::from_millis(5), min_iv), (false, None));
+        assert_eq!(drain_blur_refresh_due(true, true, None, t0, min_iv), (true, None));
+        assert_eq!(drain_blur_refresh_due(true, true, Some(t0), t0 + Duration::from_millis(10), min_iv), (false, Some(23)));
+        assert_eq!(drain_blur_refresh_due(true, true, Some(t0), t0 + Duration::from_millis(33), min_iv), (true, None));
     }
 }

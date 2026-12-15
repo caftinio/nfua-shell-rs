@@ -21,13 +21,18 @@ use std::os::fd::AsRawFd;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::ptr;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map};
 use x11rb::connection::Connection;
+use x11rb::protocol::shape;
 use x11rb::protocol::shm;
-use x11rb::protocol::xproto::{Atom, AtomEnum, ConnectionExt, ImageFormat, PropMode, Window};
+use x11rb::protocol::xproto::{
+    Atom, AtomEnum, ConnectionExt, CreateWindowAux, ImageFormat, MapState, PropMode, Window,
+    WindowClass,
+};
 use x11rb::rust_connection::RustConnection;
 use x11rb::wrapper::ConnectionExt as WrapperConnectionExt;
 
@@ -47,6 +52,10 @@ pub const ATOM_GLASS_BACKDROP_GEN: &[u8] = b"_NFUA_GLASS_BACKDROP_GEN";
 
 /// X11 root property (`CARDINAL` `1|0`) maintained by `nfua-wm` while a fullscreen client is active.
 pub const ATOM_FULLSCREEN_ACTIVE: &[u8] = b"_NFUA_FULLSCREEN_ACTIVE";
+
+/// X11 root property (`WINDOW[]`) listing currently mapped glass popup windows requesting live
+/// full-res desktop frames in `desktop-live.shm`.
+pub const ATOM_GLASS_LIVE_USERS: &[u8] = b"_NFUA_GLASS_LIVE_USERS";
 
 /// Returns `true` only when uncomposited glass refresh / backdrop updates are permitted.
 ///
@@ -99,20 +108,14 @@ const G2_P2_X: f32 = 0.825_066_75;
 const G2_P3_X: f32 = 0.541_541_8;
 const G2_P3_Y: f32 = 0.153_941_5;
 
-/// Outer Gaussian drop-shadow pad in physical pixels for a transient glass popup.
+/// Outer drop-shadow pad in physical pixels for a transient glass popup.
 ///
-/// Modern (Soft) + Glass uses `>= ceil((3.5 * sigma1 + dy1 + edge_fade) * scale)` (~16 lpx) so the
-/// compact laconic shadow reaches exact `0.000` alpha before the pad boundary (zero rectangular
-/// cutoff over `#FFFFFF`, zero wide spill); Classic (90° sharp) uses `0` pad.
+/// Design lock: returns `0` so glass popups stay strictly `card_w x card_h` without an outer
+/// drop-shadow halo box, while keeping razor-smooth G2 rounded corners, the single 1 px Fresnel
+/// rim, and live `desktop-live.shm` refresh for both the glass interior and G2 corner triangles.
 #[inline]
-pub fn shadow_pad_px(scale: f32, modern: bool, glass_enabled: bool) -> i32 {
-    if glass_enabled && modern {
-        ((3.5 * SHADOW_AMB_SIGMA_LPX + SHADOW_AMB_OFFSET_Y_LPX + SHADOW_EDGE_FADE_LPX) * scale)
-            .ceil()
-            .max(12.0) as i32
-    } else {
-        0
-    }
+pub fn shadow_pad_px(_scale: f32, _modern: bool, _glass_enabled: bool) -> i32 {
+    0
 }
 
 /// Consistent physical corner radius for transient glass popups (Start Menu, Action Center,
@@ -311,7 +314,10 @@ pub fn popup_shadow_alpha(
     scale: f32,
     light: bool,
 ) -> f32 {
-    let pad_f = shadow_pad_px(scale, true, true) as f32;
+    let pad_f = ((3.5 * SHADOW_AMB_SIGMA_LPX + SHADOW_AMB_OFFSET_Y_LPX + SHADOW_EDGE_FADE_LPX)
+        * scale)
+        .ceil()
+        .max(12.0);
     let fade_limit = (pad_f - 1.0).max(1.0);
     if card_dist >= fade_limit {
         return 0.0;
@@ -349,6 +355,27 @@ pub const WALLPAPER_BLUR_FLAG_LIVE: u32 = 1 << 0;
 
 /// Flag bit: published once as a static snapshot (`StaticSnapshot` or static picture).
 pub const WALLPAPER_BLUR_FLAG_STATIC_SNAPSHOT: u32 = 1 << 1;
+
+/// Magic bytes for the shared live desktop frame SHM header.
+pub const DESKTOP_LIVE_MAGIC: [u8; 8] = *b"NFUADLV1";
+
+/// Format version for `desktop-live.shm`.
+pub const DESKTOP_LIVE_VERSION: u32 = 1;
+
+/// Byte size of [`DesktopLiveHeader`] (cache-line aligned).
+pub const DESKTOP_LIVE_HEADER_SIZE: usize = 64;
+
+/// Flag bit: published from an active live wallpaper frame (`Live144Hz`).
+pub const DESKTOP_LIVE_FLAG_LIVE: u32 = 1 << 0;
+
+/// Flag bit: published from a static/snapshot desktop surface.
+pub const DESKTOP_LIVE_FLAG_STATIC: u32 = 1 << 1;
+
+/// Maximum accepted dimension in `desktop-live.shm` (guards untrusted/corrupt header bounds).
+const MAX_DESKTOP_LIVE_DIM: u32 = 8192;
+
+/// Maximum accepted file size for `desktop-live.shm` (256 MiB, fits 2 × 4K/5K slots).
+const MAX_DESKTOP_LIVE_BYTES: u64 = 256 * 1024 * 1024;
 
 /// Maximum accepted dimension in `wallpaper-blur.shm` (guards untrusted/corrupt header bounds).
 const MAX_BLUR_SHM_DIM: u32 = 4096;
@@ -978,6 +1005,7 @@ pub fn upsample_and_shade_glass_rect(
     }
 
     let r = corner_radius.clamp(0, (rect_w.min(rect_h)) / 2);
+    let corner_ext = g2_corner_band_px(r, rect_w, rect_h);
 
     // Precompute X sample offsets/fractions once for the scanline span.
     let span_w = (x_end - x_start) as usize;
@@ -1049,7 +1077,6 @@ pub fn upsample_and_shade_glass_rect(
         let w1 = ((fy as u32 * inv_sh as u32) >> 8) as u16;
         let sh_add = 255 * sheen;
 
-        let corner_ext = g2_corner_band_px(r, rect_w, rect_h);
         let is_corner_row = corner_ext > 0 && (ly < corner_ext + 1 || ly >= rect_h - corner_ext - 1);
         let (row_x0, row_x1, aa_left_end, aa_right_start) = if is_corner_row {
             let ext_pad = (corner_ext + 2).min(rect_w / 2);
@@ -1155,20 +1182,25 @@ fn blend_px_rgba(buf: &mut [u8], stride: usize, x: i32, y: i32, w: i32, h: i32, 
     buf[o + 3] = 255;
 }
 
-/// Alpha-blend a filled axis-aligned rectangle `(rx, ry, rw, rh)` onto `surf`.
-pub fn blend_rect_rgba(
-    surf: &mut ShmSurface,
+/// Alpha-blend a filled axis-aligned rectangle `(rx, ry, rw, rh)` into a BGRA32 slice.
+#[allow(clippy::too_many_arguments)]
+fn blend_rect_rgba_buf(
+    buf: &mut [u8],
+    sw: i32,
+    sh: i32,
     rx: i32,
     ry: i32,
     rw: i32,
     rh: i32,
     col: (u8, u8, u8, u8),
 ) {
-    if rw <= 0 || rh <= 0 || col.3 == 0 {
+    if rw <= 0 || rh <= 0 || sw <= 0 || sh <= 0 || col.3 == 0 {
         return;
     }
-    let sw = surf.width() as i32;
-    let sh = surf.height() as i32;
+    let stride = (sw as usize) * 4;
+    if buf.len() < stride * (sh as usize) {
+        return;
+    }
     let x0 = rx.max(0);
     let y0 = ry.max(0);
     let x1 = (rx + rw).min(sw);
@@ -1176,8 +1208,6 @@ pub fn blend_rect_rgba(
     if x0 >= x1 || y0 >= y1 {
         return;
     }
-    let stride = (sw as usize) * 4;
-    let buf = surf.pixels_mut();
     let a = col.3 as u32;
     let ia = 255 - a;
     let sr = col.0 as u32 * a;
@@ -1193,6 +1223,20 @@ pub fn blend_rect_rgba(
             row[o + 3] = 255;
         }
     }
+}
+
+/// Alpha-blend a filled axis-aligned rectangle `(rx, ry, rw, rh)` onto `surf`.
+pub fn blend_rect_rgba(
+    surf: &mut ShmSurface,
+    rx: i32,
+    ry: i32,
+    rw: i32,
+    rh: i32,
+    col: (u8, u8, u8, u8),
+) {
+    let sw = surf.width() as i32;
+    let sh = surf.height() as i32;
+    blend_rect_rgba_buf(surf.pixels_mut(), sw, sh, rx, ry, rw, rh, col);
 }
 
 /// Alpha-blend a filled rounded rectangle `(rx, ry, rw, rh, radius)` with smooth subpixel
@@ -1451,7 +1495,43 @@ pub fn draw_fresnel_rim(
     light: bool,
     strength: GlassStrength,
 ) {
-    if w <= 2 || h <= 2 {
+    let sw = surf.width() as i32;
+    let sh = surf.height() as i32;
+    draw_fresnel_rim_buf(
+        surf.pixels_mut(),
+        sw,
+        sh,
+        x,
+        y,
+        w,
+        h,
+        corner_radius,
+        scale,
+        light,
+        strength,
+    );
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn draw_fresnel_rim_buf(
+    buf: &mut [u8],
+    sw: i32,
+    sh: i32,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    corner_radius: i32,
+    scale: f32,
+    light: bool,
+    strength: GlassStrength,
+) {
+    if w <= 2 || h <= 2 || sw <= 0 || sh <= 0 {
+        return;
+    }
+    let stride = (sw as usize) * 4;
+    if buf.len() < stride * (sh as usize) {
         return;
     }
     let shade = GlassShade::for_mode(light, strength);
@@ -1460,24 +1540,28 @@ pub fn draw_fresnel_rim(
 
     if r == 0 {
         // Sharp 90° outer hairline border
-        blend_rect_rgba(surf, x, y, w, t, shade.outer_border);
-        blend_rect_rgba(surf, x, y + h - t, w, t, shade.outer_border);
-        blend_rect_rgba(surf, x, y + t, t, h - 2 * t, shade.outer_border);
-        blend_rect_rgba(surf, x + w - t, y + t, t, h - 2 * t, shade.outer_border);
+        blend_rect_rgba_buf(buf, sw, sh, x, y, w, t, shade.outer_border);
+        blend_rect_rgba_buf(buf, sw, sh, x, y + h - t, w, t, shade.outer_border);
+        blend_rect_rgba_buf(buf, sw, sh, x, y + t, t, h - 2 * t, shade.outer_border);
+        blend_rect_rgba_buf(buf, sw, sh, x + w - t, y + t, t, h - 2 * t, shade.outer_border);
         // Inner luminous Fresnel specular highlight (brightest along top edge)
         if w > 4 * t && h > 4 * t {
-            blend_rect_rgba(surf, x + t, y + t, w - 2 * t, t, shade.inner_top_rim);
-            blend_rect_rgba(surf, x + t, y + 2 * t, t, h - 3 * t, shade.inner_side_rim);
-            blend_rect_rgba(
-                surf,
+            blend_rect_rgba_buf(buf, sw, sh, x + t, y + t, w - 2 * t, t, shade.inner_top_rim);
+            blend_rect_rgba_buf(buf, sw, sh, x + t, y + 2 * t, t, h - 3 * t, shade.inner_side_rim);
+            blend_rect_rgba_buf(
+                buf,
+                sw,
+                sh,
                 x + w - 2 * t,
                 y + 2 * t,
                 t,
                 h - 3 * t,
                 shade.inner_side_rim,
             );
-            blend_rect_rgba(
-                surf,
+            blend_rect_rgba_buf(
+                buf,
+                sw,
+                sh,
                 x + 2 * t,
                 y + h - 2 * t,
                 w - 4 * t,
@@ -1496,10 +1580,6 @@ pub fn draw_fresnel_rim(
     // Single razor-clean continuous G2 outer rim: strictly 1 physical px subtle translucent dark
     // contrast outside + 1 physical px luminous Fresnel highlight immediately adjacent inside
     // (ZERO thick 4px double-walled frame!).
-    let sw = surf.width() as i32;
-    let sh = surf.height() as i32;
-    let stride = (sw as usize) * 4;
-    let buf = surf.pixels_mut();
     let rf = r as f32;
     let wf = w as f32;
     let hf = h as f32;
@@ -1546,12 +1626,20 @@ pub fn draw_fresnel_rim(
         }
 
         // Smooth subpixel-AA G2 corner zones
+        let in_cut = 0.52 * rf + 3.0;
+        let out_cut = 0.60 * rf - 2.0;
+        let py_c = if is_top_half { lyf } else { hf - lyf };
         for lx in (0..x_left_end).chain(x_right_start..w) {
             let px = x + lx;
             if px < 0 || px >= sw {
                 continue;
             }
-            let dist = g2_rounded_rect_sdf(lx as f32 + 0.5, lyf, wf, hf, rf);
+            let lxf = lx as f32 + 0.5;
+            let px_c = if lx < w / 2 { lxf } else { wf - lxf };
+            if (px_c > in_cut && py_c > in_cut) || (px_c + py_c < out_cut) {
+                continue;
+            }
+            let dist = g2_rounded_rect_sdf(lxf, lyf, wf, hf, rf);
             if dist > 0.75 || dist < -2.75 {
                 continue;
             }
@@ -1753,9 +1841,12 @@ pub fn render_glass_backdrop_into(
     )
 }
 
+#[inline]
 #[allow(clippy::too_many_arguments)]
-fn render_glass_backdrop_core(
-    surf: &mut ShmSurface,
+fn render_glass_backdrop_into_buf(
+    dst: &mut [u8],
+    sw: u32,
+    sh: u32,
     captured_bgra: &[u8],
     cap_w: u32,
     cap_h: u32,
@@ -1768,14 +1859,14 @@ fn render_glass_backdrop_core(
     light: bool,
     strength: GlassStrength,
     draw_rim: bool,
+    small: &mut Vec<u8>,
+    scratch: &mut Vec<u8>,
 ) -> bool {
-    let sw = surf.width();
-    let sh = surf.height();
     if sw == 0 || sh == 0 || cap_w != sw || cap_h != sh || card_w <= 0 || card_h <= 0 {
         return false;
     }
     let need = (sw as usize) * (sh as usize) * 4;
-    if captured_bgra.len() < need {
+    if captured_bgra.len() < need || dst.len() < need {
         return false;
     }
 
@@ -1783,7 +1874,6 @@ fn render_glass_backdrop_core(
     // If there is no outer pad and only rounded corners, copy only the 4 tiny G2 corner strips.
     let has_pad = card_x > 0 || card_y > 0 || card_w < sw as i32 || card_h < sh as i32;
     if has_pad {
-        let dst = surf.pixels_mut();
         dst[..need].copy_from_slice(&captured_bgra[..need]);
         apply_gaussian_outer_shadow(
             dst,
@@ -1802,7 +1892,6 @@ fn render_glass_backdrop_core(
             .min(sw as i32 / 2)
             .min(sh as i32 / 2) as usize;
         let stride = (sw as usize) * 4;
-        let dst = surf.pixels_mut();
         for y in 0..ext {
             let row_top = y * stride;
             let row_bot = (sh as usize - 1 - y) * stride;
@@ -1818,7 +1907,6 @@ fn render_glass_backdrop_core(
     }
 
     // 2. Downsample 4× & multi-pass blur the card interior.
-    let mut small = Vec::new();
     let (bw, bh) = downsample_4x_rect_bgra(
         captured_bgra,
         cap_w,
@@ -1827,21 +1915,20 @@ fn render_glass_backdrop_core(
         card_y,
         card_w as u32,
         card_h as u32,
-        &mut small,
+        small,
     );
     if bw == 0 || bh == 0 {
         return false;
     }
     let (radius, passes) = strength.blur_params();
-    let mut scratch = Vec::new();
-    blur_bgra_separable(&mut small, &mut scratch, bw, bh, radius, passes);
+    blur_bgra_separable(small, scratch, bw, bh, radius, passes);
 
     // 3. Fused bilinear upsample + vibrancy + adaptive Dark/Light glass tint + 1-LSB dither.
     upsample_and_shade_glass_rect(
-        &small,
+        small,
         bw,
         bh,
-        surf.pixels_mut(),
+        dst,
         sw,
         sh,
         card_x,
@@ -1860,8 +1947,10 @@ fn render_glass_backdrop_core(
     // 4. Crisp luminous Fresnel specular rim (omitted in PopupGlassCache base_bgra so
     //    `composite_card_into` strokes it strictly ONCE on top of rendered content).
     if draw_rim {
-        draw_fresnel_rim(
-            surf,
+        draw_fresnel_rim_buf(
+            dst,
+            sw as i32,
+            sh as i32,
             card_x,
             card_y,
             card_w,
@@ -1873,6 +1962,47 @@ fn render_glass_backdrop_core(
         );
     }
     true
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_glass_backdrop_core(
+    surf: &mut ShmSurface,
+    captured_bgra: &[u8],
+    cap_w: u32,
+    cap_h: u32,
+    card_x: i32,
+    card_y: i32,
+    card_w: i32,
+    card_h: i32,
+    corner_radius: i32,
+    scale: f32,
+    light: bool,
+    strength: GlassStrength,
+    draw_rim: bool,
+) -> bool {
+    let sw = surf.width();
+    let sh = surf.height();
+    let mut small = Vec::new();
+    let mut scratch = Vec::new();
+    render_glass_backdrop_into_buf(
+        surf.pixels_mut(),
+        sw,
+        sh,
+        captured_bgra,
+        cap_w,
+        cap_h,
+        card_x,
+        card_y,
+        card_w,
+        card_h,
+        corner_radius,
+        scale,
+        light,
+        strength,
+        draw_rim,
+        &mut small,
+        &mut scratch,
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -1977,16 +2107,23 @@ pub fn compute_padded_window_rect(
 }
 
 /// Reusable pre-rendered Tier 1 uncomposited glass backdrop cache for transient shell popups
-/// (Start Menu, Action Center, Search UI, OSD).
+/// (Start Menu, Action Center, Search UI, OSD, Context Menus).
 ///
 /// Captures the root backdrop via MIT-SHM BEFORE `map_window`, blurs & shades once into
 /// `base_bgra` (including smooth anti-aliased rounded corners, Fresnel specular rim, and optional
 /// soft Gaussian outer drop shadow onto sharp outer pad), and blits into `ShmSurface` in
-/// `<0.05 ms` on every repaint while open. Call [`Self::clear`] on hide to release RAM immediately.
+/// `<0.05 ms` on every repaint while open. When `glass_live_wallpaper == Live144Hz`,
+/// [`Self::refresh_from_wallpaper_shm`] and [`Self::refresh_from_live_shm`] seamlessly blend
+/// `$XDG_RUNTIME_DIR/nfua/desktop-live.shm` (outside `occluded_rects`) with `raw_cap_bgra`
+/// (inside `occluded_rects`) so both the outer shadow pad and the glass interior animate at
+/// 144 Hz with exact 0-LSB outer border seam while preserving opaque overlapping windows.
+/// Call [`Self::clear`] on hide to release RAM and unregister from `_NFUA_GLASS_LIVE_USERS`.
 #[derive(Debug, Default, Clone)]
 pub struct PopupGlassCache {
     width: u32,
     height: u32,
+    win_x: i32,
+    win_y: i32,
     card_ox: i32,
     card_oy: i32,
     card_w: u32,
@@ -1995,7 +2132,16 @@ pub struct PopupGlassCache {
     scale: f32,
     light: bool,
     strength: GlassStrength,
+    draw_rim: bool,
     base_bgra: Vec<u8>,
+    raw_cap_bgra: Vec<u8>,
+    hybrid_bgra: Vec<u8>,
+    occluded_rects: Vec<[i32; 4]>,
+    blur_small: Vec<u8>,
+    blur_scratch: Vec<u8>,
+    live_reader: DesktopLiveReader,
+    live_has_updated: bool,
+    live_lease: Option<Arc<GlassLiveUserLease>>,
 }
 
 impl PopupGlassCache {
@@ -2035,13 +2181,41 @@ impl PopupGlassCache {
         (self.width, self.height)
     }
 
+    pub fn window_pos(&self) -> (i32, i32) {
+        (self.win_x, self.win_y)
+    }
+
     pub fn corner_radius(&self) -> i32 {
         self.corner_radius
+    }
+
+    pub fn base_bgra(&self) -> &[u8] {
+        &self.base_bgra
+    }
+
+    pub fn occluded_rects(&self) -> &[[i32; 4]] {
+        &self.occluded_rects
+    }
+
+    /// Override the `desktop-live.shm` path used by this cache's internal [`DesktopLiveReader`]
+    /// (for deterministic unit/Xvfb tests).
+    pub fn set_live_shm_path(&mut self, path: PathBuf) {
+        self.live_reader = DesktopLiveReader::at_path(path);
+        self.live_reader.sync_to_current_seq();
+        self.live_has_updated = false;
+    }
+
+    /// Override the live sequence baseline so [`Self::refresh_from_live_shm`] picks up any live
+    /// desktop frames published after an earlier clean backdrop snapshot was taken.
+    pub fn set_live_baseline_seq(&mut self, seq: u64) {
+        self.live_reader.set_last_seq(seq);
     }
 
     pub fn clear(&mut self) {
         self.width = 0;
         self.height = 0;
+        self.win_x = 0;
+        self.win_y = 0;
         self.card_ox = 0;
         self.card_oy = 0;
         self.card_w = 0;
@@ -2050,8 +2224,22 @@ impl PopupGlassCache {
         self.scale = 1.0;
         self.light = false;
         self.strength = GlassStrength::Balanced;
+        self.draw_rim = false;
         self.base_bgra.clear();
         self.base_bgra.shrink_to_fit();
+        self.raw_cap_bgra.clear();
+        self.raw_cap_bgra.shrink_to_fit();
+        self.hybrid_bgra.clear();
+        self.hybrid_bgra.shrink_to_fit();
+        self.occluded_rects.clear();
+        self.occluded_rects.shrink_to_fit();
+        self.blur_small.clear();
+        self.blur_small.shrink_to_fit();
+        self.blur_scratch.clear();
+        self.blur_scratch.shrink_to_fit();
+        self.live_reader.unmap();
+        self.live_has_updated = false;
+        self.live_lease = None;
     }
 
     /// Capture the X11 root rectangle `(x, y, width, height)` BEFORE mapping and pre-render
@@ -2078,7 +2266,27 @@ impl PopupGlassCache {
             self.clear();
             return false;
         };
-        self.prepare_from_capture(&cap, corner_radius, scale, light, cfg)
+        let root = conn.setup().roots.get(screen_num).map(|s| s.root).unwrap_or(0);
+        let occluded = if root != 0 {
+            query_occluded_rects(conn, root, x, y, width, height, None)
+        } else {
+            Vec::new()
+        };
+        self.prepare_card_with_context(
+            &cap,
+            x,
+            y,
+            0,
+            0,
+            cap.width,
+            cap.height,
+            corner_radius,
+            scale,
+            light,
+            cfg,
+            true,
+            occluded,
+        )
     }
 
     /// Capture a transient glass card `(card_x, card_y, card_w, card_h)` expanded by an optional
@@ -2128,9 +2336,21 @@ impl PopupGlassCache {
             card_x, card_y, card_w, card_h, bx0, by0, bx1, by1, pad,
         );
         let cap = capture_backdrop_before_map(conn, screen_num, pr.win_x, pr.win_y, pr.win_w, pr.win_h)?;
+        let occluded = query_occluded_rects(
+            conn,
+            screen.root,
+            pr.win_x,
+            pr.win_y,
+            pr.win_w,
+            pr.win_h,
+            None,
+        );
         let eff_r = if modern { corner_radius } else { 0 };
-        if self.prepare_card_from_capture(
+        let prev_lease = self.live_lease.take();
+        if self.prepare_card_with_context(
             &cap,
+            pr.win_x,
+            pr.win_y,
             pr.card_ox,
             pr.card_oy,
             card_w,
@@ -2139,7 +2359,15 @@ impl PopupGlassCache {
             scale,
             light,
             cfg,
+            false,
+            occluded,
         ) {
+            if cfg.glass_live_wallpaper == GlassLiveMode::Live144Hz {
+                self.live_lease = match prev_lease {
+                    Some(lease) if lease.root == screen.root => Some(lease),
+                    _ => GlassLiveUserLease::acquire(conn, screen_num).map(Arc::new),
+                };
+            }
             Some(pr)
         } else {
             None
@@ -2160,6 +2388,8 @@ impl PopupGlassCache {
             cap,
             0,
             0,
+            0,
+            0,
             cap.width,
             cap.height,
             corner_radius,
@@ -2167,6 +2397,7 @@ impl PopupGlassCache {
             light,
             cfg,
             true,
+            Vec::new(),
         )
     }
 
@@ -2187,6 +2418,8 @@ impl PopupGlassCache {
     ) -> bool {
         self.prepare_card_from_capture_inner(
             cap,
+            0,
+            0,
             card_ox,
             card_oy,
             card_w,
@@ -2196,13 +2429,19 @@ impl PopupGlassCache {
             light,
             cfg,
             false,
+            Vec::new(),
         )
     }
 
+    /// Pre-render a glass backdrop while preserving screen origin `(win_x, win_y)` and
+    /// window-local `occluded_rects` for occlusion-aware hybrid live refresh (used by
+    /// `context_menu` and tests).
     #[allow(clippy::too_many_arguments)]
-    fn prepare_card_from_capture_inner(
+    pub fn prepare_card_with_context(
         &mut self,
         cap: &BackdropCapture,
+        win_x: i32,
+        win_y: i32,
         card_ox: i32,
         card_oy: i32,
         card_w: u32,
@@ -2212,6 +2451,41 @@ impl PopupGlassCache {
         light: bool,
         cfg: GlassConfig,
         draw_rim: bool,
+        occluded_rects: Vec<[i32; 4]>,
+    ) -> bool {
+        self.prepare_card_from_capture_inner(
+            cap,
+            win_x,
+            win_y,
+            card_ox,
+            card_oy,
+            card_w,
+            card_h,
+            corner_radius,
+            scale,
+            light,
+            cfg,
+            draw_rim,
+            occluded_rects,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn prepare_card_from_capture_inner(
+        &mut self,
+        cap: &BackdropCapture,
+        win_x: i32,
+        win_y: i32,
+        card_ox: i32,
+        card_oy: i32,
+        card_w: u32,
+        card_h: u32,
+        corner_radius: i32,
+        scale: f32,
+        light: bool,
+        cfg: GlassConfig,
+        draw_rim: bool,
+        occluded_rects: Vec<[i32; 4]>,
     ) -> bool {
         if !cfg.glass_enabled || cap.width == 0 || cap.height == 0 || card_w == 0 || card_h == 0 {
             self.clear();
@@ -2225,9 +2499,16 @@ impl PopupGlassCache {
             self.clear();
             return false;
         }
-        let mut tmp = ShmSurface::new_offscreen(cap.width, cap.height);
-        if !render_glass_backdrop_core(
-            &mut tmp,
+        let need = (cap.width as usize).saturating_mul(cap.height as usize).saturating_mul(4);
+        if cap.bgra.len() < need {
+            self.clear();
+            return false;
+        }
+        self.base_bgra.resize(need, 0);
+        if !render_glass_backdrop_into_buf(
+            &mut self.base_bgra,
+            cap.width,
+            cap.height,
             &cap.bgra,
             cap.width,
             cap.height,
@@ -2240,12 +2521,16 @@ impl PopupGlassCache {
             light,
             cfg.glass_strength,
             draw_rim,
+            &mut self.blur_small,
+            &mut self.blur_scratch,
         ) {
             self.clear();
             return false;
         }
         self.width = cap.width;
         self.height = cap.height;
+        self.win_x = win_x;
+        self.win_y = win_y;
         self.card_ox = card_ox;
         self.card_oy = card_oy;
         self.card_w = card_w;
@@ -2254,12 +2539,129 @@ impl PopupGlassCache {
         self.scale = scale;
         self.light = light;
         self.strength = cfg.glass_strength;
-        self.base_bgra = tmp.pixels().to_vec();
+        self.draw_rim = draw_rim;
+        self.raw_cap_bgra.clear();
+        self.raw_cap_bgra.extend_from_slice(&cap.bgra[..need]);
+        self.occluded_rects = occluded_rects;
+        self.live_has_updated = false;
+        self.live_reader.sync_to_current_seq();
         true
     }
 
-    /// Refresh the card interior cleanly from `wallpaper-blur.shm` while the popup stays mapped
-    /// (zero unmap flicker, preserves outer shadow pad, smooth AA rounded corners, and Fresnel rim).
+    fn apply_occlusion_to_hybrid(&mut self) {
+        let need = (self.width as usize) * (self.height as usize) * 4;
+        if self.raw_cap_bgra.len() < need || self.hybrid_bgra.len() < need {
+            return;
+        }
+        let w_i = self.width as i32;
+        let h_i = self.height as i32;
+        let stride = (self.width as usize) * 4;
+        for &[rx0, ry0, rx1, ry1] in &self.occluded_rects {
+            let x0 = rx0.clamp(0, w_i) as usize;
+            let y0 = ry0.clamp(0, h_i) as usize;
+            let x1 = rx1.clamp(0, w_i) as usize;
+            let y1 = ry1.clamp(0, h_i) as usize;
+            if x0 < x1 && y0 < y1 {
+                let b0 = x0 * 4;
+                let b1 = x1 * 4;
+                for y in y0..y1 {
+                    let row = y * stride;
+                    self.hybrid_bgra[row + b0..row + b1]
+                        .copy_from_slice(&self.raw_cap_bgra[row + b0..row + b1]);
+                }
+            }
+        }
+    }
+
+    /// Refresh BOTH the outer drop-shadow pad AND the blurred glass interior from `desktop-live.shm`
+    /// while preserving opaque occluding windows in `occluded_rects`.
+    ///
+    /// Returns `None` when `desktop-live.shm` is unavailable (caller may fall back to
+    /// `wallpaper-blur.shm`), `Some(false)` when already up to date, or `Some(true)` when updated.
+    pub fn refresh_from_live_shm_at(
+        &mut self,
+        win_x: i32,
+        win_y: i32,
+        cfg: GlassConfig,
+    ) -> Option<bool> {
+        if !self.is_active() || !cfg.glass_enabled {
+            return Some(false);
+        }
+        let seq = self.live_reader.peek_seq()?;
+        let strength_changed = cfg.glass_strength != self.strength;
+        let pos_changed = win_x != self.win_x || win_y != self.win_y;
+        let seq_changed = seq != self.live_reader.last_seq();
+        if !seq_changed && !strength_changed && !pos_changed {
+            return Some(false);
+        }
+
+        let need = (self.width as usize) * (self.height as usize) * 4;
+        if seq_changed || pos_changed {
+            self.live_reader
+                .read_rect(win_x, win_y, self.width, self.height, &mut self.hybrid_bgra)?;
+            self.apply_occlusion_to_hybrid();
+            self.live_has_updated = true;
+            self.win_x = win_x;
+            self.win_y = win_y;
+        } else if !self.live_has_updated || self.hybrid_bgra.len() < need {
+            if self.raw_cap_bgra.len() < need {
+                return Some(false);
+            }
+            self.hybrid_bgra.resize(need, 0);
+            self.hybrid_bgra[..need].copy_from_slice(&self.raw_cap_bgra[..need]);
+        }
+
+        let mut base = std::mem::take(&mut self.base_bgra);
+        base.resize(need, 0);
+        let mut small = std::mem::take(&mut self.blur_small);
+        let mut scratch = std::mem::take(&mut self.blur_scratch);
+        let ok = render_glass_backdrop_into_buf(
+            &mut base,
+            self.width,
+            self.height,
+            &self.hybrid_bgra,
+            self.width,
+            self.height,
+            self.card_ox,
+            self.card_oy,
+            self.card_w as i32,
+            self.card_h as i32,
+            self.corner_radius,
+            self.scale,
+            self.light,
+            cfg.glass_strength,
+            self.draw_rim,
+            &mut small,
+            &mut scratch,
+        );
+        self.base_bgra = base;
+        self.blur_small = small;
+        self.blur_scratch = scratch;
+        if ok {
+            self.strength = cfg.glass_strength;
+        }
+        Some(ok)
+    }
+
+    /// Convenience wrapper around [`Self::refresh_from_live_shm_at`] using stored `(win_x, win_y)`.
+    pub fn refresh_from_live_shm(&mut self, cfg: GlassConfig) -> bool {
+        if !self.is_active()
+            || !cfg.glass_enabled
+            || cfg.glass_live_wallpaper != GlassLiveMode::Live144Hz
+        {
+            return false;
+        }
+        self.refresh_from_live_shm_at(self.win_x, self.win_y, cfg)
+            .unwrap_or(false)
+    }
+
+    /// Refresh the glass backdrop cleanly while the popup stays mapped (zero unmap flicker).
+    ///
+    /// When `cfg.glass_live_wallpaper == GlassLiveMode::Live144Hz` and `desktop-live.shm` is
+    /// available, synthesizes an occlusion-aware hybrid backdrop so BOTH the outer `shadow_pad`
+    /// and the frosted card interior animate at 144 Hz with exact 0-LSB outer border seam.
+    /// Falls back cleanly to `wallpaper-blur.shm` card-interior refresh when `desktop-live.shm`
+    /// is unavailable or static mode is active.
     pub fn refresh_from_wallpaper_shm(
         &mut self,
         reader: &mut WallpaperBlurReader,
@@ -2269,6 +2671,13 @@ impl PopupGlassCache {
     ) -> bool {
         if !self.is_active() || !cfg.glass_enabled {
             return false;
+        }
+        if cfg.glass_live_wallpaper == GlassLiveMode::Live144Hz {
+            let wx = card_screen_x - self.card_ox;
+            let wy = card_screen_y - self.card_oy;
+            if let Some(updated) = self.refresh_from_live_shm_at(wx, wy, cfg) {
+                return updated;
+            }
         }
         let mut card_tmp = ShmSurface::new_offscreen(self.card_w, self.card_h);
         if !reader.sample_into_surface(
@@ -2282,7 +2691,7 @@ impl PopupGlassCache {
         }
         self.strength = cfg.glass_strength;
         let mut win_tmp = ShmSurface::new_offscreen(self.width, self.height);
-        let ok = self.composite_card_core(&card_tmp, &mut win_tmp, false);
+        let ok = self.composite_card_core(&card_tmp, &mut win_tmp, self.draw_rim);
         if ok {
             self.base_bgra = win_tmp.pixels().to_vec();
         }
@@ -3225,6 +3634,925 @@ pub fn open_blur_shm_readonly(path: &Path) -> std::io::Result<File> {
         .open(path)
 }
 
+// ---------------------------------------------------------------------------
+// Double-Buffered Live Desktop Frame SHM (`$XDG_RUNTIME_DIR/nfua/desktop-live.shm`)
+// + Crash-Proof Demand-Gating (`_NFUA_GLASS_LIVE_USERS`) & Window Occlusion
+// ---------------------------------------------------------------------------
+
+/// 64-byte atomic seqlock header at byte 0 of `desktop-live.shm`.
+#[repr(C)]
+pub struct DesktopLiveHeader {
+    pub magic: [u8; 8],
+    pub version: u32,
+    pub flags: AtomicU32,
+    /// Seqlock counter: even = stable frame, odd = slot flip in progress.
+    pub seq: AtomicU64,
+    pub width: u32,
+    pub height: u32,
+    pub stride: u32,
+    /// Active double-buffer slot index (`0` or `1`) holding the latest complete desktop frame.
+    pub active_slot: AtomicU32,
+    pub slot_bytes: u64,
+    pub _reserved: [u32; 4],
+}
+
+const _: () = assert!(std::mem::size_of::<DesktopLiveHeader>() == DESKTOP_LIVE_HEADER_SIZE);
+
+/// Path to the shared live desktop frame SHM (`$NFUA_DESKTOP_LIVE_SHM` or
+/// `$XDG_RUNTIME_DIR/nfua/desktop-live.shm`).
+pub fn desktop_live_shm_path() -> PathBuf {
+    if let Some(over) = env::var_os("NFUA_DESKTOP_LIVE_SHM").filter(|v| !v.is_empty()) {
+        return PathBuf::from(over);
+    }
+    paths::runtime_dir().join("nfua").join("desktop-live.shm")
+}
+
+/// Zero-copy double-buffered (2-slot ping-pong) writer owned by `nfua-desktop` that publishes
+/// the composited full-res BGRA32 desktop surface (wallpaper + icons) ONLY while glass popups
+/// are open (`_NFUA_GLASS_LIVE_USERS` non-empty or `MenuLiveTicker` active).
+pub struct DesktopLivePublisher {
+    path: PathBuf,
+    ptr: *mut u8,
+    len: usize,
+    width: u32,
+    height: u32,
+    slot_bytes: usize,
+    active_slot: u32,
+    seq_frame: u64,
+}
+
+// SAFETY: `DesktopLivePublisher` owns its mmap exclusively and never aliases the raw pointer across threads.
+unsafe impl Send for DesktopLivePublisher {}
+
+impl DesktopLivePublisher {
+    pub fn new() -> Self {
+        Self::at_path(desktop_live_shm_path())
+    }
+
+    pub fn at_path(path: PathBuf) -> Self {
+        Self {
+            path,
+            ptr: ptr::null_mut(),
+            len: 0,
+            width: 0,
+            height: 0,
+            slot_bytes: 0,
+            active_slot: 0,
+            seq_frame: 0,
+        }
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub fn is_mapped(&self) -> bool {
+        !self.ptr.is_null() && self.len >= DESKTOP_LIVE_HEADER_SIZE
+    }
+
+    fn unmap(&mut self) {
+        if !self.ptr.is_null() && self.len > 0 {
+            // SAFETY: `self.ptr` was returned by `libc::mmap` with length `self.len`.
+            unsafe {
+                libc::munmap(self.ptr.cast(), self.len);
+            }
+        }
+        self.ptr = ptr::null_mut();
+        self.len = 0;
+        self.width = 0;
+        self.height = 0;
+        self.slot_bytes = 0;
+        self.active_slot = 0;
+    }
+
+    /// Unmap and remove `desktop-live.shm` cleanly (used when glass or live wallpaper is disabled).
+    pub fn cleanup(&mut self) {
+        self.unmap();
+        if let Ok(meta) = fs::symlink_metadata(&self.path) {
+            if meta.file_type().is_file() {
+                let _ = fs::remove_file(&self.path);
+            }
+        }
+    }
+
+    fn ensure_mapping(&mut self, width: u32, height: u32, flags: u32) -> Result<(), String> {
+        if width == 0 || height == 0 || width > MAX_DESKTOP_LIVE_DIM || height > MAX_DESKTOP_LIVE_DIM {
+            return Err("invalid desktop-live.shm dimensions".into());
+        }
+        let stride = width.checked_mul(4).ok_or("stride overflow")?;
+        let slot_bytes = (stride as usize)
+            .checked_mul(height as usize)
+            .ok_or("slot size overflow")?;
+        let both_slots = slot_bytes.checked_mul(2).ok_or("double-buffer overflow")?;
+        let total = DESKTOP_LIVE_HEADER_SIZE
+            .checked_add(both_slots)
+            .ok_or("total desktop-live.shm size overflow")?;
+        if total as u64 > MAX_DESKTOP_LIVE_BYTES {
+            return Err("desktop-live.shm exceeds size cap".into());
+        }
+
+        if self.is_mapped()
+            && self.width == width
+            && self.height == height
+            && self.slot_bytes == slot_bytes
+            && self.len == total
+        {
+            return Ok(());
+        }
+
+        self.unmap();
+        ensure_private_parent_dir(&self.path)?;
+
+        let tmp = self.path.with_extension(format!(
+            "shm.tmp.{}.{}",
+            std::process::id(),
+            self.seq_frame
+        ));
+        let _ = fs::remove_file(&tmp);
+
+        let mut file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(&tmp)
+            .map_err(|e| format!("create tmp desktop-live.shm: {e}"))?;
+
+        file.set_len(total as u64)
+            .map_err(|e| format!("truncate desktop-live.shm: {e}"))?;
+        let _ = file.flush();
+
+        // SAFETY: `file` is a valid regular file sized to `total` bytes.
+        let ptr = unsafe {
+            libc::mmap(
+                ptr::null_mut(),
+                total,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_SHARED,
+                file.as_raw_fd(),
+                0,
+            )
+        };
+        if ptr == libc::MAP_FAILED || ptr.is_null() {
+            let _ = fs::remove_file(&tmp);
+            return Err("mmap desktop-live.shm failed".into());
+        }
+
+        // SAFETY: `ptr` is uniquely owned before `rename` and has size `total >= DESKTOP_LIVE_HEADER_SIZE`.
+        unsafe {
+            let hdr = &mut *ptr.cast::<DesktopLiveHeader>();
+            hdr.magic = DESKTOP_LIVE_MAGIC;
+            hdr.version = DESKTOP_LIVE_VERSION;
+            hdr.flags = AtomicU32::new(flags);
+            hdr.seq = AtomicU64::new(0);
+            hdr.width = width;
+            hdr.height = height;
+            hdr.stride = stride;
+            hdr.active_slot = AtomicU32::new(0);
+            hdr.slot_bytes = slot_bytes as u64;
+            hdr._reserved = [0; 4];
+        }
+
+        if let Err(e) = fs::rename(&tmp, &self.path) {
+            // SAFETY: `ptr` is a valid mapping of length `total`.
+            unsafe { libc::munmap(ptr, total) };
+            let _ = fs::remove_file(&tmp);
+            return Err(format!("rename desktop-live.shm: {e}"));
+        }
+
+        self.ptr = ptr.cast::<u8>();
+        self.len = total;
+        self.width = width;
+        self.height = height;
+        self.slot_bytes = slot_bytes;
+        self.active_slot = 0;
+        Ok(())
+    }
+
+    /// Publish a composited full-res BGRA32 desktop frame (`width × height`) into the inactive
+    /// ping-pong slot and flip `active_slot` under the atomic seqlock.
+    pub fn publish(
+        &mut self,
+        full_bgra: &[u8],
+        width: u32,
+        height: u32,
+        flags: u32,
+    ) -> Result<u64, String> {
+        let need = (width as usize)
+            .checked_mul(height as usize)
+            .and_then(|px| px.checked_mul(4))
+            .ok_or("desktop frame size overflow")?;
+        if full_bgra.len() < need {
+            return Err("desktop frame buffer too small".into());
+        }
+        self.ensure_mapping(width, height, flags)?;
+
+        let next_slot = 1 - self.active_slot;
+        let slot_off = DESKTOP_LIVE_HEADER_SIZE + (next_slot as usize) * self.slot_bytes;
+        // SAFETY: `self.ptr` is mapped for `self.len >= slot_off + need` and `next_slot` is inactive.
+        unsafe {
+            ptr::copy_nonoverlapping(full_bgra.as_ptr(), self.ptr.add(slot_off), need);
+            std::sync::atomic::fence(Ordering::Release);
+            let hdr = &*self.ptr.cast::<DesktopLiveHeader>();
+            hdr.seq.fetch_add(1, Ordering::AcqRel); // odd: flipping slot
+            hdr.flags.store(flags, Ordering::Relaxed);
+            hdr.active_slot.store(next_slot, Ordering::Release);
+            hdr.seq.fetch_add(1, Ordering::Release); // even: complete
+        }
+        self.active_slot = next_slot;
+        self.seq_frame = self.seq_frame.wrapping_add(1).max(1);
+        Ok(self.seq_frame)
+    }
+}
+
+impl Default for DesktopLivePublisher {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Drop for DesktopLivePublisher {
+    fn drop(&mut self) {
+        self.unmap();
+    }
+}
+
+/// Zero-copy read-only consumer of `$XDG_RUNTIME_DIR/nfua/desktop-live.shm`.
+pub struct DesktopLiveReader {
+    path: PathBuf,
+    ptr: *const u8,
+    len: usize,
+    dev: u64,
+    ino: u64,
+    last_seq: u64,
+}
+
+impl std::fmt::Debug for DesktopLiveReader {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DesktopLiveReader")
+            .field("path", &self.path)
+            .field("mapped", &(!self.ptr.is_null()))
+            .field("last_seq", &self.last_seq)
+            .finish()
+    }
+}
+
+impl Clone for DesktopLiveReader {
+    fn clone(&self) -> Self {
+        Self {
+            path: self.path.clone(),
+            ptr: ptr::null(),
+            len: 0,
+            dev: 0,
+            ino: 0,
+            last_seq: self.last_seq,
+        }
+    }
+}
+
+// SAFETY: `DesktopLiveReader` owns its read-only mmap exclusively.
+unsafe impl Send for DesktopLiveReader {}
+
+impl DesktopLiveReader {
+    pub fn new() -> Self {
+        Self::at_path(desktop_live_shm_path())
+    }
+
+    pub fn at_path(path: PathBuf) -> Self {
+        Self {
+            path,
+            ptr: ptr::null(),
+            len: 0,
+            dev: 0,
+            ino: 0,
+            last_seq: 0,
+        }
+    }
+
+    pub fn last_seq(&self) -> u64 {
+        self.last_seq
+    }
+
+    pub fn unmap(&mut self) {
+        if !self.ptr.is_null() && self.len > 0 {
+            // SAFETY: `self.ptr` was returned by `libc::mmap` with length `self.len`.
+            unsafe {
+                libc::munmap(self.ptr as *mut libc::c_void, self.len);
+            }
+        }
+        self.ptr = ptr::null();
+        self.len = 0;
+        self.dev = 0;
+        self.ino = 0;
+    }
+
+    fn ensure_mapped(&mut self) -> bool {
+        let Ok(smeta) = fs::symlink_metadata(&self.path) else {
+            self.unmap();
+            return false;
+        };
+        if !smeta.file_type().is_file() {
+            self.unmap();
+            return false;
+        }
+        if !self.ptr.is_null() && smeta.dev() == self.dev && smeta.ino() == self.ino {
+            return true;
+        }
+
+        self.unmap();
+        let Ok(file) = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(&self.path)
+        else {
+            return false;
+        };
+        let Ok(meta) = file.metadata() else {
+            return false;
+        };
+        // SAFETY: `geteuid()` has no preconditions and cannot fail.
+        let uid = unsafe { libc::geteuid() };
+        if !meta.file_type().is_file()
+            || meta.uid() != uid
+            || (meta.permissions().mode() & 0o077) != 0
+            || meta.len() < DESKTOP_LIVE_HEADER_SIZE as u64
+            || meta.len() > MAX_DESKTOP_LIVE_BYTES
+        {
+            return false;
+        }
+        let len = meta.len() as usize;
+        // SAFETY: `file` is a valid fd owned by the same user with verified size `len`.
+        let ptr = unsafe {
+            libc::mmap(
+                ptr::null_mut(),
+                len,
+                libc::PROT_READ,
+                libc::MAP_SHARED,
+                file.as_raw_fd(),
+                0,
+            )
+        };
+        if ptr == libc::MAP_FAILED || ptr.is_null() {
+            return false;
+        }
+        self.ptr = ptr.cast::<u8>();
+        self.len = len;
+        self.dev = meta.dev();
+        self.ino = meta.ino();
+        true
+    }
+
+    fn validated_header(&mut self) -> Option<&DesktopLiveHeader> {
+        if !self.ensure_mapped() {
+            return None;
+        }
+        // SAFETY: `self.ptr` is mapped read-only for `self.len >= DESKTOP_LIVE_HEADER_SIZE`.
+        let hdr = unsafe { &*self.ptr.cast::<DesktopLiveHeader>() };
+        if hdr.magic != DESKTOP_LIVE_MAGIC || hdr.version != DESKTOP_LIVE_VERSION {
+            self.unmap();
+            return None;
+        }
+        let w = hdr.width;
+        let h = hdr.height;
+        let stride = hdr.stride;
+        let slot_bytes = hdr.slot_bytes as usize;
+        let need_slot = (stride as usize).checked_mul(h as usize)?;
+        let need_total = DESKTOP_LIVE_HEADER_SIZE.checked_add(slot_bytes.checked_mul(2)?)?;
+        if w == 0
+            || h == 0
+            || w > MAX_DESKTOP_LIVE_DIM
+            || h > MAX_DESKTOP_LIVE_DIM
+            || stride != w * 4
+            || slot_bytes < need_slot
+            || need_total > self.len
+        {
+            return None;
+        }
+        Some(hdr)
+    }
+
+    /// Return the latest stable (non-zero, even) sequence counter in `desktop-live.shm`, or `None`
+    /// if the file does not exist or has no published frame yet.
+    pub fn peek_seq(&mut self) -> Option<u64> {
+        let hdr = self.validated_header()?;
+        for _ in 0..4 {
+            let seq = hdr.seq.load(Ordering::Acquire);
+            if seq == 0 {
+                return None;
+            }
+            if (seq & 1) == 0 {
+                return Some(seq);
+            }
+            std::hint::spin_loop();
+        }
+        None
+    }
+
+    /// Record the current sequence counter (if any) so stale pre-open frames do not trigger updates.
+    pub fn sync_to_current_seq(&mut self) {
+        if let Some(s) = self.peek_seq() {
+            self.last_seq = s;
+        }
+    }
+
+    /// Explicitly set the last-seen sequence counter (used when seeding from a pre-captured snapshot).
+    pub fn set_last_seq(&mut self, seq: u64) {
+        self.last_seq = seq;
+    }
+
+    /// Copy the screen-aligned BGRA32 rectangle `(x, y, w, h)` from `desktop-live.shm` into
+    /// `out_bgra` under the atomic seqlock, returning the read sequence counter.
+    pub fn read_rect(
+        &mut self,
+        x: i32,
+        y: i32,
+        w: u32,
+        h: u32,
+        out_bgra: &mut Vec<u8>,
+    ) -> Option<u64> {
+        if w == 0 || h == 0 {
+            return None;
+        }
+        let need_out = (w as usize).checked_mul(h as usize)?.checked_mul(4)?;
+        let (src_w, src_h, src_stride, slot_bytes) = {
+            let hdr = self.validated_header()?;
+            (hdr.width, hdr.height, hdr.stride as usize, hdr.slot_bytes as usize)
+        };
+        let base_ptr = self.ptr;
+        // SAFETY: `validated_header` verified `base_ptr` is mapped for `self.len >= DESKTOP_LIVE_HEADER_SIZE`.
+        let hdr = unsafe { &*base_ptr.cast::<DesktopLiveHeader>() };
+
+        out_bgra.resize(need_out, 0);
+        for _ in 0..4 {
+            let seq1 = hdr.seq.load(Ordering::Acquire);
+            if seq1 == 0 || (seq1 & 1) != 0 {
+                std::hint::spin_loop();
+                continue;
+            }
+            let slot = hdr.active_slot.load(Ordering::Acquire);
+            if slot > 1 {
+                return None;
+            }
+            let slot_off = DESKTOP_LIVE_HEADER_SIZE + (slot as usize) * slot_bytes;
+            // SAFETY: `validated_header` verified `slot_off + slot_bytes <= self.len`.
+            let src = unsafe { std::slice::from_raw_parts(base_ptr.add(slot_off), slot_bytes) };
+
+            let dst_stride = (w as usize) * 4;
+            if x >= 0
+                && y >= 0
+                && x + w as i32 <= src_w as i32
+                && y + h as i32 <= src_h as i32
+            {
+                let x_bytes = (x as usize) * 4;
+                for row in 0..h as usize {
+                    let s_off = ((y as usize) + row) * src_stride + x_bytes;
+                    let d_off = row * dst_stride;
+                    out_bgra[d_off..d_off + dst_stride]
+                        .copy_from_slice(&src[s_off..s_off + dst_stride]);
+                }
+            } else {
+                let max_x = src_w as i32 - 1;
+                let max_y = src_h as i32 - 1;
+                for row in 0..h as i32 {
+                    let sy = (y + row).clamp(0, max_y) as usize;
+                    let s_row = &src[sy * src_stride..(sy + 1) * src_stride];
+                    let d_row = &mut out_bgra[(row as usize) * dst_stride..((row as usize) + 1) * dst_stride];
+                    for col in 0..w as i32 {
+                        let sx = ((x + col).clamp(0, max_x) as usize) * 4;
+                        let dx = (col as usize) * 4;
+                        d_row[dx..dx + 4].copy_from_slice(&s_row[sx..sx + 4]);
+                    }
+                }
+            }
+
+            std::sync::atomic::fence(Ordering::Acquire);
+            let seq2 = hdr.seq.load(Ordering::Acquire);
+            if seq1 == seq2 {
+                self.last_seq = seq2;
+                return Some(seq2);
+            }
+        }
+        None
+    }
+
+    /// Read `(x, y, w, h)` only if `desktop-live.shm` holds a sequence newer than `self.last_seq`.
+    pub fn read_rect_if_newer(
+        &mut self,
+        x: i32,
+        y: i32,
+        w: u32,
+        h: u32,
+        out_bgra: &mut Vec<u8>,
+    ) -> Option<u64> {
+        let seq = self.peek_seq()?;
+        if seq == self.last_seq {
+            return None;
+        }
+        self.read_rect(x, y, w, h, out_bgra)
+    }
+}
+
+impl Default for DesktopLiveReader {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Drop for DesktopLiveReader {
+    fn drop(&mut self) {
+        self.unmap();
+    }
+}
+
+struct ServerGrabGuard<'a> {
+    conn: &'a RustConnection,
+}
+
+impl<'a> ServerGrabGuard<'a> {
+    fn acquire(conn: &'a RustConnection) -> Self {
+        let _ = conn.grab_server();
+        Self { conn }
+    }
+}
+
+impl Drop for ServerGrabGuard<'_> {
+    fn drop(&mut self) {
+        let _ = self.conn.ungrab_server();
+        let _ = self.conn.flush();
+    }
+}
+
+/// Read root `_NFUA_GLASS_LIVE_USERS` (`WINDOW[]`) window IDs.
+pub fn read_glass_live_users(conn: &RustConnection, root: Window, atom: Atom) -> Vec<Window> {
+    if atom == 0 || root == 0 {
+        return Vec::new();
+    }
+    conn.get_property(false, root, atom, AtomEnum::WINDOW, 0, 256)
+        .ok()
+        .and_then(|c| c.reply().ok())
+        .filter(|r| r.format == 32)
+        .and_then(|r| r.value32().map(|it| it.filter(|&w| w != 0).collect()))
+        .unwrap_or_default()
+}
+
+/// Register a popup window ID in root `_NFUA_GLASS_LIVE_USERS` (server-grabbed RMW).
+pub fn register_glass_live_user(conn: &RustConnection, root: Window, win: Window) -> bool {
+    if root == 0 || win == 0 {
+        return false;
+    }
+    let Ok(Ok(atom_rep)) = conn.intern_atom(false, ATOM_GLASS_LIVE_USERS).map(|c| c.reply()) else {
+        return false;
+    };
+    let atom = atom_rep.atom;
+    if atom == 0 {
+        return false;
+    }
+    let _grab = ServerGrabGuard::acquire(conn);
+    let mut users = read_glass_live_users(conn, root, atom);
+    if !users.contains(&win) {
+        users.push(win);
+        let ok = conn
+            .change_property32(PropMode::REPLACE, root, atom, AtomEnum::WINDOW, &users)
+            .is_ok();
+        let _ = conn.flush();
+        return ok;
+    }
+    true
+}
+
+/// Unregister a popup window ID from root `_NFUA_GLASS_LIVE_USERS` (server-grabbed RMW).
+pub fn unregister_glass_live_user(conn: &RustConnection, root: Window, win: Window) {
+    if root == 0 || win == 0 {
+        return;
+    }
+    let Ok(Ok(atom_rep)) = conn.intern_atom(false, ATOM_GLASS_LIVE_USERS).map(|c| c.reply()) else {
+        return;
+    };
+    let atom = atom_rep.atom;
+    if atom == 0 {
+        return;
+    }
+    let _grab = ServerGrabGuard::acquire(conn);
+    let mut users = read_glass_live_users(conn, root, atom);
+    let before = users.len();
+    users.retain(|&w| w != win);
+    if users.len() != before {
+        let _ = conn.change_property32(PropMode::REPLACE, root, atom, AtomEnum::WINDOW, &users);
+        let _ = conn.flush();
+    }
+}
+
+/// Read `_NFUA_GLASS_LIVE_USERS` and prune any dead/destroyed window IDs automatically via
+/// pipelined `get_geometry` checks (crash-proof demand-gating).
+pub fn prune_dead_glass_live_users(conn: &RustConnection, root: Window, atom: Atom) -> Vec<Window> {
+    let users = read_glass_live_users(conn, root, atom);
+    if users.is_empty() {
+        return users;
+    }
+    let pending: Vec<_> = users
+        .iter()
+        .map(|&w| (w, conn.get_geometry(w).ok()))
+        .collect();
+    let _ = conn.flush();
+    let mut dead = Vec::new();
+    let mut alive = Vec::new();
+    for (w, cookie) in pending {
+        if cookie.and_then(|c| c.reply().ok()).is_some() {
+            alive.push(w);
+        } else {
+            dead.push(w);
+        }
+    }
+    if !dead.is_empty() {
+        let _grab = ServerGrabGuard::acquire(conn);
+        let mut latest = read_glass_live_users(conn, root, atom);
+        let before = latest.len();
+        latest.retain(|w| !dead.contains(w));
+        if latest.len() != before {
+            let _ = conn.change_property32(PropMode::REPLACE, root, atom, AtomEnum::WINDOW, &latest);
+        }
+        return latest;
+    }
+    alive
+}
+
+/// RAII guard registering a popup `Window` in `_NFUA_GLASS_LIVE_USERS` and removing it on Drop.
+pub struct GlassLiveUserGuard<'a> {
+    conn: &'a RustConnection,
+    root: Window,
+    win: Window,
+    active: bool,
+}
+
+impl<'a> GlassLiveUserGuard<'a> {
+    pub fn register(conn: &'a RustConnection, root: Window, win: Window) -> Self {
+        let active = register_glass_live_user(conn, root, win);
+        Self {
+            conn,
+            root,
+            win,
+            active,
+        }
+    }
+}
+
+impl Drop for GlassLiveUserGuard<'_> {
+    fn drop(&mut self) {
+        if self.active {
+            unregister_glass_live_user(self.conn, self.root, self.win);
+        }
+    }
+}
+
+fn display_for_conn(conn: &RustConnection, screen_num: usize) -> Option<String> {
+    let fd = conn.stream().as_raw_fd();
+    // SAFETY: `sockaddr_storage` is POD and all-zero initialization is valid.
+    let mut storage: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
+    let mut len = std::mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
+    // SAFETY: `fd` is a valid socket owned by `conn`, and `storage`/`len` point to valid memory.
+    let rc = unsafe {
+        libc::getpeername(
+            fd,
+            (&raw mut storage).cast::<libc::sockaddr>(),
+            &raw mut len,
+        )
+    };
+    if rc == 0 && storage.ss_family as i32 == libc::AF_UNIX {
+        // SAFETY: `ss_family == AF_UNIX`, so `storage` stores a `sockaddr_un` populated up to `len`.
+        let sun = unsafe { &*(&raw const storage).cast::<libc::sockaddr_un>() };
+        let offset = std::mem::offset_of!(libc::sockaddr_un, sun_path);
+        let total = (len as usize).saturating_sub(offset).min(sun.sun_path.len());
+        // SAFETY: `sun_path` bytes are valid for `total` bytes.
+        let raw_bytes =
+            unsafe { std::slice::from_raw_parts(sun.sun_path.as_ptr().cast::<u8>(), total) };
+        let trimmed = if raw_bytes.first() == Some(&0) {
+            &raw_bytes[1..]
+        } else {
+            let end = raw_bytes.iter().position(|&b| b == 0).unwrap_or(raw_bytes.len());
+            &raw_bytes[..end]
+        };
+        if let Ok(path_str) = std::str::from_utf8(trimmed) {
+            if let Some(num) = path_str.strip_prefix("/tmp/.X11-unix/X") {
+                if !num.is_empty() && num.bytes().all(|b| b.is_ascii_digit()) {
+                    return Some(if screen_num > 0 {
+                        format!(":{num}.{screen_num}")
+                    } else {
+                        format!(":{num}")
+                    });
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Owned crash-proof `_NFUA_GLASS_LIVE_USERS` lease for [`PopupGlassCache`].
+///
+/// Holds an unmapped 1×1 `InputOnly` marker window on its own dedicated connection to the same X11
+/// display so:
+/// 1. Normal [`PopupGlassCache::clear`] / `Drop` unregisters and destroys it immediately.
+/// 2. If the popup process crashes (`SIGKILL`), the kernel closes the socket and Xorg destroys
+///    the marker window, so `nfua-desktop` prunes it automatically.
+struct GlassLiveUserLease {
+    conn: RustConnection,
+    root: Window,
+    marker_win: Window,
+}
+
+impl std::fmt::Debug for GlassLiveUserLease {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GlassLiveUserLease")
+            .field("root", &self.root)
+            .field("marker_win", &self.marker_win)
+            .finish()
+    }
+}
+
+impl GlassLiveUserLease {
+    fn acquire(parent_conn: &RustConnection, screen_num: usize) -> Option<Self> {
+        let disp = display_for_conn(parent_conn, screen_num);
+        let (conn, snum) = match disp.as_deref() {
+            Some(d) => RustConnection::connect(Some(d)).ok()?,
+            None => RustConnection::connect(None).ok()?,
+        };
+        let screen = conn.setup().roots.get(snum)?;
+        let root = screen.root;
+        let marker_win = conn.generate_id().ok()?;
+        conn.create_window(
+            0,
+            marker_win,
+            root,
+            -10,
+            -10,
+            1,
+            1,
+            0,
+            WindowClass::INPUT_ONLY,
+            0,
+            &CreateWindowAux::new(),
+        )
+        .ok()?;
+        if !register_glass_live_user(&conn, root, marker_win) {
+            let _ = conn.destroy_window(marker_win);
+            let _ = conn.flush();
+            return None;
+        }
+        let _ = conn.flush();
+        Some(Self {
+            conn,
+            root,
+            marker_win,
+        })
+    }
+}
+
+impl Drop for GlassLiveUserLease {
+    fn drop(&mut self) {
+        unregister_glass_live_user(&self.conn, self.root, self.marker_win);
+        let _ = self.conn.destroy_window(self.marker_win);
+        let _ = self.conn.flush();
+    }
+}
+
+/// Query X11 window stacking for visible `Viewable` `InputOutput` windows strictly ABOVE the
+/// `_NET_WM_WINDOW_TYPE_DESKTOP` window that overlap `(win_x, win_y, win_w, win_h)`.
+///
+/// Returns clipped window-local rectangles `[x0, y0, x1, y1]` (respecting X11 SHAPE bounding
+/// rects when present) so live glass refresh preserves opaque overlapping windows cleanly.
+pub fn query_occluded_rects(
+    conn: &RustConnection,
+    root: Window,
+    win_x: i32,
+    win_y: i32,
+    win_w: u32,
+    win_h: u32,
+    exclude_win: Option<Window>,
+) -> Vec<[i32; 4]> {
+    if root == 0 || win_w == 0 || win_h == 0 {
+        return Vec::new();
+    }
+    let atom_wm_type = conn
+        .intern_atom(false, b"_NET_WM_WINDOW_TYPE")
+        .ok()
+        .and_then(|c| c.reply().ok())
+        .map(|r| r.atom)
+        .unwrap_or(0);
+    let atom_desktop_type = conn
+        .intern_atom(false, b"_NET_WM_WINDOW_TYPE_DESKTOP")
+        .ok()
+        .and_then(|c| c.reply().ok())
+        .map(|r| r.atom)
+        .unwrap_or(0);
+
+    let Ok(Ok(tree)) = conn.query_tree(root).map(|c| c.reply()) else {
+        return Vec::new();
+    };
+    if tree.children.is_empty() {
+        return Vec::new();
+    }
+
+    let pending: Vec<_> = tree
+        .children
+        .into_iter()
+        .filter(|&w| w != 0 && Some(w) != exclude_win)
+        .filter_map(|w| {
+            let c_attr = conn.get_window_attributes(w).ok()?;
+            let c_geom = conn.get_geometry(w).ok()?;
+            let c_type = if atom_wm_type != 0 {
+                conn.get_property(false, w, atom_wm_type, AtomEnum::ATOM, 0, 8)
+                    .ok()
+            } else {
+                None
+            };
+            Some((w, c_attr, c_geom, c_type))
+        })
+        .collect();
+    let _ = conn.flush();
+
+    let mut desktop_idx: Option<usize> = None;
+    let mut candidates = Vec::new();
+    for (idx, (w, c_attr, c_geom, c_type)) in pending.into_iter().enumerate() {
+        let Ok(attr) = c_attr.reply() else {
+            continue;
+        };
+        let Ok(geom) = c_geom.reply() else {
+            continue;
+        };
+        let types: Vec<u32> = c_type
+            .and_then(|c| c.reply().ok())
+            .filter(|r| r.format == 32)
+            .and_then(|r| r.value32().map(|it| it.collect()))
+            .unwrap_or_default();
+        if atom_desktop_type != 0 && types.contains(&atom_desktop_type) {
+            desktop_idx = Some(idx);
+            continue;
+        }
+        if attr.map_state != MapState::VIEWABLE || attr.class == WindowClass::INPUT_ONLY {
+            continue;
+        }
+        candidates.push((idx, w, geom));
+    }
+
+    let wx1 = win_x + win_w as i32;
+    let wy1 = win_y + win_h as i32;
+    let mut overlapping = Vec::new();
+    for (idx, w, g) in candidates {
+        if let Some(d_idx) = desktop_idx {
+            if idx <= d_idx {
+                continue;
+            }
+        }
+        let gx0 = i32::from(g.x);
+        let gy0 = i32::from(g.y);
+        let bw = i32::from(g.border_width);
+        let gx1 = gx0 + i32::from(g.width) + 2 * bw;
+        let gy1 = gy0 + i32::from(g.height) + 2 * bw;
+        if gx1 <= win_x || gx0 >= wx1 || gy1 <= win_y || gy0 >= wy1 {
+            continue;
+        }
+        let shape_cookie = shape::get_rectangles(conn, w, shape::SK::BOUNDING).ok();
+        overlapping.push((gx0, gy0, gx1, gy1, shape_cookie));
+    }
+    if overlapping.is_empty() {
+        return Vec::new();
+    }
+    let _ = conn.flush();
+
+    let mut rects: Vec<[i32; 4]> = Vec::new();
+    for (gx0, gy0, gx1, gy1, shape_cookie) in overlapping {
+        match shape_cookie.and_then(|c| c.reply().ok()) {
+            Some(rep) => {
+                for r in rep.rectangles {
+                    let rx0 = (gx0 + i32::from(r.x)).max(win_x) - win_x;
+                    let ry0 = (gy0 + i32::from(r.y)).max(win_y) - win_y;
+                    let rx1 = (gx0 + i32::from(r.x) + i32::from(r.width)).min(wx1) - win_x;
+                    let ry1 = (gy0 + i32::from(r.y) + i32::from(r.height)).min(wy1) - win_y;
+                    if rx0 < rx1 && ry0 < ry1 {
+                        if let Some(last) = rects.last_mut() {
+                            if last[0] == rx0 && last[2] == rx1 && last[3] == ry0 {
+                                last[3] = ry1;
+                                continue;
+                            }
+                        }
+                        rects.push([rx0, ry0, rx1, ry1]);
+                    }
+                }
+            }
+            None => {
+                let rx0 = gx0.max(win_x) - win_x;
+                let ry0 = gy0.max(win_y) - win_y;
+                let rx1 = gx1.min(wx1) - win_x;
+                let ry1 = gy1.min(wy1) - win_y;
+                if rx0 < rx1 && ry0 < ry1 {
+                    rects.push([rx0, ry0, rx1, ry1]);
+                }
+            }
+        }
+    }
+    rects
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3542,7 +4870,7 @@ mod tests {
         let card_w = 240u32;
         let card_h = 180u32;
         let pad = shadow_pad_px(2.0, true, true);
-        assert!(pad >= 16, "200% Modern Soft shadow pad should be >= 16 px, got {pad}");
+        assert_eq!(pad, 0, "Design lock: Modern Soft Glass uses 0 outer shadow pad, got {pad}");
         assert_eq!(shadow_pad_px(2.0, false, true), 0, "Classic 90° must have 0 outer shadow pad");
         assert_eq!(shadow_pad_px(2.0, true, false), 0, "Disabled glass must have 0 shadow pad");
 
@@ -3551,8 +4879,9 @@ mod tests {
         assert!(r_modern >= 20, "200% Modern Soft corner radius should be >= 20 px, got {r_modern}");
         assert_eq!(r_classic, 0, "Classic 90° corner radius must be 0");
 
-        // Bright white backdrop so dark smoked glass & outer Gaussian shadow are unmistakable.
+        // Bright white backdrop so dark smoked glass & G2 rounded outer corner triangles are unmistakable.
         let pr = compute_padded_window_rect(100, 100, card_w, card_h, 3840, 2160, pad);
+        assert_eq!((pr.win_w, pr.win_h, pr.card_ox, pr.card_oy), (card_w, card_h, 0, 0));
         let cap_modern = BackdropCapture {
             width: pr.win_w,
             height: pr.win_h,
@@ -3575,8 +4904,9 @@ mod tests {
             false,
             cfg,
         ));
-        assert!(cache_modern.has_pad());
-        assert_eq!(cache_modern.card_offset(), (pr.card_ox, pr.card_oy));
+        assert!(!cache_modern.has_pad());
+        assert_eq!(cache_modern.window_size(), (card_w, card_h));
+        assert_eq!(cache_modern.card_offset(), (0, 0));
 
         // Paint onto card_surf and composite onto win_surf.
         let mut card_surf = ShmSurface::new_offscreen(card_w, card_h);
@@ -3590,19 +4920,14 @@ mod tests {
             (p[o + 2], p[o + 1], p[o])
         };
 
-        // Top-left corner of card bbox `(card_ox, card_oy)` is OUTSIDE the rounded arc, so it stays
-        // bright outer shadow/backdrop (much brighter than dark smoked glass center!).
-        let corner_out = px_at(&win_surf, pr.card_ox as u32, pr.card_oy as u32);
-        let center_in = px_at(&win_surf, pr.card_ox as u32 + card_w / 2, pr.card_oy as u32 + card_h / 2);
+        // Top-left corner `(0, 0)` is OUTSIDE the G2 rounded arc, so it stays exact (255, 255, 255)
+        // backdrop with zero shadow pad and zero corner box!
+        let corner_out = px_at(&win_surf, 0, 0);
+        let center_in = px_at(&win_surf, card_w / 2, card_h / 2);
+        assert_eq!(corner_out, (255, 255, 255), "Modern Soft G2 outer corner must reveal pure backdrop");
         assert!(
             corner_out.0 > center_in.0 + 40,
-            "Modern Soft rounded corner should reveal outer shadow/backdrop: out={corner_out:?} in={center_in:?}"
-        );
-        // Outer pad right below card bottom edge receives soft Gaussian drop shadow (< 255).
-        let shadow_px = px_at(&win_surf, pr.card_ox as u32 + card_w / 2, pr.card_oy as u32 + card_h + 2);
-        assert!(
-            shadow_px.0 < 235,
-            "Gaussian outer drop shadow should darken outer pad below card: {shadow_px:?}"
+            "Modern Soft rounded corner should reveal outer backdrop: out={corner_out:?} in={center_in:?}"
         );
 
         // Classic 90° glass: corner `(0, 0)` IS strictly inside the sharp card!
@@ -3671,28 +4996,38 @@ mod tests {
         };
         for scale in [1.0_f32, 1.5_f32, 2.0_f32] {
             let pad = shadow_pad_px(scale, true, true);
-            let min_pad = ((3.5 * SHADOW_AMB_SIGMA_LPX + SHADOW_AMB_OFFSET_Y_LPX) * scale).ceil() as i32;
-            let max_pad = (18.0 * scale).ceil() as i32;
-            assert!(
-                pad >= min_pad && pad <= max_pad,
-                "scale={scale}: shadow_pad_px={pad} must stay compact in [{min_pad}..={max_pad}]"
+            assert_eq!(pad, 0, "scale={scale}: shadow_pad_px must return 0 (no-shadow design lock)");
+            let analytical_pad = ((3.5 * SHADOW_AMB_SIGMA_LPX + SHADOW_AMB_OFFSET_Y_LPX + SHADOW_EDGE_FADE_LPX)
+                * scale)
+                .ceil()
+                .max(12.0) as i32;
+            // Analytical shadow alpha at analytical_pad - 1 MUST stay exact 0.0 if called directly.
+            let edge_a_dark = popup_shadow_alpha(
+                (analytical_pad - 1) as f32,
+                (analytical_pad - 1) as f32,
+                (analytical_pad - 1) as f32,
+                scale,
+                false,
             );
-            // Analytical shadow alpha at pad - 1 MUST be exact 0.0 (zero rectangular cutoff!).
-            let edge_a_dark = popup_shadow_alpha((pad - 1) as f32, (pad - 1) as f32, (pad - 1) as f32, scale, false);
-            let edge_a_light = popup_shadow_alpha((pad - 1) as f32, (pad - 1) as f32, (pad - 1) as f32, scale, true);
+            let edge_a_light = popup_shadow_alpha(
+                (analytical_pad - 1) as f32,
+                (analytical_pad - 1) as f32,
+                (analytical_pad - 1) as f32,
+                scale,
+                true,
+            );
             assert_eq!(edge_a_dark, 0.0, "scale={scale}: dark shadow alpha at pad-1 must be exact 0.0");
             assert_eq!(edge_a_light, 0.0, "scale={scale}: light shadow alpha at pad-1 must be exact 0.0");
 
             // Render a Modern (Soft) Glass popup over pure #FFFFFF white and assert:
-            // 1. Every single pixel on the outer pad perimeter equals exact (255, 255, 255).
-            // 2. Shadow right under the bottom edge is airy (175 <= rgb < 235), never muddy dark.
+            // 1. Window is strictly `card_w x card_h` (`pad == 0`).
+            // 2. Every outer G2 corner triangle pixel (`sdf > 0.75`) equals exact (255, 255, 255).
             // 3. Outer border is strictly a single 1px dark + 1px white Fresnel rim (no 2nd inset wall).
             let card_w = (220.0 * scale).round() as u32;
             let card_h = (160.0 * scale).round() as u32;
             let r = popup_corner_radius(true, card_w as i32, card_h as i32, scale);
             let pr = compute_padded_window_rect(200, 200, card_w, card_h, 3840, 2160, pad);
-            assert_eq!(pr.card_ox, pad);
-            assert_eq!(pr.card_oy, pad);
+            assert_eq!((pr.win_w, pr.win_h, pr.card_ox, pr.card_oy), (card_w, card_h, 0, 0));
             let cap = BackdropCapture {
                 width: pr.win_w,
                 height: pr.win_h,
@@ -3713,38 +5048,28 @@ mod tests {
                 (p[o + 2], p[o + 1], p[o])
             };
 
-            // Perimeter check: ZERO cutoff line over pure white!
-            for x in 0..pr.win_w {
-                assert_eq!(
-                    px_at(x, 0),
-                    (255, 255, 255),
-                    "scale={scale}: top pad boundary x={x} must be exact white (0 shadow)"
-                );
-                assert_eq!(
-                    px_at(x, pr.win_h - 1),
-                    (255, 255, 255),
-                    "scale={scale}: bottom pad boundary x={x} must be exact white (0 shadow)"
-                );
-            }
+            // Outer G2 corner triangles over pure white must be untouched exact (255, 255, 255).
+            let mut corner_outer_count = 0usize;
             for y in 0..pr.win_h {
-                assert_eq!(
-                    px_at(0, y),
-                    (255, 255, 255),
-                    "scale={scale}: left pad boundary y={y} must be exact white (0 shadow)"
-                );
-                assert_eq!(
-                    px_at(pr.win_w - 1, y),
-                    (255, 255, 255),
-                    "scale={scale}: right pad boundary y={y} must be exact white (0 shadow)"
-                );
+                for x in 0..pr.win_w {
+                    if g2_rounded_rect_sdf(
+                        x as f32 + 0.5,
+                        y as f32 + 0.5,
+                        card_w as f32,
+                        card_h as f32,
+                        r as f32,
+                    ) > 0.75
+                    {
+                        corner_outer_count += 1;
+                        assert_eq!(
+                            px_at(x, y),
+                            (255, 255, 255),
+                            "scale={scale}: outer G2 corner ({x},{y}) must be exact white (0 shadow)"
+                        );
+                    }
+                }
             }
-
-            // Airy diffuse shadow check right below bottom edge (never muddy < 170!)
-            let below = px_at(pr.card_ox as u32 + card_w / 2, pr.card_oy as u32 + card_h + 2);
-            assert!(
-                (175..235).contains(&below.0),
-                "scale={scale}: diffuse shadow below card over white should be airy [175..235), got {below:?}"
-            );
+            assert!(corner_outer_count > 16, "expected outer G2 corner pixels at scale={scale}");
 
             // Single 1px+1px rim check along middle of left edge:
             // x = card_ox (1px dark hairline) < x = card_ox + 2 (clean card interior),
@@ -3767,5 +5092,467 @@ mod tests {
             let join_sdf = g2_rounded_rect_sdf(G2_CORNER_EXTENT * r as f32, 0.0, card_w as f32, card_h as f32, r as f32);
             assert!(join_sdf.abs() < 1e-4, "G2 straight-to-curve join SDF must be 0, got {join_sdf}");
         }
+    }
+
+    #[test]
+    fn test_desktop_live_shm_double_buffer_seqlock_nofollow_and_cleanup() {
+        let dir = temp_dir("desktop-live");
+        let shm_path = dir.join("desktop-live.shm");
+
+        // Symlink attack must be rejected by reader (O_NOFOLLOW).
+        let decoy = dir.join("decoy.bin");
+        fs::write(&decoy, vec![0u8; 4096]).unwrap();
+        symlink(&decoy, &shm_path).unwrap();
+        let mut reader = DesktopLiveReader::at_path(shm_path.clone());
+        let mut rect = Vec::new();
+        assert!(
+            reader.read_rect(0, 0, 32, 32, &mut rect).is_none(),
+            "symlink desktop-live.shm must be rejected"
+        );
+        let _ = fs::remove_file(&shm_path);
+
+        let mut pubw = DesktopLivePublisher::at_path(shm_path.clone());
+        let (w, h) = (320u32, 180u32);
+        let frame_a = vec![40u8; (w as usize) * (h as usize) * 4];
+        let mut frame_b = vec![200u8; (w as usize) * (h as usize) * 4];
+        for px in frame_b.as_chunks_mut::<4>().0 {
+            px[0] = 220; // B
+            px[1] = 240; // G
+            px[2] = 20;  // R
+            px[3] = 255;
+        }
+
+        let s1 = pubw.publish(&frame_a, w, h, DESKTOP_LIVE_FLAG_LIVE).unwrap();
+        assert_eq!(s1, 1);
+        let meta = fs::symlink_metadata(&shm_path).unwrap();
+        assert!(meta.file_type().is_file());
+        assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+
+        let rseq1 = reader.read_rect_if_newer(10, 10, 40, 40, &mut rect).unwrap();
+        assert_eq!(rseq1, 2);
+        assert_eq!(&rect[0..4], &[40, 40, 40, 40]);
+        assert!(
+            reader.read_rect_if_newer(10, 10, 40, 40, &mut rect).is_none(),
+            "duplicate read without new publish must return None"
+        );
+
+        let s2 = pubw.publish(&frame_b, w, h, DESKTOP_LIVE_FLAG_LIVE).unwrap();
+        assert_eq!(s2, 2);
+        let rseq2 = reader.read_rect_if_newer(10, 10, 40, 40, &mut rect).unwrap();
+        assert_eq!(rseq2, 4);
+        assert_eq!(&rect[0..4], &[220, 240, 20, 255]);
+
+        // Edge-clamped partial off-screen read must succeed cleanly.
+        assert!(reader.read_rect(-5, -5, 20, 20, &mut rect).is_some());
+        assert_eq!(&rect[0..4], &[220, 240, 20, 255]);
+
+        pubw.cleanup();
+        assert!(!shm_path.exists());
+        assert!(reader.peek_seq().is_none());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_live_glass_occlusion_hybrid_zero_seam_and_xvfb_composite_png() {
+        use std::io::BufWriter;
+        use std::process::{Child, Command, Stdio};
+        use std::time::{Duration, Instant};
+        use x11rb::protocol::xproto::{
+            CreateGCAux, ImageFormat, StackMode,
+        };
+
+        // Enforce RLIMIT_CORE = 1 byte so test runs never pollute core dumps.
+        // SAFETY: `rlimit` is POD and `RLIMIT_CORE` is a standard POSIX resource limit.
+        unsafe {
+            let lim = libc::rlimit {
+                rlim_cur: 1,
+                rlim_max: 1,
+            };
+            let _ = libc::setrlimit(libc::RLIMIT_CORE, &lim);
+        }
+
+        struct XvfbGuard(Option<Child>);
+        impl Drop for XvfbGuard {
+            fn drop(&mut self) {
+                if let Some(mut ch) = self.0.take() {
+                    let _ = ch.kill();
+                    let _ = ch.wait();
+                }
+            }
+        }
+
+        let (scr_w, scr_h) = (1280u32, 720u32);
+        let mut guard = XvfbGuard(None);
+        let mut disp = String::new();
+        for d in 170..198 {
+            if !Path::new(&format!("/tmp/.X{d}-lock")).exists()
+                && !Path::new(&format!("/tmp/.X11-unix/X{d}")).exists()
+            {
+                if let Ok(ch) = Command::new("Xvfb")
+                    .args([
+                        &format!(":{d}"),
+                        "-screen",
+                        "0",
+                        &format!("{scr_w}x{scr_h}x24"),
+                        "-noreset",
+                    ])
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn()
+                {
+                    guard.0 = Some(ch);
+                    disp = format!(":{d}");
+                    break;
+                }
+            }
+        }
+        assert!(guard.0.is_some(), "failed to spawn hidden Xvfb >= :170");
+
+        // Wait up to 3 s for Xvfb socket to accept connections.
+        let t_wait = Instant::now();
+        let (conn, screen_num) = loop {
+            if let Ok(c) = RustConnection::connect(Some(&disp)) {
+                break c;
+            }
+            assert!(
+                t_wait.elapsed() < Duration::from_secs(3),
+                "Xvfb {disp} failed to accept connections"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        let screen = &conn.setup().roots[screen_num];
+        let root = screen.root;
+        let depth = screen.root_depth;
+
+        let make_aurora_frame = |bright: bool| -> Vec<u8> {
+            let mut buf = vec![0u8; (scr_w as usize) * (scr_h as usize) * 4];
+            for y in 0..scr_h {
+                let ny = y as f32 / scr_h as f32;
+                for x in 0..scr_w {
+                    let nx = x as f32 / scr_w as f32;
+                    let wave = ((nx * 9.0 + ny * 3.5).sin() * 0.5 + 0.5)
+                        * ((nx * 4.0 - ny * 6.0).cos() * 0.5 + 0.5);
+                    let (r, g, b) = if !bright {
+                        // Frame A: dark blue-green aurora
+                        (
+                            (8.0 + 18.0 * wave) as u8,
+                            (28.0 + 52.0 * wave + 12.0 * (1.0 - ny)) as u8,
+                            (44.0 + 68.0 * wave) as u8,
+                        )
+                    } else {
+                        // Frame B: vivid bright emerald-cyan aurora
+                        (
+                            (18.0 + 48.0 * wave) as u8,
+                            (145.0 + 95.0 * wave + 15.0 * (1.0 - ny)) as u8,
+                            (155.0 + 88.0 * wave) as u8,
+                        )
+                    };
+                    let o = ((y * scr_w + x) * 4) as usize;
+                    buf[o] = b;
+                    buf[o + 1] = g;
+                    buf[o + 2] = r;
+                    buf[o + 3] = 255;
+                }
+            }
+            buf
+        };
+
+        let frame_a = make_aurora_frame(false);
+        let frame_b = make_aurora_frame(true);
+
+        // 1. Create desktop window tagged `_NET_WM_WINDOW_TYPE_DESKTOP` showing Frame A.
+        let desk_win = conn.generate_id().unwrap();
+        let desk_gc = conn.generate_id().unwrap();
+        conn.create_window(
+            depth,
+            desk_win,
+            root,
+            0,
+            0,
+            scr_w as u16,
+            scr_h as u16,
+            0,
+            WindowClass::INPUT_OUTPUT,
+            screen.root_visual,
+            &CreateWindowAux::new(),
+        )
+        .unwrap();
+        conn.create_gc(desk_gc, desk_win, &CreateGCAux::new().graphics_exposures(0))
+            .unwrap();
+        let atom_type = conn.intern_atom(false, b"_NET_WM_WINDOW_TYPE").unwrap().reply().unwrap().atom;
+        let atom_desk = conn
+            .intern_atom(false, b"_NET_WM_WINDOW_TYPE_DESKTOP")
+            .unwrap()
+            .reply()
+            .unwrap()
+            .atom;
+        conn.change_property32(PropMode::REPLACE, desk_win, atom_type, AtomEnum::ATOM, &[atom_desk])
+            .unwrap();
+        conn.map_window(desk_win).unwrap();
+        conn.configure_window(desk_win, &x11rb::protocol::xproto::ConfigureWindowAux::new().stack_mode(StackMode::BELOW))
+            .unwrap();
+        let chunk_rows = 120u32;
+        let stride = (scr_w as usize) * 4;
+        for y0 in (0..scr_h).step_by(chunk_rows as usize) {
+            let rows = chunk_rows.min(scr_h - y0);
+            let slice = &frame_a[(y0 as usize) * stride..((y0 + rows) as usize) * stride];
+            conn.put_image(
+                ImageFormat::Z_PIXMAP,
+                desk_win,
+                desk_gc,
+                scr_w as u16,
+                rows as u16,
+                0,
+                y0 as i16,
+                0,
+                depth,
+                slice,
+            )
+            .unwrap();
+        }
+
+        // 2. Create opaque white normal window covering right half of popup area.
+        let white_x = 520i32;
+        let white_y = 120i32;
+        let white_w = 520u32;
+        let white_h = 480u32;
+        let white_win = conn.generate_id().unwrap();
+        let white_gc = conn.generate_id().unwrap();
+        conn.create_window(
+            depth,
+            white_win,
+            root,
+            white_x as i16,
+            white_y as i16,
+            white_w as u16,
+            white_h as u16,
+            0,
+            WindowClass::INPUT_OUTPUT,
+            screen.root_visual,
+            &CreateWindowAux::new(),
+        )
+        .unwrap();
+        conn.create_gc(white_gc, white_win, &CreateGCAux::new().graphics_exposures(0))
+            .unwrap();
+        conn.map_window(white_win).unwrap();
+        conn.configure_window(
+            white_win,
+            &x11rb::protocol::xproto::ConfigureWindowAux::new().stack_mode(StackMode::ABOVE),
+        )
+        .unwrap();
+        let white_row = vec![255u8; (white_w as usize) * 4];
+        for y in 0..white_h {
+            conn.put_image(
+                ImageFormat::Z_PIXMAP,
+                white_win,
+                white_gc,
+                white_w as u16,
+                1,
+                0,
+                y as i16,
+                0,
+                depth,
+                &white_row,
+            )
+            .unwrap();
+        }
+        conn.sync().unwrap();
+
+        // 3. Capture 200% Modern Soft Glass popup straddling exposed desktop (left) and white window (right).
+        let scale = 2.0f32;
+        let card_x = 340i32;
+        let card_y = 180i32;
+        let card_w = 360u32;
+        let card_h = 320u32;
+        let corner_r = popup_corner_radius(true, card_w as i32, card_h as i32, scale);
+        let cfg = GlassConfig {
+            glass_enabled: true,
+            glass_strength: GlassStrength::Balanced,
+            glass_live_wallpaper: GlassLiveMode::Live144Hz,
+        };
+
+        let dir = temp_dir("xvfb-seam");
+        let live_shm = dir.join("desktop-live.shm");
+        let blur_shm = dir.join("wallpaper-blur.shm");
+        let mut live_pub = DesktopLivePublisher::at_path(live_shm.clone());
+        let _ = live_pub.publish(&frame_a, scr_w, scr_h, DESKTOP_LIVE_FLAG_LIVE).unwrap();
+
+        let mut cache = PopupGlassCache::new();
+        let pr = cache
+            .capture_card_with_pad(
+                &conn,
+                screen_num,
+                card_x,
+                card_y,
+                card_w,
+                card_h,
+                true,
+                corner_r,
+                scale,
+                false,
+                cfg,
+            )
+            .expect("capture_card_with_pad must succeed on Xvfb");
+        cache.set_live_shm_path(live_shm.clone());
+
+        // Verify `_NFUA_GLASS_LIVE_USERS` was automatically registered by PopupGlassCache!
+        let atom_users = conn
+            .intern_atom(false, ATOM_GLASS_LIVE_USERS)
+            .unwrap()
+            .reply()
+            .unwrap()
+            .atom;
+        let active_users = read_glass_live_users(&conn, root, atom_users);
+        assert!(
+            !active_users.is_empty(),
+            "_NFUA_GLASS_LIVE_USERS must be non-empty while PopupGlassCache is active"
+        );
+        assert!(
+            !cache.occluded_rects().is_empty(),
+            "white right-side window must be detected in occluded_rects"
+        );
+
+        // 4. Advance live desktop from Frame A -> Frame B and trigger refresh_from_wallpaper_shm!
+        live_pub.publish(&frame_b, scr_w, scr_h, DESKTOP_LIVE_FLAG_LIVE).unwrap();
+        let mut blur_reader = WallpaperBlurReader::at_path(blur_shm);
+        assert!(
+            cache.refresh_from_wallpaper_shm(&mut blur_reader, card_x, card_y, cfg),
+            "refresh_from_wallpaper_shm must advance from Frame A to Frame B"
+        );
+
+        // Composite card + Fresnel rim onto win_surf.
+        let mut card_surf = ShmSurface::new_offscreen(card_w, card_h);
+        assert!(cache.blit_card_into(&mut card_surf));
+        // Paint subtle glass hover pill on card so QC PNG clearly shows the popup card UI.
+        blend_rounded_rect_rgba(
+            &mut card_surf,
+            16,
+            64,
+            card_w as i32 - 32,
+            52,
+            14,
+            glass_hover_pill_rgba(false, (56, 189, 248)),
+        );
+        let mut win_surf = ShmSurface::new_offscreen(pr.win_w, pr.win_h);
+        assert!(cache.composite_card_into(&card_surf, &mut win_surf));
+
+        let px_win = |x: u32, y: u32| -> (u8, u8, u8) {
+            let o = ((y * pr.win_w + x) * 4) as usize;
+            let p = win_surf.pixels();
+            (p[o + 2], p[o + 1], p[o])
+        };
+        let px_frame_b = |sx: i32, sy: i32| -> (u8, u8, u8) {
+            let o = ((sy as usize) * (scr_w as usize) + (sx as usize)) * 4;
+            (frame_b[o + 2], frame_b[o + 1], frame_b[o])
+        };
+
+        assert!(!cache.has_pad());
+        assert_eq!((pr.win_w, pr.win_h, pr.card_ox, pr.card_oy), (card_w, card_h, 0, 0));
+
+        // 5. Verify EXACT <= 1 LSB corner seam over exposed Frame B aurora on left G2 outer corners
+        // AND exact (255, 255, 255) over the right-side opaque WHITE window G2 outer corners!
+        let split_lx = (white_x - pr.win_x).clamp(0, pr.win_w as i32) as u32;
+        assert!(split_lx > 32 && split_lx < pr.win_w - 32);
+        let mut left_corner_px = 0usize;
+        let mut right_corner_px = 0usize;
+        for y in 0..pr.win_h {
+            for x in 0..pr.win_w {
+                if g2_rounded_rect_sdf(
+                    x as f32 + 0.5,
+                    y as f32 + 0.5,
+                    card_w as f32,
+                    card_h as f32,
+                    corner_r as f32,
+                ) > 0.75
+                {
+                    let got = px_win(x, y);
+                    if x < split_lx {
+                        left_corner_px += 1;
+                        let exp = px_frame_b(pr.win_x + x as i32, pr.win_y + y as i32);
+                        assert!(
+                            got.0.abs_diff(exp.0) <= 1
+                                && got.1.abs_diff(exp.1) <= 1
+                                && got.2.abs_diff(exp.2) <= 1,
+                            "left outer G2 corner ({x},{y}) seam mismatch: got={got:?} exp={exp:?}"
+                        );
+                    } else {
+                        right_corner_px += 1;
+                        assert_eq!(
+                            got,
+                            (255, 255, 255),
+                            "right outer G2 corner ({x},{y}) must stay exact white"
+                        );
+                    }
+                }
+            }
+        }
+        assert!(left_corner_px > 20 && right_corner_px > 20);
+
+        let right_interior = px_win(pr.win_w - 36, pr.win_h / 2);
+        let left_interior = px_win(36, pr.win_h / 2);
+        assert!(
+            right_interior.0.abs_diff(right_interior.1) <= 8
+                && right_interior.1.abs_diff(right_interior.2) <= 8,
+            "right glass interior over white window must stay neutral (no aurora bleed!): {right_interior:?}"
+        );
+        assert!(
+            left_interior.1 > left_interior.0 + 18 && left_interior.2 > left_interior.0 + 18,
+            "left glass interior must reflect bright Frame B emerald-cyan aurora: {left_interior:?}"
+        );
+
+        // 7. Dump full 1280x720 200% composite PNG to `/tmp/glass_live_seam_verify.png` for Gate 4 Vision QC.
+        let mut scene_bgra = frame_b.clone();
+        for y in white_y..(white_y + white_h as i32) {
+            for x in white_x..(white_x + white_w as i32) {
+                let o = ((y as usize) * (scr_w as usize) + (x as usize)) * 4;
+                scene_bgra[o] = 255;
+                scene_bgra[o + 1] = 255;
+                scene_bgra[o + 2] = 255;
+                scene_bgra[o + 3] = 255;
+            }
+        }
+        let wbuf = win_surf.pixels();
+        for ly in 0..pr.win_h as i32 {
+            let sy = pr.win_y + ly;
+            if sy < 0 || sy >= scr_h as i32 {
+                continue;
+            }
+            for lx in 0..pr.win_w as i32 {
+                let sx = pr.win_x + lx;
+                if sx < 0 || sx >= scr_w as i32 {
+                    continue;
+                }
+                let so = ((ly as usize) * (pr.win_w as usize) + (lx as usize)) * 4;
+                let do_ = ((sy as usize) * (scr_w as usize) + (sx as usize)) * 4;
+                scene_bgra[do_..do_ + 3].copy_from_slice(&wbuf[so..so + 3]);
+                scene_bgra[do_ + 3] = 255;
+            }
+        }
+        let mut rgba = vec![0u8; scene_bgra.len()];
+        for (s, d) in scene_bgra.as_chunks::<4>().0.iter().zip(rgba.as_chunks_mut::<4>().0.iter_mut()) {
+            d[0] = s[2];
+            d[1] = s[1];
+            d[2] = s[0];
+            d[3] = 255;
+        }
+        let png_file = fs::File::create("/tmp/glass_live_seam_verify.png").unwrap();
+        let mut enc = png::Encoder::new(BufWriter::new(png_file), scr_w, scr_h);
+        enc.set_color(png::ColorType::Rgba);
+        enc.set_depth(png::BitDepth::Eight);
+        let mut writer = enc.write_header().unwrap();
+        writer.write_image_data(&rgba).unwrap();
+
+        // 8. Clearing PopupGlassCache unregisters `_NFUA_GLASS_LIVE_USERS`, and dead windows are pruned!
+        cache.clear();
+        assert!(
+            read_glass_live_users(&conn, root, atom_users).is_empty(),
+            "_NFUA_GLASS_LIVE_USERS must be empty after PopupGlassCache::clear()"
+        );
+        assert!(register_glass_live_user(&conn, root, 0x7fff_fffe));
+        let pruned = prune_dead_glass_live_users(&conn, root, atom_users);
+        assert!(pruned.is_empty(), "dead window ID must be pruned from _NFUA_GLASS_LIVE_USERS");
+
+        live_pub.cleanup();
+        let _ = fs::remove_dir_all(&dir);
     }
 }

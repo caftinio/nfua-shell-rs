@@ -186,7 +186,8 @@ impl XvfbLab {
             .env("XDG_CONFIG_HOME", &cfg_dir)
             .env("XDG_CACHE_HOME", &cache_dir)
             .env("XDG_RUNTIME_DIR", &run_dir)
-            .env("NFUA_HARNESS", "1");
+            .env("NFUA_HARNESS", "1")
+            .env("NFUA_WM_SHADOWS", "1");
         nfua_common_rs::test_env::command_with_scale(&mut wm_cmd, "2")
             .stdout(Stdio::null())
             .stderr(Stdio::inherit());
@@ -438,8 +439,9 @@ fn paint_solid_root(conn: &RustConnection, root: Window, depth: u8, rgb: (u8, u8
     conn.poly_fill_rectangle(pm, gc, &[Rectangle { x: 0, y: 0, width: SCREEN_W, height: SCREEN_H }]).unwrap();
     conn.free_gc(gc).unwrap();
     conn.change_window_attributes(root, &ChangeWindowAttributesAux::new().background_pixmap(pm)).unwrap();
+    let xroot = conn.intern_atom(false, b"_XROOTPMAP_ID").unwrap().reply().unwrap().atom;
+    conn.change_property32(PropMode::REPLACE, root, xroot, AtomEnum::PIXMAP, &[pm]).unwrap();
     conn.clear_area(false, root, 0, 0, SCREEN_W, SCREEN_H).unwrap();
-    conn.free_pixmap(pm).unwrap();
     conn.flush().unwrap();
 }
 

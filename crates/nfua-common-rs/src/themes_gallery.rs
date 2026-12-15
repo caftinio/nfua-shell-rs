@@ -598,6 +598,8 @@ const fn resolve_modern_palette_id(id: &str, category: ThemeCategory) -> ModernP
         ThemeCategory::Signature => {
             if matches!(id.as_bytes(), b"midnight-neon") {
                 ModernPaletteId::MidnightCobalt
+            } else if matches!(id.as_bytes(), b"nfua-obsidian") {
+                ModernPaletteId::OledObsidian
             } else {
                 ModernPaletteId::TitaniumNeon
             }
@@ -833,6 +835,102 @@ pub fn apply_theme(preset: &ThemePreset) -> Result<(), String> {
         theme::reload_shell_daemons(&["nfua-wm", "nfua-taskbar", "nfua-desktop"]);
     }
     Ok(())
+}
+
+/// Default fresh-install `shell/theme.json` map (NFUA Obsidian + Modern G2 + Uncomposited Glass ON +
+/// zero outer window shadows).
+pub fn fresh_install_theme_json_map() -> Map<String, Value> {
+    let obs = find_theme("nfua-obsidian").unwrap_or(&BUILTIN_THEMES[0]);
+    let mut m = Map::new();
+    m.insert("active_preset".into(), json!("nfua-obsidian"));
+    m.insert("apps".into(), json!("dark"));
+    m.insert("shell".into(), json!("dark"));
+    m.insert("mode".into(), json!("dark"));
+    m.insert("accent".into(), json!("#0078d7"));
+    m.insert("ui_style".into(), json!("modern"));
+    m.insert("modern_palette".into(), json!("oled_obsidian"));
+    m.insert(
+        "modern_colors".into(),
+        Value::Object(build_modern_colors_map(
+            obs.dark_mode,
+            obs.surface_bg,
+            obs.card_bg,
+            obs.text_fg,
+            obs.muted_fg,
+        )),
+    );
+    m.insert("glass_enabled".into(), json!(true));
+    m.insert("glass_strength".into(), json!("balanced"));
+    m.insert("glass_live_wallpaper".into(), json!("live_144hz"));
+    m.insert("window_shadows".into(), json!(false));
+    m
+}
+
+/// Default fresh-install `desktop/config.json` map (static Crimson Chevron 4K, 0 idle wakeups).
+pub fn fresh_install_desktop_json_map() -> Map<String, Value> {
+    let resolved = resolve_static_wallpaper_path(DEFAULT_STATIC_WALLPAPER);
+    let mut m = Map::new();
+    m.insert(
+        "wallpaper".into(),
+        json!({
+            "mode": "picture",
+            "image": resolved,
+            "style": "fill",
+            "live": "off",
+        }),
+    );
+    m.insert("wallpaper_hue_shift".into(), json!("off"));
+    m
+}
+
+/// Default fresh-install `taskbar/config.json` map (Modern / Center / Large / Classic indicator +
+/// NFUA Obsidian surface colours).
+pub fn fresh_install_taskbar_json_map() -> Map<String, Value> {
+    let mut m = Map::new();
+    m.insert("style".into(), json!("modern"));
+    m.insert("alignment".into(), json!("center"));
+    m.insert("size".into(), json!("large"));
+    m.insert("tasks".into(), json!({ "indicator": "classic" }));
+    m.insert(
+        "colors".into(),
+        json!({
+            "background": "#101826",
+            "text": "#f0f4fa",
+        }),
+    );
+    m
+}
+
+/// Seed fresh-install defaults under `config_root` (`$XDG_CONFIG_HOME/nfua`) strictly for files
+/// that do not yet exist (`NotFound`), preserving any existing user config or symlink untouched.
+///
+/// Returns `Ok(true)` if at least one missing default file was created.
+pub fn seed_fresh_install_defaults_in(config_root: &Path) -> Result<bool, String> {
+    let mut seeded_any = false;
+    let seeds = [
+        ("shell/theme.json", fresh_install_theme_json_map()),
+        ("desktop/config.json", fresh_install_desktop_json_map()),
+        ("taskbar/config.json", fresh_install_taskbar_json_map()),
+    ];
+    for (rel, map) in seeds {
+        let path = config_root.join(rel);
+        match fs::symlink_metadata(&path) {
+            Ok(_) => continue,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                config::atomic_write_json(&path, &map)
+                    .map_err(|w| format!("seed {rel}: {w}"))?;
+                seeded_any = true;
+            }
+            Err(e) => return Err(format!("stat {rel}: {e}")),
+        }
+    }
+    Ok(seeded_any)
+}
+
+/// Seed fresh-install defaults in the active user's `$XDG_CONFIG_HOME/nfua` directory when missing.
+pub fn seed_fresh_install_defaults() -> Result<bool, String> {
+    let root = paths::xdg_base(XdgKind::Config).join(paths::ROOT);
+    seed_fresh_install_defaults_in(&root)
 }
 
 // ---------------------------------------------------------------------------
@@ -3018,5 +3116,81 @@ mod tests {
             unique_custom_theme_id("!!!", &["custom-theme"], None),
             "custom-theme-2"
         );
+    }
+
+    #[test]
+    fn fresh_install_seed_defaults_to_obsidian_and_preserves_existing_user_configs() {
+        let obs = find_theme("nfua-obsidian").expect("nfua-obsidian");
+        assert_eq!(obs.modern_palette_id(), ModernPaletteId::OledObsidian);
+
+        // 1. Fresh empty XDG_CONFIG_HOME/nfua seeds all 3 files with NFUA Obsidian + Glass + Crimson Chevron 4K.
+        let fresh_root = temp_config_root("fresh-seed");
+        assert!(seed_fresh_install_defaults_in(&fresh_root).unwrap());
+        assert!(!seed_fresh_install_defaults_in(&fresh_root).unwrap(), "second call must be a no-op");
+
+        let th_path = fresh_root.join("shell/theme.json");
+        let th = config::read(&th_path);
+        assert_eq!(th.get("active_preset"), Some(&json!("nfua-obsidian")));
+        assert_eq!(th.get("apps"), Some(&json!("dark")));
+        assert_eq!(th.get("shell"), Some(&json!("dark")));
+        assert_eq!(th.get("ui_style"), Some(&json!("modern")));
+        assert_eq!(th.get("modern_palette"), Some(&json!("oled_obsidian")));
+        assert_eq!(th.get("accent"), Some(&json!("#0078d7")));
+        assert_eq!(th.get("glass_enabled"), Some(&json!(true)));
+        assert_eq!(th.get("glass_strength"), Some(&json!("balanced")));
+        assert_eq!(th.get("glass_live_wallpaper"), Some(&json!("live_144hz")));
+        assert_eq!(th.get("window_shadows"), Some(&json!(false)));
+        let g_cfg = crate::glass::read_config_from(&th_path);
+        assert!(g_cfg.glass_enabled);
+        assert_eq!(g_cfg.glass_strength, crate::glass::GlassStrength::Balanced);
+        assert_eq!(g_cfg.glass_live_wallpaper, crate::glass::GlassLiveMode::Live144Hz);
+        assert!(!theme::window_shadows_from(&th_path));
+
+        let dk = config::read(&fresh_root.join("desktop/config.json"));
+        assert_eq!(config::get_in(&dk, "wallpaper.mode"), Some(&json!("picture")));
+        assert!(
+            config::get_in(&dk, "wallpaper.image")
+                .and_then(Value::as_str)
+                .is_some_and(|s| s.contains("nfua-crimson-chevron-4k"))
+        );
+        assert_eq!(config::get_in(&dk, "wallpaper.live"), Some(&json!("off")));
+        assert_eq!(config::get_in(&dk, "wallpaper_hue_shift"), Some(&json!("off")));
+
+        let tb = config::read(&fresh_root.join("taskbar/config.json"));
+        assert_eq!(tb.get("style"), Some(&json!("modern")));
+        assert_eq!(tb.get("alignment"), Some(&json!("center")));
+        assert_eq!(tb.get("size"), Some(&json!("large")));
+        assert_eq!(config::get_in(&tb, "tasks.indicator"), Some(&json!("classic")));
+        assert_eq!(config::get_in(&tb, "colors.background"), Some(&json!("#101826")));
+        assert_eq!(config::get_in(&tb, "colors.text"), Some(&json!("#f0f4fa")));
+
+        // 2. Upgrade safety: pre-existing legacy configs (without glass_enabled) stay byte-for-byte intact!
+        let legacy_root = temp_config_root("legacy-upgrade");
+        let legacy_theme = legacy_root.join("shell/theme.json");
+        let legacy_desktop = legacy_root.join("desktop/config.json");
+        let legacy_taskbar = legacy_root.join("taskbar/config.json");
+        let legacy_fonts = legacy_root.join("shell/fonts.json");
+        for p in [&legacy_theme, &legacy_desktop, &legacy_taskbar, &legacy_fonts] {
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+        }
+        let raw_theme = r##"{"apps":"dark","shell":"dark","ui_style":"classic","accent":"#e81123"}"##;
+        let raw_desktop = r#"{"wallpaper":{"mode":"live","live":"aurora-silk"}}"#;
+        let raw_taskbar = r#"{"style":"classic","alignment":"left","size":"small"}"#;
+        let raw_fonts = r#"{"smoothing":"off"}"#;
+        fs::write(&legacy_theme, raw_theme).unwrap();
+        fs::write(&legacy_desktop, raw_desktop).unwrap();
+        fs::write(&legacy_taskbar, raw_taskbar).unwrap();
+        fs::write(&legacy_fonts, raw_fonts).unwrap();
+
+        assert!(!seed_fresh_install_defaults_in(&legacy_root).unwrap());
+        assert_eq!(fs::read_to_string(&legacy_theme).unwrap(), raw_theme);
+        assert_eq!(fs::read_to_string(&legacy_desktop).unwrap(), raw_desktop);
+        assert_eq!(fs::read_to_string(&legacy_taskbar).unwrap(), raw_taskbar);
+        assert_eq!(fs::read_to_string(&legacy_fonts).unwrap(), raw_fonts);
+        assert!(!crate::glass::read_config_from(&legacy_theme).glass_enabled);
+        assert!(!theme::window_shadows_from(&legacy_theme));
+
+        let _ = fs::remove_dir_all(&fresh_root);
+        let _ = fs::remove_dir_all(&legacy_root);
     }
 }

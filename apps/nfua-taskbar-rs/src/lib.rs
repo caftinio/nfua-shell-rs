@@ -2722,6 +2722,34 @@ struct TaskbarDaemon {
     /// The open flyout was closed with Escape or its own icon: hand the keyboard focus back to
     /// `flyout_focus.1`.
     flyout_restore_focus: bool,
+    glass_backdrop_dirty: bool,
+    last_glass_backdrop_at: Option<Instant>,
+}
+
+const BLUR_REFRESH_MIN_INTERVAL: Duration = Duration::from_millis(33);
+
+fn drain_blur_refresh_due(
+    dirty: bool,
+    glass_active: bool,
+    last_at: Option<Instant>,
+    now: Instant,
+    min_interval: Duration,
+) -> (bool, Option<i32>) {
+    if !dirty || !glass_active {
+        return (false, None);
+    }
+    match last_at {
+        None => (true, None),
+        Some(prev) => {
+            let elapsed = now.saturating_duration_since(prev);
+            if elapsed >= min_interval {
+                (true, None)
+            } else {
+                let rem = (min_interval - elapsed).as_millis().clamp(1, i32::MAX as u128) as i32;
+                (false, Some(rem))
+            }
+        }
+    }
 }
 
 impl TaskbarDaemon {
@@ -3011,6 +3039,8 @@ impl TaskbarDaemon {
             last_spawned: None,
             flyout_focus: None,
             flyout_restore_focus: false,
+            glass_backdrop_dirty: false,
+            last_glass_backdrop_at: None,
         };
 
         daemon.apply_dock_properties(true);
@@ -5187,6 +5217,103 @@ impl TaskbarDaemon {
         }
     }
 
+    fn sync_popup_glass_config(&mut self) {
+        let cfg = self.glass_cfg;
+        let fs = self.fullscreen_active;
+        self.preview_popup.set_glass(cfg, fs);
+        self.overflow_popup.set_glass(cfg, fs);
+        self.clock_popup.set_glass(cfg, fs);
+        self.volume_popup.set_glass(cfg, fs);
+        self.battery_popup.set_glass(cfg, fs);
+        self.drives_popup.set_glass(cfg, fs);
+    }
+
+    fn refresh_visible_popups_wallpaper_glass(&mut self) {
+        let pal = self.current_palette();
+        let ui_style = self.current_ui_style();
+        if self.preview_popup.visible()
+            && self.preview_popup.refresh_wallpaper_glass(&mut self.blur_reader)
+        {
+            self.preview_popup.paint(
+                &self.conn,
+                self.depth,
+                &mut self.text_engine,
+                self.scale,
+                self.theme_mode,
+                pal.flyout_bg,
+                pal.effective_accent,
+                self.cfg.previews,
+                ui_style,
+            );
+        }
+        if self.overflow_popup.visible()
+            && self.overflow_popup.refresh_wallpaper_glass(&mut self.blur_reader)
+        {
+            self.overflow_popup.paint(
+                &self.conn,
+                self.depth,
+                &mut self.text_engine,
+                self.scale,
+                self.theme_mode,
+                pal.flyout_bg,
+                pal.effective_accent,
+                ui_style,
+            );
+        }
+        if self.clock_popup.visible()
+            && self.clock_popup.refresh_wallpaper_glass(&mut self.blur_reader)
+        {
+            self.paint_clock_flyout();
+        }
+        if self.volume_popup.visible()
+            && self.volume_popup.refresh_wallpaper_glass(&mut self.blur_reader)
+        {
+            self.volume_popup.paint(
+                &self.conn,
+                self.depth,
+                &mut self.text_engine,
+                self.audio.level,
+                self.audio.muted,
+                self.scale,
+                self.theme_mode,
+                pal.flyout_bg,
+                pal.effective_accent,
+                ui_style,
+            );
+        }
+        if self.battery_popup.visible()
+            && self.battery_popup.refresh_wallpaper_glass(&mut self.blur_reader)
+        {
+            if let Some(ref info) = self.battery.clone() {
+                self.battery_popup.paint(
+                    &self.conn,
+                    self.depth,
+                    &mut self.text_engine,
+                    info,
+                    self.scale,
+                    self.theme_mode,
+                    pal.flyout_bg,
+                    pal.effective_accent,
+                    ui_style,
+                );
+            }
+        }
+        if self.drives_popup.visible()
+            && self.drives_popup.refresh_wallpaper_glass(&mut self.blur_reader)
+        {
+            self.drives_popup.paint(
+                &self.conn,
+                self.depth,
+                &mut self.text_engine,
+                self.scale,
+                self.theme_mode,
+                pal.flyout_bg,
+                pal.effective_accent,
+                ui_style,
+            );
+        }
+    }
+
     fn reload_config_and_theme(&mut self) {
         i18n::reload_active_locale();
         let (mon_rect, _) = query_primary_monitor(&self.conn, self.screen_num);
@@ -5218,6 +5345,7 @@ impl TaskbarDaemon {
         if !self.glass_cfg.glass_enabled {
             self.blur_reader.unmap();
         }
+        self.sync_popup_glass_config();
         self.modern_tokens = shell_modern_tokens(self.ui_style);
         self.theme_dirty = false;
         self.accent_rgb = theme::hex_to_rgb(&snap.accent).unwrap_or((0x00, 0x78, 0xd7));
@@ -6945,6 +7073,8 @@ impl TaskbarDaemon {
             pal.flyout_bg,
             pal.effective_accent,
             ui_style,
+            self.glass_cfg,
+            self.fullscreen_active,
         );
     }
 
@@ -6991,6 +7121,8 @@ impl TaskbarDaemon {
                         pal.flyout_bg,
                         pal.effective_accent,
                         ui_style,
+                        self.glass_cfg,
+                        self.fullscreen_active,
                     );
                 } else {
                     self.volume_popup.paint(
@@ -7071,6 +7203,8 @@ impl TaskbarDaemon {
                                 pal.flyout_bg,
                                 pal.effective_accent,
                                 ui_style,
+                                self.glass_cfg,
+                                self.fullscreen_active,
                             );
                         }
                     } else {
@@ -7127,6 +7261,8 @@ impl TaskbarDaemon {
             pal.flyout_bg,
             pal.effective_accent,
             ui_style,
+            self.glass_cfg,
+            self.fullscreen_active,
         );
         // Refresh battery, power profile, and backlight off the X11 UI thread; the
         // self-pipe wakes `poll(2)` to repaint cleanly the millisecond it finishes.
@@ -7166,6 +7302,8 @@ impl TaskbarDaemon {
             pal.flyout_bg,
             pal.effective_accent,
             ui_style,
+            self.glass_cfg,
+            self.fullscreen_active,
         );
     }
 
@@ -7197,6 +7335,8 @@ impl TaskbarDaemon {
                 pal.flyout_bg,
                 pal.effective_accent,
                 ui_style,
+                self.glass_cfg,
+                self.fullscreen_active,
             );
         } else {
             self.calendar.maybe_refresh(false);
@@ -7215,6 +7355,8 @@ impl TaskbarDaemon {
                 pal.flyout_bg,
                 pal.effective_accent,
                 ui_style,
+                self.glass_cfg,
+                self.fullscreen_active,
             );
         }
     }
@@ -7459,6 +7601,8 @@ impl TaskbarDaemon {
             pal.flyout_bg,
             pal.effective_accent,
             ui_style,
+            self.glass_cfg,
+            self.fullscreen_active,
         );
         if std::env::var_os("NFUA_TASKBAR_TRACE_OPEN").is_some() {
             eprintln!(
@@ -9331,6 +9475,8 @@ impl TaskbarDaemon {
             self.cfg.previews,
             Some(self.atoms.xdnd.aware),
             ui_style,
+            self.glass_cfg,
+            self.fullscreen_active,
         );
     }
 
@@ -10216,6 +10362,15 @@ impl TaskbarDaemon {
             if let Some(ms) = self.audio.link.retry_timeout_ms() {
                 timeout_ms = timeout_ms.min(ms.max(10));
             }
+            if let (_, Some(rem_ms)) = drain_blur_refresh_due(
+                self.glass_backdrop_dirty,
+                glass::should_refresh_glass(self.glass_cfg.glass_enabled, self.fullscreen_active),
+                self.last_glass_backdrop_at,
+                Instant::now(),
+                BLUR_REFRESH_MIN_INTERVAL,
+            ) {
+                timeout_ms = timeout_ms.min(rem_ms);
+            }
             let (audiofd, audio_ev) = self.audio.link.session_fd();
             let audio_watch_fd = self.audio.link.watch_fd();
             let xkbfd = self.xkb.as_ref().and_then(XkbHandle::fd).unwrap_or(-1);
@@ -10859,7 +11014,12 @@ impl TaskbarDaemon {
                             } else if pn.atom == self.atoms.nfua_fullscreen_active {
                                 let next_fs = glass::is_fullscreen_active(&self.conn, self.root);
                                 let exited_fs = self.fullscreen_active && !next_fs;
+                                let changed_fs = self.fullscreen_active != next_fs;
                                 self.fullscreen_active = next_fs;
+                                self.sync_popup_glass_config();
+                                if changed_fs {
+                                    self.repaint_visible_popups();
+                                }
                                 if exited_fs && self.glass_cfg.glass_enabled {
                                     need_paint = true;
                                 }
@@ -10873,7 +11033,7 @@ impl TaskbarDaemon {
                                     self.fullscreen_active,
                                 )
                             {
-                                need_paint = true;
+                                self.glass_backdrop_dirty = true;
                             }
                         } else if pn.window != self.win {
                             if let Some(meta) = self.win_meta_cache.get_mut(&pn.window) {
@@ -10933,13 +11093,12 @@ impl TaskbarDaemon {
                                         self.ui_style,
                                     );
                                 }
-                            } else if (bp.detail == 1 || bp.detail == 2)
-                                && self.preview_popup.handle_press(
-                                    bp.event_x as i32,
-                                    bp.event_y as i32,
-                                    bp.detail,
-                                )
-                            {
+                            } else if (bp.detail == 1 || bp.detail == 2) && {
+                                let (px, py) = self
+                                    .preview_popup
+                                    .to_card_xy(bp.event_x as i32, bp.event_y as i32);
+                                self.preview_popup.handle_press(px, py, bp.detail)
+                            } {
                                 let pal = self.current_palette();
                                 self.preview_popup.paint(
                                     &self.conn,
@@ -10956,11 +11115,10 @@ impl TaskbarDaemon {
                         } else if Some(bp.event) == self.overflow_popup.window() {
                             self.overflow_hover_since = None;
                             self.tooltip_popup.hide(&self.conn);
-                            if let Some(slot) = self
+                            let (ox, oy) = self
                                 .overflow_popup
-                                .hit_slot(bp.event_x as i32, bp.event_y as i32)
-                                .cloned()
-                            {
+                                .to_card_xy(bp.event_x as i32, bp.event_y as i32);
+                            if let Some(slot) = self.overflow_popup.hit_slot(ox, oy).cloned() {
                                 if bp.detail == 1 {
                                     // Button 1 in overflow starts potential drag-to-bar or activates on release
                                     self.tray_drag = Some(TrayDragState {
@@ -10999,15 +11157,19 @@ impl TaskbarDaemon {
                                     self.paint_clock_flyout();
                                 }
                             } else if bp.detail == 1 {
-                                self.clock_popup
-                                    .handle_press(bp.event_x as i32, bp.event_y as i32);
+                                let (cx, cy) = self
+                                    .clock_popup
+                                    .to_card_xy(bp.event_x as i32, bp.event_y as i32);
+                                self.clock_popup.handle_press(cx, cy);
                             }
                         } else if Some(bp.event) == self.volume_popup.window() {
+                            let (vx, vy) = self
+                                .volume_popup
+                                .to_card_xy(bp.event_x as i32, bp.event_y as i32);
                             if let Some(dir) = WheelCoalescer::dir_from_button(bp.detail) {
                                 if self.wheel.accept(dir, bp.time) {
-                                    let (x, y) = (bp.event_x as i32, bp.event_y as i32);
                                     let step = self.cfg.volume_step;
-                                    if !self.volume_popup.handle_wheel(x, y, dir, step) {
+                                    if !self.volume_popup.handle_wheel(vx, vy, dir, step) {
                                         self.audio.step(dir * step);
                                     }
                                     let pal = self.current_palette();
@@ -11026,16 +11188,16 @@ impl TaskbarDaemon {
                                     need_paint = true;
                                 }
                             } else if bp.detail == 1 {
-                                let hit = self
-                                    .volume_popup
-                                    .handle_press(bp.event_x as i32, bp.event_y as i32);
+                                let hit = self.volume_popup.handle_press(vx, vy);
                                 need_paint |= self.on_volume_hit(hit);
                             }
                         } else if Some(bp.event) == self.battery_popup.window() {
                             if bp.detail == 1 {
-                                if let BatteryFlyoutHit::SetBrightness(lvl) = self
+                                let (bx, by) = self
                                     .battery_popup
-                                    .handle_press(bp.event_x as i32, bp.event_y as i32)
+                                    .to_card_xy(bp.event_x as i32, bp.event_y as i32);
+                                if let BatteryFlyoutHit::SetBrightness(lvl) =
+                                    self.battery_popup.handle_press(bx, by)
                                 {
                                     let lvl = lvl.clamp(5, 100);
                                     self.cached_backlight = Some(lvl);
@@ -11060,8 +11222,10 @@ impl TaskbarDaemon {
                             }
                         } else if Some(bp.event) == self.drives_popup.window() {
                             if bp.detail == 1 {
-                                self.drives_popup
-                                    .handle_press(bp.event_x as i32, bp.event_y as i32);
+                                let (dx, dy) = self
+                                    .drives_popup
+                                    .to_card_xy(bp.event_x as i32, bp.event_y as i32);
+                                self.drives_popup.handle_press(dx, dy);
                             }
                         } else if Some(bp.event) == self.lang_overlay.window() {
                             if bp.detail == 1 {
@@ -11144,7 +11308,8 @@ impl TaskbarDaemon {
                         }
                         if self.preview_popup.has_press() && (br.detail == 1 || br.detail == 2) {
                             let (x, y) = if Some(br.event) == self.preview_popup.window() {
-                                (br.event_x as i32, br.event_y as i32)
+                                self.preview_popup
+                                    .to_card_xy(br.event_x as i32, br.event_y as i32)
                             } else {
                                 (-1, -1)
                             };
@@ -11221,8 +11386,11 @@ impl TaskbarDaemon {
                                         false
                                     }
                                 } else if Some(br.event) == self.overflow_popup.window() {
+                                    let (ox, oy) = self
+                                        .overflow_popup
+                                        .to_card_xy(br.event_x as i32, br.event_y as i32);
                                     self.overflow_popup
-                                        .hit_slot(br.event_x as i32, br.event_y as i32)
+                                        .hit_slot(ox, oy)
                                         .is_some_and(|slot| slot.bus == rp.bus && slot.path == rp.path)
                                 } else {
                                     false
@@ -11301,9 +11469,12 @@ impl TaskbarDaemon {
                                         }
                                     }
                                 } else if Some(br.event) == self.overflow_popup.window() {
+                                    let (ox, oy) = self
+                                        .overflow_popup
+                                        .to_card_xy(br.event_x as i32, br.event_y as i32);
                                     let still_same = self
                                         .overflow_popup
-                                        .hit_slot(br.event_x as i32, br.event_y as i32)
+                                        .hit_slot(ox, oy)
                                         .is_some_and(|slot| slot.bus == mp.bus && slot.path == mp.path);
                                     if still_same {
                                         self.sni.send_command(SniCommand::SecondaryActivate {
@@ -11337,7 +11508,8 @@ impl TaskbarDaemon {
                                 // Buttons act on release over the pressed target; released
                                 // anywhere else, the press is cancelled.
                                 let (x, y) = if Some(br.event) == self.volume_popup.window() {
-                                    (br.event_x as i32, br.event_y as i32)
+                                    self.volume_popup
+                                        .to_card_xy(br.event_x as i32, br.event_y as i32)
                                 } else {
                                     (-1, -1)
                                 };
@@ -11345,7 +11517,8 @@ impl TaskbarDaemon {
                                 need_paint |= self.on_volume_hit(hit);
                             } else if self.clock_popup.visible() && self.clock_popup.has_press() {
                                 let (x, y) = if Some(br.event) == self.clock_popup.window() {
-                                    (br.event_x as i32, br.event_y as i32)
+                                    self.clock_popup
+                                        .to_card_xy(br.event_x as i32, br.event_y as i32)
                                 } else {
                                     (-1, -1)
                                 };
@@ -11381,7 +11554,8 @@ impl TaskbarDaemon {
                                 }
                             } else if self.battery_popup.visible() && self.battery_popup.has_press() {
                                 let (x, y) = if Some(br.event) == self.battery_popup.window() {
-                                    (br.event_x as i32, br.event_y as i32)
+                                    self.battery_popup
+                                        .to_card_xy(br.event_x as i32, br.event_y as i32)
                                 } else {
                                     (-1, -1)
                                 };
@@ -11412,7 +11586,8 @@ impl TaskbarDaemon {
                                 }
                             } else if self.drives_popup.visible() && self.drives_popup.has_press() {
                                 let (x, y) = if Some(br.event) == self.drives_popup.window() {
-                                    (br.event_x as i32, br.event_y as i32)
+                                    self.drives_popup
+                                        .to_card_xy(br.event_x as i32, br.event_y as i32)
                                 } else {
                                     (-1, -1)
                                 };
@@ -11463,10 +11638,10 @@ impl TaskbarDaemon {
                         } else if Some(mn.event) == self.preview_popup.window() {
                             self.pointer_in_preview = true;
                             self.preview_hide_at = None;
-                            if self
+                            let (px, py) = self
                                 .preview_popup
-                                .handle_motion(mn.event_x as i32, mn.event_y as i32)
-                            {
+                                .to_card_xy(mn.event_x as i32, mn.event_y as i32);
+                            if self.preview_popup.handle_motion(px, py) {
                                 let pal = self.current_palette();
                                 self.preview_popup.paint(
                                     &self.conn,
@@ -11481,10 +11656,10 @@ impl TaskbarDaemon {
                                 );
                             }
                         } else if Some(mn.event) == self.overflow_popup.window() {
-                            if self
+                            let (ox, oy) = self
                                 .overflow_popup
-                                .handle_motion(mn.event_x as i32, mn.event_y as i32)
-                            {
+                                .to_card_xy(mn.event_x as i32, mn.event_y as i32);
+                            if self.overflow_popup.handle_motion(ox, oy) {
                                 self.tooltip_popup.hide(&self.conn);
                                 self.overflow_hover_since =
                                     self.overflow_popup.hover_slot().map(|_| Instant::now());
@@ -11501,16 +11676,17 @@ impl TaskbarDaemon {
                                 );
                             }
                         } else if Some(mn.event) == self.clock_popup.window() {
-                            if self
+                            let (cx, cy) = self
                                 .clock_popup
-                                .handle_motion(mn.event_x as i32, mn.event_y as i32)
-                            {
+                                .to_card_xy(mn.event_x as i32, mn.event_y as i32);
+                            if self.clock_popup.handle_motion(cx, cy) {
                                 self.paint_clock_flyout();
                             }
                         } else if Some(mn.event) == self.volume_popup.window() {
-                            let (repaint_v, new_lvl) = self
+                            let (vx, vy) = self
                                 .volume_popup
-                                .handle_motion(mn.event_x as i32, mn.event_y as i32);
+                                .to_card_xy(mn.event_x as i32, mn.event_y as i32);
+                            let (repaint_v, new_lvl) = self.volume_popup.handle_motion(vx, vy);
                             if let Some(lvl) = new_lvl {
                                 self.audio.set_level(lvl);
                                 need_paint = true;
@@ -11531,9 +11707,10 @@ impl TaskbarDaemon {
                                 );
                             }
                         } else if Some(mn.event) == self.battery_popup.window() {
-                            let (repaint_b, new_br) = self
+                            let (bx, by) = self
                                 .battery_popup
-                                .handle_motion(mn.event_x as i32, mn.event_y as i32);
+                                .to_card_xy(mn.event_x as i32, mn.event_y as i32);
+                            let (repaint_b, new_br) = self.battery_popup.handle_motion(bx, by);
                             if let Some(br) = new_br {
                                 self.cached_backlight = Some(br);
                                 let s = br.to_string();
@@ -11555,11 +11732,12 @@ impl TaskbarDaemon {
                                     );
                                 }
                             }
-                        } else if Some(mn.event) == self.drives_popup.window()
-                            && self
+                        } else if Some(mn.event) == self.drives_popup.window() && {
+                            let (dx, dy) = self
                                 .drives_popup
-                                .handle_motion(mn.event_x as i32, mn.event_y as i32)
-                        {
+                                .to_card_xy(mn.event_x as i32, mn.event_y as i32);
+                            self.drives_popup.handle_motion(dx, dy)
+                        } {
                             let pal = self.current_palette();
                             self.drives_popup.paint(
                                 &self.conn,
@@ -11886,6 +12064,29 @@ impl TaskbarDaemon {
                 if self.overflow_popup.visible() {
                     let for_drag = self.overflow_popup.drop_highlight;
                     self.open_overflow_popup(for_drag);
+                }
+            }
+
+            // Drain coalesced live-wallpaper SHM blur notifications strictly AFTER all X11
+            // input events, rate-capped to >=33 ms (~30 Hz) using cached `self.glass_cfg`.
+            if self.glass_backdrop_dirty {
+                let glass_active =
+                    glass::should_refresh_glass(self.glass_cfg.glass_enabled, self.fullscreen_active);
+                let now = Instant::now();
+                let (do_drain, _wait_ms) = drain_blur_refresh_due(
+                    self.glass_backdrop_dirty,
+                    glass_active,
+                    self.last_glass_backdrop_at,
+                    now,
+                    BLUR_REFRESH_MIN_INTERVAL,
+                );
+                if !glass_active {
+                    self.glass_backdrop_dirty = false;
+                } else if do_drain {
+                    self.glass_backdrop_dirty = false;
+                    self.last_glass_backdrop_at = Some(now);
+                    self.refresh_visible_popups_wallpaper_glass();
+                    need_paint = true;
                 }
             }
 
@@ -15651,5 +15852,26 @@ Exec=/usr/bin/code-editor --empty
         assert_eq!(read_remote_active_viewer(&state_file), None);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_taskbar_blur_refresh_coalesces_and_rate_limits_to_33ms() {
+        let t0 = Instant::now();
+        assert_eq!(
+            drain_blur_refresh_due(false, true, Some(t0), t0 + Duration::from_millis(5), BLUR_REFRESH_MIN_INTERVAL),
+            (false, None)
+        );
+        assert_eq!(
+            drain_blur_refresh_due(true, true, None, t0, BLUR_REFRESH_MIN_INTERVAL),
+            (true, None)
+        );
+        assert_eq!(
+            drain_blur_refresh_due(true, true, Some(t0), t0 + Duration::from_millis(12), BLUR_REFRESH_MIN_INTERVAL),
+            (false, Some(21))
+        );
+        assert_eq!(
+            drain_blur_refresh_due(true, true, Some(t0), t0 + Duration::from_millis(33), BLUR_REFRESH_MIN_INTERVAL),
+            (true, None)
+        );
     }
 }

@@ -932,7 +932,7 @@ impl NetworkBackend for RealNetworkBackend {
         }
         if manual {
             if ip_cidr.trim().is_empty() {
-                return Err("Enter an IPv4 address with prefix (e.g. 192.168.1.50/24).".into());
+                return Err("Enter an IPv4 address with prefix (e.g. 198.51.100.50/24).".into());
             }
             let mut args = vec![
                 "con",
@@ -1527,7 +1527,7 @@ pub(crate) fn render_ethernet_page(
                         ctx,
                         "net_field:eth_ip",
                         &ui.eth_ip,
-                        "IPv4/prefix (e.g. 192.168.1.50/24)",
+                        "IPv4/prefix (e.g. 198.51.100.50/24)",
                         [x + s(12), cy, fw, s(30)],
                     );
                 }
@@ -1537,7 +1537,7 @@ pub(crate) fn render_ethernet_page(
                         ctx,
                         "net_field:eth_gw",
                         &ui.eth_gw,
-                        "Gateway (e.g. 192.168.1.1)",
+                        "Gateway (e.g. 198.51.100.1)",
                         [x + s(12), cy, fw, s(30)],
                     );
                 }

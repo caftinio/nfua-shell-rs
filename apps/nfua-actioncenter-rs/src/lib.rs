@@ -1061,6 +1061,7 @@ fn run_daemon(show_immediately: bool) -> i32 {
 
     let mut theme_cache = ThemeCache::new();
     let mut panel_glass = PopupGlassCache::new();
+    let mut glass_coalescer = LiveGlassCoalescer::new(glass::current_config());
     let mut panel_card_surf: Option<ShmSurface> = None;
 
     let (init_px, init_py, mut panel_w_phys, mut panel_h_phys) = panel_rect_phys_styled(
@@ -2156,6 +2157,8 @@ fn run_daemon(show_immediately: bool) -> i32 {
 
                 let (wx, wy, ww, wh) = if !panel_open {
                     let gcfg = glass::current_config();
+                    glass_coalescer.sync_config(gcfg);
+                    glass_coalescer.mark_refreshed_now(Instant::now());
                     let g_light = theme_cache.snapshot().shell_mode == ThemeMode::Light;
                     let g_modern = theme_cache.ui_style().is_modern();
                     let g_r = glass::popup_corner_radius(g_modern, pw as i32, ph as i32, scale);
@@ -2229,6 +2232,7 @@ fn run_daemon(show_immediately: bool) -> i32 {
     while !STOP_REQUESTED.load(Ordering::Relaxed) {
         let mut need_panel_repaint = false;
         if !panel_open && panel_glass.is_active() {
+            glass_coalescer.reset_on_hide();
             panel_glass.clear();
             panel_card_surf = None;
         }
@@ -2782,17 +2786,10 @@ fn run_daemon(show_immediately: bool) -> i32 {
                         && panel_open
                         && panel_glass.is_active()
                     {
-                        let gcfg = glass::current_config();
-                        if glass::should_refresh_glass(gcfg.glass_enabled, fullscreen_active)
-                            && panel_glass.refresh_from_wallpaper_shm(
-                                &mut blur_reader,
-                                panel_geom.0,
-                                panel_geom.1,
-                                gcfg,
-                            )
-                        {
-                            need_panel_repaint = true;
-                        }
+                        glass_coalescer.on_property_notify(
+                            pn.atom == atom_glass_gen,
+                            pn.atom == atom_blur_seq,
+                        );
                     }
                 }
                 Event::MotionNotify(e) => {
@@ -4409,6 +4406,20 @@ fn run_daemon(show_immediately: bool) -> i32 {
             }
         }
 
+        if glass_coalescer.take_due_refresh(
+            panel_open,
+            panel_glass.is_active(),
+            fullscreen_active,
+            Instant::now(),
+        ) && panel_glass.refresh_from_wallpaper_shm(
+            &mut blur_reader,
+            panel_geom.0,
+            panel_geom.1,
+            glass_coalescer.cfg,
+        ) {
+            need_panel_repaint = true;
+        }
+
         // 4. Unix socket IPC commands
         let mut quit_after = false;
         let mut settings_changed = false;
@@ -4594,6 +4605,7 @@ fn run_daemon(show_immediately: bool) -> i32 {
                 }
                 "STATS" => {
                     if theme_cache.refresh() {
+            glass_coalescer.sync_config(glass::current_config());
                         theme_changed = true;
                     }
                     let now = now_unix();
@@ -4813,6 +4825,7 @@ fn run_daemon(show_immediately: bool) -> i32 {
             }
         }
         if theme_cache.refresh() {
+            glass_coalescer.sync_config(glass::current_config());
             theme_changed = true;
         }
         if files_changed || theme_changed || locale_changed {
@@ -4933,6 +4946,13 @@ fn run_daemon(show_immediately: bool) -> i32 {
         if panel_open {
             consider(1000);
             consider(grab_check_at.saturating_duration_since(Instant::now()).as_millis());
+            if let Some(gt) = glass_coalescer.poll_timeout_ms(
+                panel_open,
+                panel_glass.is_active(),
+                Instant::now(),
+            ) {
+                consider(gt as u128);
+            }
         }
         let timeout_ms = next_ms.unwrap_or(-1);
 
@@ -5416,6 +5436,92 @@ fn __nfua_orig_main() {
             eprintln!("{APP}: unknown argument: {other}");
             std::process::exit(2);
         }
+    }
+}
+
+const GLASS_LIVE_REFRESH_INTERVAL: Duration = Duration::from_millis(33);
+
+#[derive(Debug, Clone)]
+struct LiveGlassCoalescer {
+    cfg: glass::GlassConfig,
+    backdrop_dirty: bool,
+    config_dirty: bool,
+    last_refresh: Option<Instant>,
+}
+
+impl LiveGlassCoalescer {
+    fn new(cfg: glass::GlassConfig) -> Self {
+        Self {
+            cfg,
+            backdrop_dirty: false,
+            config_dirty: false,
+            last_refresh: None,
+        }
+    }
+
+    fn sync_config(&mut self, cfg: glass::GlassConfig) {
+        self.cfg = cfg;
+        self.config_dirty = false;
+    }
+
+    fn mark_refreshed_now(&mut self, now: Instant) {
+        self.backdrop_dirty = false;
+        self.last_refresh = Some(now);
+    }
+
+    fn reset_on_hide(&mut self) {
+        self.backdrop_dirty = false;
+        self.config_dirty = false;
+        self.last_refresh = None;
+    }
+
+    /// Coalesce `_NFUA_GLASS_BACKDROP_GEN` / `_NFUA_WALLPAPER_BLUR_SEQ` with 0 I/O and 0 paints.
+    fn on_property_notify(&mut self, is_glass_gen: bool, is_blur_seq: bool) {
+        if is_glass_gen {
+            self.config_dirty = true;
+            self.backdrop_dirty = true;
+        } else if is_blur_seq {
+            self.backdrop_dirty = true;
+        }
+    }
+
+    fn poll_timeout_ms(&self, visible: bool, active: bool, now: Instant) -> Option<libc::c_int> {
+        if !visible || !active || !self.backdrop_dirty {
+            return None;
+        }
+        let rem = match self.last_refresh {
+            None => Duration::ZERO,
+            Some(last) => GLASS_LIVE_REFRESH_INTERVAL.saturating_sub(now.saturating_duration_since(last)),
+        };
+        Some(rem.as_millis().clamp(1, 33) as libc::c_int)
+    }
+
+    fn take_due_refresh(
+        &mut self,
+        visible: bool,
+        active: bool,
+        fullscreen_active: bool,
+        now: Instant,
+    ) -> bool {
+        if !visible || !active || !self.backdrop_dirty {
+            return false;
+        }
+        if self.config_dirty {
+            self.cfg = glass::current_config();
+            self.config_dirty = false;
+        }
+        if !glass::should_refresh_glass(self.cfg.glass_enabled, fullscreen_active) {
+            self.backdrop_dirty = false;
+            return false;
+        }
+        if let Some(last) = self.last_refresh {
+            if now.saturating_duration_since(last) < GLASS_LIVE_REFRESH_INTERVAL {
+                return false;
+            }
+        }
+        self.backdrop_dirty = false;
+        self.last_refresh = Some(now);
+        true
     }
 }
 

@@ -544,6 +544,13 @@ pub fn default_pinned() -> Vec<String> {
 /// Desktop file ids (without `.desktop`) behind [`default_pinned`].
 pub const DEFAULT_PINNED: [&str; 4] = ["nfua-explorer", "firefox", "nfua-install", "nfua-settings"];
 
+/// Fresh-install default `taskbar/config.json` map (Modern, Center, Large, Classic indicator,
+/// NFUA Obsidian surface palette).
+#[cfg(test)]
+pub fn fresh_install_config_map() -> Map<String, Value> {
+    nfua_common_rs::themes_gallery::fresh_install_taskbar_json_map()
+}
+
 pub fn read_nested<'a>(raw: &'a Map<String, Value>, dotted: &str) -> Option<&'a Value> {
     if let Some(v) = raw.get(dotted) {
         return Some(v);
@@ -1629,5 +1636,17 @@ mod default_pins_tests {
         let overridden = TaskbarConfig::from_raw_for_display(large_explicit.as_object().unwrap(), 768, 1.0);
         assert_eq!(overridden.size, BarSize::Large);
         assert_eq!(overridden.height_logical, 52);
+    }
+
+    #[test]
+    fn test_fresh_install_taskbar_seed_uses_modern_center_large_classic_indicator_and_obsidian_colors() {
+        let raw = fresh_install_config_map();
+        let cfg = TaskbarConfig::from_raw(&raw);
+        assert_eq!(cfg.style, BarStyle::Modern);
+        assert_eq!(cfg.alignment, BarAlign::Center);
+        assert_eq!(cfg.size, BarSize::Large);
+        assert!(!cfg.indicator_modern, "tasks.indicator must be classic");
+        assert_eq!(cfg.colors.background, Some((0x10, 0x18, 0x26)));
+        assert_eq!(cfg.colors.text, Some((0xf0, 0xf4, 0xfa)));
     }
 }

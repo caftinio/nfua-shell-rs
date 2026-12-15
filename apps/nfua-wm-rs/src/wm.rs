@@ -1,13 +1,16 @@
 //! Window manager state: adopting, framing, placing, stacking, focusing and releasing clients.
 
-use crate::client::{AaCornerCache, Client, CornerPhase, Dpi, Life, Rounding, ShadowKey, Shadows, State, WinType};
+use crate::client::{
+    AaCornerCache, Client, CornerPhase, Dpi, Life, Rounding, ShadowKey, Shadows, State, WinType,
+    WindowShapeHint,
+};
 use crate::composite::{self, Engine, Facts, Mode};
 use crate::framesync::{self, FrameSync};
 use crate::config::{FocusMode, FrameLook, WmConfig};
 use crate::ewmh::{Ewmh, ALL_DESKTOPS};
 use crate::frame::{
     self, BackdropExclude, Button, Buttons, Corner, CornerCapture, CornerShadowContext, Metrics, Renderer, Rgb,
-    ShadowSpec, TitleLook,
+    ShadowSpec, TitleGlassKey, TitleLook,
 };
 use crate::geom::{
     self, centred, clamp_into, client_origin_without_frame, frame_origin, Extents, Rect, ResizeEdges, Strut,
@@ -357,6 +360,12 @@ pub struct Wm {
     fullscreen_seq: u64,
     /// Cached `glass_enabled` from `theme.json` (refreshed on `apply_look` / inotify).
     pub glass_enabled: bool,
+    /// Full cached `GlassConfig` (`glass_enabled`, `glass_strength`, `glass_live_wallpaper`).
+    pub glass_cfg: nfua_common_rs::glass::GlassConfig,
+    /// Monotonic counter incremented when `_NFUA_WALLPAPER_BLUR_SEQ` triggers a live glass refresh.
+    wallpaper_blur_seq: u64,
+    /// Coalesced flag set on root `_NFUA_WALLPAPER_BLUR_SEQ` `PropertyNotify` and drained once per batch.
+    pending_glass_refresh: bool,
     /// Monotonic counter published to root `_NFUA_GLASS_BACKDROP_GEN` on non-fullscreen stack/move changes.
     glass_backdrop_gen: u32,
     /// When Alt+F4 on the desktop last started the Shut Down box (key repeat starts it once).
@@ -373,6 +382,8 @@ pub struct Wm {
     pub look: FrameLook,
     /// Active shell/app UI style (`Classic` 90° sharp vs `Modern` Soft superellipse AA corners).
     pub ui_style: UiStyle,
+    /// Outer window drop shadows enabled (`window_shadows: true` in `theme.json` or `NFUA_WM_SHADOWS=1`).
+    pub window_shadows: bool,
     /// Modern (Soft) windows queued to re-settle to silky 8-bit AA corners after drag/restack.
     pending_corner_settle: HashSet<Window>,
     /// One-shot deadline to flush `pending_corner_settle` (`None` when idle -> 0 idle wakeups).
@@ -441,6 +452,8 @@ impl Wm {
             .get32(x.root, x.atoms._NET_CURRENT_DESKTOP, AtomEnum::CARDINAL, 1)
             .first()
             .map_or(0, |&d| d.min(conf.workspaces - 1));
+        let glass_cfg = nfua_common_rs::glass::current_config();
+        let window_shadows = theme::window_shadows_enabled();
         Self {
             desktops: conf.workspaces,
             x, conf, renderer, cursors, screen, monitors, desktop,
@@ -462,7 +475,10 @@ impl Wm {
             fullscreen_active: None,
             fullscreen_pid: None,
             fullscreen_seq: 0,
-            glass_enabled: nfua_common_rs::glass::current_config().glass_enabled,
+            glass_enabled: glass_cfg.glass_enabled,
+            glass_cfg,
+            wallpaper_blur_seq: 0,
+            pending_glass_refresh: false,
             glass_backdrop_gen: 0,
             shutdown_dialog_at: None,
             system_about_at: None,
@@ -472,6 +488,7 @@ impl Wm {
             physics,
             look,
             ui_style,
+            window_shadows,
             pending_corner_settle: HashSet::new(),
             corner_settle_due: None,
             corner_desktop: None,
@@ -699,6 +716,11 @@ impl Wm {
             listed: self.conf.wants_composite(&instance, &class),
             counters: props.counters,
             bypass: props.bypass,
+            window_shape: props.window_shape,
+            no_wm_shadow: props.no_wm_shadow,
+            client_csd_radius: props.csd_radius,
+            echoed_csd_radius: None,
+            last_written_csd_radius: None,
             redirect: None,
             icon: None,
             life: Life::Fine,
@@ -921,8 +943,8 @@ impl Wm {
         if self.pending_corner_settle.is_empty() {
             self.corner_settle_due = None;
         }
-        if c.shown && self.ui_style == UiStyle::Modern {
-            self.schedule_corner_settle_overlapping(c.outer, Some(win), None);
+        if c.shown && self.any_halo_or_modern_active() {
+            self.settle_overlapping_corners_now(c.outer, Some(win), None);
         }
         for l in [&mut self.list, &mut self.raised, &mut self.stacked, &mut self.mru, &mut self.minimized_all_stack] {
             l.retain(|&w| w != win);
@@ -1342,7 +1364,7 @@ impl Wm {
         if atomic_shadow.is_none() {
             self.hide_shadows(win);
         }
-        let fallback_bg = self.renderer.palette.title_inactive;
+        let fallback_bg: frame::Rgb = (0, 0, 0);
         let prepared_shadows = atomic_shadow.as_ref().and_then(|spec| {
             let scene = crate::halo::HaloScene {
                 clients: &self.clients,
@@ -1401,6 +1423,7 @@ impl Wm {
                 inset_t: spec.inset_t,
                 inset_b: spec.inset_b,
                 r_milli: (spec.r_f * 1000.0).round() as i32,
+                g2: spec.g2,
                 active: spec.active,
                 scale_pct,
             };
@@ -1408,32 +1431,12 @@ impl Wm {
                 c.shadows.applied = Some(key);
             }
         }
-        if force || e != old_e {
-            let v = [e.left as u32, e.right as u32, e.top as u32, e.bottom as u32];
-            self.x.set_cardinals(win, self.x.atoms._NET_FRAME_EXTENTS, &v);
-        }
         let shown_now = self.clients.get(&win).is_some_and(|c| c.shown);
-        if shown_now {
-            let new_dirty_rect = committed_shadows
-                .map(|spec| frame::shadow_bbox(spec.outer, spec.pads))
-                .or_else(|| {
-                    self.clients
-                        .get(&win)
-                        .and_then(|c| c.shadows.applied)
-                        .map(|k| frame::shadow_bbox(outer, k.pads))
-                })
-                .unwrap_or(outer);
-            let win_pos = self.stacked.iter().position(|&w| w == win);
-            self.halo.mark_overlapping_dirty(old_dirty_rect, Some(win), &self.stacked, win_pos);
-            self.halo.mark_overlapping_dirty(new_dirty_rect, Some(win), &self.stacked, win_pos);
-            if resized {
-                self.halo.invalidate_underlay_shape(win);
-            }
-        }
         let was_borderless_fs = self.clients.get(&win).is_some_and(|c| self.is_borderless_fullscreen(c));
         // Frame answers of this window follow the output it is shown on now (a pure lookup).
         self.sync.place(win, outer);
         if let Some(c) = self.clients.get_mut(&win) {
+            // P4: Update c.outer & c.extents BEFORE marking/recomposing upper overlapping strips.
             c.outer = outer;
             c.extents = e;
             let inner = c.inner_in_frame();
@@ -1453,6 +1456,29 @@ impl Wm {
                 self.write_restore(win);
             }
         }
+        if force || e != old_e {
+            let v = [e.left as u32, e.right as u32, e.top as u32, e.bottom as u32];
+            self.x.set_cardinals(win, self.x.atoms._NET_FRAME_EXTENTS, &v);
+        }
+        if shown_now {
+            if resized {
+                self.halo.invalidate_underlay_shape(win);
+            }
+            let new_dirty_rect = committed_shadows
+                .map(|spec| frame::shadow_bbox(spec.outer, spec.pads))
+                .or_else(|| {
+                    self.clients
+                        .get(&win)
+                        .and_then(|c| c.shadows.applied)
+                        .map(|k| frame::shadow_bbox(outer, k.pads))
+                })
+                .unwrap_or(outer);
+            let win_pos = self.stacked.iter().position(|&w| w == win);
+            self.halo.mark_overlapping_dirty(old_dirty_rect, Some(win), &self.stacked, win_pos);
+            self.halo.mark_overlapping_dirty(new_dirty_rect, Some(win), &self.stacked, win_pos);
+            self.halo.reconcile_only(&self.x.conn, &self.clients, &self.stacked, &self.monitors);
+            self.flush_dirty_halos_now();
+        }
         let now_borderless_fs = self.clients.get(&win).is_some_and(|c| self.is_borderless_fullscreen(c));
         if was_borderless_fs != now_borderless_fs {
             self.update_fullscreen_active();
@@ -1460,33 +1486,33 @@ impl Wm {
         }
         self.update_alt_drag_grab(win);
         self.update_grip(win);
-        if resized {
+        if resized || (moved && self.is_title_glass_active()) {
             self.update_title(win);
         }
         // A client shape only depends on the size and the decorations: a move never resends it (4
         // requests per tick of a dragged GTK window). Rounding is checked on moves too (snapping or
         // maximizing may keep the size and still square it); it sends nothing when it is right.
         let shaped = self.clients.get(&win).is_some_and(|c| c.shaped);
+        let uses_modern = self.clients.get(&win).is_some_and(|c| self.client_uses_modern_corners(c));
         if shape_needed(shaped, resized, redecorated, force) {
             self.update_shape(win);
         } else if moved
-            && self.ui_style == UiStyle::Modern
+            && uses_modern
             && !self.engine.is_fullscreen_suspended()
             && self.clients.get(&win).is_some_and(|c| c.shown && !c.shaped && c.rounding.applied.is_some())
         {
             if self.is_window_in_motion(win) {
                 self.update_rounding(win);
             } else {
-                // Programmatic move without cached live AA corners: drop stale AA pixels via
-                // DragShape immediately and schedule an 80 ms settle back to silky 8-bit AA.
-                self.apply_modern_drag_shape(win);
-                self.schedule_corner_settle(win);
+                // P4: Recompose corner pieces in the SAME compose epoch on programmatic moves
+                // (zero 80 ms CORNER_SETTLE_DELAY mismatch!).
+                self.settle_modern_corners_now(win);
             }
         }
-        if moved && !gliding && self.drag.is_none() && self.ui_style == UiStyle::Modern {
-            if let Some(outer) = self.clients.get(&win).filter(|c| c.shown).map(|c| c.outer) {
-                self.schedule_corner_settle_overlapping(outer, Some(win), None);
-            }
+        if moved && !gliding && self.any_halo_or_modern_active() && !self.engine.is_fullscreen_suspended() {
+            let win_pos = self.stacked.iter().position(|&w| w == win);
+            self.settle_overlapping_corners_now(old, Some(win), win_pos);
+            self.settle_overlapping_corners_now(outer, Some(win), win_pos);
         }
         if redecorated {
             self.update_border(win);
@@ -1528,13 +1554,19 @@ impl Wm {
 
     /// The client drew its first picture: from now on the server may carry its contents along.
     pub fn client_painted(&mut self, win: Window, watch: u32) -> bool {
-        let Some(c) = self.clients.get_mut(&win).filter(|c| c.unpainted == watch && watch != x11rb::NONE) else {
-            return false;
+        let (phase, shown) = {
+            let Some(c) = self.clients.get_mut(&win).filter(|c| c.unpainted == watch && watch != x11rb::NONE) else {
+                return false;
+            };
+            c.unpainted = x11rb::NONE;
+            c.rounding.aa_cache = None;
+            (c.rounding.phase, c.shown)
         };
-        c.unpainted = x11rb::NONE;
-        c.rounding.aa_cache = None;
-        let refresh_aa = self.ui_style == UiStyle::Modern && c.rounding.phase == CornerPhase::ModernSettledAa;
-        let shown = c.shown;
+        let refresh_aa = self
+            .clients
+            .get(&win)
+            .is_some_and(|c| self.client_uses_modern_corners(c))
+            && phase == CornerPhase::ModernSettledAa;
         let _ = damage::destroy(&self.x.conn, watch);
         if refresh_aa {
             if shown && !self.is_window_in_motion(win) {
@@ -1671,6 +1703,67 @@ impl Wm {
         self.halo.invalidate_underlay_shape(win);
     }
 
+    /// True when `c` opts into Modern corners or WM halo shadows (globally or via client atoms).
+    #[inline]
+    fn client_uses_modern_corners(&self, c: &Client) -> bool {
+        self.ui_style == UiStyle::Modern
+            || c.window_shape.is_some_and(|s| s.shadow_enable || s.radius_milli_px > 0 || s.g2_enable)
+            || c.client_csd_radius.is_some_and(|r| r > 0)
+    }
+
+    #[inline]
+    fn any_halo_or_modern_active(&self) -> bool {
+        self.ui_style == UiStyle::Modern
+            || self.clients.values().any(|c| self.client_uses_modern_corners(c))
+    }
+
+    /// Resolve effective `(radius_f_px, g2_enable)` for `c` at `outer` / `extents`.
+    fn resolved_radius_for_f(&self, c: &Client, outer: Rect, extents: Extents) -> (f32, bool) {
+        if self.engine.is_fullscreen_suspended() {
+            return (0.0, false);
+        }
+        let floating = c.kind.framed()
+            && !self.is_borderless_fullscreen(c)
+            && !c.is_snapped()
+            && !c.state.max_h
+            && !c.state.max_v
+            && !c.state.fullscreen
+            && !c.shaped;
+        if !floating {
+            return (0.0, false);
+        }
+        let m = self.metrics_of(c);
+        let max_px = (frame::MAX_CORNER_LPX as f32 * m.scale).min((outer.w.min(outer.h) / 2).max(0) as f32);
+        let g2 = c.window_shape.is_some_and(|s| s.g2_enable);
+        let mut r = if let Some(ws) = c.window_shape {
+            if ws.radius_milli_px > 0 {
+                (ws.radius_milli_px as f32 / 1000.0).clamp(0.0, max_px)
+            } else if let Some(cr) = c.client_csd_radius {
+                (cr as f32).clamp(0.0, max_px)
+            } else if ws.shadow_enable && self.ui_style == UiStyle::Modern {
+                m.corner_radius_for_f((outer.w, outer.h), extents, true)
+            } else {
+                0.0
+            }
+        } else if let Some(cr) = c.client_csd_radius {
+            (cr as f32).clamp(0.0, max_px)
+        } else {
+            m.corner_radius_for_f(
+                (outer.w, outer.h),
+                extents,
+                extents != Extents::NONE || self.ui_style == UiStyle::Modern,
+            )
+        };
+        if r > 0.0 && (self.ui_style == UiStyle::Modern || g2 || c.window_shape.is_some() || c.client_csd_radius.is_some()) {
+            let mut max_patch = outer.w.min(outer.h) / 2;
+            if extents != Extents::NONE {
+                max_patch = max_patch.min(extents.top);
+            }
+            r = frame::clamp_corner_radius_for_patch_f(r, max_patch, g2);
+        }
+        (r, g2)
+    }
+
     /// Size and radius the frame of `c` should be rounded with, `None` for the plain rectangle:
     /// no radius set, a client with its own shape, maximized, fullscreen, snapped/tiled, or
     /// Modern mode while `fullscreen_suspend` is active (`0.00 ns` esports game tax).
@@ -1680,39 +1773,16 @@ impl Wm {
 
     /// Continuous-radius variant of [`Self::rounding_for`] supporting `0.0..=23.6` lpx on both SSD & CSD.
     pub fn rounding_for_f(&self, c: &Client) -> Option<(i32, i32, f32)> {
-        if self.ui_style == UiStyle::Modern && self.engine.is_fullscreen_suspended() {
-            return None;
-        }
-        let floating = c.kind.framed()
-            && !self.is_borderless_fullscreen(c)
-            && (c.extents != Extents::NONE || self.ui_style == UiStyle::Modern)
-            && !c.is_snapped() && !c.state.max_h && !c.state.max_v && !c.state.fullscreen && !c.shaped;
-        let mut r = self.metrics_of(c).corner_radius_for_f((c.outer.w, c.outer.h), c.extents, floating);
-        if self.ui_style == UiStyle::Modern && r > 0.0 {
-            let mut max_patch = c.outer.w.min(c.outer.h) / 2;
-            if c.extents != Extents::NONE {
-                max_patch = max_patch.min(c.extents.top);
-            }
-            r = frame::clamp_g2_radius_for_patch_f(r, max_patch);
-        }
+        let (r, _) = self.resolved_radius_for_f(c, c.outer, c.extents);
         (r > 0.0).then_some((c.outer.w, c.outer.h, r))
     }
 
-    /// External T91 shadow specification for `c` when floating in Modern mode, or `None` (`0/4`).
-    fn shadow_spec_for(&self, c: &Client) -> Option<ShadowSpec> {
-        if !c.shown || !c.client_mapped || c.state.hidden {
-            return None;
-        }
-        self.shadow_spec_for_rect(c.win, c.outer, c.extents)
-    }
-
-    /// Compute T91 shadow spec for `win` at target `outer` and `extents` (before `c.outer` updates).
-    fn shadow_spec_for_rect(&self, win: Window, outer: Rect, extents: Extents) -> Option<ShadowSpec> {
-        if self.ui_style != UiStyle::Modern || self.engine.is_fullscreen_suspended() {
-            return None;
-        }
-        let c = self.clients.get(&win)?;
-        if c.state.hidden
+    /// Unified shadow-participation predicate shared by `wm.rs` and `halo.rs` (P2).
+    pub fn shadow_participant(&self, c: &Client, outer: Rect, extents: Extents) -> bool {
+        if !self.window_shadows
+            || self.engine.is_fullscreen_suspended()
+            || c.no_wm_shadow
+            || c.state.hidden
             || !c.kind.framed()
             || c.kind.is_shell()
             || c.state.fullscreen
@@ -1723,20 +1793,30 @@ impl Wm {
             || outer.h < 4
             || (extents == Extents::NONE && self.monitors.iter().any(|m| outer.w >= m.w && outer.h >= m.h))
         {
+            return false;
+        }
+        self.ui_style == UiStyle::Modern || c.window_shape.is_some_and(|s| s.shadow_enable)
+    }
+
+    /// External T91 shadow specification for `c` when floating in Modern mode or opted-in, or `None` (`0/4`).
+    fn shadow_spec_for(&self, c: &Client) -> Option<ShadowSpec> {
+        if !c.shown || !c.client_mapped || c.state.hidden {
+            return None;
+        }
+        self.shadow_spec_for_rect(c.win, c.outer, c.extents)
+    }
+
+    /// Compute T91 shadow spec for `win` at target `outer` and `extents` (before `c.outer` updates).
+    fn shadow_spec_for_rect(&self, win: Window, outer: Rect, extents: Extents) -> Option<ShadowSpec> {
+        let c = self.clients.get(&win)?;
+        if !self.shadow_participant(c, outer, extents) {
             return None;
         }
         let m = self.metrics_of(c);
         let scale = m.scale;
         let pads = nfua_ui::math_ui::t91_shadow_pads(scale);
-        let mut r_f = m.corner_radius_for_f((outer.w, outer.h), extents, true);
-        if r_f > 0.0 {
-            let mut max_patch = outer.w.min(outer.h) / 2;
-            if extents != Extents::NONE {
-                max_patch = max_patch.min(extents.top);
-            }
-            r_f = frame::clamp_g2_radius_for_patch_f(r_f, max_patch);
-        }
-        let patch = frame::g2_corner_patch_side_f(r_f);
+        let (r_f, g2) = self.resolved_radius_for_f(c, outer, extents);
+        let patch = frame::corner_patch_side_for_f(r_f, g2);
         let inset_t = if r_f > 0.0 { patch.min(outer.h / 2 - 1).max(0) } else { 0 };
         let inset_b = if r_f > 0.0 { patch.min(outer.h - inset_t - 1).max(0) } else { 0 };
         Some(ShadowSpec {
@@ -1745,6 +1825,7 @@ impl Wm {
             inset_t,
             inset_b,
             r_f,
+            g2,
             active: c.state.focused,
             scale,
         })
@@ -1780,13 +1861,14 @@ impl Wm {
             inset_t: spec.inset_t,
             inset_b: spec.inset_b,
             r_milli: (spec.r_f * 1000.0).round() as i32,
+            g2: spec.g2,
             active: spec.active,
             scale_pct,
         };
         if !pre_map && c.shadows.shown && c.shadows.applied == Some(key) {
             return;
         }
-        let fallback_bg = self.renderer.palette.title_inactive;
+        let fallback_bg: frame::Rgb = (0, 0, 0);
         let Ok((geoms, _)) = self.halo.prepare_window(
             &self.x.conn,
             win,
@@ -1829,26 +1911,22 @@ impl Wm {
     /// Arm a coalesced one-shot `80 ms` settle pass for `win` (`0` wakeups once flushed or while
     /// a fullscreen game is active).
     fn schedule_corner_settle(&mut self, win: Window) {
-        if self.ui_style != UiStyle::Modern || self.engine.is_fullscreen_suspended() {
+        if self.engine.is_fullscreen_suspended() {
             return;
         }
-        if !self.clients.get(&win).is_some_and(|c| c.shown && !c.shaped && self.rounding_for(c).is_some()) {
+        if !self.clients.get(&win).is_some_and(|c| {
+            c.shown && !c.shaped && self.client_uses_modern_corners(c) && self.rounding_for(c).is_some()
+        }) {
             return;
         }
         self.pending_corner_settle.insert(win);
         self.corner_settle_due = Some(Instant::now() + CORNER_SETTLE_DELAY);
     }
 
-    /// Schedule corner settle for any visible Modern floating window (other than `skip`, and when
-    /// `min_pos` is set, strictly above `min_pos` in `self.stacked`) whose `r × r` corner squares
-    /// intersect `area`.
-    fn schedule_corner_settle_overlapping(&mut self, area: Rect, skip: Option<Window>, min_pos: Option<usize>) {
-        if self.ui_style != UiStyle::Modern || self.engine.is_fullscreen_suspended() {
-            return;
-        }
+    fn overlapping_corner_windows(&self, area: Rect, skip: Option<Window>, min_pos: Option<usize>) -> Vec<Window> {
         let mut hits = Vec::new();
         for (&w, c) in &self.clients {
-            if Some(w) == skip || !c.shown || c.shaped || self.is_window_in_motion(w) {
+            if Some(w) == skip || !c.shown || c.shaped || self.is_window_in_motion(w) || !self.client_uses_modern_corners(c) {
                 continue;
             }
             if let Some(floor_pos) = min_pos {
@@ -1859,8 +1937,11 @@ impl Wm {
                     continue;
                 }
             }
-            let Some((_, _, r)) = self.rounding_for(c) else { continue };
-            let patch = frame::g2_corner_patch_side(r);
+            let (r_f, g2) = self.resolved_radius_for_f(c, c.outer, c.extents);
+            if r_f <= 0.0 {
+                continue;
+            }
+            let patch = frame::corner_patch_side_for_f(r_f, g2);
             let any_hit = Corner::ALL.into_iter().any(|corner| {
                 let (lx, ly) = corner.origin(c.outer.w, c.outer.h, patch);
                 let cr = Rect::new(c.outer.x + lx - 1, c.outer.y + ly - 1, patch + 2, patch + 2);
@@ -1870,8 +1951,20 @@ impl Wm {
                 hits.push(w);
             }
         }
-        for w in hits {
-            self.schedule_corner_settle(w);
+        hits
+    }
+
+    /// Immediately recompose corner pieces in the SAME compose epoch for overlapping windows.
+    fn settle_overlapping_corners_now(&mut self, area: Rect, skip: Option<Window>, min_pos: Option<usize>) {
+        if !self.any_halo_or_modern_active() || self.engine.is_fullscreen_suspended() {
+            return;
+        }
+        for w in self.overlapping_corner_windows(area, skip, min_pos) {
+            self.pending_corner_settle.remove(&w);
+            self.settle_modern_corners_now(w);
+        }
+        if self.pending_corner_settle.is_empty() {
+            self.corner_settle_due = None;
         }
     }
 
@@ -1980,14 +2073,19 @@ impl Wm {
         }
     }
 
-    /// Switch a Modern (Soft) window immediately into fast 1-bit G2 corner drag shape
+    /// Switch a Modern (Soft) or opted-in window immediately into fast 1-bit corner drag shape
     /// (zero backdrop capture, zero stale corner trails at 144 Hz).
     fn apply_modern_drag_shape(&mut self, win: Window) {
         let Some(c) = self.clients.get(&win) else { return };
-        let Some((w, h, r)) = self.rounding_for(c) else { return };
-        let patch = frame::g2_corner_patch_side(r).min(w / 2).min(h / 2);
+        let (r_f, g2) = self.resolved_radius_for_f(c, c.outer, c.extents);
+        if r_f <= 0.0 {
+            return;
+        }
+        let (w, h, r) = (c.outer.w, c.outer.h, r_f.round() as i32);
+        let patch = frame::corner_patch_side_for_f(r_f, g2).min(w / 2).min(h / 2);
         let border = self.metrics_of(c).border.min(c.extents.left);
         if c.rounding.applied == Some((w, h, r))
+            && c.rounding.g2 == g2
             && c.rounding.phase == CornerPhase::ModernDragShape
             && c.rounding.border == border
         {
@@ -1996,7 +2094,10 @@ impl Wm {
         let frame_win = c.frame;
         let colour = frame::pixel(self.renderer.palette.border(c.state.focused));
         let mut pieces = c.rounding.pieces;
-        let rects: Vec<Rectangle> = frame::g2_drag_shape(w, h, r).into_iter().map(x_rect).collect();
+        let rects: Vec<Rectangle> = frame::g2_drag_shape_for_f(w, h, r_f, g2)
+            .into_iter()
+            .map(x_rect)
+            .collect();
         let conn = &self.x.conn;
         let _ = shape::rectangles(conn, SO::SET, SK::BOUNDING, ClipOrdering::UNSORTED, frame_win, 0, 0, &rects);
         self.halo.invalidate_underlay_shape(win);
@@ -2013,7 +2114,7 @@ impl Wm {
                 .height(patch as u32)
                 .stack_mode(StackMode::ABOVE);
             let _ = conn.configure_window(pieces[i], &aux);
-            let band: Vec<Rectangle> = frame::g2_drag_corner_band(corner, r, patch, border)
+            let band: Vec<Rectangle> = frame::g2_drag_corner_band_for_f(corner, r_f, patch, border, g2)
                 .into_iter()
                 .map(x_rect)
                 .collect();
@@ -2027,7 +2128,8 @@ impl Wm {
             c.rounding = Rounding {
                 pieces,
                 applied: Some((w, h, r)),
-                r_milli: r * 1000,
+                r_milli: (r_f * 1000.0).round() as i32,
+                g2,
                 border,
                 phase: CornerPhase::ModernDragShape,
                 aa_cache: None,
@@ -2045,10 +2147,12 @@ impl Wm {
         w: i32,
         h: i32,
         r_f: f32,
+        g2: bool,
         border: i32,
         focused: bool,
         cache: &AaCornerCache,
         shadow_ctx: Option<CornerShadowContext>,
+        top_glass: Option<[Rgb; 2]>,
         update_shapes: bool,
     ) {
         let conn = &self.x.conn;
@@ -2065,7 +2169,10 @@ impl Wm {
         Self::ensure_corner_pieces(conn, frame_win, pieces, border_px, true);
 
         if update_shapes {
-            let rects: Vec<Rectangle> = frame::g2_aa_outer_shape_f(w, h, r_f).into_iter().map(x_rect).collect();
+            let rects: Vec<Rectangle> = frame::g2_aa_outer_shape_for_f(w, h, r_f, g2)
+                .into_iter()
+                .map(x_rect)
+                .collect();
             let _ = shape::rectangles(conn, SO::SET, SK::BOUNDING, ClipOrdering::UNSORTED, frame_win, 0, 0, &rects);
         }
 
@@ -2083,15 +2190,19 @@ impl Wm {
                     .height(patch as u32)
                     .stack_mode(StackMode::ABOVE);
                 let _ = conn.configure_window(piece, &aux);
-                let band: Vec<Rectangle> = frame::g2_aa_corner_piece_shape_f(corner, r_f, patch, border)
+                let band: Vec<Rectangle> = frame::g2_aa_corner_piece_shape_for_f(corner, r_f, patch, border, g2)
                     .into_iter()
                     .map(x_rect)
                     .collect();
                 let _ = shape::rectangles(conn, SO::SET, SK::BOUNDING, ClipOrdering::UNSORTED, piece, 0, 0, &band);
                 let _ = shape::rectangles(conn, SO::SET, SK::INPUT, ClipOrdering::UNSORTED, piece, 0, 0, &[]);
             }
-            let interior_rgb = if border > 0 && i < 2 { title_rgb } else { cache.interiors[i] };
-            let bgra = frame::render_aa_corner_bgra_f(
+            let interior_rgb = if border > 0 && i < 2 {
+                top_glass.map_or(title_rgb, |g| g[i])
+            } else {
+                cache.interiors[i]
+            };
+            let bgra = frame::render_aa_corner_bgra_for_f(
                 corner,
                 r_f,
                 patch,
@@ -2101,6 +2212,7 @@ impl Wm {
                 interior_rgb,
                 msb_first,
                 shadow_ctx,
+                g2,
             );
             let _ = frame::apply_corner_pixmap(conn, depth, piece, patch, &bgra);
             if update_shapes {
@@ -2111,18 +2223,24 @@ impl Wm {
 
     /// Capture fresh behind-frame corner backdrops and settle `win` into `ModernSettledAa`.
     fn settle_modern_corners_now(&mut self, win: Window) {
-        if self.ui_style != UiStyle::Modern || self.engine.is_fullscreen_suspended() || self.is_window_in_motion(win) {
+        if self.engine.is_fullscreen_suspended() || self.is_window_in_motion(win) {
             return;
         }
         let Some(c) = self.clients.get(&win) else { return };
-        let Some((w, h, r_f)) = self.rounding_for_f(c) else {
+        if !self.client_uses_modern_corners(c) {
+            return;
+        }
+        let (r_f, g2) = self.resolved_radius_for_f(c, c.outer, c.extents);
+        if r_f <= 0.0 {
             return self.update_rounding(win);
-        };
+        }
+        let (w, h) = (c.outer.w, c.outer.h);
         let r = r_f.round() as i32;
         let r_milli = (r_f * 1000.0).round() as i32;
-        let patch = frame::g2_corner_patch_side_f(r_f).min(w / 2).min(h / 2);
+        let patch = frame::corner_patch_side_for_f(r_f, g2).min(w / 2).min(h / 2);
         let border = self.metrics_of(c).border.min(c.extents.left);
         let outer = c.outer;
+        let extents = c.extents;
         let frame_win = c.frame;
         let focused = c.state.focused;
         let shown = c.shown;
@@ -2132,11 +2250,15 @@ impl Wm {
         let prev_cache = c.rounding.aa_cache.clone();
         let mut pieces = c.rounding.pieces;
 
-        if shown && self.clients.get(&win).is_some_and(|c| !c.shadows.shown) {
+        if shown
+            && self.clients.get(&win).is_some_and(|c| !c.shadows.shown)
+            && self.shadow_spec_for_rect(win, outer, extents).is_some()
+        {
             self.sync_shadows(win, false);
         }
 
-        let fallback_bg = self.renderer.palette.title_inactive;
+        let interior_fallback = self.renderer.palette.title_inactive;
+        let fallback_bg: frame::Rgb = (0, 0, 0);
         let gpu_backdrops = {
             let scene = crate::halo::HaloScene {
                 clients: &self.clients,
@@ -2152,6 +2274,7 @@ impl Wm {
             pads: sp.pads,
             scale: sp.scale,
             active: focused,
+            g2: sp.g2,
         });
 
         let exclude = if !shown {
@@ -2162,9 +2285,11 @@ impl Wm {
             BackdropExclude::SettledAaShape
         };
 
+        // P4: Only capture `c.frame` for client interior color sampling — NEVER use GetImage(c.frame)
+        // as a shadowless corner backdrop fallback!
         let need_interior_capture = client_ready
             && (border == 0 || prev_cache.as_ref().is_none_or(|k| !k.interiors_sampled));
-        let captures = if (shown && gpu_backdrops.is_none()) || need_interior_capture {
+        let captures = if need_interior_capture {
             self.capture_corner_squares(win, outer, patch, exclude)
         } else {
             [None, None, None, None]
@@ -2177,23 +2302,15 @@ impl Wm {
             bds
         } else {
             std::array::from_fn(|i| {
-                if captures[i].is_none() {
-                    if let Some(prev) = prev_backdrops {
-                        return prev.backdrops[i].clone();
-                    }
+                if let Some(prev) = prev_backdrops {
+                    prev.backdrops[i].clone()
+                } else {
+                    vec![fallback_bg; (patch.max(0) as usize) * (patch.max(0) as usize)]
                 }
-                frame::extract_corner_backdrop_f(
-                    Corner::ALL[i],
-                    r_f,
-                    patch,
-                    captures[i].as_ref(),
-                    exclude,
-                    fallback_bg,
-                )
             })
         };
         let interiors = std::array::from_fn(|i| {
-            let fallback = prev_cache.as_ref().map_or(fallback_bg, |cache| cache.interiors[i]);
+            let fallback = prev_cache.as_ref().map_or(interior_fallback, |cache| cache.interiors[i]);
             if client_ready && (border == 0 || i >= 2) {
                 frame::sample_client_corner_interior_f(
                     Corner::ALL[i], r_f, patch, border, captures[i].as_ref(), fallback,
@@ -2222,18 +2339,29 @@ impl Wm {
             || self.clients.get(&win).is_none_or(|c| {
                 c.rounding.applied != Some((w, h, r))
                     || c.rounding.r_milli != r_milli
+                    || c.rounding.g2 != g2
                     || c.rounding.border != border
             });
+        let top_glass = if border > 0 && self.is_title_glass_active() {
+            let light = self.renderer.palette.is_light;
+            let strength = self.glass_cfg.glass_strength;
+            self.renderer
+                .sample_glass_top_interiors(outer, border, focused, light, strength)
+        } else {
+            None
+        };
         self.paint_modern_aa_corners(
             frame_win,
             &mut pieces,
             w,
             h,
             r_f,
+            g2,
             border,
             focused,
             &cache,
             used_shadow_ctx,
+            top_glass,
             update_shapes,
         );
         if update_shapes {
@@ -2244,6 +2372,7 @@ impl Wm {
                 pieces,
                 applied: Some((w, h, r)),
                 r_milli,
+                g2,
                 border,
                 phase: CornerPhase::ModernSettledAa,
                 aa_cache: Some(cache),
@@ -2258,7 +2387,7 @@ impl Wm {
     /// Animated wallpaper changes the backdrop under fractional pixels.
     /// Watch the desktop itself, never the root (which includes our own writes).
     fn sync_corner_desktop(&mut self) {
-        let wanted = self.ui_style == UiStyle::Modern
+        let wanted = self.any_halo_or_modern_active()
             && self.engine.has_damage()
             && !self.engine.is_fullscreen_suspended()
             && self.clients.values().any(|c| c.shown && c.rounding.phase == CornerPhase::ModernSettledAa);
@@ -2319,7 +2448,7 @@ impl Wm {
             &self.clients,
             &self.stacked,
         );
-        if handled && self.ui_style == UiStyle::Modern && !self.engine.is_fullscreen_suspended() {
+        if handled && self.any_halo_or_modern_active() && !self.engine.is_fullscreen_suspended() {
             let owner = self
                 .frames
                 .get(&drawable)
@@ -2338,7 +2467,9 @@ impl Wm {
                         c.outer
                     };
                     if let Some(owner_pos) = self.stacked.iter().position(|&w| w == owner_win) {
-                        self.schedule_corner_settle_overlapping(hit, Some(owner_win), Some(owner_pos));
+                        for w in self.overlapping_corner_windows(hit, Some(owner_win), Some(owner_pos)) {
+                            self.pending_corner_settle.insert(w);
+                        }
                     }
                 }
             }
@@ -2346,17 +2477,41 @@ impl Wm {
         handled
     }
 
-    pub fn flush_dirty_halos(&mut self, now: Instant) {
-        let fallback = self.renderer.palette.title_inactive;
+    fn flush_dirty_halos_inner(&mut self, now: Instant, force: bool) -> bool {
+        let fallback: frame::Rgb = (0, 0, 0);
         let scene = crate::halo::HaloScene {
             clients: &self.clients,
             stacked: &self.stacked,
             monitors: &self.monitors,
             fallback_bg: fallback,
         };
-        if self.halo.flush_dirty(&self.x.conn, now, false, scene) {
+        let flushed = self.halo.flush_dirty_with_wins(&self.x.conn, now, force, scene);
+        if flushed.is_empty() {
+            return false;
+        }
+        // P4: Recompose overlapping corner pieces in the SAME compose epoch as flushed strips!
+        for w in flushed {
+            self.pending_corner_settle.remove(&w);
+            if !self.is_window_in_motion(w)
+                && self.clients.get(&w).is_some_and(|c| c.shown && self.client_uses_modern_corners(c))
+            {
+                self.settle_modern_corners_now(w);
+            }
+        }
+        if self.pending_corner_settle.is_empty() {
+            self.corner_settle_due = None;
+        }
+        true
+    }
+
+    pub fn flush_dirty_halos(&mut self, now: Instant) {
+        if self.flush_dirty_halos_inner(now, false) {
             let _ = self.x.conn.flush();
         }
+    }
+
+    fn flush_dirty_halos_now(&mut self) {
+        let _ = self.flush_dirty_halos_inner(Instant::now(), true);
     }
 
     pub fn on_client_shape_changed(&mut self, win: Window) {
@@ -2364,6 +2519,7 @@ impl Wm {
         if let Some(outer) = self.clients.get(&win).filter(|c| c.shown).map(|c| c.outer) {
             let pos = self.stacked.iter().position(|&w| w == win);
             self.halo.mark_overlapping_dirty(outer, Some(win), &self.stacked, pos);
+            self.flush_dirty_halos_now();
         }
     }
 
@@ -2372,17 +2528,88 @@ impl Wm {
         if let Some(outer) = self.clients.get(&win).filter(|c| c.shown).map(|c| c.outer) {
             let pos = self.stacked.iter().position(|&w| w == win);
             self.halo.mark_overlapping_dirty(outer, Some(win), &self.stacked, pos);
+            self.flush_dirty_halos_now();
+            self.settle_overlapping_corners_now(outer, Some(win), pos);
+        }
+    }
+
+    pub fn on_client_window_shape_changed(&mut self, win: Window, next: Option<WindowShapeHint>) {
+        if let Some(c) = self.clients.get_mut(&win) {
+            if c.window_shape == next {
+                return;
+            }
+            c.window_shape = next;
+            c.rounding.aa_cache = None;
+            c.shadows.applied = None;
+        } else {
+            return;
+        }
+        self.update_shape(win);
+        self.halo.reconcile_only(&self.x.conn, &self.clients, &self.stacked, &self.monitors);
+        if let Some(outer) = self.clients.get(&win).filter(|c| c.shown).map(|c| c.outer) {
+            let pos = self.stacked.iter().position(|&w| w == win);
+            let dirty_rect = self
+                .clients
+                .get(&win)
+                .and_then(|c| c.shadows.applied)
+                .map_or(outer, |k| frame::shadow_bbox(k.outer, k.pads));
+            self.halo.mark_overlapping_dirty(dirty_rect, Some(win), &self.stacked, pos);
+            self.flush_dirty_halos_now();
+        }
+    }
+
+    pub fn on_client_no_wm_shadow_changed(&mut self, win: Window, next: bool) {
+        if let Some(c) = self.clients.get_mut(&win) {
+            if c.no_wm_shadow == next {
+                return;
+            }
+            c.no_wm_shadow = next;
+            c.shadows.applied = None;
+        } else {
+            return;
+        }
+        self.update_shape(win);
+        self.halo.reconcile_only(&self.x.conn, &self.clients, &self.stacked, &self.monitors);
+        if let Some(outer) = self.clients.get(&win).filter(|c| c.shown).map(|c| c.outer) {
+            let pos = self.stacked.iter().position(|&w| w == win);
+            self.halo.mark_overlapping_dirty(outer, Some(win), &self.stacked, pos);
+            self.flush_dirty_halos_now();
+        }
+    }
+
+    pub fn on_client_csd_radius_changed(&mut self, win: Window, next: Option<u32>) {
+        if let Some(c) = self.clients.get_mut(&win) {
+            if next.is_some() && next == c.last_written_csd_radius {
+                return;
+            }
+            if c.client_csd_radius == next {
+                return;
+            }
+            c.client_csd_radius = next;
+            c.rounding.aa_cache = None;
+            c.shadows.applied = None;
+        } else {
+            return;
+        }
+        self.update_shape(win);
+        self.halo.reconcile_only(&self.x.conn, &self.clients, &self.stacked, &self.monitors);
+        if let Some(outer) = self.clients.get(&win).filter(|c| c.shown).map(|c| c.outer) {
+            let pos = self.stacked.iter().position(|&w| w == win);
+            self.halo.mark_overlapping_dirty(outer, Some(win), &self.stacked, pos);
+            self.flush_dirty_halos_now();
         }
     }
 
     fn flush_pending_corner_settles(&mut self) {
-        if self.ui_style != UiStyle::Modern || self.engine.is_fullscreen_suspended() {
+        if !self.any_halo_or_modern_active() || self.engine.is_fullscreen_suspended() {
             self.pending_corner_settle.clear();
             return;
         }
         let wins: Vec<Window> = self.pending_corner_settle.drain().collect();
         for w in wins {
-            if self.clients.contains_key(&w) && !self.is_window_in_motion(w) {
+            if !self.is_window_in_motion(w)
+                && self.clients.get(&w).is_some_and(|c| self.client_uses_modern_corners(c))
+            {
                 self.sync_shadows(w, false);
                 self.settle_modern_corners_now(w);
             }
@@ -2394,13 +2621,24 @@ impl Wm {
     /// Nothing is sent while it is already right (every move of a drag comes through here).
     fn update_rounding(&mut self, win: Window) {
         let Some(c) = self.clients.get(&win) else { return };
-        let want_f = self.rounding_for_f(c);
+        let (r_f, g2) = self.resolved_radius_for_f(c, c.outer, c.extents);
+        let want_f = (r_f > 0.0).then_some((c.outer.w, c.outer.h, r_f));
         let want = want_f.map(|(w, h, r)| (w, h, r.round() as i32));
-        let old_csd = c.rounding.applied.filter(|_| c.rounding.border == 0).map(|v| v.2);
-        let new_csd = want.filter(|_| c.extents == Extents::NONE).map(|v| v.2);
-        if old_csd != new_csd {
-            self.x.set_cardinals(win, self.x.atoms._NFUA_CSD_RADIUS, &[new_csd.unwrap_or(0) as u32]);
+        let target_echo = (c.extents == Extents::NONE).then(|| want.map_or(0u32, |v| v.2.max(0) as u32));
+        let need_echo = target_echo.is_some_and(|val| {
+            c.echoed_csd_radius != Some(val)
+                && (val != 0 || c.echoed_csd_radius.is_some() || c.client_csd_radius.is_some_and(|r| r != 0))
+        });
+        if need_echo {
+            if let Some(val) = target_echo {
+                self.x.set_cardinals(win, self.x.atoms._NFUA_CSD_RADIUS, &[val]);
+                if let Some(cm) = self.clients.get_mut(&win) {
+                    cm.echoed_csd_radius = Some(val);
+                    cm.last_written_csd_radius = Some(val);
+                }
+            }
         }
+        let Some(c) = self.clients.get(&win) else { return };
         let Some((w, h, r_f)) = want_f else {
             if c.rounding.applied.is_some() || c.rounding.phase != CornerPhase::None {
                 let _ = shape::mask(&self.x.conn, SO::SET, SK::BOUNDING, c.frame, 0, 0, x11rb::NONE);
@@ -2417,6 +2655,7 @@ impl Wm {
         let focused = c.state.focused;
         let applied = c.rounding.applied;
         let applied_r_milli = c.rounding.r_milli;
+        let applied_g2 = c.rounding.g2;
         let applied_phase = c.rounding.phase;
         let applied_border = c.rounding.border;
         let client_ready = shown && c.unpainted == x11rb::NONE;
@@ -2425,8 +2664,13 @@ impl Wm {
         let outer = (c.outer.x, c.outer.y, w, h);
         let mut pieces = c.rounding.pieces;
         let in_motion = self.is_window_in_motion(win);
+        let effective_style = if self.client_uses_modern_corners(c) {
+            UiStyle::Modern
+        } else {
+            self.ui_style
+        };
         let phase = desired_corner_phase_for(
-            self.ui_style,
+            effective_style,
             r,
             self.engine.is_fullscreen_suspended(),
             in_motion,
@@ -2449,6 +2693,7 @@ impl Wm {
             CornerPhase::ModernSettledAa => {
                 if applied == Some((w, h, r))
                     && applied_r_milli == r_milli
+                    && applied_g2 == g2
                     && applied_phase == CornerPhase::ModernSettledAa
                     && applied_border == border
                     && aa_cache_outer == Some(outer)
@@ -2506,6 +2751,7 @@ impl Wm {
                         pieces,
                         applied: want,
                         r_milli: r * 1000,
+                        g2: false,
                         border,
                         phase: CornerPhase::ClassicShape,
                         aa_cache: None,
@@ -2538,11 +2784,31 @@ impl Wm {
     // -----------------------------------------------------------------------------------------
 
     pub fn update_title(&mut self, win: Window) {
-        let Some(m) = self.clients.get(&win).map(|c| self.metrics_of(c)) else { return };
+        let Some((m, r_f, g2)) = self.clients.get(&win).map(|c| {
+            let m = self.metrics_of(c);
+            let (r_f, g2) = self.resolved_radius_for_f(c, c.outer, c.extents);
+            (m, r_f, g2)
+        }) else {
+            return;
+        };
+        let glass_active = self.is_title_glass_active();
+        let glass_strength = self.glass_cfg.glass_strength.as_u32() as u8;
+        let blur_seq = self.wallpaper_blur_seq;
+        let light = self.renderer.palette.is_light;
         let Some(c) = self.clients.get_mut(&win).filter(|c| c.extents != Extents::NONE) else { return };
-        let (_, _, w, h) = m.title_rect(c.outer.w, c.extents);
+        let (tx, ty, w, h) = m.title_rect(c.outer.w, c.extents);
         let of = |b: Option<(Window, Button)>| b.filter(|b| b.0 == win).map(|b| b.1);
         let hung = c.life == Life::Hung;
+        let glass = glass_active.then(|| TitleGlassKey {
+            screen_x: c.outer.x + tx,
+            screen_y: c.outer.y + ty,
+            blur_seq,
+            strength: glass_strength,
+            corner_r_milli: if r_f > 0.0 { (r_f * 1000.0).round() as i32 } else { 0 },
+            border_px: m.border.min(c.extents.left),
+            g2,
+            light,
+        });
         let look = TitleLook {
             w,
             h,
@@ -2558,6 +2824,7 @@ impl Wm {
             buttons: buttons_of(c),
             hover: of(self.hover),
             pressed: of(self.pressed),
+            glass,
         };
         if c.painted.as_ref() == Some(&look) {
             return;
@@ -2569,7 +2836,9 @@ impl Wm {
     }
 
     fn update_border(&mut self, win: Window) {
-        if self.ui_style == UiStyle::Modern && !self.engine.is_fullscreen_suspended() {
+        if !self.engine.is_fullscreen_suspended()
+            && self.clients.get(&win).is_some_and(|c| self.client_uses_modern_corners(c))
+        {
             self.sync_shadows(win, false);
         }
         let Some(c) = self.clients.get(&win) else { return };
@@ -2584,6 +2853,11 @@ impl Wm {
         if c.extents != Extents::NONE {
             let _ = self.x.conn.clear_area(false, c.frame, 0, 0, 0, 0);
         }
+        let c_shown = c.shown;
+        let c_outer = c.outer;
+        let c_focused = c.state.focused;
+        let c_border = c.rounding.border;
+        let c_g2 = c.rounding.g2;
         if c.rounding.applied.is_some() {
             if c.rounding.phase == CornerPhase::ModernSettledAa {
                 if let (Some((w, h, _)), Some(cache)) = (c.rounding.applied, c.rounding.aa_cache.as_ref()) {
@@ -2592,8 +2866,18 @@ impl Wm {
                         outer: sp.outer,
                         pads: sp.pads,
                         scale: sp.scale,
-                        active: c.state.focused,
+                        active: c_focused,
+                        g2: sp.g2,
                     });
+                    let top_glass = if c_border > 0 && self.is_title_glass_active() {
+                        let light = self.renderer.palette.is_light;
+                        let strength = self.glass_cfg.glass_strength;
+                        self.renderer.sample_glass_top_interiors(
+                            c_outer, c_border, c_focused, light, strength,
+                        )
+                    } else {
+                        None
+                    };
                     let mut pieces = c.rounding.pieces;
                     self.paint_modern_aa_corners(
                         c.frame,
@@ -2601,21 +2885,34 @@ impl Wm {
                         w,
                         h,
                         r_f,
-                        c.rounding.border,
-                        c.state.focused,
+                        c_g2,
+                        c_border,
+                        c_focused,
                         cache,
                         shadow_ctx,
+                        top_glass,
                         false,
                     );
+                    if c_shown {
+                        let pos = self.stacked.iter().position(|&w| w == win);
+                        self.halo.mark_overlapping_dirty(c_outer, Some(win), &self.stacked, pos);
+                    }
+                    return;
+                } else if c_shown && !self.is_window_in_motion(win) {
+                    self.settle_modern_corners_now(win);
                     return;
                 }
             }
-            let colour = frame::pixel(self.renderer.palette.border(c.state.focused));
+            let colour = frame::pixel(self.renderer.palette.border(c_focused));
             let aux = ChangeWindowAttributesAux::new().background_pixel(colour);
             for p in c.rounding.pieces.into_iter().filter(|&p| p != x11rb::NONE) {
                 let _ = self.x.conn.change_window_attributes(p, &aux);
                 let _ = self.x.conn.clear_area(false, p, 0, 0, 0, 0);
             }
+        }
+        if c_shown {
+            let pos = self.stacked.iter().position(|&w| w == win);
+            self.halo.mark_overlapping_dirty(c_outer, Some(win), &self.stacked, pos);
         }
     }
 
@@ -2817,47 +3114,68 @@ impl Wm {
         if new == self.stacked {
             return;
         }
-        for i in stack::changed_span(&self.stacked, &new).rev() {
-            // Frame -> resize ring -> 4 shadow strips [T, B, L, R] stay stacked together.
-            let above = new.get(i + 1).map_or(self.x.check, |w| {
-                let oc = &self.clients[w];
-                oc.shadows
-                    .strips
-                    .iter()
-                    .rev()
-                    .copied()
-                    .find(|&s| s != x11rb::NONE)
-                    .unwrap_or(oc.grip)
-            });
-            let c = &self.clients[&new[i]];
-            let mut prev = above;
-            for w in std::iter::once(c.frame)
-                .chain(std::iter::once(c.grip))
-                .chain(c.shadows.strips.into_iter().filter(|&s| s != x11rb::NONE))
-            {
-                let aux = ConfigureWindowAux::new().sibling(prev).stack_mode(StackMode::BELOW);
-                let _ = self.x.conn.configure_window(w, &aux);
-                prev = w;
+        // P4: Restack frames + strips and flush affected shadow strips atomically inside ServerGrabGuard.
+        {
+            let _grab = ServerGrabGuard::acquire(&self.x.conn);
+            for i in stack::changed_span(&self.stacked, &new).rev() {
+                // Frame -> resize ring -> 4 shadow strips [T, B, L, R] stay stacked together.
+                let above = new.get(i + 1).map_or(self.x.check, |w| {
+                    let oc = &self.clients[w];
+                    oc.shadows
+                        .strips
+                        .iter()
+                        .rev()
+                        .copied()
+                        .find(|&s| s != x11rb::NONE)
+                        .unwrap_or(oc.grip)
+                });
+                let c = &self.clients[&new[i]];
+                let mut prev = above;
+                for w in std::iter::once(c.frame)
+                    .chain(std::iter::once(c.grip))
+                    .chain(c.shadows.strips.into_iter().filter(|&s| s != x11rb::NONE))
+                {
+                    let aux = ConfigureWindowAux::new().sibling(prev).stack_mode(StackMode::BELOW);
+                    let _ = self.x.conn.configure_window(w, &aux);
+                    prev = w;
+                }
+            }
+            self.x.set_windows(self.x.root, self.x.atoms._NET_CLIENT_LIST_STACKING, &new);
+            self.stacked = new;
+            self.halo.reconcile_only(&self.x.conn, &self.clients, &self.stacked, &self.monitors);
+            self.halo.mark_all_dirty();
+            if self.any_halo_or_modern_active() && !self.engine.is_fullscreen_suspended() {
+                let fallback: frame::Rgb = (0, 0, 0);
+                let scene = crate::halo::HaloScene {
+                    clients: &self.clients,
+                    stacked: &self.stacked,
+                    monitors: &self.monitors,
+                    fallback_bg: fallback,
+                };
+                let _ = self.halo.flush_dirty_with_wins(&self.x.conn, Instant::now(), true, scene);
             }
         }
-        self.x.set_windows(self.x.root, self.x.atoms._NET_CLIENT_LIST_STACKING, &new);
-        self.stacked = new;
-        self.halo.reconcile_only(&self.x.conn, &self.clients, &self.stacked, &self.monitors);
-        self.halo.mark_all_dirty();
         self.bump_glass_backdrop_gen();
-        if self.ui_style == UiStyle::Modern && !self.engine.is_fullscreen_suspended() {
+        if self.any_halo_or_modern_active() && !self.engine.is_fullscreen_suspended() {
             let visible_modern: Vec<Window> = self
                 .stacked
                 .iter()
                 .copied()
                 .filter(|w| {
-                    self.clients
-                        .get(w)
-                        .is_some_and(|c| c.shown && !c.shaped && self.rounding_for(c).is_some())
+                    self.clients.get(w).is_some_and(|c| {
+                        c.shown
+                            && !c.shaped
+                            && self.client_uses_modern_corners(c)
+                            && self.rounding_for(c).is_some()
+                    })
                 })
                 .collect();
             for w in visible_modern {
-                self.schedule_corner_settle(w);
+                self.pending_corner_settle.remove(&w);
+                self.settle_modern_corners_now(w);
+            }
+            if self.pending_corner_settle.is_empty() {
+                self.corner_settle_due = None;
             }
         }
         if let Some(f) = self.focus {
@@ -2907,7 +3225,9 @@ impl Wm {
             };
             if need_map {
                 self.sync_shadows(w, true);
-                if self.ui_style == UiStyle::Modern && !self.engine.is_fullscreen_suspended() {
+                if self.clients.get(&w).is_some_and(|c| self.client_uses_modern_corners(c))
+                    && !self.engine.is_fullscreen_suspended()
+                {
                     self.settle_modern_corners_now(w);
                 }
                 if let Some(c) = self.clients.get_mut(&w) {
@@ -2948,20 +3268,28 @@ impl Wm {
             self.sync_corner_desktop();
             self.halo.reconcile_only(&self.x.conn, &self.clients, &self.stacked, &self.monitors);
             self.halo.mark_all_dirty();
+            self.flush_dirty_halos_now();
             self.bump_glass_backdrop_gen();
-            if self.ui_style == UiStyle::Modern && !self.engine.is_fullscreen_suspended() {
+            if self.any_halo_or_modern_active() && !self.engine.is_fullscreen_suspended() {
                 let visible_modern: Vec<Window> = self
                     .stacked
                     .iter()
                     .copied()
                     .filter(|w| {
-                        self.clients
-                            .get(w)
-                            .is_some_and(|c| c.shown && !c.shaped && self.rounding_for(c).is_some())
+                        self.clients.get(w).is_some_and(|c| {
+                            c.shown
+                                && !c.shaped
+                                && self.client_uses_modern_corners(c)
+                                && self.rounding_for(c).is_some()
+                        })
                     })
                     .collect();
                 for w in visible_modern {
-                    self.schedule_corner_settle(w);
+                    self.pending_corner_settle.remove(&w);
+                    self.settle_modern_corners_now(w);
+                }
+                if self.pending_corner_settle.is_empty() {
+                    self.corner_settle_due = None;
                 }
             }
         }
@@ -3467,11 +3795,34 @@ impl Wm {
         &self.glued
     }
 
-    /// Repaint the titles and borders whose focus state changed (end of every event drain).
+    /// Repaint the titles and borders whose focus state changed (end of every event drain),
+    /// plus any live-wallpaper glass titlebar refreshes coalesced during the batch.
     pub fn paint_pending(&mut self) {
+        let glass_refresh = std::mem::take(&mut self.pending_glass_refresh) && self.is_title_glass_active();
+        if glass_refresh {
+            self.wallpaper_blur_seq = self.wallpaper_blur_seq.wrapping_add(1).max(1);
+        }
+        let mut any = false;
         while let Some(w) = self.pending_paints.pop() {
             self.update_border(w);
             self.update_title(w);
+            any = true;
+        }
+        if glass_refresh {
+            for w in self.list.clone() {
+                if self.clients.get(&w).is_some_and(|c| {
+                    c.shown
+                        && !c.state.hidden
+                        && !c.state.fullscreen
+                        && c.extents != Extents::NONE
+                        && c.kind.framed()
+                }) {
+                    self.update_title(w);
+                }
+            }
+        }
+        if any {
+            self.flush_dirty_halos_now();
         }
     }
 
@@ -3812,7 +4163,9 @@ impl Wm {
         drag.resize_pace = resize_pace_for(period);
         drag.move_pace = move_pace_for(period);
         self.drag = Some(drag);
-        if self.ui_style == UiStyle::Modern && !self.engine.is_fullscreen_suspended() {
+        if !self.engine.is_fullscreen_suspended()
+            && self.clients.get(&win).is_some_and(|c| self.client_uses_modern_corners(c))
+        {
             self.update_rounding(win);
             for p in self.glued.clone() {
                 self.update_rounding(p.win);
@@ -4172,16 +4525,22 @@ impl Wm {
                 }
                 self.bump_glass_backdrop_gen();
             }
-            if self.ui_style == UiStyle::Modern && !self.engine.is_fullscreen_suspended() {
-                self.schedule_corner_settle(d.win);
+            if self.any_halo_or_modern_active() && !self.engine.is_fullscreen_suspended() {
+                self.flush_dirty_halos_now();
+                self.pending_corner_settle.remove(&d.win);
+                self.settle_modern_corners_now(d.win);
                 if d.began {
-                    self.schedule_corner_settle_overlapping(d.origin_outer, Some(d.win), None);
+                    self.settle_overlapping_corners_now(d.origin_outer, Some(d.win), None);
                     if let Some(now_outer) = self.clients.get(&d.win).map(|c| c.outer) {
-                        self.schedule_corner_settle_overlapping(now_outer, Some(d.win), None);
+                        self.settle_overlapping_corners_now(now_outer, Some(d.win), None);
                     }
                 }
                 for p in &glued {
-                    self.schedule_corner_settle(p.win);
+                    self.pending_corner_settle.remove(&p.win);
+                    self.settle_modern_corners_now(p.win);
+                }
+                if self.pending_corner_settle.is_empty() {
+                    self.corner_settle_due = None;
                 }
             }
             // Skipped on every move tick: whether the window now covers a monitor, once.
@@ -5243,10 +5602,12 @@ impl Wm {
         self.apply_geometry(win, false);
         // A thrown window gets the scale of where it came to rest, never one in mid-flight.
         self.rehome(win);
-        if self.ui_style == UiStyle::Modern && !self.engine.is_fullscreen_suspended() {
-            self.schedule_corner_settle(win);
+        if self.any_halo_or_modern_active() && !self.engine.is_fullscreen_suspended() {
+            self.flush_dirty_halos_now();
+            self.pending_corner_settle.remove(&win);
+            self.settle_modern_corners_now(win);
             if let Some(outer) = self.clients.get(&win).map(|c| c.outer) {
-                self.schedule_corner_settle_overlapping(outer, Some(win), None);
+                self.settle_overlapping_corners_now(outer, Some(win), None);
             }
         }
         let Some(c) = self.clients.get(&win) else { return };
@@ -5723,13 +6084,21 @@ impl Wm {
         self.renderer.reload_theme(&look);
         self.accent_px = None; // read again on the next snap preview
         let palette_changed = self.renderer.palette != old_palette;
-        let next_glass = nfua_common_rs::glass::current_config().glass_enabled;
-        let glass_changed = next_glass != self.glass_enabled;
-        self.glass_enabled = next_glass;
-        if glass_changed && self.glass_enabled {
+        let next_glass_cfg = nfua_common_rs::glass::current_config();
+        let glass_changed = next_glass_cfg != self.glass_cfg;
+        self.glass_cfg = next_glass_cfg;
+        self.glass_enabled = next_glass_cfg.glass_enabled;
+        if !self.glass_cfg.glass_enabled {
+            self.pending_glass_refresh = false;
+            self.renderer.unmap_glass();
+        }
+        if glass_changed && self.glass_cfg.glass_enabled {
             self.bump_glass_backdrop_gen();
         }
-        if style_changed || palette_changed || radius_changed {
+        let next_shadows = theme::window_shadows_enabled();
+        let shadows_changed = next_shadows != self.window_shadows;
+        self.window_shadows = next_shadows;
+        if style_changed || palette_changed || radius_changed || shadows_changed {
             for c in self.clients.values_mut() {
                 c.rounding.aa_cache = None;
                 c.shadows.applied = None;
@@ -5738,12 +6107,15 @@ impl Wm {
         for w in self.list.clone() {
             self.update_shape(w);
             self.halo.invalidate_underlay_shape(w);
+            if shadows_changed {
+                self.sync_shadows(w, false);
+            }
         }
         self.halo.reconcile_only(&self.x.conn, &self.clients, &self.stacked, &self.monitors);
         self.halo.mark_all_dirty();
         self.repaint_all();
         let _ = self.x.conn.flush();
-        changed || style_changed || physics_changed || palette_changed || filter_changed || glass_changed
+        changed || style_changed || physics_changed || palette_changed || filter_changed || glass_changed || shadows_changed
     }
 
     /// The display scale changed: new decoration sizes, icons and cursors.
@@ -5811,6 +6183,7 @@ impl Wm {
         self.sync_corner_desktop();
         self.pending_corner_settle.clear();
         self.corner_settle_due = None;
+        self.pending_glass_refresh = false;
         let redirected: Vec<Window> = self
             .clients
             .iter()
@@ -5819,7 +6192,7 @@ impl Wm {
         for w in redirected {
             self.drop_redirect(w);
         }
-        if self.ui_style == UiStyle::Modern {
+        if self.any_halo_or_modern_active() || self.look.corner_radius > 0 {
             for w in self.list.clone() {
                 self.hide_shadows(w);
                 self.update_shape(w);
@@ -5838,10 +6211,17 @@ impl Wm {
         for &w in self.clients.keys() {
             self.recheck.insert(w);
         }
-        if self.ui_style == UiStyle::Modern {
+        if self.any_halo_or_modern_active() || self.look.corner_radius > 0 {
             for w in self.list.clone() {
                 self.hide_shadows(w);
                 self.update_shape(w);
+            }
+        }
+        if self.glass_cfg.glass_enabled {
+            for w in self.list.clone() {
+                if self.clients.get(&w).is_some_and(|c| c.shown && c.extents != Extents::NONE) {
+                    self.update_title(w);
+                }
             }
         }
         self.bump_glass_backdrop_gen();
@@ -5875,6 +6255,26 @@ impl Wm {
         } else if !active && (self.engine.is_fullscreen_suspended() || self.halo.is_fullscreen_suspended()) {
             self.resume_from_fullscreen_now();
         }
+    }
+
+    /// True when frosted glass titlebars are enabled and not suspended by a fullscreen client.
+    #[inline]
+    pub fn is_title_glass_active(&self) -> bool {
+        nfua_common_rs::glass::should_refresh_glass(
+            self.glass_cfg.glass_enabled,
+            self.engine.is_fullscreen_suspended(),
+        )
+    }
+
+    /// React to root `_NFUA_WALLPAPER_BLUR_SEQ` `PropertyNotify`: coalesce a visible-titlebar glass
+    /// repaint ONLY when glass is enabled, not fullscreen-suspended, and in `Live144Hz` mode.
+    pub fn on_wallpaper_blur_seq(&mut self) {
+        if !self.is_title_glass_active()
+            || self.glass_cfg.glass_live_wallpaper != nfua_common_rs::glass::GlassLiveMode::Live144Hz
+        {
+            return;
+        }
+        self.pending_glass_refresh = true;
     }
 
     /// Notify persistent glass surfaces (`nfua-taskbar`, open glass popups) that window stacking,
@@ -6759,6 +7159,11 @@ mod tests {
             listed: false,
             counters: Vec::new(),
             bypass: false,
+            window_shape: None,
+            no_wm_shadow: false,
+            client_csd_radius: None,
+            echoed_csd_radius: None,
+            last_written_csd_radius: None,
             redirect: None,
             icon: None,
             life: Life::Fine,

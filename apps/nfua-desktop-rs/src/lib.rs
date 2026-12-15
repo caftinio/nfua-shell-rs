@@ -49,8 +49,9 @@ use nfua_common_rs::clipboard::ClipboardManager;
 use nfua_common_rs::config;
 use nfua_common_rs::filmstrip;
 use nfua_common_rs::glass::{
-    self, GlassLiveMode, WallpaperBlurPublisher, ATOM_WALLPAPER_BLUR_SEQ, WALLPAPER_BLUR_FLAG_LIVE,
-    WALLPAPER_BLUR_FLAG_STATIC_SNAPSHOT,
+    self, DesktopLivePublisher, GlassConfig, GlassLiveMode, WallpaperBlurPublisher,
+    ATOM_GLASS_LIVE_USERS, ATOM_WALLPAPER_BLUR_SEQ, DESKTOP_LIVE_FLAG_LIVE,
+    WALLPAPER_BLUR_FLAG_LIVE, WALLPAPER_BLUR_FLAG_STATIC_SNAPSHOT,
 };
 use nfua_common_rs::i18n::{self, MsgKey};
 use nfua_common_rs::context_menu::{self, MenuItem, MenuMark};
@@ -627,6 +628,12 @@ fn current_username() -> String {
 /// Preferred default wallpaper on a fresh install when no `wallpaper.mode` or `wallpaper.image`
 /// has been configured yet (matches the login greeter and costs 0% CPU on low-end hardware).
 pub(crate) fn default_system_wallpaper() -> Option<String> {
+    let resolved = nfua_common_rs::themes_gallery::resolve_static_wallpaper_path(
+        "nfua-crimson-chevron-4k.jpg",
+    );
+    if !resolved.is_empty() && Path::new(&resolved).is_file() {
+        return Some(resolved);
+    }
     const CANDIDATES: &[&str] = &[
         "/usr/share/backgrounds/nfua/nfua-crimson-chevron-4k.jpg",
         "/usr/share/backgrounds/nfua/nfua-crimson-chevron-4k.png",
@@ -5886,6 +5893,7 @@ struct DesktopAtoms {
     net_workarea: Atom,
     nfua_fullscreen_active: Atom,
     nfua_wallpaper_blur_seq: Atom,
+    nfua_glass_live_users: Atom,
 }
 
 impl DesktopAtoms {
@@ -5915,6 +5923,7 @@ impl DesktopAtoms {
             net_workarea: a(b"_NET_WORKAREA")?,
             nfua_fullscreen_active: a(b"_NFUA_FULLSCREEN_ACTIVE")?,
             nfua_wallpaper_blur_seq: a(ATOM_WALLPAPER_BLUR_SEQ)?,
+            nfua_glass_live_users: a(ATOM_GLASS_LIVE_USERS)?,
         })
     }
 }
@@ -7636,6 +7645,41 @@ impl PhaseClock {
     }
 }
 
+/// Advance `clock` to wall-clock `target`, keeping wall-clock animation speed 1.0x even when
+/// `Glass` blur/SHM work causes missed VBlanks (no slow-motion, no speed-up on menu open).
+///
+/// When `interval` is `Some(iv)` and `raw_dt >= 0.5 * iv`, quantizes `raw_dt` to the nearest
+/// integer VBlank multiple `k * iv` and advances `clock_at` by exact `k * iv` (zero cumulative
+/// drift, zero sub-ms jitter). Clamped to `<= 0.25 s`.
+fn step_live_clock(
+    clock: &mut PhaseClock,
+    clock_at: &mut Instant,
+    target: Instant,
+    interval: Option<Duration>,
+    speed: f32,
+) -> f32 {
+    let raw = target.saturating_duration_since(*clock_at);
+    if raw.is_zero() {
+        return clock.get();
+    }
+    let raw_s = raw.as_secs_f64();
+    if raw_s > 0.25 {
+        *clock_at = target;
+        return clock.advance(0.25, speed);
+    }
+    if let Some(iv) = interval {
+        let iv_s = iv.as_secs_f64();
+        if iv_s > 0.0 && raw_s >= iv_s * 0.5 {
+            let k = (raw_s / iv_s).round().max(1.0) as u32;
+            let step_iv = iv.saturating_mul(k);
+            *clock_at += step_iv;
+            return clock.advance(step_iv.as_secs_f64(), speed);
+        }
+    }
+    *clock_at = target;
+    clock.advance(raw_s, speed)
+}
+
 /// Hardware VBlank-locked frame pacer using X11 `Present` (`PresentNotifyMSC`).
 ///
 /// Aligns uncomposited procedural live wallpaper frames directly to the monitor's exact hardware
@@ -8205,10 +8249,27 @@ fn present_live_dirty(
     }
 }
 
+/// Demand-gating predicate for `desktop-live.shm`: zero extra memcpy (`0.00%` overhead)
+/// whenever glass is off, live wallpaper is static, fullscreen game suspend is active, or
+/// no glass popup is currently open.
+#[inline]
+pub(crate) fn should_publish_desktop_live(
+    glass_cfg: GlassConfig,
+    fullscreen_active: bool,
+    has_live_users: bool,
+    menu_ticker_active: bool,
+) -> bool {
+    glass::should_refresh_glass(glass_cfg.glass_enabled, fullscreen_active)
+        && glass_cfg.glass_live_wallpaper == GlassLiveMode::Live144Hz
+        && (has_live_users || menu_ticker_active)
+}
+
 /// Keeps the live wallpaper animating behind an open (modal) desktop context menu: the menu's
 /// `poll(2)` loop calls [`MenuLiveTicker::on_event`] on every tick / host expose.
 struct MenuLiveTicker<'a> {
     conn: &'a RustConnection,
+    root: Window,
+    atom_blur_seq: Atom,
     win: Window,
     gc: u32,
     depth: u8,
@@ -8233,9 +8294,38 @@ struct MenuLiveTicker<'a> {
     pending_sync: &'a mut bool,
     /// Last known normalized desktop pointer `(x, y, active)` for cursor-reactive scenes.
     live_ptr: (f32, f32, bool),
+    glass_cfg: GlassConfig,
+    fullscreen_active: bool,
+    blur_pub: &'a mut WallpaperBlurPublisher,
+    live_pub: &'a mut DesktopLivePublisher,
 }
 
 impl MenuLiveTicker<'_> {
+    fn publish_glass_frames(&mut self) {
+        if should_publish_desktop_live(self.glass_cfg, self.fullscreen_active, false, true) {
+            let _ = self.live_pub.publish(
+                self.surface.pixels(),
+                self.scr_w,
+                self.scr_h,
+                DESKTOP_LIVE_FLAG_LIVE,
+            );
+            if let Ok(seq) = self.blur_pub.publish_full(
+                self.surface.pixels(),
+                self.scr_w,
+                self.scr_h,
+                self.glass_cfg.glass_strength,
+                WALLPAPER_BLUR_FLAG_LIVE,
+            ) {
+                WallpaperBlurPublisher::notify_x11_seq(
+                    self.conn,
+                    self.root,
+                    self.atom_blur_seq,
+                    seq,
+                );
+            }
+        }
+    }
+
     fn on_event(&mut self, ev: context_menu::PopupHostEvent) {
         match ev {
             context_menu::PopupHostEvent::Expose => {
@@ -8268,6 +8358,7 @@ impl MenuLiveTicker<'_> {
                     sync_shm_if_pending(self.conn, self.pending_sync);
                     paint_hue_frame(self.surface, hc, self.wp_color, self.scr_w, self.scr_h, *self.hue_deg);
                     self.overlay.composite_into(self.surface.pixels_mut());
+                    self.publish_glass_frames();
                     present_full_tracked(
                         self.conn,
                         self.surface,
@@ -8284,8 +8375,11 @@ impl MenuLiveTicker<'_> {
     }
 
     fn procedural_frame(&mut self) {
-        let dt_s = self.last_tick.elapsed().as_secs_f64().min(0.25);
-        *self.last_tick = Instant::now();
+        let now = Instant::now();
+        let dt_s = now.saturating_duration_since(*self.last_tick).as_secs_f64().min(0.25);
+        if now > *self.last_tick {
+            *self.last_tick = now;
+        }
         let phase = self.phase.advance(dt_s, self.speed);
         sync_shm_if_pending(self.conn, self.pending_sync);
         self.engines
@@ -8312,6 +8406,7 @@ impl MenuLiveTicker<'_> {
             h,
             self.pending_sync,
         );
+        self.publish_glass_frames();
         let _ = self.conn.flush();
         self.incremental = true;
         *self.frames += 1;
@@ -8327,6 +8422,7 @@ impl MenuLiveTicker<'_> {
             *self.hue_deg = (*self.hue_deg + step_deg) % 360.0;
             paint_hue_frame(self.surface, hc, self.wp_color, self.scr_w, self.scr_h, *self.hue_deg);
             self.overlay.composite_into(self.surface.pixels_mut());
+            self.publish_glass_frames();
             if self.surface.uses_shm() {
                 self.hue_pacer.begin(now, self.scr_w, self.scr_h);
             } else {
@@ -8683,8 +8779,13 @@ fn run_daemon(standalone: bool) -> i32 {
     let mut hue_pacer = hue_pace::HuePacer::new(Instant::now());
     let mut glass_cfg = glass::current_config();
     let mut blur_pub = WallpaperBlurPublisher::new();
+    let mut live_pub = DesktopLivePublisher::new();
     let mut blur_static_published = false;
     let mut fullscreen_active = is_nfua_fullscreen_active(&conn, root, atoms.nfua_fullscreen_active);
+    let mut glass_live_users = glass::prune_dead_glass_live_users(&conn, root, atoms.nfua_glass_live_users);
+    if !glass_cfg.glass_enabled || glass_cfg.glass_live_wallpaper != GlassLiveMode::Live144Hz {
+        live_pub.cleanup();
+    }
     if glass_cfg.glass_enabled {
         let flags = if live_scene.is_procedural()
             && glass_cfg.glass_live_wallpaper == GlassLiveMode::Live144Hz
@@ -8836,6 +8937,10 @@ fn run_daemon(standalone: bool) -> i32 {
             let mut drawn_over = false;
             let mut hue_params = None;
             if tick.is_some() {
+                prerendered_dirty = None;
+                if last_live_tick.elapsed() > Duration::from_millis(250) {
+                    last_live_tick = Instant::now();
+                }
                 if matches!(live_scene, LiveScene::HueShift) {
                     if hue_cache.is_none() {
                         hue_cache = clean_hue_cache(
@@ -8865,6 +8970,8 @@ fn run_daemon(standalone: bool) -> i32 {
                 eng.set_mode(shell_text_mode);
                 let mut ticker = MenuLiveTicker {
                     conn: &conn,
+                    root,
+                    atom_blur_seq: atoms.nfua_wallpaper_blur_seq,
                     win,
                     gc,
                     depth,
@@ -8885,6 +8992,10 @@ fn run_daemon(standalone: bool) -> i32 {
                     incremental: false,
                     pending_sync: &mut pending_shm_sync,
                     live_ptr: (live_ptr_x, live_ptr_y, live_ptr_active),
+                    glass_cfg,
+                    fullscreen_active,
+                    blur_pub: &mut blur_pub,
+                    live_pub: &mut live_pub,
                 };
                 if need_menu_repaint {
                     ticker.repaint_full();
@@ -9811,6 +9922,10 @@ fn run_daemon(standalone: bool) -> i32 {
                     }
                 }
                 Event::DestroyNotify(dn) => {
+                    if glass_live_users.contains(&dn.window) {
+                        glass_live_users =
+                            glass::prune_dead_glass_live_users(&conn, root, atoms.nfua_glass_live_users);
+                    }
                     if Some(dn.window) != drag_ghost.window() {
                         if !matches!(live_scene, LiveScene::Off) {
                             need_pause_recheck = true;
@@ -9837,6 +9952,10 @@ fn run_daemon(standalone: bool) -> i32 {
                     if pn.window == root && pn.atom == atoms.nfua_fullscreen_active {
                         fullscreen_active =
                             is_nfua_fullscreen_active(&conn, root, atoms.nfua_fullscreen_active);
+                    }
+                    if pn.window == root && pn.atom == atoms.nfua_glass_live_users {
+                        glass_live_users =
+                            glass::prune_dead_glass_live_users(&conn, root, atoms.nfua_glass_live_users);
                     }
                     if !matches!(live_scene, LiveScene::Off)
                         && property_notify_triggers_pause_recheck(pn.window, root, pn.atom, &atoms)
@@ -12090,6 +12209,11 @@ fn run_daemon(standalone: bool) -> i32 {
             let next_glass = glass::current_config();
             if next_glass != glass_cfg || live_scene != old_live {
                 glass_cfg = next_glass;
+                if !glass_cfg.glass_enabled
+                    || glass_cfg.glass_live_wallpaper != GlassLiveMode::Live144Hz
+                {
+                    live_pub.cleanup();
+                }
                 blur_static_published = false;
                 let surface_ready = !old_live.is_procedural()
                     && !(matches!(live_scene, LiveScene::Off) && matches!(old_live, LiveScene::HueShift))
@@ -12423,6 +12547,19 @@ fn run_daemon(standalone: bool) -> i32 {
                         let _ = conn.flush();
                         if glass_cfg.glass_enabled && !live_paused && !fullscreen_active {
                             if glass_cfg.glass_live_wallpaper == GlassLiveMode::Live144Hz {
+                                if should_publish_desktop_live(
+                                    glass_cfg,
+                                    fullscreen_active,
+                                    !glass_live_users.is_empty(),
+                                    false,
+                                ) {
+                                    let _ = live_pub.publish(
+                                        surface.pixels(),
+                                        scr_w,
+                                        scr_h,
+                                        DESKTOP_LIVE_FLAG_LIVE,
+                                    );
+                                }
                                 if let Ok(seq) = blur_pub.publish_full(
                                     surface.pixels(),
                                     scr_w,
@@ -12459,7 +12596,6 @@ fn run_daemon(standalone: bool) -> i32 {
                         if dirty != LiveDirty::Full {
                             live_partial_frames += 1;
                         }
-                        last_live_tick = now;
                         next_live_deadline = now + frame_interval;
                     }
 
@@ -12482,9 +12618,14 @@ fn run_daemon(standalone: bool) -> i32 {
                         }
                     }
                     if !idle_screensaver_requested {
-                    if let Some(div) = vblank_div {
-                        let live_phase =
-                            live_clock.advance(vblank.interval_for(div).as_secs_f64(), st.cfg.live_speed);
+                    if let Some(_div) = vblank_div {
+                        let live_phase = step_live_clock(
+                            &mut live_clock,
+                            &mut last_live_tick,
+                            now + frame_interval,
+                            Some(frame_interval),
+                            st.cfg.live_speed,
+                        );
                         let t0 = Instant::now();
                         sync_shm_if_pending(&conn, &mut pending_shm_sync);
                         let rebuilt = sparse_overlay.ensure_built_ex(
@@ -12525,8 +12666,6 @@ fn run_daemon(standalone: bool) -> i32 {
                     }
                 } else {
                 prerendered_dirty = None;
-                let dt_s = now.saturating_duration_since(last_live_tick).as_secs_f64().min(0.25);
-                last_live_tick = now;
                 // Drift-free cumulative pacing: absorb sub-millisecond wakeup jitter instead of
                 // accumulating +0.6 ms/frame drift (which dragged 144 FPS down to ~133 FPS).
                 next_live_deadline = if need_full_redraw
@@ -12537,15 +12676,15 @@ fn run_daemon(standalone: bool) -> i32 {
                 } else {
                     next_live_deadline + frame_interval
                 };
-                // Smooth out sub-millisecond wakeup jitter on normal on-time frames so fast
-                // moving sprites (e.g. Twilight Comets at 60 Hz) advance by an exact uniform step.
-                let ideal_dt = frame_interval.as_secs_f64();
-                let step_dt = if !need_full_redraw && dt_s >= ideal_dt * 0.5 && dt_s <= ideal_dt * 1.5 {
-                    ideal_dt
-                } else {
-                    dt_s
-                };
-                let live_phase = live_clock.advance(step_dt, st.cfg.live_speed);
+                // Smooth out sub-millisecond wakeup jitter on normal on-time frames AND catch up on
+                // missed VBlanks in exact integer multiples so wall-clock speed is always 1.0x.
+                let live_phase = step_live_clock(
+                    &mut live_clock,
+                    &mut last_live_tick,
+                    now,
+                    (!need_full_redraw).then_some(frame_interval),
+                    st.cfg.live_speed,
+                );
                 // When screensaver monitoring is enabled during continuous live animation, run the
                 // 5 s idle query right after the previous frame's SHM sync finishes (never right
                 // after `present_live_dirty` while `pending_shm_sync == true`, and outside `t0`).
@@ -12739,6 +12878,19 @@ fn run_daemon(standalone: bool) -> i32 {
                 let _ = conn.flush();
                 if glass_cfg.glass_enabled && !live_paused && !fullscreen_active {
                     if glass_cfg.glass_live_wallpaper == GlassLiveMode::Live144Hz {
+                        if should_publish_desktop_live(
+                            glass_cfg,
+                            fullscreen_active,
+                            !glass_live_users.is_empty(),
+                            false,
+                        ) {
+                            let _ = live_pub.publish(
+                                surface.pixels(),
+                                scr_w,
+                                scr_h,
+                                DESKTOP_LIVE_FLAG_LIVE,
+                            );
+                        }
                         if let Ok(seq) = blur_pub.publish_full(
                             surface.pixels(),
                             scr_w,
@@ -12783,8 +12935,13 @@ fn run_daemon(standalone: bool) -> i32 {
                 if let Some(div) = vblank_div {
                     if !lasso_mode && !dyn_overlay && surface.uses_shm() {
                         vblank.arm(&conn, win, div);
-                        let live_phase =
-                            live_clock.advance(vblank.interval_for(div).as_secs_f64(), st.cfg.live_speed);
+                        let live_phase = step_live_clock(
+                            &mut live_clock,
+                            &mut last_live_tick,
+                            now + frame_interval,
+                            Some(frame_interval),
+                            st.cfg.live_speed,
+                        );
                         sync_shm_if_pending(&conn, &mut pending_shm_sync);
                         live_engines.set_pointer(live_ptr_x, live_ptr_y, live_ptr_active);
                         let next_dirty = step_procedural_live_frame(
@@ -12882,6 +13039,7 @@ fn run_daemon(standalone: bool) -> i32 {
                             );
                         }
                         paint_hue_frame(&mut surface, hc, st.cfg.wp_color, scr_w, scr_h, hue_deg);
+                        let mut deferred_blur_seq: Option<u64> = None;
                         if glass_cfg.glass_enabled && !live_paused && !fullscreen_active {
                             if glass_cfg.glass_live_wallpaper == GlassLiveMode::Live144Hz {
                                 if let Ok(seq) = blur_pub.publish_full(
@@ -12891,12 +13049,7 @@ fn run_daemon(standalone: bool) -> i32 {
                                     glass_cfg.glass_strength,
                                     WALLPAPER_BLUR_FLAG_LIVE,
                                 ) {
-                                    WallpaperBlurPublisher::notify_x11_seq(
-                                        &conn,
-                                        root,
-                                        atoms.nfua_wallpaper_blur_seq,
-                                        seq,
-                                    );
+                                    deferred_blur_seq = Some(seq);
                                 }
                             } else if !blur_static_published {
                                 if let Ok(seq) = blur_pub.publish_full(
@@ -12906,12 +13059,7 @@ fn run_daemon(standalone: bool) -> i32 {
                                     glass_cfg.glass_strength,
                                     WALLPAPER_BLUR_FLAG_STATIC_SNAPSHOT,
                                 ) {
-                                    WallpaperBlurPublisher::notify_x11_seq(
-                                        &conn,
-                                        root,
-                                        atoms.nfua_wallpaper_blur_seq,
-                                        seq,
-                                    );
+                                    deferred_blur_seq = Some(seq);
                                     blur_static_published = true;
                                 }
                             }
@@ -12925,6 +13073,29 @@ fn run_daemon(standalone: bool) -> i32 {
                                 &mut text_engine,
                                 &mut icon_loader,
                                 shell_text_mode,
+                            );
+                        }
+                        if !live_paused
+                            && should_publish_desktop_live(
+                                glass_cfg,
+                                fullscreen_active,
+                                !glass_live_users.is_empty(),
+                                false,
+                            )
+                        {
+                            let _ = live_pub.publish(
+                                surface.pixels(),
+                                scr_w,
+                                scr_h,
+                                DESKTOP_LIVE_FLAG_LIVE,
+                            );
+                        }
+                        if let Some(seq) = deferred_blur_seq {
+                            WallpaperBlurPublisher::notify_x11_seq(
+                                &conn,
+                                root,
+                                atoms.nfua_wallpaper_blur_seq,
+                                seq,
                             );
                         }
                         live_surface_valid = false;
@@ -13294,6 +13465,7 @@ fn run_daemon(standalone: bool) -> i32 {
             src.cancel(&conn, win);
         }
     }
+    live_pub.cleanup();
     drag_ghost.destroy(&conn);
     drop(mpv_guard);
     cursors.release(&conn);
@@ -16731,6 +16903,7 @@ mod desktop_menu_live_sync_tests {
             net_workarea: 15,
             nfua_fullscreen_active: 16,
             nfua_wallpaper_blur_seq: 17,
+            nfua_glass_live_users: 18,
         };
         let root: Window = 100;
         let desktop_win: Window = 200;
@@ -16881,5 +17054,94 @@ mod desktop_menu_live_sync_tests {
         pub_.cleanup();
         assert!(!pub_.has_cached_source(sw, sh));
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn should_publish_desktop_live_respects_demand_gating_and_fullscreen() {
+        let live_cfg = GlassConfig {
+            glass_enabled: true,
+            glass_strength: nfua_common_rs::glass::GlassStrength::Balanced,
+            glass_live_wallpaper: GlassLiveMode::Live144Hz,
+        };
+        let static_cfg = GlassConfig {
+            glass_enabled: true,
+            glass_strength: nfua_common_rs::glass::GlassStrength::Balanced,
+            glass_live_wallpaper: GlassLiveMode::StaticSnapshot,
+        };
+        let off_cfg = GlassConfig::default();
+
+        // Empty `_NFUA_GLASS_LIVE_USERS` & no MenuLiveTicker -> 0 extra memcpy!
+        assert!(!should_publish_desktop_live(live_cfg, false, false, false));
+        // Fullscreen game active (`_NFUA_FULLSCREEN_ACTIVE == 1`) -> 0.00 ns esports tax!
+        assert!(!should_publish_desktop_live(live_cfg, true, true, true));
+        // Glass off or StaticSnapshot -> never publish desktop-live.shm.
+        assert!(!should_publish_desktop_live(off_cfg, false, true, true));
+        assert!(!should_publish_desktop_live(static_cfg, false, true, true));
+        // Demand-gated active when popup mapped or MenuLiveTicker running (and not fullscreen).
+        assert!(should_publish_desktop_live(live_cfg, false, true, false));
+        assert!(should_publish_desktop_live(live_cfg, false, false, true));
+    }
+
+    #[test]
+    fn vblank_missed_frames_and_menu_ticker_advance_at_identical_wall_clock_rate() {
+        let interval = Duration::from_nanos(6_944_444); // ~144 Hz
+        let speed = 1.0_f32;
+        let t0 = Instant::now();
+
+        // 1. Main VBlank loop experiencing heavy missed VBlanks (e.g. 2x / 3x frames under Glass blur).
+        let mut main_clock = PhaseClock::default();
+        let mut main_at = t0;
+        // Initial frame + pre-render at t0
+        step_live_clock(&mut main_clock, &mut main_at, t0, Some(interval), speed);
+        step_live_clock(&mut main_clock, &mut main_at, t0 + interval, Some(interval), speed);
+
+        // Simulate 10 consecutive frames where each VBlank arrives 2.5x late (~17.36 ms, i.e. 2-3 VBlanks).
+        let mut sim_now = t0;
+        for step in 1..=10 {
+            let jitter_ns = if step % 2 == 0 { 13_900_000 } else { 20_800_000 }; // alternating 2x and 3x VBlanks
+            sim_now += Duration::from_nanos(jitter_ns);
+            step_live_clock(
+                &mut main_clock,
+                &mut main_at,
+                sim_now + interval,
+                Some(interval),
+                speed,
+            );
+        }
+
+        // 2. MenuLiveTicker advancing across the exact same total wall-clock elapsed duration + 1 final tick.
+        let mut menu_clock = PhaseClock::default();
+        let mut menu_at = t0;
+        let total_elapsed = sim_now.saturating_duration_since(t0) + interval;
+        menu_clock.advance(total_elapsed.as_secs_f64(), speed);
+        menu_at += total_elapsed;
+
+        let diff = (main_clock.get() - menu_clock.get()).abs();
+        assert!(
+            diff < 0.004,
+            "main VBlank loop under missed frames must match MenuLiveTicker 1.0x wall-clock rate: main={} menu={} diff={diff}",
+            main_clock.get(),
+            menu_clock.get()
+        );
+
+        // 3. Handover into MenuLiveTicker right after a pre-rendered frame: zero dt jump!
+        let handoff_now = sim_now + Duration::from_millis(2);
+        let handoff_dt = handoff_now.saturating_duration_since(main_at).as_secs_f64();
+        assert_eq!(handoff_dt, 0.0, "opening menu during pre-render lead must have zero dt jump");
+
+        // 4. Stale >0.25s clamp still caps at 0.25s cleanly.
+        let mut clamp_clock = PhaseClock::default();
+        let mut clamp_at = t0;
+        step_live_clock(
+            &mut clamp_clock,
+            &mut clamp_at,
+            t0 + Duration::from_secs(3),
+            Some(interval),
+            speed,
+        );
+        let mut expected_clamp = PhaseClock::default();
+        expected_clamp.advance(0.25, speed);
+        assert!((clamp_clock.get() - expected_clamp.get()).abs() < 1e-6);
+        let _ = menu_at;
     }
 }

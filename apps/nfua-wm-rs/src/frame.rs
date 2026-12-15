@@ -7,6 +7,7 @@
 use crate::config::FrameLook;
 use crate::geom::{Extents, Rect, ResizeEdges};
 use crate::icon::Icon;
+use nfua_common_rs::glass::{self, GlassStrength, WallpaperBlurReader};
 use nfua_common_rs::modern_ui::{current_palette_id, mix_rgb, ModernPaletteId, ModernTokens};
 use nfua_common_rs::shm_surface::ShmSurface;
 use nfua_common_rs::text::{FontRole, TextEngine};
@@ -583,6 +584,19 @@ pub fn g2_corner_patch_side_f(r: f32) -> i32 {
     if r > 0.0 { r.ceil() as i32 + 2 } else { 0 }
 }
 
+/// Corner patch side for either `WINDOW_N = 3.10` (`ceil(r) + 2`) or Bezier+arc `G²`
+/// (`ceil(r * G2_CORNER_EXTENT) + 4`, matching `77 px` at `23.6 lpx @ 2x`).
+#[inline]
+pub fn corner_patch_side_for_f(r: f32, g2_enable: bool) -> i32 {
+    if r <= 0.0 {
+        0
+    } else if g2_enable {
+        (r * nfua_common_rs::glass::G2_CORNER_EXTENT).ceil() as i32 + 4
+    } else {
+        g2_corner_patch_side_f(r)
+    }
+}
+
 pub fn clamp_g2_radius_for_patch(r: i32, max_patch: i32) -> i32 {
     r.min(max_patch - 2).max(0)
 }
@@ -593,11 +607,46 @@ pub fn clamp_g2_radius_for_patch_f(r: f32, max_patch: i32) -> f32 {
     if max_patch <= 2 { 0.0 } else { r.min((max_patch - 2) as f32).max(0.0) }
 }
 
+/// Clamp `r` so `corner_patch_side_for_f(r, g2_enable) <= max_patch`.
+#[inline]
+pub fn clamp_corner_radius_for_patch_f(r: f32, max_patch: i32, g2_enable: bool) -> f32 {
+    if !g2_enable {
+        return clamp_g2_radius_for_patch_f(r, max_patch);
+    }
+    if max_patch <= 4 {
+        0.0
+    } else {
+        r.min(((max_patch - 4) as f32) / nfua_common_rs::glass::G2_CORNER_EXTENT).max(0.0)
+    }
+}
+
 /// Signed distance near the upper-left superellipse rim. Beyond the tangent
 /// the nearest edge is straight, even for samples outside the patch.
 #[inline]
 pub fn g2_corner_sdf(px: f32, py: f32, r: f32) -> f32 {
     nfua_ui::math_ui::g2_corner_sdf(px, py, r)
+}
+
+/// Corner SDF selecting either `WINDOW_N = 3.10` or exact Bezier+arc `G²` (`1.528665 * R`).
+#[inline]
+pub fn corner_sdf_for_f(px: f32, py: f32, r: f32, g2_enable: bool) -> f32 {
+    if !g2_enable {
+        return g2_corner_sdf(px, py, r);
+    }
+    if r <= 0.0 {
+        return -px.min(py);
+    }
+    let ext = nfua_common_rs::glass::G2_CORNER_EXTENT * r;
+    if px >= ext && py >= ext {
+        return -px.min(py);
+    }
+    if px >= ext {
+        return -py;
+    }
+    if py >= ext {
+        return -px;
+    }
+    nfua_common_rs::glass::g2_corner_sdf_unit(px / r, py / r) * r
 }
 
 /// Map local `(lx, ly)` in a `patch × patch` corner square to canonical TopLeft `(ux, uy)` where
@@ -616,6 +665,18 @@ fn outer_coverage_f(x: i32, y: i32, r: f32, distance: f32) -> f32 {
     nfua_ui::math_ui::g2_outer_coverage(x, y, r, distance)
 }
 
+#[inline]
+fn outer_coverage_for_f(x: i32, y: i32, r: f32, distance: f32, g2_enable: bool) -> f32 {
+    if g2_enable {
+        if r <= 0.0 {
+            return if x >= 0 && y >= 0 { 1.0 } else { 0.0 };
+        }
+        aa_coverage(distance)
+    } else {
+        outer_coverage_f(x, y, r, distance)
+    }
+}
+
 /// Anti-aliased `(outer_cov, inner_cov)` coverages in `[0.0, 1.0]` for local pixel `(lx, ly)` of
 /// a `patch × patch` G2 curvature-continuous corner of nominal radius `r` and physical `border`.
 #[inline]
@@ -626,12 +687,26 @@ pub fn corner_pixel_coverage(corner: Corner, lx: i32, ly: i32, r: i32, patch: i3
 /// Continuous-radius variant of [`corner_pixel_coverage`].
 #[inline]
 pub fn corner_pixel_coverage_f(corner: Corner, lx: i32, ly: i32, r: f32, patch: i32, border: i32) -> (f32, f32) {
+    corner_pixel_coverage_for_f(corner, lx, ly, r, patch, border, false)
+}
+
+/// `g2_enable`-aware variant of [`corner_pixel_coverage_f`].
+#[inline]
+pub fn corner_pixel_coverage_for_f(
+    corner: Corner,
+    lx: i32,
+    ly: i32,
+    r: f32,
+    patch: i32,
+    border: i32,
+    g2_enable: bool,
+) -> (f32, f32) {
     if r <= 0.0 || patch <= 0 {
         return (1.0, 1.0);
     }
     let (ux, uy) = canonical_corner_xy(corner, lx, ly, patch);
-    let sd_outer = g2_corner_sdf(ux as f32 + 0.5, uy as f32 + 0.5, r);
-    let outer = outer_coverage_f(ux, uy, r, sd_outer);
+    let sd_outer = corner_sdf_for_f(ux as f32 + 0.5, uy as f32 + 0.5, r, g2_enable);
+    let outer = outer_coverage_for_f(ux, uy, r, sd_outer, g2_enable);
     let inner = if border > 0 { aa_coverage(sd_outer + border as f32) } else { outer };
     (outer, inner)
 }
@@ -663,7 +738,12 @@ pub fn g2_drag_shape(w: i32, h: i32, r: i32) -> Vec<Rect> {
 
 /// Continuous-radius variant of [`g2_drag_shape`].
 pub fn g2_drag_shape_f(w: i32, h: i32, rf: f32) -> Vec<Rect> {
-    let patch = g2_corner_patch_side_f(rf).min(w / 2).min(h / 2);
+    g2_drag_shape_for_f(w, h, rf, false)
+}
+
+/// `g2_enable`-aware variant of [`g2_drag_shape_f`].
+pub fn g2_drag_shape_for_f(w: i32, h: i32, rf: f32, g2_enable: bool) -> Vec<Rect> {
+    let patch = corner_patch_side_for_f(rf, g2_enable).min(w / 2).min(h / 2);
     if rf <= 0.0 || patch <= 0 || w <= 0 || h <= 0 {
         return Vec::new();
     }
@@ -671,7 +751,7 @@ pub fn g2_drag_shape_f(w: i32, h: i32, rf: f32) -> Vec<Rect> {
     for y in 0..patch {
         let mut inset = patch;
         for x in 0..patch {
-            if g2_corner_sdf(x as f32 + 0.5, y as f32 + 0.5, rf) <= 0.0 {
+            if corner_sdf_for_f(x as f32 + 0.5, y as f32 + 0.5, rf, g2_enable) <= 0.0 {
                 inset = x;
                 break;
             }
@@ -697,6 +777,17 @@ pub fn g2_drag_corner_band(corner: Corner, r: i32, patch: i32, border: i32) -> V
 
 /// Continuous-radius variant of [`g2_drag_corner_band`].
 pub fn g2_drag_corner_band_f(corner: Corner, rf: f32, patch: i32, border: i32) -> Vec<Rect> {
+    g2_drag_corner_band_for_f(corner, rf, patch, border, false)
+}
+
+/// `g2_enable`-aware variant of [`g2_drag_corner_band_f`].
+pub fn g2_drag_corner_band_for_f(
+    corner: Corner,
+    rf: f32,
+    patch: i32,
+    border: i32,
+    g2_enable: bool,
+) -> Vec<Rect> {
     if rf <= 0.0 || patch <= 0 || border <= 0 {
         return Vec::new();
     }
@@ -716,7 +807,7 @@ pub fn g2_drag_corner_band_f(corner: Corner, rf: f32, patch: i32, border: i32) -
         let mut x = 0;
         while x < patch {
             let (ux, uy) = canonical_corner_xy(corner, x, y, patch);
-            let sd = g2_corner_sdf(ux as f32 + 0.5, uy as f32 + 0.5, rf);
+            let sd = corner_sdf_for_f(ux as f32 + 0.5, uy as f32 + 0.5, rf, g2_enable);
             if !(sd <= 0.0 && sd + bf > 0.0) {
                 x += 1;
                 continue;
@@ -724,7 +815,7 @@ pub fn g2_drag_corner_band_f(corner: Corner, rf: f32, patch: i32, border: i32) -
             let start = x;
             while x < patch {
                 let (ux2, uy2) = canonical_corner_xy(corner, x, y, patch);
-                let sd2 = g2_corner_sdf(ux2 as f32 + 0.5, uy2 as f32 + 0.5, rf);
+                let sd2 = corner_sdf_for_f(ux2 as f32 + 0.5, uy2 as f32 + 0.5, rf, g2_enable);
                 if !(sd2 <= 0.0 && sd2 + bf > 0.0) {
                     break;
                 }
@@ -752,7 +843,12 @@ pub fn g2_aa_outer_shape(w: i32, h: i32, r: i32) -> Vec<Rect> {
 
 /// Continuous-radius variant of [`g2_aa_outer_shape`].
 pub fn g2_aa_outer_shape_f(w: i32, h: i32, rf: f32) -> Vec<Rect> {
-    let patch = g2_corner_patch_side_f(rf).min(w / 2).min(h / 2);
+    g2_aa_outer_shape_for_f(w, h, rf, false)
+}
+
+/// `g2_enable`-aware variant of [`g2_aa_outer_shape_f`].
+pub fn g2_aa_outer_shape_for_f(w: i32, h: i32, rf: f32, g2_enable: bool) -> Vec<Rect> {
+    let patch = corner_patch_side_for_f(rf, g2_enable).min(w / 2).min(h / 2);
     if rf <= 0.0 || patch <= 0 || w <= 0 || h <= 0 {
         return Vec::new();
     }
@@ -760,7 +856,7 @@ pub fn g2_aa_outer_shape_f(w: i32, h: i32, rf: f32) -> Vec<Rect> {
     for y in 0..patch {
         let mut inset = patch;
         for x in 0..patch {
-            let (outer_cov, _) = corner_pixel_coverage_f(Corner::TopLeft, x, y, rf, patch, 1);
+            let (outer_cov, _) = corner_pixel_coverage_for_f(Corner::TopLeft, x, y, rf, patch, 1, g2_enable);
             if outer_cov >= AA_OUTER_CUT_EPS {
                 inset = x;
                 break;
@@ -787,6 +883,17 @@ pub fn g2_aa_corner_piece_shape(corner: Corner, r: i32, patch: i32, border: i32)
 
 /// Continuous-radius variant of [`g2_aa_corner_piece_shape`].
 pub fn g2_aa_corner_piece_shape_f(corner: Corner, rf: f32, patch: i32, border: i32) -> Vec<Rect> {
+    g2_aa_corner_piece_shape_for_f(corner, rf, patch, border, false)
+}
+
+/// `g2_enable`-aware variant of [`g2_aa_corner_piece_shape_f`].
+pub fn g2_aa_corner_piece_shape_for_f(
+    corner: Corner,
+    rf: f32,
+    patch: i32,
+    border: i32,
+    g2_enable: bool,
+) -> Vec<Rect> {
     if rf <= 0.0 || patch <= 0 {
         return Vec::new();
     }
@@ -804,14 +911,14 @@ pub fn g2_aa_corner_piece_shape_f(corner: Corner, rf: f32, patch: i32, border: i
         runs.clear();
         let mut x = 0;
         while x < patch {
-            let (oc, ic) = corner_pixel_coverage_f(corner, x, y, rf, patch, border);
+            let (oc, ic) = corner_pixel_coverage_for_f(corner, x, y, rf, patch, border, g2_enable);
             if !(oc >= AA_OUTER_CUT_EPS && ic < AA_INNER_SOLID_EPS) {
                 x += 1;
                 continue;
             }
             let start = x;
             while x < patch {
-                let (oc2, ic2) = corner_pixel_coverage_f(corner, x, y, rf, patch, border);
+                let (oc2, ic2) = corner_pixel_coverage_for_f(corner, x, y, rf, patch, border, g2_enable);
                 if !(oc2 >= AA_OUTER_CUT_EPS && ic2 < AA_INNER_SOLID_EPS) {
                     break;
                 }
@@ -1094,14 +1201,50 @@ pub fn render_aa_corner_bgra(
     render_aa_corner_bgra_f(corner, r as f32, patch, border, backdrop, border_rgb, interior_rgb, msb_first, None)
 }
 
+/// Evaluate T91 3-layer Gaussian shadow alpha using either `WINDOW_N = 3.10` or Bezier+arc `G²`.
+#[allow(clippy::too_many_arguments)]
+#[inline]
+pub fn t91_shadow_alpha_for(
+    lx: f32,
+    ly: f32,
+    w: f32,
+    h: f32,
+    r: f32,
+    scale: f32,
+    active: bool,
+    edge_fade_factor: f32,
+    g2_enable: bool,
+) -> f32 {
+    if !g2_enable {
+        return nfua_ui::math_ui::t91_shadow_alpha(lx, ly, w, h, r, scale, active, edge_fade_factor);
+    }
+    if edge_fade_factor <= 0.0 {
+        return 0.0;
+    }
+    let p = nfua_ui::math_ui::T91ShadowParams::for_focus(active);
+    let s = scale.max(1.0);
+    let d0 = nfua_common_rs::glass::g2_rounded_rect_sdf(lx, ly, w, h, r).max(0.0);
+    let d1 = nfua_common_rs::glass::g2_rounded_rect_sdf(lx, ly - p.dy1_lpx * s, w, h, r).max(0.0);
+    let d2 = nfua_common_rs::glass::g2_rounded_rect_sdf(lx, ly - p.dy2_lpx * s, w, h, r).max(0.0);
+    let s1 = p.sigma1_lpx * s;
+    let s2 = p.sigma2_lpx * s;
+    let s0 = p.sigma0_lpx * s;
+    let a1 = p.amp1 * (-d1 * d1 / (2.0 * s1 * s1)).exp();
+    let a2 = p.amp2 * (-d2 * d2 / (2.0 * s2 * s2)).exp();
+    let a0 = p.amp0 * (-d0 * d0 / (2.0 * s0 * s0)).exp();
+    let raw = 1.0 - (1.0 - a1) * (1.0 - a2) * (1.0 - a0);
+    (raw * edge_fade_factor).clamp(0.0, 1.0)
+}
+
 /// Optional T91 shadow context for seamlessly blending a corner's 1-px outer AA rim onto the
-/// shadowed backdrop (`(outer_rect, pads, scale, active)`).
+/// shadowed backdrop (`(outer_rect, pads, scale, active, g2)`).
 #[derive(Debug, Clone, Copy)]
 pub struct CornerShadowContext {
     pub outer: Rect,
     pub pads: (i32, i32, i32, i32),
     pub scale: f32,
     pub active: bool,
+    pub g2: bool,
 }
 
 /// Continuous-radius variant of [`render_aa_corner_bgra`] with optional T91 shadow rim blending.
@@ -1117,6 +1260,35 @@ pub fn render_aa_corner_bgra_f(
     msb_first: bool,
     shadow_ctx: Option<CornerShadowContext>,
 ) -> Vec<u8> {
+    let g2_enable = shadow_ctx.is_some_and(|s| s.g2);
+    render_aa_corner_bgra_for_f(
+        corner,
+        rf,
+        patch,
+        border,
+        backdrop,
+        border_rgb,
+        interior_rgb,
+        msb_first,
+        shadow_ctx,
+        g2_enable,
+    )
+}
+
+/// `g2_enable`-aware variant of [`render_aa_corner_bgra_f`].
+#[allow(clippy::too_many_arguments)]
+pub fn render_aa_corner_bgra_for_f(
+    corner: Corner,
+    rf: f32,
+    patch: i32,
+    border: i32,
+    backdrop: &[Rgb],
+    border_rgb: Rgb,
+    interior_rgb: Rgb,
+    msb_first: bool,
+    shadow_ctx: Option<CornerShadowContext>,
+    g2_enable: bool,
+) -> Vec<u8> {
     let side = patch.max(0) as usize;
     let mut out = vec![0u8; side * side * 4];
     if side == 0 {
@@ -1128,7 +1300,8 @@ pub fn render_aa_corner_bgra_f(
         for lx in 0..patch {
             let idx = (ly as usize) * side + (lx as usize);
             let mut bg = backdrop.get(idx).copied().unwrap_or(interior_rgb);
-            let (outer_cov, inner_cov) = corner_pixel_coverage_f(corner, lx, ly, rf, patch, border);
+            let (outer_cov, inner_cov) =
+                corner_pixel_coverage_for_f(corner, lx, ly, rf, patch, border, g2_enable);
             if outer_cov < 1.0 {
                 if let (Some(sc), Some((ox, oy))) = (shadow_ctx, c_origin) {
                     let fx = (ox + lx) as f32 + 0.5;
@@ -1139,7 +1312,7 @@ pub fn render_aa_corner_bgra_f(
                     let sh = sc.outer.h + sc.pads.2 + sc.pads.3;
                     let dist_outer = sx.min(sw - 1 - sx).min(sy).min(sh - 1 - sy);
                     let fade = nfua_ui::math_ui::t91_edge_fade_factor(dist_outer, fade_px);
-                    let alpha = nfua_ui::math_ui::t91_shadow_alpha(
+                    let alpha = t91_shadow_alpha_for(
                         fx,
                         fy,
                         sc.outer.w as f32,
@@ -1148,6 +1321,7 @@ pub fn render_aa_corner_bgra_f(
                         sc.scale,
                         sc.active,
                         fade,
+                        g2_enable,
                     );
                     bg = nfua_ui::math_ui::t91_apply_shadow_rgb(bg, alpha, sx, sy);
                 }
@@ -1179,6 +1353,7 @@ pub struct ShadowSpec {
     pub inset_t: i32,
     pub inset_b: i32,
     pub r_f: f32,
+    pub g2: bool,
     pub active: bool,
     pub scale: f32,
 }
@@ -1262,6 +1437,7 @@ pub struct Palette {
     pub hover: Rgb,
     pub pressed: Rgb,
     pub accent: Rgb,
+    pub is_light: bool,
 }
 
 const CLOSE_HOVER: Rgb = (0xc4, 0x2b, 0x1c);
@@ -1312,6 +1488,7 @@ impl Palette {
         hover: (0x1a, 0x1a, 0x1a),
         pressed: (0x40, 0x40, 0x40),
         accent: (0x00, 0x78, 0xd7),
+        is_light: false,
     };
     pub const LIGHT: Self = Self {
         title_active: (0xff, 0xff, 0xff),
@@ -1323,6 +1500,7 @@ impl Palette {
         hover: (0xe5, 0xe5, 0xe5),
         pressed: (0xcc, 0xcc, 0xcc),
         accent: (0x00, 0x78, 0xd7),
+        is_light: true,
     };
 
     /// Soft-fluent palettes (Titanium Neon and its siblings): accent-lit active border.
@@ -1337,6 +1515,7 @@ impl Palette {
             hover: t.hover,
             pressed: t.border_strong,
             accent: t.accent,
+            is_light: t.is_light,
         }
     }
 
@@ -1444,6 +1623,21 @@ pub fn dim_hung_ink(ink: Rgb, bg: Rgb) -> Rgb {
     (mix(bg.0), mix(bg.1), mix(bg.2))
 }
 
+/// Screen-aligned glass parameters included in [`TitleLook`] so moving a window or advancing a
+/// live wallpaper frame automatically invalidates `c.painted` when glass is active, while staying
+/// `None` (zero extra repaints) when glass is off or fullscreen-suspended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TitleGlassKey {
+    pub screen_x: i32,
+    pub screen_y: i32,
+    pub blur_seq: u64,
+    pub strength: u8,
+    pub corner_r_milli: i32,
+    pub border_px: i32,
+    pub g2: bool,
+    pub light: bool,
+}
+
 /// Everything that determines the pixels of one title strip. Equal looks are never repainted.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TitleLook {
@@ -1463,11 +1657,16 @@ pub struct TitleLook {
     pub align: TitleAlign,
     /// Scale of the monitor the frame is on: a move to another scale repaints.
     pub scale_pct: u16,
+    /// Screen-aligned frosted glass state (`None` = opaque solid titlebar).
+    pub glass: Option<TitleGlassKey>,
 }
 
 /// Draws title strips into a shared MIT-SHM scratch surface.
 pub struct Renderer {
     surface: ShmSurface,
+    glass_scratch: ShmSurface,
+    corner_probe: ShmSurface,
+    blur_reader: WallpaperBlurReader,
     text: Option<TextEngine>,
     pub palette: Palette,
     /// Session (legacy) metrics; each frame is drawn with the metrics of its own monitor.
@@ -1482,6 +1681,9 @@ impl Renderer {
     pub fn new(conn: &RustConnection, depth: u8, metrics: Metrics) -> Self {
         Self {
             surface: ShmSurface::new_double_buffered(conn),
+            glass_scratch: ShmSurface::new_offscreen(1, 1),
+            corner_probe: ShmSurface::new_offscreen(1, 3),
+            blur_reader: WallpaperBlurReader::new(),
             text: TextEngine::new(None),
             palette: Palette::current(false),
             ui_scale: metrics.scale,
@@ -1517,11 +1719,42 @@ impl Renderer {
         self.surface.is_allocated()
     }
 
+    /// Unmap the shared blurred wallpaper SHM when glass is disabled.
+    pub fn unmap_glass(&mut self) {
+        self.blur_reader.unmap();
+    }
+
+    /// Sample the exact top-left and top-right glass titlebar base colours (including active/inactive
+    /// neutral tint, WITHOUT top-row Fresnel white glaze) so `ModernSettledAa` corner pieces blend
+    /// their 1-px inner AA rim seamlessly into the straight vertical glass edge below `ly == patch - 1`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn sample_glass_top_interiors(
+        &mut self,
+        outer: Rect,
+        border: i32,
+        active: bool,
+        light: bool,
+        strength: GlassStrength,
+    ) -> Option<[Rgb; 2]> {
+        sample_glass_top_interiors_with(
+            &mut self.blur_reader,
+            &mut self.corner_probe,
+            outer,
+            border,
+            active,
+            light,
+            strength,
+        )
+    }
+
     /// Give the scratch pixels back while nothing is being redrawn.
     pub fn idle(&mut self, conn: &RustConnection) {
         if self.surface.is_allocated() {
             let _ = self.surface.sync_if_pending(conn);
             self.surface.release(conn);
+        }
+        if self.glass_scratch.width() > 1 || self.glass_scratch.height() > 1 {
+            self.glass_scratch.ensure_size(conn, 1, 1);
         }
     }
 
@@ -1539,7 +1772,23 @@ impl Renderer {
         } else {
             self.surface.sync_before_draw(conn)?;
         }
-        draw(&mut self.surface, self.text.as_mut(), &self.palette, metrics, look);
+        if let Some(key) = look.glass {
+            self.glass_scratch.ensure_size(conn, w, h);
+            if !draw_glass(
+                &mut self.surface,
+                &mut self.glass_scratch,
+                &mut self.blur_reader,
+                self.text.as_mut(),
+                &self.palette,
+                metrics,
+                look,
+                key,
+            ) {
+                draw(&mut self.surface, self.text.as_mut(), &self.palette, metrics, look);
+            }
+        } else {
+            draw(&mut self.surface, self.text.as_mut(), &self.palette, metrics, look);
+        }
 
         let run = || -> Result<u32, Box<dyn std::error::Error>> {
             let pixmap = conn.generate_id()?;
@@ -1595,6 +1844,222 @@ impl Renderer {
     }
 }
 
+#[inline]
+const fn glass_strength_from_u8(v: u8) -> GlassStrength {
+    match v {
+        0 => GlassStrength::Subtle,
+        2 => GlassStrength::Frosted,
+        _ => GlassStrength::Balanced,
+    }
+}
+
+/// Apply a calm neutral dimming overlay (~24% opacity) to unfocused glass titlebars so active vs
+/// inactive windows stay immediately distinguishable while preserving the blurred backdrop gradient.
+fn apply_inactive_glass_dim(bgra: &mut [u8], light: bool) {
+    const DIM_ALPHA: u32 = 62; // ~24.2% neutral opacity in 0..=256 fixed point
+    const INV_ALPHA: u32 = 256 - DIM_ALPHA;
+    let (tr, tg, tb) = if light { (242u32, 245u32, 250u32) } else { (24u32, 28u32, 36u32) };
+    let (tb_m, tg_m, tr_m) = (tb * DIM_ALPHA + 128, tg * DIM_ALPHA + 128, tr * DIM_ALPHA + 128);
+    for px in bgra.as_chunks_mut::<4>().0 {
+        px[0] = ((px[0] as u32 * INV_ALPHA + tb_m) >> 8) as u8;
+        px[1] = ((px[1] as u32 * INV_ALPHA + tg_m) >> 8) as u8;
+        px[2] = ((px[2] as u32 * INV_ALPHA + tr_m) >> 8) as u8;
+        px[3] = 255;
+    }
+}
+
+#[inline]
+fn blend_bgra_white(px: &mut [u8], alpha_255: u32) {
+    if alpha_255 == 0 {
+        return;
+    }
+    let a = alpha_255.min(255);
+    let ia = 255 - a;
+    let add = 255 * a + 127;
+    px[0] = ((px[0] as u32 * ia + add) / 255) as u8;
+    px[1] = ((px[1] as u32 * ia + add) / 255) as u8;
+    px[2] = ((px[2] as u32 * ia + add) / 255) as u8;
+    px[3] = 255;
+}
+
+fn sample_glass_top_interiors_with(
+    blur_reader: &mut WallpaperBlurReader,
+    corner_probe: &mut ShmSurface,
+    outer: Rect,
+    border: i32,
+    active: bool,
+    light: bool,
+    strength: GlassStrength,
+) -> Option<[Rgb; 2]> {
+    if border <= 0 || outer.w <= 2 * border {
+        return None;
+    }
+    let lx_pos = outer.x + border;
+    let rx_pos = outer.x + outer.w - border - 1;
+    let y_pos = outer.y + border;
+    let mut out = [(0u8, 0u8, 0u8); 2];
+    for (idx, sx) in [lx_pos, rx_pos].into_iter().enumerate() {
+        if !blur_reader.sample_into_surface(corner_probe, sx, y_pos, light, strength) {
+            return None;
+        }
+        if !active {
+            apply_inactive_glass_dim(corner_probe.pixels_mut(), light);
+        }
+        let row_idx = corner_probe.height().saturating_sub(1).min(2) as usize;
+        let off = row_idx * (corner_probe.width().max(1) as usize) * 4;
+        let px = &corner_probe.pixels_mut()[off..off + 4];
+        out[idx] = (px[2], px[1], px[0]);
+    }
+    Some(out)
+}
+
+/// Subtle 1 phys px top Fresnel specular highlight along the top edge and curved G2 top corners.
+fn apply_title_top_fresnel(
+    bgra: &mut [u8],
+    stride: usize,
+    tw: i32,
+    th: i32,
+    key: &TitleGlassKey,
+    active: bool,
+) {
+    if tw <= 0 || th <= 0 {
+        return;
+    }
+    let max_alpha: u32 = if key.light {
+        if active { 196 } else { 80 }
+    } else if active {
+        68
+    } else {
+        26
+    };
+    if key.corner_r_milli <= 0 {
+        for lx in 0..tw as usize {
+            let o = lx * 4;
+            blend_bgra_white(&mut bgra[o..o + 4], max_alpha);
+        }
+        return;
+    }
+    let rf = key.corner_r_milli as f32 / 1000.0;
+    let outer_w = tw + 2 * key.border_px;
+    let patch = corner_patch_side_for_f(rf, key.g2).min(outer_w / 2);
+    let corner_w = (patch - key.border_px).clamp(0, tw / 2);
+    let left_end = corner_w;
+    let right_start = (tw - corner_w).max(left_end);
+    for lx in left_end..right_start {
+        let o = (lx as usize) * 4;
+        blend_bgra_white(&mut bgra[o..o + 4], max_alpha);
+    }
+    let max_ly = (patch - key.border_px).clamp(0, th);
+    let corner_span = (max_ly as f32).max(1.0);
+    for ly in 0..max_ly {
+        let row_off = (ly as usize) * stride;
+        let fy = key.border_px + ly;
+        let top_fade = (1.0 - (ly as f32 / corner_span)).clamp(0.0, 1.0);
+        if top_fade <= 0.001 {
+            continue;
+        }
+        for lx in (0..left_end).chain(right_start..tw) {
+            let fx = key.border_px + lx;
+            let ux = if lx < left_end { fx } else { outer_w - 1 - fx };
+            let sd_outer = corner_sdf_for_f(ux as f32 + 0.5, fy as f32 + 0.5, rf, key.g2);
+            let sd_inner = sd_outer + key.border_px as f32;
+            if (-1.8..=0.6).contains(&sd_inner) {
+                let rim_cov = ((0.5 - sd_inner).clamp(0.0, 1.0)
+                    - (0.5 - (sd_inner + 1.0)).clamp(0.0, 1.0))
+                    .clamp(0.0, 1.0);
+                let a = (max_alpha as f32 * rim_cov * top_fade).round() as u32;
+                if a > 0 {
+                    let o = row_off + (lx as usize) * 4;
+                    blend_bgra_white(&mut bgra[o..o + 4], a);
+                }
+            }
+        }
+    }
+}
+
+fn copy_bgra_rect_to_surface(src: &[u8], w: u32, h: u32, dst: &mut ShmSurface) {
+    let dw = dst.width();
+    let dh = dst.height();
+    let copy_w = w.min(dw) as usize;
+    let copy_h = h.min(dh) as usize;
+    let src_stride = (w as usize) * 4;
+    let dst_stride = (dw as usize) * 4;
+    let row_bytes = copy_w * 4;
+    let dst_buf = dst.pixels_mut();
+    for y in 0..copy_h {
+        let s_off = y * src_stride;
+        let d_off = y * dst_stride;
+        dst_buf[d_off..d_off + row_bytes].copy_from_slice(&src[s_off..s_off + row_bytes]);
+    }
+}
+
+fn glass_ink_and_approx_bg(p: &Palette, active: bool, light: bool) -> (Rgb, Rgb) {
+    if light {
+        let approx = (242, 245, 250);
+        let ink = if active {
+            if theme::contrast_ratio_rgb(p.text_active, approx) >= 7.0 {
+                p.text_active
+            } else {
+                (18, 22, 30)
+            }
+        } else {
+            (88, 96, 110)
+        };
+        (ink, approx)
+    } else {
+        let approx = if active { (18, 22, 30) } else { (22, 26, 34) };
+        let ink = if active {
+            if theme::contrast_ratio_rgb(p.text_active, approx) >= 7.0 {
+                p.text_active
+            } else {
+                (255, 255, 255)
+            }
+        } else {
+            (196, 206, 220)
+        };
+        (ink, approx)
+    }
+}
+
+/// Draw screen-aligned frosted glass titlebar pixels into `s` using `reader`. Returns `false` if
+/// `wallpaper-blur.shm` is unavailable so caller falls back cleanly to solid [`draw`].
+#[allow(clippy::too_many_arguments)]
+pub fn draw_glass(
+    s: &mut ShmSurface,
+    glass_scratch: &mut ShmSurface,
+    reader: &mut WallpaperBlurReader,
+    text: Option<&mut TextEngine>,
+    p: &Palette,
+    m: &Metrics,
+    look: &TitleLook,
+    key: TitleGlassKey,
+) -> bool {
+    let w = look.w.max(1) as u32;
+    let h = look.h.max(1) as u32;
+    if glass_scratch.width() != w || glass_scratch.height() != h {
+        return false;
+    }
+    let strength = glass_strength_from_u8(key.strength);
+    if !reader.sample_into_surface(glass_scratch, key.screen_x, key.screen_y, key.light, strength) {
+        return false;
+    }
+    if !look.active {
+        apply_inactive_glass_dim(glass_scratch.pixels_mut(), key.light);
+    }
+    apply_title_top_fresnel(
+        glass_scratch.pixels_mut(),
+        (w as usize) * 4,
+        look.w,
+        look.h,
+        &key,
+        look.active,
+    );
+    copy_bgra_rect_to_surface(glass_scratch.pixels(), w, h, s);
+    let (ink, approx_bg) = glass_ink_and_approx_bg(p, look.active, key.light);
+    draw_title_foreground(s, text, p, m, look, approx_bg, ink, Some(key.light));
+    true
+}
+
 /// Pure drawing part, independent of any X connection.
 fn draw(s: &mut ShmSurface, text: Option<&mut TextEngine>, p: &Palette, m: &Metrics, look: &TitleLook) {
     let (bg, ink) = if look.active {
@@ -1603,13 +2068,26 @@ fn draw(s: &mut ShmSurface, text: Option<&mut TextEngine>, p: &Palette, m: &Metr
         (p.title_inactive, p.text_inactive)
     };
     s.fill_rect(0, 0, look.w, look.h, bg);
+    draw_title_foreground(s, text, p, m, look, bg, ink, None);
+}
 
+#[allow(clippy::too_many_arguments)]
+fn draw_title_foreground(
+    s: &mut ShmSurface,
+    text: Option<&mut TextEngine>,
+    p: &Palette,
+    m: &Metrics,
+    look: &TitleLook,
+    bg: Rgb,
+    ink: Rgb,
+    glass_light: Option<bool>,
+) {
     // Room left between the buttons: [left, right).
     let (mut left, mut right) = (0, look.w);
     match m.style {
-        ButtonStyle::Classic => draw_classic_buttons(s, p, m, look, ink),
-        ButtonStyle::Modern => draw_pill_buttons(s, p, m, look, bg, ink),
-        ButtonStyle::Dots => draw_dot_buttons(s, m, look, bg),
+        ButtonStyle::Classic => draw_classic_buttons(s, p, m, look, ink, glass_light),
+        ButtonStyle::Modern => draw_pill_buttons(s, p, m, look, bg, ink, glass_light),
+        ButtonStyle::Dots => draw_dot_buttons(s, m, look, bg, glass_light),
     }
     match m.side {
         ButtonSide::Right => right -= m.buttons_span(look.buttons),
@@ -1644,31 +2122,84 @@ fn draw(s: &mut ShmSurface, text: Option<&mut TextEngine>, p: &Palette, m: &Metr
     s.draw_text(engine, x, baseline, right - pad, &shown, TITLE_FONT_LPX, m.scale, FontRole::UiRegular, title_ink);
 }
 
+fn blend_rect_rgba(s: &mut ShmSurface, rx: i32, ry: i32, rw: i32, rh: i32, col: (u8, u8, u8, u8)) {
+    if rw <= 0 || rh <= 0 || col.3 == 0 {
+        return;
+    }
+    let (sw, sh) = (s.width() as i32, s.height() as i32);
+    let x0 = rx.max(0);
+    let y0 = ry.max(0);
+    let x1 = (rx + rw).min(sw);
+    let y1 = (ry + rh).min(sh);
+    if x0 >= x1 || y0 >= y1 {
+        return;
+    }
+    let a = u32::from(col.3);
+    let ia = 255 - a;
+    let stride = sw as usize;
+    let buf = s.pixels_mut();
+    for y in y0..y1 {
+        let row = (y as usize) * stride;
+        for x in x0..x1 {
+            let o = (row + (x as usize)) * 4;
+            buf[o] = ((u32::from(col.2) * a + u32::from(buf[o]) * ia + 127) / 255) as u8;
+            buf[o + 1] = ((u32::from(col.1) * a + u32::from(buf[o + 1]) * ia + 127) / 255) as u8;
+            buf[o + 2] = ((u32::from(col.0) * a + u32::from(buf[o + 2]) * ia + 127) / 255) as u8;
+            buf[o + 3] = 255;
+        }
+    }
+}
+
 /// The classic buttons: full-height cells, sharp glyphs.
-fn draw_classic_buttons(s: &mut ShmSurface, p: &Palette, m: &Metrics, look: &TitleLook, ink: Rgb) {
+fn draw_classic_buttons(
+    s: &mut ShmSurface,
+    p: &Palette,
+    m: &Metrics,
+    look: &TitleLook,
+    ink: Rgb,
+    glass_light: Option<bool>,
+) {
     for (i, b) in look.buttons.list(m.side).enumerate() {
         let x = m.cell_x(i as i32, look.w);
         let (hot, down) = (look.hover == Some(b), look.pressed == Some(b));
-        let fill = match (b, hot, down) {
-            (Button::Close, true, true) => Some(CLOSE_PRESSED),
-            (Button::Close, true, false) => Some(CLOSE_HOVER),
-            (_, true, true) => Some(p.pressed),
-            (_, true, false) => Some(p.hover),
-            _ => None,
-        };
-        if let Some(c) = fill {
-            s.fill_rect(x, 0, m.button_w, look.h, c);
-        }
-        let glyph_ink = match (b, fill) {
-            (Button::Close, Some(_)) => (0xff, 0xff, 0xff),
-            (_, Some(f)) => {
-                if theme::contrast_ratio_rgb(p.text_active, f) >= 4.5 {
-                    p.text_active
-                } else {
-                    theme::contrast_ink(f)
-                }
+        let glyph_ink = if let Some(light) = glass_light {
+            let fill_rgba = match (b, hot, down) {
+                (Button::Close, true, true) => Some((CLOSE_PRESSED.0, CLOSE_PRESSED.1, CLOSE_PRESSED.2, 235)),
+                (Button::Close, true, false) => Some((CLOSE_HOVER.0, CLOSE_HOVER.1, CLOSE_HOVER.2, 215)),
+                (_, true, true) => Some(glass::glass_pressed_pill_rgba(light, p.accent)),
+                (_, true, false) => Some(glass::glass_hover_pill_rgba(light, p.accent)),
+                _ => None,
+            };
+            if let Some(c) = fill_rgba {
+                blend_rect_rgba(s, x, 0, m.button_w, look.h, c);
             }
-            _ => ink,
+            if b == Button::Close && fill_rgba.is_some() {
+                (0xff, 0xff, 0xff)
+            } else {
+                ink
+            }
+        } else {
+            let fill = match (b, hot, down) {
+                (Button::Close, true, true) => Some(CLOSE_PRESSED),
+                (Button::Close, true, false) => Some(CLOSE_HOVER),
+                (_, true, true) => Some(p.pressed),
+                (_, true, false) => Some(p.hover),
+                _ => None,
+            };
+            if let Some(c) = fill {
+                s.fill_rect(x, 0, m.button_w, look.h, c);
+            }
+            match (b, fill) {
+                (Button::Close, Some(_)) => (0xff, 0xff, 0xff),
+                (_, Some(f)) => {
+                    if theme::contrast_ratio_rgb(p.text_active, f) >= 4.5 {
+                        p.text_active
+                    } else {
+                        theme::contrast_ink(f)
+                    }
+                }
+                _ => ink,
+            }
         };
         draw_glyph(s, b, look.maximized, x, m, look.h, glyph_ink);
     }
@@ -1689,41 +2220,68 @@ pub fn pill_rect(m: &Metrics, index: i32, strip_w: i32, strip_h: i32) -> (i32, i
 }
 
 /// Modern pills: rounded hover / press fills inset from the edges, smooth glyphs.
-fn draw_pill_buttons(s: &mut ShmSurface, p: &Palette, m: &Metrics, look: &TitleLook, bg: Rgb, ink: Rgb) {
-    let light = is_light(bg);
+fn draw_pill_buttons(
+    s: &mut ShmSurface,
+    p: &Palette,
+    m: &Metrics,
+    look: &TitleLook,
+    bg: Rgb,
+    ink: Rgb,
+    glass_light: Option<bool>,
+) {
+    let light = glass_light.unwrap_or_else(|| is_light(bg));
     let hover = if light { PILL_HOVER_LIGHT } else { PILL_HOVER_DARK };
     let pressed = mix_rgb(hover, if light { (0, 0, 0) } else { (0xff, 0xff, 0xff) }, 0.12);
     let radius = PILL_RADIUS_LPX * m.scale;
     for (i, b) in look.buttons.list(m.side).enumerate() {
         let (x, y, w, h) = pill_rect(m, i as i32, look.w, look.h);
         let (hot, down) = (look.hover == Some(b), look.pressed == Some(b));
-        let fill = match (b, hot, down) {
-            (Button::Close, true, true) => Some(PILL_CLOSE_PRESSED),
-            (Button::Close, true, false) => Some(PILL_CLOSE_HOVER),
-            (_, true, true) => Some(pressed),
-            (_, true, false) => Some(hover),
-            _ => None,
-        };
-        if let Some(c) = fill {
-            let (cx, cy) = (x as f32 + w as f32 / 2.0, y as f32 + h as f32 / 2.0);
-            let (hw, hh) = (w as f32 / 2.0, h as f32 / 2.0);
-            paint_sdf(s, (x, y, w, h), c, |px, py| sdf_squircle(px - cx, py - cy, hw, hh, radius, CORNER_EXPONENT));
-        }
-        let glyph_ink = match (b, fill) {
-            (Button::Close, Some(_)) => (0xff, 0xff, 0xff),
-            (_, Some(f)) => {
-                if theme::contrast_ratio_rgb(p.text_active, f) >= 4.5 {
-                    p.text_active
-                } else {
-                    theme::contrast_ink(f)
-                }
+        let (cx, cy) = (x as f32 + w as f32 / 2.0, y as f32 + h as f32 / 2.0);
+        let (hw, hh) = (w as f32 / 2.0, h as f32 / 2.0);
+        let (glyph_ink, under) = if let Some(gl) = glass_light {
+            let fill_rgba = match (b, hot, down) {
+                (Button::Close, true, true) => Some((PILL_CLOSE_PRESSED.0, PILL_CLOSE_PRESSED.1, PILL_CLOSE_PRESSED.2, 235)),
+                (Button::Close, true, false) => Some((PILL_CLOSE_HOVER.0, PILL_CLOSE_HOVER.1, PILL_CLOSE_HOVER.2, 220)),
+                (_, true, true) => Some(glass::glass_pressed_pill_rgba(gl, p.accent)),
+                (_, true, false) => Some(glass::glass_hover_pill_rgba(gl, p.accent)),
+                _ => None,
+            };
+            if let Some(c) = fill_rgba {
+                paint_sdf_rgba(s, (x, y, w, h), c, |px, py| sdf_squircle(px - cx, py - cy, hw, hh, radius, CORNER_EXPONENT));
             }
-            _ => ink,
+            let gi = if b == Button::Close && fill_rgba.is_some() {
+                (0xff, 0xff, 0xff)
+            } else {
+                ink
+            };
+            (gi, bg)
+        } else {
+            let fill = match (b, hot, down) {
+                (Button::Close, true, true) => Some(PILL_CLOSE_PRESSED),
+                (Button::Close, true, false) => Some(PILL_CLOSE_HOVER),
+                (_, true, true) => Some(pressed),
+                (_, true, false) => Some(hover),
+                _ => None,
+            };
+            if let Some(c) = fill {
+                paint_sdf(s, (x, y, w, h), c, |px, py| sdf_squircle(px - cx, py - cy, hw, hh, radius, CORNER_EXPONENT));
+            }
+            let gi = match (b, fill) {
+                (Button::Close, Some(_)) => (0xff, 0xff, 0xff),
+                (_, Some(f)) => {
+                    if theme::contrast_ratio_rgb(p.text_active, f) >= 4.5 {
+                        p.text_active
+                    } else {
+                        theme::contrast_ink(f)
+                    }
+                }
+                _ => ink,
+            };
+            (gi, fill.unwrap_or(bg))
         };
-        let under = fill.unwrap_or(bg);
-        let cx = x as f32 + w as f32 / 2.0;
-        let cy = look.h as f32 / 2.0;
-        draw_smooth_glyph(s, b, look.maximized, (cx, cy), GLYPH_LPX * m.scale, m.scale, glyph_ink, under);
+        let gcx = x as f32 + w as f32 / 2.0;
+        let gcy = look.h as f32 / 2.0;
+        draw_smooth_glyph(s, b, look.maximized, (gcx, gcy), GLYPH_LPX * m.scale, m.scale, glyph_ink, under);
     }
 }
 
@@ -1747,12 +2305,17 @@ pub fn dot_color(b: Button, active: bool, group_hot: bool, bg: Rgb) -> Rgb {
 }
 
 /// Colour dots: crisp circles; the hovered one glows, glyphs show while the pointer is on the group.
-fn draw_dot_buttons(s: &mut ShmSurface, m: &Metrics, look: &TitleLook, bg: Rgb) {
+fn draw_dot_buttons(s: &mut ShmSurface, m: &Metrics, look: &TitleLook, bg: Rgb, glass_light: Option<bool>) {
     let group_hot = look.hover.is_some() || look.pressed.is_some();
+    let effective_bg = match glass_light {
+        Some(true) => (240, 244, 248),
+        Some(false) => (18, 22, 30),
+        None => bg,
+    };
     for (i, b) in look.buttons.list(m.side).enumerate() {
         let (cx, cy, r) = dot_circle(m, i as i32, look.w, look.h);
         let (hot, down) = (look.hover == Some(b), look.pressed == Some(b));
-        let base = dot_color(b, look.active, group_hot, bg);
+        let base = dot_color(b, look.active, group_hot, effective_bg);
         let fill = match (hot, down) {
             (_, true) => mix_rgb(base, (0, 0, 0), 0.18),
             (true, false) => mix_rgb(base, (0xff, 0xff, 0xff), 0.16),
@@ -1761,10 +2324,13 @@ fn draw_dot_buttons(s: &mut ShmSurface, m: &Metrics, look: &TitleLook, bg: Rgb) 
         let reach = (r + 3.0 * m.scale).ceil() as i32;
         let bounds = (cx as i32 - reach, cy as i32 - reach, 2 * reach + 1, 2 * reach + 1);
         if hot && !down {
-            // A soft halo of the dot colour just outside it.
-            let halo = mix_rgb(bg, base, 0.35);
             let glow = 2.0 * m.scale;
-            paint_sdf(s, bounds, halo, |px, py| sdf_circle(px, py, cx, cy, r + glow));
+            if glass_light.is_some() {
+                paint_sdf_rgba(s, bounds, (base.0, base.1, base.2, 90), |px, py| sdf_circle(px, py, cx, cy, r + glow));
+            } else {
+                let halo = mix_rgb(bg, base, 0.35);
+                paint_sdf(s, bounds, halo, |px, py| sdf_circle(px, py, cx, cy, r + glow));
+            }
         }
         paint_sdf(s, bounds, fill, |px, py| sdf_circle(px, py, cx, cy, r));
         if group_hot {
@@ -1840,35 +2406,49 @@ fn dist_segment(px: f32, py: f32, a: (f32, f32), b: (f32, f32)) -> f32 {
     ((px - a.0 - t * dx).powi(2) + (py - a.1 - t * dy).powi(2)).sqrt()
 }
 
-/// Blend `rgb` over the pixels of `bounds` by the coverage of the shape `sdf` describes (signed
-/// distance at a pixel centre, negative inside): fully inside pixels get exactly `rgb`, the one-pixel
-/// rim in between is blended, so curves stay smooth without going soft.
-fn paint_sdf(s: &mut ShmSurface, bounds: (i32, i32, i32, i32), rgb: Rgb, sdf: impl Fn(f32, f32) -> f32) {
+fn paint_sdf_rgba(
+    s: &mut ShmSurface,
+    bounds: (i32, i32, i32, i32),
+    rgba: (u8, u8, u8, u8),
+    sdf: impl Fn(f32, f32) -> f32,
+) {
+    if rgba.3 == 0 {
+        return;
+    }
     let (sw, sh) = (s.width() as i32, s.height() as i32);
     let (x0, y0) = (bounds.0.max(0), bounds.1.max(0));
     let (x1, y1) = ((bounds.0 + bounds.2).min(sw), (bounds.1 + bounds.3).min(sh));
     let stride = sw as usize;
     let buf = s.pixels_mut();
+    let max_a = f32::from(rgba.3) / 255.0;
     for y in y0..y1 {
         for x in x0..x1 {
-            let cov = aa_coverage(sdf(x as f32 + 0.5, y as f32 + 0.5));
-            if cov <= 0.0 {
+            let cov = aa_coverage(sdf(x as f32 + 0.5, y as f32 + 0.5)) * max_a;
+            if cov <= 0.002 {
                 continue;
             }
             let o = (y as usize * stride + x as usize) * 4;
             let mix = |dst: u8, src: u8| (f32::from(dst) + (f32::from(src) - f32::from(dst)) * cov).round() as u8;
-            buf[o] = mix(buf[o], rgb.2);
-            buf[o + 1] = mix(buf[o + 1], rgb.1);
-            buf[o + 2] = mix(buf[o + 2], rgb.0);
+            buf[o] = mix(buf[o], rgba.2);
+            buf[o + 1] = mix(buf[o + 1], rgba.1);
+            buf[o + 2] = mix(buf[o + 2], rgba.0);
             buf[o + 3] = 255;
         }
     }
 }
 
+/// Blend `rgb` over the pixels of `bounds` by the coverage of the shape `sdf` describes (signed
+/// distance at a pixel centre, negative inside): fully inside pixels get exactly `rgb`, the one-pixel
+/// rim in between is blended, so curves stay smooth without going soft.
+fn paint_sdf(s: &mut ShmSurface, bounds: (i32, i32, i32, i32), rgb: Rgb, sdf: impl Fn(f32, f32) -> f32) {
+    paint_sdf_rgba(s, bounds, (rgb.0, rgb.1, rgb.2, 255), sdf);
+}
+
 /// Smooth glyph of `size` px centred on `c`: a dash, a rounded square (two for restore) or a cross.
-/// `under` is the colour below, used to hide the back square of the restore glyph.
+/// `under` is kept for API compatibility; restore occlusion uses pure SDF clipping so glass backgrounds
+/// stay 100% transparent inside the front square.
 #[allow(clippy::too_many_arguments)]
-fn draw_smooth_glyph(s: &mut ShmSurface, b: Button, restore: bool, c: (f32, f32), size: f32, scale: f32, ink: Rgb, under: Rgb) {
+fn draw_smooth_glyph(s: &mut ShmSurface, b: Button, restore: bool, c: (f32, f32), size: f32, scale: f32, ink: Rgb, _under: Rgb) {
     let t = (1.0 * scale).max(1.0);
     let half = size / 2.0;
     let reach = (half + t + 2.0).ceil() as i32;
@@ -1883,11 +2463,14 @@ fn draw_smooth_glyph(s: &mut ShmSurface, b: Button, restore: bool, c: (f32, f32)
             let off = 2.0 * scale;
             let side = size - off;
             let hs = side / 2.0;
-            // Back square top-right, front square bottom-left over it.
+            // Back square top-right occluded cleanly against front square interior, front square over it.
             let (bx, by) = (c.0 - half + off + hs, c.1 - half + hs);
             let (fx, fy) = (c.0 - half + hs, c.1 - half + off + hs);
-            paint_sdf(s, bounds, ink, |x, y| sdf_round_rect(x - bx, y - by, hs, hs, r).abs() - t / 2.0);
-            paint_sdf(s, bounds, under, |x, y| sdf_round_rect(x - fx, y - fy, hs, hs, r) + t / 2.0);
+            paint_sdf(s, bounds, ink, |x, y| {
+                let back = sdf_round_rect(x - bx, y - by, hs, hs, r).abs() - t / 2.0;
+                let front_mask = sdf_round_rect(x - fx, y - fy, hs, hs, r) + t / 2.0;
+                back.max(-front_mask)
+            });
             paint_sdf(s, bounds, ink, |x, y| sdf_round_rect(x - fx, y - fy, hs, hs, r).abs() - t / 2.0);
         }
         Button::Maximize => {
@@ -1954,6 +2537,7 @@ mod tests {
             w, h: 60, text: "Window title — Вікно".into(), active: true, hung: false, maximized: false,
             buttons: ALL, hover: None, pressed: None, icon: None,
             side: ButtonSide::Right, style: ButtonStyle::Classic, align: TitleAlign::Left, scale_pct: 200,
+            glass: None,
         }
     }
 
@@ -3100,5 +3684,221 @@ mod tests {
             let a_left = nfua_ui::math_ui::t91_shadow_alpha(-2.5, seam_y_left, 800.0, 600.0, r_ssd, scale, true, 1.0);
             assert!((a_top - a_left).abs() < 0.03, "scale {scale}: T/L seam jump {a_top} vs {a_left}");
         }
+    }
+
+    #[test]
+    fn glass_titlebar_reflects_screen_aligned_gradient_shifts_on_move_and_distinguishes_focus() {
+        use nfua_common_rs::glass::{WallpaperBlurPublisher, WALLPAPER_BLUR_FLAG_LIVE};
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!("nfua-wm-glass-unit-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let shm_path = dir.join("wallpaper-blur.shm");
+
+        // Publish a vivid cyan -> emerald -> violet horizontal gradient (1920x1080).
+        let (sw, sh) = (1920u32, 1080u32);
+        let mut wall = vec![0u8; (sw * sh * 4) as usize];
+        for y in 0..sh {
+            for x in 0..sw {
+                let t = x as f32 / (sw - 1) as f32;
+                let (r, g, b) = if t < 0.5 {
+                    let u = t * 2.0;
+                    ((10.0 * (1.0 - u) + 20.0 * u) as u8, (210.0 * (1.0 - u) + 240.0 * u) as u8, (255.0 * (1.0 - u) + 120.0 * u) as u8)
+                } else {
+                    let u = (t - 0.5) * 2.0;
+                    ((20.0 * (1.0 - u) + 185.0 * u) as u8, (240.0 * (1.0 - u) + 50.0 * u) as u8, (120.0 * (1.0 - u) + 240.0 * u) as u8)
+                };
+                let o = ((y * sw + x) * 4) as usize;
+                wall[o] = b;
+                wall[o + 1] = g;
+                wall[o + 2] = r;
+                wall[o + 3] = 255;
+            }
+        }
+        let mut pub_shm = WallpaperBlurPublisher::at_path(shm_path.clone());
+        pub_shm
+            .publish_full(&wall, sw, sh, GlassStrength::Balanced, WALLPAPER_BLUR_FLAG_LIVE)
+            .unwrap();
+
+        let m = m2().with_style(ButtonStyle::Modern).with_look(ButtonSide::Right, 10);
+        let p = Palette::DARK;
+        let tw = 800i32;
+        let th = 60i32;
+
+        let mut reader = WallpaperBlurReader::at_path(shm_path);
+        let mut missing_reader = WallpaperBlurReader::at_path(dir.join("missing.shm"));
+
+        let render_case = |rd: &mut WallpaperBlurReader, sx: i32, sy: i32, active: bool| -> (bool, ShmSurface) {
+            let mut surf = ShmSurface::new_offscreen(tw as u32, th as u32);
+            let mut scratch = ShmSurface::new_offscreen(tw as u32, th as u32);
+            let lk = TitleLook {
+                active,
+                style: ButtonStyle::Modern,
+                glass: Some(TitleGlassKey {
+                    screen_x: sx,
+                    screen_y: sy,
+                    blur_seq: 1,
+                    strength: GlassStrength::Balanced.as_u32() as u8,
+                    corner_r_milli: 20_000,
+                    border_px: 2,
+                    g2: true,
+                    light: false,
+                }),
+                ..look(tw)
+            };
+            let ok = draw_glass(&mut surf, &mut scratch, rd, None, &p, &m, &lk, lk.glass.unwrap());
+            (ok, surf)
+        };
+
+        // Missing SHM returns false cleanly (graceful fallback).
+        let (ok_missing, _) = render_case(&mut missing_reader, 100, 120, true);
+        assert!(!ok_missing, "missing wallpaper-blur.shm must fall back cleanly");
+
+        // Active window at x=80 (cyan side) -> right edge at x=880 (emerald side).
+        let (ok_a, active_left) = render_case(&mut reader, 80, 120, true);
+        assert!(ok_a);
+        let p_left = at(&active_left, 60, th / 2);
+        let p_mid_right = at(&active_left, 560, th / 2);
+        assert!(
+            p_left.2 as i32 - p_mid_right.2 as i32 >= 8,
+            "left {p_left:?} should carry more blue than right {p_mid_right:?}"
+        );
+        assert!(
+            p_mid_right.1 as i32 - p_left.1 as i32 >= 3 || p_left.2 != p_mid_right.2,
+            "titlebar must reflect backdrop gradient: left={p_left:?} right={p_mid_right:?}"
+        );
+
+        // Top 1px Fresnel specular highlight makes row 0 brighter than row 3 below it.
+        let top_px = at(&active_left, tw / 2, 0);
+        let below_px = at(&active_left, tw / 2, 3);
+        assert!(
+            top_px.0 > below_px.0 && top_px.1 > below_px.1 && top_px.2 > below_px.2,
+            "top 1px Fresnel specular highlight {top_px:?} must brighten over {below_px:?}"
+        );
+
+        // Inactive window at the exact same screen coordinates is dimmer/calmer while remaining glassy.
+        let (ok_i, inactive_left) = render_case(&mut reader, 80, 120, false);
+        assert!(ok_i);
+        let i_left = at(&inactive_left, 60, th / 2);
+        let i_mid_right = at(&inactive_left, 560, th / 2);
+        assert_ne!(i_left, i_mid_right, "inactive glass titlebar must still carry backdrop gradient");
+        assert!(
+            p_left.2 > i_left.2,
+            "focused cyan glow {p_left:?} must be stronger/more vibrant than unfocused {i_left:?}"
+        );
+
+        // Moving horizontally to x=1060 shifts into the emerald -> violet region (higher red, lower cyan).
+        let (ok_m, active_moved) = render_case(&mut reader, 1060, 120, true);
+        assert!(ok_m);
+        let m_right = at(&active_moved, 560, th / 2);
+        assert!(
+            m_right.0 as i32 > p_mid_right.0 as i32 + 12,
+            "moving right into violet region must increase red: old={p_mid_right:?} moved={m_right:?}"
+        );
+
+        drop(pub_shm);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn glass_top_corner_patch_bottom_row_matches_straight_edge_without_fresnel_step() {
+        use nfua_common_rs::glass::{WallpaperBlurPublisher, WALLPAPER_BLUR_FLAG_LIVE};
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!("nfua-wm-glass-seam-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let shm_path = dir.join("wallpaper-blur.shm");
+
+        // Rich dark backdrop so any baked top-row Fresnel white glaze creates a large LSB jump.
+        let (sw, sh) = (1920u32, 1080u32);
+        let mut wall = vec![0u8; (sw * sh * 4) as usize];
+        for px in wall.as_chunks_mut::<4>().0 {
+            px[0] = 52;
+            px[1] = 28;
+            px[2] = 18;
+            px[3] = 255;
+        }
+        let mut pub_shm = WallpaperBlurPublisher::at_path(shm_path.clone());
+        pub_shm
+            .publish_full(&wall, sw, sh, GlassStrength::Balanced, WALLPAPER_BLUR_FLAG_LIVE)
+            .unwrap();
+
+        let m = m2().with_style(ButtonStyle::Modern).with_look_f(ButtonSide::Right, 23.6);
+        let border = m.border;
+        let rf = 23.6 * 2.0;
+        let patch = corner_patch_side_for_f(rf, true);
+        let outer = Rect::new(200, 140, 900, 620);
+        let tw = outer.w - 2 * border;
+        let th = patch + 20;
+
+        let mut reader = WallpaperBlurReader::at_path(shm_path);
+        let mut probe = ShmSurface::new_offscreen(1, 3);
+
+        for (light, p) in [(false, Palette::DARK), (true, Palette::LIGHT)] {
+            for active in [true, false] {
+                let tops = sample_glass_top_interiors_with(
+                    &mut reader,
+                    &mut probe,
+                    outer,
+                    border,
+                    active,
+                    light,
+                    GlassStrength::Balanced,
+                )
+                .expect("sample glass top interiors");
+
+                let mut surf = ShmSurface::new_offscreen(tw as u32, th as u32);
+                let mut scratch = ShmSurface::new_offscreen(tw as u32, th as u32);
+                let lk = TitleLook {
+                    h: th,
+                    active,
+                    style: ButtonStyle::Modern,
+                    glass: Some(TitleGlassKey {
+                        screen_x: outer.x + border,
+                        screen_y: outer.y + border,
+                        blur_seq: 1,
+                        strength: GlassStrength::Balanced.as_u32() as u8,
+                        corner_r_milli: (rf * 1000.0).round() as i32,
+                        border_px: border,
+                        g2: true,
+                        light,
+                    }),
+                    ..look(tw)
+                };
+                assert!(draw_glass(&mut surf, &mut scratch, &mut reader, None, &p, &m, &lk, lk.glass.unwrap()));
+
+                let backdrop = vec![(0u8, 0u8, 0u8); (patch * patch) as usize];
+                let corner_bgra = render_aa_corner_bgra_for_f(
+                    Corner::TopLeft,
+                    rf,
+                    patch,
+                    border,
+                    &backdrop,
+                    p.border(active),
+                    tops[0],
+                    false,
+                    None,
+                    true,
+                );
+                let idx = (((patch - 1) * patch + border) * 4) as usize;
+                let corner_px = (corner_bgra[idx + 2], corner_bgra[idx + 1], corner_bgra[idx]);
+                let straight_px = at(&surf, 0, patch - border);
+                let diff = (corner_px.0 as i32 - straight_px.0 as i32)
+                    .abs()
+                    .max((corner_px.1 as i32 - straight_px.1 as i32).abs())
+                    .max((corner_px.2 as i32 - straight_px.2 as i32).abs());
+                assert!(
+                    diff <= 1,
+                    "light={light} active={active}: bottom row corner ({corner_px:?}) vs straight edge ({straight_px:?}) jumped by {diff} LSB"
+                );
+            }
+        }
+
+        drop(pub_shm);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

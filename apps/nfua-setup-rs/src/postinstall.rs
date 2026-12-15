@@ -280,21 +280,54 @@ pub fn scale_json(scale: f64) -> String {
     serde_json::to_string_pretty(&serde_json::json!({ "scale": scale })).unwrap_or_default() + "\n"
 }
 
-/// `~/.config/nfua/shell/theme.json` (only the keys that were chosen).
+/// `~/.config/nfua/shell/theme.json` for a new user's OOBE choice (NFUA Obsidian + Glass
+/// when Dark + Modern is chosen; `None` when both `theme` and `ui_style` are empty).
 pub fn theme_json(o: &crate::plan::OobeConfig) -> Option<String> {
     if o.theme.is_empty() && o.ui_style.is_empty() {
         return None;
     }
-    let mut m = serde_json::Map::new();
-    m.insert("accent".into(), DEFAULT_ACCENT.into());
-    if !o.theme.is_empty() {
-        m.insert("apps".into(), o.theme.clone().into());
-        m.insert("shell".into(), o.theme.clone().into());
-    }
-    if !o.ui_style.is_empty() {
-        m.insert("ui_style".into(), o.ui_style.clone().into());
+    let mut m = if o.theme == "dark" && o.ui_style == "modern" {
+        nfua_common_rs::themes_gallery::fresh_install_theme_json_map()
+    } else {
+        let mut map = serde_json::Map::new();
+        map.insert("accent".into(), DEFAULT_ACCENT.into());
+        if !o.theme.is_empty() {
+            map.insert("apps".into(), o.theme.clone().into());
+            map.insert("shell".into(), o.theme.clone().into());
+        }
+        if !o.ui_style.is_empty() {
+            map.insert("ui_style".into(), o.ui_style.clone().into());
+        }
+        if o.ui_style == "modern" {
+            map.insert("glass_enabled".into(), true.into());
+            map.insert("glass_strength".into(), "balanced".into());
+            map.insert("glass_live_wallpaper".into(), "live_144hz".into());
+        }
+        map.insert("window_shadows".into(), false.into());
+        map
+    };
+    if m.get("window_shadows").is_none() {
+        m.insert("window_shadows".into(), false.into());
     }
     Some(serde_json::to_string_pretty(&serde_json::Value::Object(m)).unwrap_or_default() + "\n")
+}
+
+/// `~/.config/nfua/desktop/config.json` (static Crimson Chevron 4K, 0 idle wakeups).
+pub fn desktop_config_json() -> String {
+    let m = nfua_common_rs::themes_gallery::fresh_install_desktop_json_map();
+    serde_json::to_string_pretty(&serde_json::Value::Object(m)).unwrap_or_default() + "\n"
+}
+
+/// `~/.config/nfua/taskbar/config.json` matching `nfua-obsidian` and the chosen OOBE look.
+pub fn taskbar_config_json(o: &crate::plan::OobeConfig) -> String {
+    let mut m = nfua_common_rs::themes_gallery::fresh_install_taskbar_json_map();
+    if o.ui_style == "classic" {
+        m.insert("style".into(), "classic".into());
+    }
+    if o.theme == "light" {
+        m.remove("colors");
+    }
+    serde_json::to_string_pretty(&serde_json::Value::Object(m)).unwrap_or_default() + "\n"
 }
 
 /// `~/.config/nfua/settings/display-mode.json` in the format of `nfua-settings` (backend
@@ -412,6 +445,8 @@ pub fn user_home_files(plan: &InstallPlan) -> Vec<(String, String)> {
     }
     if let Some(t) = theme_json(&plan.oobe) {
         out.push((".config/nfua/shell/theme.json".into(), t));
+        out.push((".config/nfua/desktop/config.json".into(), desktop_config_json()));
+        out.push((".config/nfua/taskbar/config.json".into(), taskbar_config_json(&plan.oobe)));
     }
     if let Some(d) = display_mode_json(&plan.oobe) {
         out.push((".config/nfua/settings/display-mode.json".into(), d));
@@ -1604,6 +1639,37 @@ mod tests {
         assert!(!files.iter().any(|f| f.0.contains("display-mode")));
         let t: serde_json::Value = serde_json::from_str(&files.iter().find(|f| f.0.ends_with("theme.json")).unwrap().1).unwrap();
         assert!(t.get("apps").is_none() && t["ui_style"] == "modern");
+
+        p.oobe.theme = "dark".into();
+        p.oobe.ui_style = "modern".into();
+        let files = user_home_files(&p);
+        let get_obs = |n: &str| -> serde_json::Value {
+            serde_json::from_str(&files.iter().find(|f| f.0.ends_with(n)).unwrap_or_else(|| panic!("no {n}")).1).unwrap()
+        };
+        let th = get_obs("shell/theme.json");
+        assert_eq!(th["active_preset"], "nfua-obsidian");
+        assert_eq!(th["apps"], "dark");
+        assert_eq!(th["shell"], "dark");
+        assert_eq!(th["ui_style"], "modern");
+        assert_eq!(th["modern_palette"], "oled_obsidian");
+        assert_eq!(th["accent"], "#0078d7");
+        assert_eq!(th["glass_enabled"], true);
+        assert_eq!(th["glass_strength"], "balanced");
+        assert_eq!(th["glass_live_wallpaper"], "live_144hz");
+        assert_eq!(th["window_shadows"], false);
+        let dk = get_obs("desktop/config.json");
+        assert_eq!(dk["wallpaper"]["mode"], "picture");
+        assert!(dk["wallpaper"]["image"].as_str().is_some_and(|s| s.contains("nfua-crimson-chevron-4k")));
+        assert_eq!(dk["wallpaper"]["live"], "off");
+        assert_eq!(dk["wallpaper_hue_shift"], "off");
+        let tb = get_obs("taskbar/config.json");
+        assert_eq!(tb["style"], "modern");
+        assert_eq!(tb["alignment"], "center");
+        assert_eq!(tb["size"], "large");
+        assert_eq!(tb["tasks"]["indicator"], "classic");
+        assert_eq!(tb["colors"]["background"], "#101826");
+        assert_eq!(tb["colors"]["text"], "#f0f4fa");
+
         assert_eq!(passwd_ids("root:x:0:0::/root:/bin/bash\nanna:x:1000:1001:Anna:/home/anna:/bin/bash\n", "anna"), Some((1000, 1001)));
         assert_eq!(passwd_ids("annab:x:1:1::/:/bin/sh\n", "anna"), None);
     }

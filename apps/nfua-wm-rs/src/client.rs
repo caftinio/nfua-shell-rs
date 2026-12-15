@@ -278,6 +278,16 @@ pub struct Client {
     pub counters: Vec<u32>,
     /// `_NET_WM_BYPASS_COMPOSITOR` asks for direct drawing.
     pub bypass: bool,
+    /// Client->WM `_NFUA_WINDOW_SHAPE` opt-in (`[radius_milli_px, shadow_enable, g2_enable]`).
+    pub window_shape: Option<WindowShapeHint>,
+    /// Client->WM `_NFUA_NO_WM_SHADOW` (`!= 0` disables WM shadow strips).
+    pub no_wm_shadow: bool,
+    /// Client-provided `_NFUA_CSD_RADIUS` (preserved across WM echoes).
+    pub client_csd_radius: Option<u32>,
+    /// Last `_NFUA_CSD_RADIUS` value echoed by the WM (`None` if never written).
+    pub echoed_csd_radius: Option<u32>,
+    /// Most recent `_NFUA_CSD_RADIUS` value written by the WM (to ignore our own echo).
+    pub last_written_csd_radius: Option<u32>,
     /// Set while the client is drawn off-screen.
     pub redirect: Option<Redirect>,
     /// `_NET_WM_ICON` at title bar size.
@@ -381,6 +391,25 @@ pub struct AaCornerCache {
     pub interiors_sampled: bool,
 }
 
+/// Client->WM `_NFUA_WINDOW_SHAPE` (`CARDINAL[3]`) opt-in parameters.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct WindowShapeHint {
+    pub radius_milli_px: u32,
+    pub shadow_enable: bool,
+    pub g2_enable: bool,
+}
+
+impl WindowShapeHint {
+    pub fn from_cardinals(v: &[u32]) -> Option<Self> {
+        let &r = v.first()?;
+        Some(Self {
+            radius_milli_px: r,
+            shadow_enable: v.get(1).copied().unwrap_or(0) != 0,
+            g2_enable: v.get(2).copied().unwrap_or(0) != 0,
+        })
+    }
+}
+
 /// Rounded-corner state of a frame.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Rounding {
@@ -391,6 +420,8 @@ pub struct Rounding {
     pub applied: Option<(i32, i32, i32)>,
     /// Exact radius in milli-px (`(r_f * 1000.0).round()`) when `applied` is `Some`.
     pub r_milli: i32,
+    /// Whether Bezier+arc `G²` (`1.528665 * R`) corner geometry is active.
+    pub g2: bool,
     /// Physical border width last applied to the corner pieces.
     pub border: i32,
     /// Active corner rendering phase.
@@ -407,6 +438,7 @@ pub struct ShadowKey {
     pub inset_t: i32,
     pub inset_b: i32,
     pub r_milli: i32,
+    pub g2: bool,
     pub active: bool,
     pub scale_pct: u16,
 }
@@ -603,6 +635,23 @@ impl Ewmh {
         self.get32(win, self.atoms._NET_WM_BYPASS_COMPOSITOR, AtomEnum::CARDINAL, 1) == [1]
     }
 
+    pub fn read_window_shape(&self, win: Window) -> Option<WindowShapeHint> {
+        let v = self.get32(win, self.atoms._NFUA_WINDOW_SHAPE, AtomEnum::CARDINAL, 3);
+        WindowShapeHint::from_cardinals(&v)
+    }
+
+    pub fn read_no_wm_shadow(&self, win: Window) -> bool {
+        self.get32(win, self.atoms._NFUA_NO_WM_SHADOW, AtomEnum::CARDINAL, 1)
+            .first()
+            .is_some_and(|&v| v != 0)
+    }
+
+    pub fn read_csd_radius(&self, win: Window) -> Option<u32> {
+        self.get32(win, self.atoms._NFUA_CSD_RADIUS, AtomEnum::CARDINAL, 1)
+            .first()
+            .copied()
+    }
+
     pub fn read_pid(&self, win: Window) -> u32 {
         self.get32(win, self.atoms._NET_WM_PID, AtomEnum::CARDINAL, 1)
             .first()
@@ -686,6 +735,9 @@ impl Ewmh {
         let wm_name_c = c.get_property(false, win, AtomEnum::WM_NAME, AtomEnum::ANY, 0, 1024).ok();
         let counters_c = c.get_property(false, win, a._NET_WM_SYNC_REQUEST_COUNTER, AtomEnum::CARDINAL, 0, 2).ok();
         let bypass_c = c.get_property(false, win, a._NET_WM_BYPASS_COMPOSITOR, AtomEnum::CARDINAL, 0, 1).ok();
+        let window_shape_c = c.get_property(false, win, a._NFUA_WINDOW_SHAPE, AtomEnum::CARDINAL, 0, 3).ok();
+        let no_wm_shadow_c = c.get_property(false, win, a._NFUA_NO_WM_SHADOW, AtomEnum::CARDINAL, 0, 1).ok();
+        let csd_radius_c = c.get_property(false, win, a._NFUA_CSD_RADIUS, AtomEnum::CARDINAL, 0, 1).ok();
         let pid_c = c.get_property(false, win, a._NET_WM_PID, AtomEnum::CARDINAL, 0, 1).ok();
         let strut_p_c = c.get_property(false, win, a._NET_WM_STRUT_PARTIAL, AtomEnum::CARDINAL, 0, 12).ok();
         let strut_c = c.get_property(false, win, a._NET_WM_STRUT, AtomEnum::CARDINAL, 0, 4).ok();
@@ -760,6 +812,9 @@ impl Ewmh {
         };
         let counters = prop32(counters_c);
         let bypass = prop32(bypass_c) == [1];
+        let window_shape = WindowShapeHint::from_cardinals(&prop32(window_shape_c));
+        let no_wm_shadow = prop32(no_wm_shadow_c).first().is_some_and(|&v| v != 0);
+        let csd_radius = prop32(csd_radius_c).first().copied();
         let pid = prop32(pid_c).first().copied().unwrap_or(0);
         let sp = prop32(strut_p_c);
         let s4 = prop32(strut_c);
@@ -784,6 +839,9 @@ impl Ewmh {
             name,
             counters,
             bypass,
+            window_shape,
+            no_wm_shadow,
+            csd_radius,
             pid,
             strut,
         }
@@ -809,6 +867,9 @@ pub struct ManageProps {
     pub name: String,
     pub counters: Vec<u32>,
     pub bypass: bool,
+    pub window_shape: Option<WindowShapeHint>,
+    pub no_wm_shadow: bool,
+    pub csd_radius: Option<u32>,
     pub pid: u32,
     pub strut: Option<Strut>,
 }

@@ -436,6 +436,8 @@ impl Wm {
                     self.x
                         .set_cardinals(self.x.root, self.x.atoms._NFUA_FULLSCREEN_ACTIVE, &[expected]);
                 }
+            } else if e.atom == self.x.atoms._NFUA_WALLPAPER_BLUR_SEQ {
+                self.on_wallpaper_blur_seq();
             }
             return;
         }
@@ -476,6 +478,15 @@ impl Wm {
             store!(bypass = self.x.read_bypass(win));
             self.recheck.insert(win);
             self.on_client_bypass_changed(win);
+        } else if prop == a._NFUA_WINDOW_SHAPE {
+            let next = self.x.read_window_shape(win);
+            self.on_client_window_shape_changed(win, next);
+        } else if prop == a._NFUA_NO_WM_SHADOW {
+            let next = self.x.read_no_wm_shadow(win);
+            self.on_client_no_wm_shadow_changed(win, next);
+        } else if prop == a._NFUA_CSD_RADIUS {
+            let next = self.x.read_csd_radius(win);
+            self.on_client_csd_radius_changed(win, next);
         } else if is(AtomEnum::WM_HINTS) {
             let (wm_input, urgent, _) = self.x.read_wm_hints(win);
             store!(input = wm_input);

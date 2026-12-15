@@ -580,6 +580,184 @@ pub fn build_classic_palette_with_tokens(
     pal
 }
 
+fn cap_center_y(
+    engine: &mut Option<TextEngine>,
+    box_y: i32,
+    box_h: i32,
+    logical_px: f32,
+    scale: f32,
+) -> f32 {
+    if let Some(ref mut e) = *engine {
+        let baseline = e.optical_baseline_y(box_y, box_h, logical_px, scale, FontRole::UiRegular);
+        let cap_h = e.cap_height_phys(logical_px, scale, FontRole::UiRegular);
+        baseline as f32 - cap_h as f32 * 0.5
+    } else {
+        box_y as f32 + box_h as f32 * 0.5
+    }
+}
+
+/// Pixel-snapped layout geometry for the Classic / Modern-Soft 2-column Start Menu left pane.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ClassicLeftLayout {
+    pub modern_soft: bool,
+    pub col_div_x: i32,
+    pub left_w_log: i32,
+    pub right_w_log: i32,
+    pub rx_log: i32,
+    pub bottom_y_log: i32,
+    pub lp_x: i32,
+    pub lp_y: i32,
+    pub lp_w: i32,
+    pub lp_h: i32,
+    pub rail_x0: i32,
+    pub rail_x1: i32,
+    pub rail_w: i32,
+    pub list_x: i32,
+    pub list_y: i32,
+    pub list_w: i32,
+    pub list_bottom: i32,
+    pub icon_inset_from_pill: i32,
+    pub child_icon_inset_from_pill: i32,
+    pub sep_above_y: i32,
+    pub allp_y: i32,
+    pub allp_h: i32,
+    pub sep_below_y: i32,
+    pub allp_tri_x: i32,
+    pub allp_tri_size: f32,
+    pub allp_text_x: i32,
+    pub sb_x0: i32,
+    pub sb_y0: i32,
+    pub sb_w: i32,
+    pub sb_h: i32,
+    pub pwr_y: i32,
+}
+
+pub fn compute_classic_left_layout(
+    h: i32,
+    cfg: &MenuSettings,
+    scale: f32,
+    ui_style: UiStyle,
+) -> ClassicLeftLayout {
+    let modern_soft = ui_style.is_modern();
+    let p = |v: i32| (v as f32 * scale).round() as i32;
+    let h_log = (h as f32 / scale).round() as i32;
+    let dh_log = h_log - 443;
+    let right_w_log = cfg.right_width;
+    let left_w_log = (cfg.width - right_w_log - 6).max(200);
+    let rx_log = 4 + left_w_log + 1;
+    let col_div_x = p(rx_log - 1);
+
+    let lp_x = p(4);
+    let lp_y = p(4);
+    let lp_w = p(left_w_log);
+    let lp_h = p(436 + dh_log).min(h - p(7));
+    let allp_h_log = cfg.row_height;
+    let allp_h = p(allp_h_log);
+
+    if modern_soft {
+        let rail_x0 = p(12);
+        let rail_x1 = col_div_x - p(12);
+        let rail_w = (rail_x1 - rail_x0).max(40);
+        let sb_h = p(28).max(20);
+        let bottom_y_log = h_log - 40;
+        let sb_y0 = p(bottom_y_log);
+        let sep_below_y = sb_y0 - p(8);
+        let allp_y = sep_below_y - p(3) - allp_h;
+        let sep_above_y = allp_y - p(3);
+        let list_bottom = sep_above_y - p(4);
+        let allp_tri_size = 4.5 * scale;
+        let allp_tri_x = rail_x0 + p(14);
+        let allp_text_x = allp_tri_x + allp_tri_size.round() as i32 + p(10);
+        ClassicLeftLayout {
+            modern_soft,
+            col_div_x,
+            left_w_log,
+            right_w_log,
+            rx_log,
+            bottom_y_log,
+            lp_x,
+            lp_y,
+            lp_w,
+            lp_h,
+            rail_x0,
+            rail_x1,
+            rail_w,
+            list_x: rail_x0,
+            list_y: p(12),
+            list_w: rail_w,
+            list_bottom,
+            icon_inset_from_pill: p(10),
+            child_icon_inset_from_pill: p(24),
+            sep_above_y,
+            allp_y,
+            allp_h,
+            sep_below_y,
+            allp_tri_x,
+            allp_tri_size,
+            allp_text_x,
+            sb_x0: rail_x0,
+            sb_y0,
+            sb_w: rail_w,
+            sb_h,
+            pwr_y: sb_y0,
+        }
+    } else {
+        let list_x = p(5);
+        let list_y = p(5);
+        let list_w = p(left_w_log - 2);
+        let list_h_log = (356 + dh_log - (allp_h_log - 30)).max(120);
+        let allp_y_log = 5 + list_h_log + 1;
+        let allp_y = p(allp_y_log);
+        let sep_above_y = allp_y - 1;
+        let sep_below_y = p(allp_y_log + allp_h_log);
+        let list_bottom = allp_y - 2;
+        let bottom_y_log = 405 + dh_log;
+        let rail_x0 = list_x + p(4);
+        let rail_w = (list_w - p(9)).max(40);
+        let rail_x1 = rail_x0 + rail_w;
+        let allp_tri_size = 4.5 * scale;
+        let allp_tri_x = list_x + p(11);
+        let allp_text_x = allp_tri_x + allp_tri_size.round() as i32 + p(9);
+        let sb_x0 = p(10) + 1;
+        let sb_y0 = p(bottom_y_log) + 1;
+        let sb_w = (p(left_w_log - 2) + 1 - sb_x0).max(40);
+        let sb_h = (p(bottom_y_log + 28) - sb_y0).max(20);
+        ClassicLeftLayout {
+            modern_soft,
+            col_div_x,
+            left_w_log,
+            right_w_log,
+            rx_log,
+            bottom_y_log,
+            lp_x,
+            lp_y,
+            lp_w,
+            lp_h,
+            rail_x0,
+            rail_x1,
+            rail_w,
+            list_x,
+            list_y,
+            list_w,
+            list_bottom,
+            icon_inset_from_pill: p(4),
+            child_icon_inset_from_pill: p(20),
+            sep_above_y,
+            allp_y,
+            allp_h,
+            sep_below_y,
+            allp_tri_x,
+            allp_tri_size,
+            allp_text_x,
+            sb_x0,
+            sb_y0,
+            sb_w,
+            sb_h,
+            pwr_y: p(bottom_y_log + 1),
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn draw_left_row_state(
     surface: &mut ShmSurface,
@@ -602,8 +780,8 @@ fn draw_left_row_state(
         return;
     }
     let p = |v: i32| (v as f32 * scale).round() as i32;
-    let hx = x + p(5);
-    let hw = (w - p(10)).max(4);
+    let hx = x;
+    let hw = w.max(4);
     let hy = y + p(1);
     let hh = (h - p(2)).max(4);
     let r = ModernTokens::radius_px(7, hw, hh, scale);
@@ -650,11 +828,26 @@ fn draw_left_pressed(surface: &mut ShmSurface, x: i32, y: i32, w: i32, h: i32, p
     }
 }
 
-fn draw_left_drag_source(surface: &mut ShmSurface, x: i32, y: i32, w: i32, h: i32, pal: &ClassicPalette, _scale: f32) {
+fn draw_left_drag_source(
+    surface: &mut ShmSurface,
+    rect: [i32; 4],
+    pal: &ClassicPalette,
+    scale: f32,
+    modern_soft: bool,
+) {
+    let [x, y, w, h] = rect;
     let fill = blend_rgb(pal.left_bg, pal.left_sel, 0.55);
     let bdr = blend_rgb(pal.left_bg, pal.dragline, 0.65);
-    surface.fill_rect(x, y, w, h, fill);
-    surface.stroke_rect(x, y, w, h, 1, bdr);
+    if modern_soft {
+        let p = |v: i32| (v as f32 * scale).round() as i32;
+        let hy = y + p(1);
+        let hh = (h - p(2)).max(4);
+        let r = ModernTokens::radius_px(7, w.max(4), hh, scale);
+        draw_rounded_rect(surface, x, hy, w.max(4), hh, r as f32, fill, Some((bdr, 1.0)));
+    } else {
+        surface.fill_rect(x, y, w, h, fill);
+        surface.stroke_rect(x, y, w, h, 1, bdr);
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -843,38 +1036,28 @@ pub fn paint_classic_with_glass(
     out_scrollbar: &mut Option<VScrollbar>,
     glass_bg: Option<&PopupGlassCache>,
 ) {
-    let modern_soft = ui_style.is_modern();
-    let is_light_shell = theme_mode == ThemeMode::Light;
-    let pal = build_classic_palette_with_tokens(theme_mode, &cfg.left_theme, accent, tokens);
     let w = surface.width() as i32;
     let h = surface.height() as i32;
+    let lay = compute_classic_left_layout(h, cfg, scale, ui_style);
+    let modern_soft = lay.modern_soft;
+    let is_light_shell = theme_mode == ThemeMode::Light;
+    let pal = build_classic_palette_with_tokens(theme_mode, &cfg.left_theme, accent, tokens);
     let p = |v: i32| (v as f32 * scale).round() as i32;
 
-    let h_log = (h as f32 / scale).round() as i32;
-    let dh_log = h_log - 443;
-    let right_w_log = cfg.right_width;
-    let left_w_log = (cfg.width - right_w_log - 6).max(200);
-    let rx_log = 4 + left_w_log + 1;
-
-    // Exact Python `_layout(H)` coordinates in logical px:
-    let lp_x = p(4);
-    let lp_y = p(4);
-    let lp_w = p(left_w_log);
-    let lp_h = p(436 + dh_log).min(h - p(7));
-
-    let allp_h_log = cfg.row_height;
-    let list_x = p(5);
-    let list_y = p(5);
-    let list_w = p(left_w_log - 2);
-    let list_h_log = (356 + dh_log - (allp_h_log - 30)).max(120);
-    let allp_y_log = 5 + list_h_log + 1;
-    let allp_y = p(allp_y_log);
-    let allp_h = p(allp_h_log);
-    let band_y = p(allp_y_log + allp_h_log);
-    let bottom_y_log = 405 + dh_log;
-    let bottom_y = p(bottom_y_log);
-
-    let col_div_x = p(rx_log - 1);
+    let right_w_log = lay.right_w_log;
+    let rx_log = lay.rx_log;
+    let lp_x = lay.lp_x;
+    let lp_y = lay.lp_y;
+    let lp_w = lay.lp_w;
+    let lp_h = lay.lp_h;
+    let list_x = lay.list_x;
+    let list_y = lay.list_y;
+    let list_w = lay.list_w;
+    let allp_y = lay.allp_y;
+    let allp_h = lay.allp_h;
+    let band_y = lay.sep_below_y;
+    let bottom_y_log = lay.bottom_y_log;
+    let col_div_x = lay.col_div_x;
     let soft_sep_left = if pal.is_light_left {
         (20, 28, 40, 30)
     } else {
@@ -950,19 +1133,19 @@ pub fn paint_classic_with_glass(
 
     // 3. Light theme bottom strip behind search box (5 device px fade + band), or inset hairline separator
     if modern_soft {
-        let sep_x = p(12);
-        let sep_w = (col_div_x - p(24)).max(8);
+        let sep_x = lay.rail_x0;
+        let sep_w = lay.rail_w;
         if use_glass {
             glass::blend_rect_rgba(surface, sep_x, band_y, sep_w, 1, soft_sep_left);
-            glass::blend_rect_rgba(surface, sep_x, allp_y - 1, sep_w, 1, soft_sep_left);
+            glass::blend_rect_rgba(surface, sep_x, lay.sep_above_y, sep_w, 1, soft_sep_left);
         } else {
             surface.fill_rect(sep_x, band_y, sep_w, 1, pal.left_line);
-            surface.fill_rect(sep_x, allp_y - 1, sep_w, 1, pal.left_line);
+            surface.fill_rect(sep_x, lay.sep_above_y, sep_w, 1, pal.left_line);
         }
     } else {
         if use_glass {
             let sep_col = glass::glass_separator_rgba(pal.is_light_left);
-            glass::blend_rect_rgba(surface, list_x + p(4), band_y, list_w - p(9), 1, sep_col);
+            glass::blend_rect_rgba(surface, lay.rail_x0, band_y, lay.rail_w, 1, sep_col);
         } else if let Some((b_top, b_col)) = pal.band {
             let fade_h = (2.5 * scale).round().max(3.0) as i32;
             draw_vertical_gradient(surface, lp_x + 1, band_y, lp_w - 2, fade_h, b_top, b_col);
@@ -971,21 +1154,21 @@ pub fn paint_classic_with_glass(
                 surface.fill_rect(lp_x + 1, band_y + fade_h, lp_w - 2, rem_h, b_col);
             }
         } else {
-            surface.fill_rect(list_x + p(4), band_y, list_w - p(9), 1, pal.left_line);
+            surface.fill_rect(lay.rail_x0, band_y, lay.rail_w, 1, pal.left_line);
         }
 
         // Horizontal 1-device-px line above All Programs
         if use_glass {
             glass::blend_rect_rgba(
                 surface,
-                list_x + p(4),
-                allp_y - 1,
-                list_w - p(9),
+                lay.rail_x0,
+                lay.sep_above_y,
+                lay.rail_w,
                 1,
                 glass::glass_separator_rgba(pal.is_light_left),
             );
         } else {
-            surface.fill_rect(list_x + p(4), allp_y - 1, list_w - p(9), 1, pal.left_line);
+            surface.fill_rect(lay.rail_x0, lay.sep_above_y, lay.rail_w, 1, pal.left_line);
         }
     }
 
@@ -993,8 +1176,14 @@ pub fn paint_classic_with_glass(
     let sm_lpx = (cfg.font_px - 2).max(10) as f32;
 
     // 4. Left Pane List Content (Home / All Programs / Search)
-    let list_bottom = allp_y - 2;
+    let list_bottom = lay.list_bottom;
     let is_dragging = drag_vis.is_active();
+    let row_box_x = if modern_soft { list_x } else { list_x + 1 };
+    let row_box_w = |avail_w: i32| if modern_soft { avail_w } else { avail_w - 2 };
+    let label_gap = if modern_soft { p(8) } else { p(6) };
+    let right_pad = if modern_soft { p(10) } else { p(6) };
+    let sub_pad = if modern_soft { p(20) } else { p(18) };
+    let sub_arrow_off = if modern_soft { p(14) } else { p(11) };
 
     match page {
         PageMode::Home => {
@@ -1012,23 +1201,24 @@ pub fn paint_classic_with_glass(
                 let is_pressed = !is_dragging && pressed_idx == Some(idx) && hover_idx == Some(idx);
                 let is_fly_owner = active_flyout == Some(&FlyoutKind::AppJumpList(app.id.clone()));
                 let hot = !is_dragging && (hover_idx == Some(idx) || selected_idx == Some(idx) || is_fly_owner);
+                let rw = row_box_w(list_w);
                 if is_drag_src {
-                    draw_left_drag_source(surface, list_x + 1, cy, list_w - 2, row_h, &pal, scale);
+                    draw_left_drag_source(surface, [row_box_x, cy, rw, row_h], &pal, scale, modern_soft);
                 } else if is_pressed {
-                    draw_left_row_state(surface, list_x + 1, cy, list_w - 2, row_h, &pal, scale, true, modern_soft, use_glass);
+                    draw_left_row_state(surface, row_box_x, cy, rw, row_h, &pal, scale, true, modern_soft, use_glass);
                 } else if hot {
-                    draw_left_row_state(surface, list_x + 1, cy, list_w - 2, row_h, &pal, scale, false, modern_soft, use_glass);
+                    draw_left_row_state(surface, row_box_x, cy, rw, row_h, &pal, scale, false, modern_soft, use_glass);
                 }
-                let ix = list_x + p(4);
+                let ix = list_x + lay.icon_inset_from_pill;
                 let iy = cy + (row_h - ico) / 2;
                 draw_app_icon(surface, icons, engine, &app.icon, &app.name, ix, iy, ico, scale);
                 let has_sub = app_has_sub(app, all_apps);
-                let tx_max = list_x + list_w - p(if has_sub { 18 } else { 6 });
+                let tx_max = list_x + list_w - if has_sub { sub_pad } else { right_pad };
                 let text_col = if is_drag_src { pal.left_dim } else { pal.left_text };
                 draw_text_centered_v(
                     surface,
                     engine,
-                    ix + ico + p(6),
+                    ix + ico + label_gap,
                     cy,
                     row_h,
                     tx_max,
@@ -1039,10 +1229,11 @@ pub fn paint_classic_with_glass(
                     text_col,
                 );
                 if has_sub {
+                    let tri_cy = cap_center_y(engine, cy, row_h, f_lpx, scale);
                     draw_triangle(
                         surface,
-                        (list_x + list_w - p(11)) as f32,
-                        cy as f32 + row_h as f32 * 0.5,
+                        (list_x + list_w - sub_arrow_off) as f32,
+                        tri_cy,
                         true,
                         4.0 * scale,
                         pal.left_arrow,
@@ -1064,15 +1255,13 @@ pub fn paint_classic_with_glass(
 
             if !pinned_apps.is_empty() && !recent_apps.is_empty() && cy + p(3) < list_bottom {
                 if modern_soft {
-                    let sx = p(12);
-                    let sw = (col_div_x - p(24)).max(8);
                     if use_glass {
-                        glass::blend_rect_rgba(surface, sx, cy + p(1), sw, 1, soft_sep_left);
+                        glass::blend_rect_rgba(surface, lay.rail_x0, cy + p(1), lay.rail_w, 1, soft_sep_left);
                     } else {
-                        surface.fill_rect(sx, cy + p(1), sw, 1, pal.left_line);
+                        surface.fill_rect(lay.rail_x0, cy + p(1), lay.rail_w, 1, pal.left_line);
                     }
                 } else {
-                    surface.fill_rect(list_x + p(4), cy + p(1), list_w - p(9), 1, pal.left_line);
+                    surface.fill_rect(lay.rail_x0, cy + p(1), lay.rail_w, 1, pal.left_line);
                 }
                 cy += p(3);
             }
@@ -1086,23 +1275,24 @@ pub fn paint_classic_with_glass(
                 let is_pressed = !is_dragging && pressed_idx == Some(idx) && hover_idx == Some(idx);
                 let is_fly_owner = active_flyout == Some(&FlyoutKind::AppJumpList(app.id.clone()));
                 let hot = !is_dragging && (hover_idx == Some(idx) || selected_idx == Some(idx) || is_fly_owner);
+                let rw = row_box_w(list_w);
                 if is_drag_src {
-                    draw_left_drag_source(surface, list_x + 1, cy, list_w - 2, row_h, &pal, scale);
+                    draw_left_drag_source(surface, [row_box_x, cy, rw, row_h], &pal, scale, modern_soft);
                 } else if is_pressed {
-                    draw_left_row_state(surface, list_x + 1, cy, list_w - 2, row_h, &pal, scale, true, modern_soft, use_glass);
+                    draw_left_row_state(surface, row_box_x, cy, rw, row_h, &pal, scale, true, modern_soft, use_glass);
                 } else if hot {
-                    draw_left_row_state(surface, list_x + 1, cy, list_w - 2, row_h, &pal, scale, false, modern_soft, use_glass);
+                    draw_left_row_state(surface, row_box_x, cy, rw, row_h, &pal, scale, false, modern_soft, use_glass);
                 }
-                let ix = list_x + p(4);
+                let ix = list_x + lay.icon_inset_from_pill;
                 let iy = cy + (row_h - ico) / 2;
                 draw_app_icon(surface, icons, engine, &app.icon, &app.name, ix, iy, ico, scale);
                 let has_sub = app_has_sub(app, all_apps);
-                let tx_max = list_x + list_w - p(if has_sub { 18 } else { 6 });
+                let tx_max = list_x + list_w - if has_sub { sub_pad } else { right_pad };
                 let text_col = if is_drag_src { pal.left_dim } else { pal.left_text };
                 draw_text_centered_v(
                     surface,
                     engine,
-                    ix + ico + p(6),
+                    ix + ico + label_gap,
                     cy,
                     row_h,
                     tx_max,
@@ -1113,10 +1303,11 @@ pub fn paint_classic_with_glass(
                     text_col,
                 );
                 if has_sub {
+                    let tri_cy = cap_center_y(engine, cy, row_h, f_lpx, scale);
                     draw_triangle(
                         surface,
-                        (list_x + list_w - p(11)) as f32,
-                        cy as f32 + row_h as f32 * 0.5,
+                        (list_x + list_w - sub_arrow_off) as f32,
+                        tri_cy,
                         true,
                         4.0 * scale,
                         pal.left_arrow,
@@ -1191,7 +1382,17 @@ pub fn paint_classic_with_glass(
             let max_vis = ((list_bottom - list_y) / row_h).max(1) as usize;
             let clamped_off = scroll_offset.min(rows.len().saturating_sub(max_vis));
             let need_sb = rows.len() > max_vis;
-            let eff_w = if need_sb { list_w - p(10) } else { list_w };
+            let sb_w = p(8).max(6);
+            let sb_x = list_x + list_w - sb_w;
+            let eff_w = if need_sb {
+                if modern_soft {
+                    (sb_x - p(4) - list_x).max(40)
+                } else {
+                    list_w - p(10)
+                }
+            } else {
+                list_w
+            };
             let mut cat_rects: Vec<(usize, i32, i32)> = Vec::new();
 
             let mut cy = list_y;
@@ -1210,36 +1411,38 @@ pub fn paint_classic_with_glass(
                     _ => false,
                 };
                 let hot = !is_dragging && (hover_idx == Some(idx) || selected_idx == Some(idx) || is_fly_owner);
+                let rw = row_box_w(eff_w);
                 if is_drag_src {
-                    draw_left_drag_source(surface, list_x + 1, cy, eff_w - 2, row_h, &pal, scale);
+                    draw_left_drag_source(surface, [row_box_x, cy, rw, row_h], &pal, scale, modern_soft);
                 } else if is_pressed {
-                    draw_left_row_state(surface, list_x + 1, cy, eff_w - 2, row_h, &pal, scale, true, modern_soft, use_glass);
+                    draw_left_row_state(surface, row_box_x, cy, rw, row_h, &pal, scale, true, modern_soft, use_glass);
                 } else if hot {
-                    draw_left_row_state(surface, list_x + 1, cy, eff_w - 2, row_h, &pal, scale, false, modern_soft, use_glass);
+                    draw_left_row_state(surface, row_box_x, cy, rw, row_h, &pal, scale, false, modern_soft, use_glass);
                 }
                 match row {
                     AllRow::Cat(cat_abs_idx, cat) => {
-                        let ix = list_x + p(4);
+                        let ix = list_x + lay.icon_inset_from_pill;
                         let iy = cy + (row_h - ico) / 2;
                         draw_category_icon(surface, icons, cat, &cfg.category_icons, ix, iy, ico);
                         let cat_label = i18n::tr_dyn(cat);
                         draw_text_centered_v(
                             surface,
                             engine,
-                            ix + ico + p(6),
+                            ix + ico + label_gap,
                             cy,
                             row_h,
-                            list_x + eff_w - p(16),
+                            list_x + eff_w - sub_pad,
                             cat_label.as_ref(),
                             f_lpx,
                             scale,
                             FontRole::UiRegular,
                             if is_drag_src { pal.left_dim } else { pal.left_text },
                         );
+                        let tri_cy = cap_center_y(engine, cy, row_h, f_lpx, scale);
                         draw_triangle(
                             surface,
-                            (list_x + eff_w - p(11)) as f32,
-                            cy as f32 + row_h as f32 * 0.5,
+                            (list_x + eff_w - sub_arrow_off) as f32,
+                            tri_cy,
                             true,
                             3.5 * scale,
                             pal.left_arrow,
@@ -1257,16 +1460,16 @@ pub fn paint_classic_with_glass(
                         cat_rects.push((*cat_abs_idx, cy, row_h));
                     }
                     AllRow::App(app) => {
-                        let ix = list_x + p(20);
+                        let ix = list_x + lay.child_icon_inset_from_pill;
                         let iy = cy + (row_h - ico) / 2;
                         draw_app_icon(surface, icons, engine, &app.icon, &app.name, ix, iy, ico, scale);
                         draw_text_centered_v(
                             surface,
                             engine,
-                            ix + ico + p(6),
+                            ix + ico + label_gap,
                             cy,
                             row_h,
-                            list_x + eff_w - p(6),
+                            list_x + eff_w - right_pad,
                             &app.name,
                             f_lpx,
                             scale,
@@ -1283,27 +1486,28 @@ pub fn paint_classic_with_glass(
                         ));
                     }
                     AllRow::LinksHeader => {
-                        let ix = list_x + p(4);
+                        let ix = list_x + lay.icon_inset_from_pill;
                         let iy = cy + (row_h - ico) / 2;
                         // Strict 90-degree sharp NFUA 3x3 emblem!
                         surface.draw_nfua_logo_3x3(ix, iy, ico);
                         draw_text_centered_v(
                             surface,
                             engine,
-                            ix + ico + p(6),
+                            ix + ico + label_gap,
                             cy,
                             row_h,
-                            list_x + eff_w - p(16),
+                            list_x + eff_w - sub_pad,
                             i18n::tr("NFUA OS Links"),
                             f_lpx,
                             scale,
                             FontRole::UiRegular,
                             pal.left_text,
                         );
+                        let tri_cy = cap_center_y(engine, cy, row_h, f_lpx, scale);
                         draw_triangle(
                             surface,
-                            (list_x + eff_w - p(11)) as f32,
-                            cy as f32 + row_h as f32 * 0.5,
+                            (list_x + eff_w - sub_arrow_off) as f32,
+                            tri_cy,
                             true,
                             3.5 * scale,
                             pal.left_arrow,
@@ -1318,16 +1522,16 @@ pub fn paint_classic_with_glass(
                         ));
                     }
                     AllRow::Link(link) => {
-                        let ix = list_x + p(20);
+                        let ix = list_x + lay.child_icon_inset_from_pill;
                         let iy = cy + (row_h - ico) / 2;
                         draw_link_icon(surface, icons, engine, link, ix, iy, ico, scale);
                         draw_text_centered_v(
                             surface,
                             engine,
-                            ix + ico + p(6),
+                            ix + ico + label_gap,
                             cy,
                             row_h,
-                            list_x + eff_w - p(6),
+                            list_x + eff_w - right_pad,
                             i18n::tr(link.label),
                             f_lpx,
                             scale,
@@ -1373,8 +1577,6 @@ pub fn paint_classic_with_glass(
             }
 
             if need_sb {
-                let sb_w = p(8).max(6);
-                let sb_x = list_x + list_w - sb_w;
                 let track_h = (list_bottom - list_y).max(20);
                 let min_hit_w = p(16).max(16);
                 if let Some(sb) = VScrollbar::from_counts(
@@ -1415,6 +1617,7 @@ pub fn paint_classic_with_glass(
             let hdr_h = p(22);
             let ico = p(cfg.icon_list);
             let hdr_col = pal.search_hdr;
+            let hdr_x = list_x + if modern_soft { lay.icon_inset_from_pill } else { p(6) };
 
             if search_hits.is_empty() {
                 let no_matches = if i18n::active_locale() == "en" {
@@ -1425,10 +1628,10 @@ pub fn paint_classic_with_glass(
                 draw_text_centered_v(
                     surface,
                     engine,
-                    list_x + p(6),
+                    hdr_x,
                     list_y,
                     hdr_h,
-                    list_x + list_w - p(6),
+                    list_x + list_w - right_pad,
                     &no_matches,
                     sm_lpx,
                     scale,
@@ -1464,7 +1667,17 @@ pub fn paint_classic_with_glass(
                 let max_vis = ((list_bottom - list_y) / row_h).max(1) as usize;
                 let clamped_off = scroll_offset.min(rows.len().saturating_sub(max_vis));
                 let need_sb = rows.len() > max_vis;
-                let eff_w = if need_sb { list_w - p(10) } else { list_w };
+                let sb_w = p(8).max(6);
+                let sb_x = list_x + list_w - sb_w;
+                let eff_w = if need_sb {
+                    if modern_soft {
+                        (sb_x - p(4) - list_x).max(40)
+                    } else {
+                        list_w - p(10)
+                    }
+                } else {
+                    list_w
+                };
                 let mut cy = list_y;
 
                 for row in rows.iter().skip(clamped_off) {
@@ -1476,10 +1689,10 @@ pub fn paint_classic_with_glass(
                             draw_text_centered_v(
                                 surface,
                                 engine,
-                                list_x + p(6),
+                                hdr_x,
                                 cy,
                                 hdr_h,
-                                list_x + eff_w - p(6),
+                                list_x + eff_w - right_pad,
                                 label,
                                 sm_lpx,
                                 scale,
@@ -1487,9 +1700,9 @@ pub fn paint_classic_with_glass(
                                 hdr_col,
                             );
                             surface.fill_rect(
-                                list_x + p(6),
+                                hdr_x,
                                 cy + hdr_h - 1,
-                                (eff_w - p(12)).max(8),
+                                (list_x + eff_w - right_pad - hdr_x).max(8),
                                 1,
                                 pal.left_line,
                             );
@@ -1502,12 +1715,13 @@ pub fn paint_classic_with_glass(
                             let idx = hit_boxes.len();
                             let is_pressed = !is_dragging && pressed_idx == Some(idx) && hover_idx == Some(idx);
                             let hot = !is_dragging && (hover_idx == Some(idx) || selected_idx == Some(idx));
+                            let rw = row_box_w(eff_w);
                             if is_pressed {
                                 draw_left_row_state(
                                     surface,
-                                    list_x + 1,
+                                    row_box_x,
                                     cy,
-                                    eff_w - 2,
+                                    rw,
                                     row_h,
                                     &pal,
                                     scale,
@@ -1518,9 +1732,9 @@ pub fn paint_classic_with_glass(
                             } else if hot {
                                 draw_left_row_state(
                                     surface,
-                                    list_x + 1,
+                                    row_box_x,
                                     cy,
-                                    eff_w - 2,
+                                    rw,
                                     row_h,
                                     &pal,
                                     scale,
@@ -1529,7 +1743,7 @@ pub fn paint_classic_with_glass(
                                     use_glass,
                                 );
                             }
-                            let ix = list_x + p(6);
+                            let ix = list_x + if modern_soft { lay.icon_inset_from_pill } else { p(6) };
                             let iy = cy + (row_h - ico) / 2;
                             draw_app_icon(
                                 surface,
@@ -1545,10 +1759,10 @@ pub fn paint_classic_with_glass(
                             draw_text_centered_v(
                                 surface,
                                 engine,
-                                ix + ico + p(6),
+                                ix + ico + label_gap,
                                 cy,
                                 row_h,
-                                list_x + eff_w - p(6),
+                                list_x + eff_w - right_pad,
                                 &hit.title,
                                 f_lpx,
                                 scale,
@@ -1577,8 +1791,6 @@ pub fn paint_classic_with_glass(
                 }
 
                 if need_sb {
-                    let sb_w = p(8).max(6);
-                    let sb_x = list_x + list_w - sb_w;
                     let track_h = (list_bottom - list_y).max(20);
                     let min_hit_w = p(16).max(16);
                     if let Some(sb) = VScrollbar::from_counts(
@@ -1617,23 +1829,25 @@ pub fn paint_classic_with_glass(
         }
     }
 
-    // 5. `▸ All Programs` / `◂ Back` row (exact pad=31, triangle at x=LIST.x + 7, size=5)
+    // 5. `▸ All Programs` / `◂ Back` row: inset arrow inside pill + balanced label gap + optical cap-center
     let all_idx = hit_boxes.len();
     let all_pressed = !is_dragging && pressed_idx == Some(all_idx) && hover_idx == Some(all_idx);
     let all_hot = !is_dragging && (hover_idx == Some(all_idx) || selected_idx == Some(all_idx));
+    let all_rw = row_box_w(list_w);
     if all_pressed {
-        draw_left_row_state(surface, list_x + 1, allp_y, list_w - 2, allp_h, &pal, scale, true, modern_soft, use_glass);
+        draw_left_row_state(surface, row_box_x, allp_y, all_rw, allp_h, &pal, scale, true, modern_soft, use_glass);
     } else if all_hot {
-        draw_left_row_state(surface, list_x + 1, allp_y, list_w - 2, allp_h, &pal, scale, false, modern_soft, use_glass);
+        draw_left_row_state(surface, row_box_x, allp_y, all_rw, allp_h, &pal, scale, false, modern_soft, use_glass);
     }
     let is_home = page == PageMode::Home;
+    let allp_tri_cy = cap_center_y(engine, allp_y, allp_h, f_lpx, scale);
     draw_triangle(
         surface,
-        (list_x + p(7)) as f32,
-        allp_y as f32 + allp_h as f32 * 0.5,
+        lay.allp_tri_x as f32,
+        allp_tri_cy,
         is_home,
-        5.0 * scale,
-        pal.left_arrow,
+        lay.allp_tri_size,
+        pal.left_text,
     );
     let toggle_lbl = if is_home {
         i18n::tr("All Programs")
@@ -1643,10 +1857,10 @@ pub fn paint_classic_with_glass(
     draw_text_centered_v(
         surface,
         engine,
-        list_x + p(31),
+        lay.allp_text_x,
         allp_y,
         allp_h,
-        list_x + list_w - p(4),
+        list_x + list_w - right_pad,
         toggle_lbl,
         f_lpx,
         scale,
@@ -1665,11 +1879,10 @@ pub fn paint_classic_with_glass(
     // 6. Search Box inside left pane: sleek rounded translucent glass pill in Modern (Soft),
     //    exact 90° bevel box in Classic mode.
     let (sb_x0, sb_y0, sb_w, sb_h, stx, st_max_x, mag_x) = if modern_soft {
-        let x0 = p(12);
-        let x1 = col_div_x - p(12);
-        let y0 = bottom_y + p(1);
-        let bw = (x1 - x0).max(40);
-        let bh = p(28).max(20);
+        let x0 = lay.sb_x0;
+        let y0 = lay.sb_y0;
+        let bw = lay.sb_w;
+        let bh = lay.sb_h;
         let r = ModernTokens::radius_px(9, bw, bh, scale);
         if use_glass {
             let fill = if pal.is_light_left {
@@ -1695,12 +1908,10 @@ pub fn paint_classic_with_glass(
         }
         (x0, y0, bw, bh, x0 + p(10), x0 + bw - p(24), x0 + bw - p(13))
     } else {
-        let x0 = p(10) + 1;
-        let y0 = bottom_y + 1;
-        let x1 = p(left_w_log - 2) + 1;
-        let y1 = bottom_y + p(28);
-        let bw = (x1 - x0).max(40);
-        let bh = (y1 - y0).max(20);
+        let x0 = lay.sb_x0;
+        let y0 = lay.sb_y0;
+        let bw = lay.sb_w;
+        let bh = lay.sb_h;
         surface.fill_rect(x0 + 1, y0 + 1, bw - 2, bh - 2, pal.field_bg);
         let (dk, lt) = match (pal.field_focus, search_query.is_empty()) {
             (Some(fc), false) => (fc, fc),
@@ -1909,8 +2120,8 @@ pub fn paint_classic_with_glass(
 
     if modern_soft {
         let p_x = rx + p(10);
-        let p_y = bottom_y + p(1);
-        let p_h = p(28).max(20);
+        let p_y = lay.pwr_y;
+        let p_h = lay.sb_h;
         let arr_w = p(24);
         let max_total = (rw - p(20)).max(arr_w + p(56));
         let main_w = (p(shut_w_log)).min(max_total - arr_w).max(p(56));
@@ -2200,4 +2411,379 @@ fn draw_glass_button(
     surface.fill_rect(x0, y0 + bh - 2, bw, 1, pal.btn_bottom);
     // Outer 1-device-px box
     surface.stroke_rect(x0, y0, bw, bh, 1, pal.btn_box);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::settings::{key_table, MenuSettings};
+    use nfua_common_rs::glass::{
+        compute_padded_window_rect, shadow_pad_px, BackdropCapture, GlassConfig, GlassLiveMode,
+        GlassStrength, PopupGlassCache,
+    };
+    use serde_json::{json, Map};
+    use std::path::PathBuf;
+
+    fn sample_cfg(preset: &str) -> MenuSettings {
+        let mut raw = Map::new();
+        raw.insert("layout".into(), json!("classic"));
+        raw.insert("size".into(), json!(preset));
+        MenuSettings::from_raw(&raw, &key_table())
+    }
+
+    fn sample_app(id: &str, name: &str, icon: &str, cat: &str) -> DesktopApp {
+        DesktopApp {
+            id: id.into(),
+            name: name.into(),
+            name_en: name.into(),
+            generic: String::new(),
+            exec: id.into(),
+            icon: icon.into(),
+            category: cat.into(),
+            categories: vec![cat.into()],
+            comment: String::new(),
+            keywords: String::new(),
+            search_alt: String::new(),
+            path: PathBuf::from(format!("/usr/share/applications/{id}")),
+            workdir: String::new(),
+            terminal: false,
+            actions: Vec::new(),
+        }
+    }
+
+    fn sample_apps() -> Vec<DesktopApp> {
+        vec![
+            sample_app("steam.desktop", "Steam", "steam", "Games"),
+            sample_app("nfua-commander.desktop", "NFUA Commander", "nfua-commander", "System"),
+            sample_app("google-chrome.desktop", "Google Chrome", "google-chrome", "Internet"),
+            sample_app("supermpv.desktop", "SuperMPV", "mpv", "Multimedia"),
+            sample_app("discord.desktop", "Discord", "discord", "Internet"),
+            sample_app("nfua-settings.desktop", "Settings", "preferences-system", "Settings"),
+            sample_app("nfua-terminal.desktop", "Terminal", "utilities-terminal", "System"),
+            sample_app("nfua-calc.desktop", "Calculator", "accessories-calculator", "Utilities"),
+            sample_app("nfua-notepad.desktop", "Notepad", "accessories-text-editor", "Utilities"),
+            sample_app("nfua-paint.desktop", "Paint", "applications-graphics", "Graphics"),
+            sample_app("nfua-files.desktop", "Explorer", "system-file-manager", "System"),
+        ]
+    }
+
+    fn write_bgra_png(path: &str, w: u32, h: u32, bgra: &[u8]) {
+        let mut rgba = Vec::with_capacity(bgra.len());
+        for px in bgra.as_chunks::<4>().0 {
+            rgba.push(px[2]);
+            rgba.push(px[1]);
+            rgba.push(px[0]);
+            rgba.push(255);
+        }
+        let file = std::fs::File::create(path).expect("create verification png");
+        let bw = std::io::BufWriter::new(file);
+        let mut enc = png::Encoder::new(bw, w, h);
+        enc.set_color(png::ColorType::Rgba);
+        enc.set_depth(png::BitDepth::Eight);
+        let mut writer = enc.write_header().expect("png header");
+        writer.write_image_data(&rgba).expect("png data");
+    }
+
+    #[test]
+    fn test_classic_left_pane_clearance_and_rails_100_to_200_hidpi() {
+        let mut eng = TextEngine::new(None).expect("TextEngine available");
+        for preset in ["compact", "normal", "large"] {
+            let cfg = sample_cfg(preset);
+            for scale in [1.0f32, 1.25, 1.5, 1.75, 2.0] {
+                let h = (cfg.height as f32 * scale).round() as i32;
+                let lay = compute_classic_left_layout(h, &cfg, scale, UiStyle::Modern);
+
+                // (a) First row comfortable top & left clearance from outer rounded corner
+                let top_lpx = lay.list_y as f32 / scale;
+                let icon_left_lpx = (lay.list_x + lay.icon_inset_from_pill) as f32 / scale;
+                assert!(
+                    top_lpx >= 10.0,
+                    "{preset}@{scale}x top clearance {top_lpx:.2} lpx < 10 lpx"
+                );
+                assert!(
+                    icon_left_lpx >= 18.0,
+                    "{preset}@{scale}x icon left clearance {icon_left_lpx:.2} lpx < 18 lpx"
+                );
+
+                // (b) All Programs / Back arrow inset inside pill + balanced gap to text
+                let tri_left_in_pill_lpx = (lay.allp_tri_x - lay.rail_x0) as f32 / scale;
+                assert!(
+                    tri_left_in_pill_lpx >= 10.0,
+                    "{preset}@{scale}x tri left clearance {tri_left_in_pill_lpx:.2} lpx < 10 lpx"
+                );
+                let tri_right = lay.allp_tri_x + lay.allp_tri_size.round() as i32;
+                let gap_lpx = (lay.allp_text_x - tri_right) as f32 / scale;
+                assert!(
+                    (8.0..=14.0).contains(&gap_lpx),
+                    "{preset}@{scale}x arrow->label gap {gap_lpx:.2} lpx out of [8, 14]"
+                );
+
+                // (c) Program rows, All Programs/Back pill, dividers, and Search input share exact rails
+                assert_eq!(lay.list_x, lay.rail_x0, "{preset}@{scale}x list_x == rail_x0");
+                assert_eq!(lay.sb_x0, lay.rail_x0, "{preset}@{scale}x sb_x0 == rail_x0");
+                assert_eq!(lay.list_w, lay.rail_w, "{preset}@{scale}x list_w == rail_w");
+                assert_eq!(lay.sb_w, lay.rail_w, "{preset}@{scale}x sb_w == rail_w");
+
+                // Dividers never collide with All Programs / Back hover pill
+                let p1 = (1.0 * scale).round() as i32;
+                let pill_top = lay.allp_y + p1;
+                let pill_bot = lay.allp_y + lay.allp_h - p1;
+                assert!(
+                    pill_top - lay.sep_above_y >= (3.0 * scale).round() as i32,
+                    "{preset}@{scale}x divider above collides with pill"
+                );
+                assert!(
+                    lay.sep_below_y - pill_bot >= (3.0 * scale).round() as i32,
+                    "{preset}@{scale}x divider below collides with pill"
+                );
+
+                // EN & UKR labels fit cleanly without ellipsis at 100%-200%
+                let right_pad = (10.0 * scale).round() as i32;
+                let avail = (lay.list_x + lay.list_w - right_pad - lay.allp_text_x).max(16);
+                for lbl in ["All Programs", "Back", "Усі програми", "Назад"] {
+                    let elided = eng.elide_right(
+                        lbl,
+                        avail,
+                        cfg.font_px as f32,
+                        scale,
+                        FontRole::UiRegular,
+                    );
+                    assert_eq!(elided, lbl, "{preset}@{scale}x label {lbl:?} clipped: {elided:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_classic_all_programs_and_back_arrow_cap_height_vertical_centering() {
+        let cfg = sample_cfg("normal");
+        let mut eng = Some(TextEngine::new(None).expect("TextEngine available"));
+        for scale in [1.0f32, 1.25, 1.5, 2.0] {
+            let w = (cfg.width as f32 * scale).round() as i32;
+            let h = (cfg.height as f32 * scale).round() as i32;
+            let lay = compute_classic_left_layout(h, &cfg, scale, UiStyle::Modern);
+            let f_lpx = cfg.font_px as f32;
+            let (baseline, cap_h) = {
+                let e = eng.as_mut().expect("engine");
+                (
+                    e.optical_baseline_y(lay.allp_y, lay.allp_h, f_lpx, scale, FontRole::UiRegular),
+                    e.cap_height_phys(f_lpx, scale, FontRole::UiRegular),
+                )
+            };
+            let cap_mid = baseline as f32 - cap_h as f32 * 0.5;
+
+            for is_home in [true, false] {
+                let mut surf = ShmSurface::new_offscreen(w as u32, h as u32);
+                surf.clear((16, 20, 28));
+                let tri_cy = cap_center_y(&mut eng, lay.allp_y, lay.allp_h, f_lpx, scale);
+                draw_triangle(
+                    &mut surf,
+                    lay.allp_tri_x as f32,
+                    tri_cy,
+                    is_home,
+                    lay.allp_tri_size,
+                    (255, 255, 255),
+                );
+                let mut min_x = i32::MAX;
+                let mut min_y = i32::MAX;
+                let mut max_y = i32::MIN;
+                let px = surf.pixels();
+                for py in lay.allp_y..(lay.allp_y + lay.allp_h) {
+                    for x in lay.rail_x0..(lay.allp_text_x - 2) {
+                        let o = ((py * w + x) * 4) as usize;
+                        if px[o + 2] > 60 {
+                            min_x = min_x.min(x);
+                            min_y = min_y.min(py);
+                            max_y = max_y.max(py);
+                        }
+                    }
+                }
+                assert!(min_y <= max_y, "triangle pixels not found at {scale}x home={is_home}");
+                let ink_mid = (min_y + max_y) as f32 * 0.5;
+                assert!(
+                    (ink_mid - cap_mid).abs() <= 1.0,
+                    "{scale}x home={is_home} arrow vertical skew {:.2} px > 1.0 (ink_mid={ink_mid:.2}, cap_mid={cap_mid:.2})",
+                    (ink_mid - cap_mid).abs()
+                );
+                assert!(
+                    min_x >= lay.rail_x0 + (10.0 * scale).floor() as i32,
+                    "{scale}x home={is_home} arrow min_x={min_x} too close to pill edge {}",
+                    lay.rail_x0
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_classic_render_optics_verify_pngs() {
+        let cfg = sample_cfg("normal");
+        let apps = sample_apps();
+        let pinned = apps[..6].to_vec();
+        let recent = apps[6..10].to_vec();
+        let scale = 2.0f32;
+        let card_w = (cfg.width as f32 * scale).round() as u32;
+        let card_h = (cfg.height as f32 * scale).round() as u32;
+        let pad = shadow_pad_px(scale, true, true);
+        let pr = compute_padded_window_rect(40, 40, card_w, card_h, 3840, 2160, pad);
+        let corner_r = glass::popup_corner_radius(true, card_w as i32, card_h as i32, scale);
+
+        // Rich subtle dark wallpaper backdrop so glass translucency, G2 corners, and shadow read clearly
+        let mut bg_bgra = vec![0u8; (pr.win_w as usize) * (pr.win_h as usize) * 4];
+        for y in 0..pr.win_h {
+            for x in 0..pr.win_w {
+                let u = x as f32 / pr.win_w as f32;
+                let v = y as f32 / pr.win_h as f32;
+                let r = (24.0 + 36.0 * u + 16.0 * (1.0 - v)).round() as u8;
+                let g = (38.0 + 48.0 * v + 22.0 * u).round() as u8;
+                let b = (68.0 + 70.0 * (1.0 - u * 0.5) + 25.0 * v).round() as u8;
+                let o = ((y * pr.win_w + x) * 4) as usize;
+                bg_bgra[o] = b;
+                bg_bgra[o + 1] = g;
+                bg_bgra[o + 2] = r;
+                bg_bgra[o + 3] = 255;
+            }
+        }
+        let cap = BackdropCapture {
+            width: pr.win_w,
+            height: pr.win_h,
+            bgra: bg_bgra,
+        };
+        let glass_cfg = GlassConfig {
+            glass_enabled: true,
+            glass_strength: GlassStrength::Balanced,
+            glass_live_wallpaper: GlassLiveMode::Live144Hz,
+        };
+        let mut glass_cache = PopupGlassCache::new();
+        assert!(glass_cache.prepare_card_from_capture(
+            &cap,
+            pr.card_ox,
+            pr.card_oy,
+            card_w,
+            card_h,
+            corner_r,
+            scale,
+            false,
+            glass_cfg,
+        ));
+
+        let mut eng = TextEngine::new(None);
+        let mut icons = IconCache::new();
+        let render_panel = |eng: &mut Option<TextEngine>,
+                            icons: &mut IconCache,
+                            page: PageMode,
+                            hover_fn: &dyn Fn(&[HitBox]) -> Option<usize>|
+         -> ShmSurface {
+            let mut hbs = Vec::new();
+            let mut metrics = SearchTextMetrics::default();
+            let mut sb = None;
+            let mut probe_card = ShmSurface::new_offscreen(card_w, card_h);
+            paint_classic_with_glass(
+                &mut probe_card,
+                eng,
+                icons,
+                &cfg,
+                ThemeMode::Dark,
+                UiStyle::Modern,
+                (0x3a, 0x8d, 0xf5),
+                None,
+                scale,
+                page,
+                "",
+                0,
+                None,
+                &[],
+                &pinned,
+                &recent,
+                &apps,
+                None,
+                0,
+                None,
+                None,
+                None,
+                &ClassicDragVisual::default(),
+                None,
+                false,
+                false,
+                &mut hbs,
+                &mut metrics,
+                &mut sb,
+                Some(&glass_cache),
+            );
+            let h_idx = hover_fn(&hbs);
+            hbs.clear();
+            let mut card = ShmSurface::new_offscreen(card_w, card_h);
+            paint_classic_with_glass(
+                &mut card,
+                eng,
+                icons,
+                &cfg,
+                ThemeMode::Dark,
+                UiStyle::Modern,
+                (0x3a, 0x8d, 0xf5),
+                None,
+                scale,
+                page,
+                "",
+                0,
+                None,
+                &[],
+                &pinned,
+                &recent,
+                &apps,
+                None,
+                0,
+                None,
+                h_idx,
+                None,
+                &ClassicDragVisual::default(),
+                None,
+                false,
+                false,
+                &mut hbs,
+                &mut metrics,
+                &mut sb,
+                Some(&glass_cache),
+            );
+            let mut win = ShmSurface::new_offscreen(pr.win_w, pr.win_h);
+            win.pixels_mut().copy_from_slice(&cap.bgra);
+            assert!(glass_cache.composite_card_into(&card, &mut win));
+            win
+        };
+
+        let p_normal = render_panel(&mut eng, &mut icons, PageMode::Home, &|_| None);
+        let p_hover_steam = render_panel(&mut eng, &mut icons, PageMode::Home, &|_| Some(0));
+        let p_hover_allp = render_panel(&mut eng, &mut icons, PageMode::Home, &|hbs| {
+            hbs.iter().position(|b| matches!(b.action, HitAction::ToggleAllPrograms))
+        });
+
+        // Composite 3 panels side-by-side at true 200% lossless pixels
+        let gap = 24u32;
+        let out_w = pr.win_w * 3 + gap * 2;
+        let out_h = pr.win_h;
+        let mut sheet = vec![20u8; (out_w as usize) * (out_h as usize) * 4];
+        for (idx, panel) in [&p_normal, &p_hover_steam, &p_hover_allp].iter().enumerate() {
+            let ox = idx as u32 * (pr.win_w + gap);
+            let src = panel.pixels();
+            for y in 0..pr.win_h {
+                let s0 = (y * pr.win_w * 4) as usize;
+                let d0 = ((y * out_w + ox) * 4) as usize;
+                sheet[d0..d0 + (pr.win_w * 4) as usize]
+                    .copy_from_slice(&src[s0..s0 + (pr.win_w * 4) as usize]);
+            }
+        }
+        write_bgra_png("/tmp/startmenu_optics_verify.png", out_w, out_h, &sheet);
+
+        let p_back = render_panel(&mut eng, &mut icons, PageMode::AllPrograms, &|hbs| {
+            hbs.iter().position(|b| matches!(b.action, HitAction::ToggleAllPrograms))
+        });
+        write_bgra_png(
+            "/tmp/startmenu_back_verify.png",
+            pr.win_w,
+            pr.win_h,
+            p_back.pixels(),
+        );
+
+        assert!(std::path::Path::new("/tmp/startmenu_optics_verify.png").exists());
+        assert!(std::path::Path::new("/tmp/startmenu_back_verify.png").exists());
+    }
 }

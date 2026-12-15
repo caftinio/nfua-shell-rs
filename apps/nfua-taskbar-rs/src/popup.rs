@@ -21,6 +21,7 @@ use x11rb::protocol::xproto::{
 use x11rb::rust_connection::RustConnection;
 use x11rb::wrapper::ConnectionExt as WrapperExt;
 
+use nfua_common_rs::glass::{self, GlassConfig, PopupGlassCache, WallpaperBlurReader};
 use nfua_common_rs::i18n;
 use nfua_common_rs::modern_ui::{
     draw_card, fill_rounded_rect, fill_rounded_rect_alpha, mix_rgb, stroke_rounded_rect,
@@ -177,8 +178,178 @@ pub(crate) fn apply_popup_shape(conn: &RustConnection, win: Window, w: i32, h: i
     );
 }
 
+/// Shared Uncomposited Liquid Glass state for taskbar flyout popups (`PopupGlassCache` +
+/// padded outer shadow card + zero-XShape smooth G2 corners + live wallpaper SHM refresh).
+#[derive(Default)]
+pub(crate) struct PopupGlassHost {
+    pub(crate) cache: PopupGlassCache,
+    card_surf: Option<ShmSurface>,
+    pub(crate) screen_num: usize,
+    pub(crate) glass_cfg: GlassConfig,
+    pub(crate) fullscreen_active: bool,
+    cached_card_rect: Option<[i32; 4]>,
+    cached_radius: i32,
+    cached_light: bool,
+    pub(crate) win_rect: [i32; 4],
+}
+
+impl PopupGlassHost {
+    pub(crate) fn set_glass(&mut self, cfg: GlassConfig, fullscreen_active: bool) {
+        self.glass_cfg = cfg;
+        self.fullscreen_active = fullscreen_active;
+    }
+
+    pub(crate) fn to_card_xy(&self, wx: i32, wy: i32) -> (i32, i32) {
+        let (ox, oy) = self.cache.card_offset();
+        (wx - ox, wy - oy)
+    }
+
+    pub(crate) fn refresh_wallpaper_glass(
+        &mut self,
+        reader: &mut WallpaperBlurReader,
+        card_rect: [i32; 4],
+    ) -> bool {
+        if self.cache.is_active() && self.glass_cfg.glass_enabled && !self.fullscreen_active {
+            self.cache
+                .refresh_from_wallpaper_shm(reader, card_rect[0], card_rect[1], self.glass_cfg)
+        } else {
+            false
+        }
+    }
+
+    pub(crate) fn clear(&mut self, conn: &RustConnection) {
+        self.cache.clear();
+        if let Some(mut cs) = self.card_surf.take() {
+            cs.release(conn);
+        }
+        self.cached_card_rect = None;
+        self.cached_radius = 0;
+        self.win_rect = [0; 4];
+    }
+
+    /// Capture backdrop if needed (unmapping briefly only when already mapped and card rect/radius
+    /// changed so self-capture cannot occur), render card pixels, composite soft G2 shadow +
+    /// Fresnel rim when glass is active, configure/shape window, map, and present.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn present_frame<F>(
+        &mut self,
+        conn: &RustConnection,
+        win: Window,
+        gc: u32,
+        depth: u8,
+        surf: &mut ShmSurface,
+        shaped_radius: &mut i32,
+        card_rect: [i32; 4],
+        was_mapped: bool,
+        ui_style: UiStyle,
+        corner_r: i32,
+        scale: f32,
+        mode: ThemeMode,
+        mut draw_card: F,
+    ) where
+        F: FnMut(&mut ShmSurface, Option<&PopupGlassCache>) -> i32,
+    {
+        let light = matches!(mode, ThemeMode::Light);
+        let modern = ui_style.is_modern();
+        let prev_win_rect = if was_mapped { self.win_rect } else { [0; 4] };
+        let use_glass = modern && self.glass_cfg.glass_enabled && !self.fullscreen_active;
+        let mut did_unmap = false;
+
+        if use_glass {
+            let need_recapture = !self.cache.is_active()
+                || self.cached_card_rect != Some(card_rect)
+                || self.cached_radius != corner_r
+                || self.cached_light != light;
+            if need_recapture {
+                if was_mapped {
+                    let _ = conn.unmap_window(win);
+                    let _ = conn.sync();
+                    did_unmap = true;
+                }
+                self.cache.capture_card_with_pad(
+                    conn,
+                    self.screen_num,
+                    card_rect[0],
+                    card_rect[1],
+                    card_rect[2].max(1) as u32,
+                    card_rect[3].max(1) as u32,
+                    modern,
+                    corner_r,
+                    scale,
+                    light,
+                    self.glass_cfg,
+                );
+                if self.cache.is_active() {
+                    let (ox, oy) = self.cache.card_offset();
+                    let (ww, wh) = self.cache.window_size();
+                    self.win_rect = [card_rect[0] - ox, card_rect[1] - oy, ww as i32, wh as i32];
+                    self.cached_card_rect = Some(card_rect);
+                    self.cached_radius = corner_r;
+                    self.cached_light = light;
+                } else {
+                    self.cached_card_rect = None;
+                    self.win_rect = card_rect;
+                }
+            }
+        } else {
+            self.cache.clear();
+            self.cached_card_rect = None;
+            self.win_rect = card_rect;
+        }
+
+        let target_shape_r = if self.cache.is_active() {
+            let cs = self.card_surf.get_or_insert_with(|| ShmSurface::new(conn));
+            cs.ensure_size(conn, card_rect[2].max(1) as u32, card_rect[3].max(1) as u32);
+            self.cache.blit_card_into(cs);
+            let _ = draw_card(cs, Some(&self.cache));
+            surf.ensure_size(
+                conn,
+                self.win_rect[2].max(1) as u32,
+                self.win_rect[3].max(1) as u32,
+            );
+            self.cache.composite_card_into(cs, surf);
+            0
+        } else {
+            surf.ensure_size(conn, card_rect[2].max(1) as u32, card_rect[3].max(1) as u32);
+            let r = draw_card(surf, None);
+            if modern { r } else { 0 }
+        };
+
+        let size_changed =
+            prev_win_rect[2] != self.win_rect[2] || prev_win_rect[3] != self.win_rect[3];
+        if !was_mapped || did_unmap || prev_win_rect != self.win_rect {
+            let _ = conn.configure_window(
+                win,
+                &ConfigureWindowAux::new()
+                    .x(self.win_rect[0])
+                    .y(self.win_rect[1])
+                    .width(self.win_rect[2].max(1) as u32)
+                    .height(self.win_rect[3].max(1) as u32)
+                    .stack_mode(StackMode::ABOVE),
+            );
+        }
+        if (target_shape_r > 0 || *shaped_radius > 0)
+            && (!was_mapped || size_changed || *shaped_radius != target_shape_r)
+        {
+            apply_popup_shape(
+                conn,
+                win,
+                self.win_rect[2],
+                self.win_rect[3],
+                target_shape_r,
+            );
+            *shaped_radius = target_shape_r;
+        }
+        if !was_mapped || did_unmap {
+            let _ = conn.map_window(win);
+        }
+        let _ = surf.present(conn, win, gc, depth);
+        let _ = conn.flush();
+    }
+}
+
 /// Draw a Code C — Soft Fluent floating flyout outer card (`tok.r_window` = 14 lpx)
-/// with `tok.card` surface, `tok.border_strong` border, and a subtle top specular hairline on dark.
+/// with `tok.card` surface and `tok.border_strong` border.
 /// Returns the resolved physical corner radius in pixels (for X11 SHAPE sync).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn draw_modern_flyout_frame(
@@ -191,20 +362,249 @@ pub(crate) fn draw_modern_flyout_frame(
     border_override: Option<Rgb>,
     border_w: i32,
 ) -> i32 {
-    let r = ModernTokens::radius_px(tok.r_window, w, h, scale);
+    draw_modern_flyout_frame_ex(
+        surf,
+        w,
+        h,
+        scale,
+        tok,
+        bg_override,
+        border_override,
+        border_w,
+        None,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_modern_flyout_frame_ex(
+    surf: &mut ShmSurface,
+    w: i32,
+    h: i32,
+    scale: f32,
+    tok: &ModernTokens,
+    bg_override: Option<Rgb>,
+    border_override: Option<Rgb>,
+    border_w: i32,
+    corner_r_override: Option<i32>,
+    glass_bg: Option<&PopupGlassCache>,
+) -> i32 {
+    let r = corner_r_override.unwrap_or_else(|| ModernTokens::radius_px(tok.r_window, w, h, scale));
     let bg = bg_override.unwrap_or(tok.card);
     let border = border_override.unwrap_or(tok.border_strong);
     let bw = border_w.max(1);
+    if glass_bg.is_some() {
+        // Glass backdrop was already blitted via `blit_card_into`; `composite_card_into`
+        // handles smooth G2 AA corners, Fresnel rim, and shadow. Draw explicit highlight
+        // ring only when an override border (e.g. DnD drop accent) is active.
+        if let Some(ov) = border_override {
+            glass::stroke_rounded_rect_rgba(surf, 0, 0, w, h, r, bw as f32, (ov.0, ov.1, ov.2, 225));
+        }
+        return r;
+    }
     surf.clear(tok.canvas);
     fill_rounded_rect(surf, 0, 0, w, h, r, bg);
     stroke_rounded_rect(surf, 0, 0, w, h, r, bw, border);
-    if !tok.is_light && w > r * 2 + 4 {
-        let spec = mix_rgb(bg, (255, 255, 255), 0.08);
-        let sh = (1.0 * scale).round().max(1.0) as i32;
-        surf.fill_rect(r, bw, w - r * 2, sh, spec);
-    }
     r
 }
+
+fn glass_accent_ink(tok: &ModernTokens, glass_bg: Option<&PopupGlassCache>) -> Rgb {
+    if glass_bg.is_some() {
+        if tok.is_light {
+            mix_rgb(tok.accent, (0, 0, 0), 0.22)
+        } else {
+            mix_rgb(tok.accent, (255, 255, 255), 0.42)
+        }
+    } else {
+        tok.accent
+    }
+}
+
+/// Clamped corner radius for small `TrayOverflowPopup` windows so a single-icon
+/// box never turns into a bloated circle/squircle.
+fn overflow_corner_radius(w: i32, h: i32, scale: f32, ui_style: UiStyle, tok: &ModernTokens) -> i32 {
+    if !ui_style.is_modern() {
+        return 0;
+    }
+    let p = |l: f32| (l * scale).round() as i32;
+    ModernTokens::radius_px(tok.r_window, w, h, scale)
+        .min(p(12.0))
+        .min((w.min(h) / 4).max(p(6.0)))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_modern_section_card_ex(
+    surf: &mut ShmSurface,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    r_lpx: i32,
+    scale: f32,
+    tok: &ModernTokens,
+    glass_bg: Option<&PopupGlassCache>,
+    hot: bool,
+    border_override: Option<Rgb>,
+) {
+    if w <= 0 || h <= 0 {
+        return;
+    }
+    let bdr = (1.0 * scale).round().max(1.0) as i32;
+    if glass_bg.is_some() {
+        let cr = ModernTokens::radius_px(r_lpx, w, h, scale);
+        let fill = if tok.is_light {
+            if hot { (255, 255, 255, 190) } else { (255, 255, 255, 140) }
+        } else if hot {
+            (255, 255, 255, 36)
+        } else {
+            (255, 255, 255, 18)
+        };
+        let rim = border_override.map_or(
+            if tok.is_light { (0, 0, 0, 38) } else { (255, 255, 255, 42) },
+            |c| (c.0, c.1, c.2, 220),
+        );
+        glass::blend_rounded_rect_rgba(surf, x, y, w, h, cr, fill);
+        glass::stroke_rounded_rect_rgba(surf, x, y, w, h, cr, bdr as f32, rim);
+    } else if !hot && border_override.is_none() && r_lpx == tok.r_card {
+        draw_modern_section_card(surf, x, y, w, h, scale, tok);
+    } else {
+        let cr = ModernTokens::radius_px(r_lpx, w, h, scale);
+        let bg = if hot { tok.hover } else { tok.card2 };
+        let rim = border_override.unwrap_or(tok.border);
+        fill_rounded_rect(surf, x, y, w, h, cr, bg);
+        stroke_rounded_rect(surf, x, y, w, h, cr, bdr, rim);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_modern_pill_ex(
+    surf: &mut ShmSurface,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    r: i32,
+    bdr: i32,
+    fill_solid: Rgb,
+    fill_glass: (u8, u8, u8, u8),
+    border_solid: Option<Rgb>,
+    border_glass: Option<(u8, u8, u8, u8)>,
+    glass_bg: Option<&PopupGlassCache>,
+) {
+    if w <= 0 || h <= 0 {
+        return;
+    }
+    if glass_bg.is_some() {
+        glass::blend_rounded_rect_rgba(surf, x, y, w, h, r, fill_glass);
+        if let Some(bg) = border_glass {
+            glass::stroke_rounded_rect_rgba(surf, x, y, w, h, r, bdr as f32, bg);
+        }
+    } else {
+        fill_rounded_rect(surf, x, y, w, h, r, fill_solid);
+        if let Some(bs) = border_solid {
+            stroke_rounded_rect(surf, x, y, w, h, r, bdr, bs);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_modern_boost_slider(
+    surf: &mut ShmSurface,
+    r: [i32; 4],
+    value: u16,
+    max: u16,
+    scale: f32,
+    tok: &ModernTokens,
+    danger: Rgb,
+    disabled: Rgb,
+    enabled: bool,
+    compact: bool,
+    glass_bg: Option<&PopupGlassCache>,
+) {
+    let [tx, ty, tw, th] = r;
+    if tw <= 0 || th <= 0 {
+        return;
+    }
+    let max = max.max(100);
+    let p = |l: f32| (l * scale).round() as i32;
+    let rail_h = p(if compact { 5.0 } else { 6.0 }).clamp(4, th);
+    let ry = ty + (th - rail_h) / 2;
+    let rail_r = rail_h / 2;
+    let x_at = |v: u16| tx + ((tw as f32) * (v.min(max) as f32 / max as f32)).round() as i32;
+    let (x100, xv) = (x_at(100), x_at(value));
+    let fill = if enabled { tok.accent } else { disabled };
+    if glass_bg.is_some() {
+        let base = if tok.is_light { (0, 0, 0, 38) } else { (255, 255, 255, 42) };
+        glass::blend_rounded_rect_rgba(surf, tx, ry, tw, rail_h, rail_r, base);
+        if max > 100 && tx + tw > x100 {
+            glass::blend_rounded_rect_rgba(
+                surf,
+                x100,
+                ry,
+                tx + tw - x100,
+                rail_h,
+                rail_r,
+                (danger.0, danger.1, danger.2, 82),
+            );
+        }
+    } else {
+        let track_bg = if tok.is_light {
+            tok.border_strong
+        } else {
+            mix_rgb(tok.card2, tok.border_strong, 0.75)
+        };
+        fill_rounded_rect(surf, tx, ry, tw, rail_h, rail_r, track_bg);
+        if max > 100 && tx + tw > x100 {
+            fill_rounded_rect(
+                surf,
+                x100,
+                ry,
+                tx + tw - x100,
+                rail_h,
+                rail_r,
+                mix_rgb(track_bg, danger, 0.35),
+            );
+        }
+    }
+    let lit = xv.min(x100) - tx;
+    if lit > 0 {
+        fill_rounded_rect(surf, tx, ry, lit.max(rail_h).min(tw), rail_h, rail_r, fill);
+    }
+    if xv > x100 {
+        fill_rounded_rect(surf, x100, ry, (xv - x100).max(rail_h), rail_h, rail_r, danger);
+    }
+    let outer_d = p(if compact { 14.0 } else { 18.0 }).max(12);
+    let ring = p(2.0).max(2);
+    let cx = xv.clamp(tx + outer_d / 2, tx + tw - outer_d / 2);
+    let ox = cx - outer_d / 2;
+    let oy = ty + (th - outer_d) / 2;
+    fill_rounded_rect(surf, ox, oy, outer_d, outer_d, outer_d / 2, (255, 255, 255));
+    if tok.is_light {
+        stroke_rounded_rect(
+            surf,
+            ox,
+            oy,
+            outer_d,
+            outer_d,
+            outer_d / 2,
+            p(1.0).max(1),
+            tok.border_strong,
+        );
+    }
+    let inner_d = (outer_d - ring * 2).max(4);
+    let thumb_col = if value > 100 { danger } else { fill };
+    fill_rounded_rect(
+        surf,
+        ox + ring,
+        oy + ring,
+        inner_d,
+        inner_d,
+        inner_d / 2,
+        thumb_col,
+    );
+}
+
+
 
 /// Draw a nested `12 lpx` (`r_card`) Code C elevated section card (`tok.card2` + `tok.border`)
 /// via shared `modern_ui::draw_card`.
@@ -705,6 +1105,7 @@ pub struct WindowPreviewPopup {
     last_with_previews: bool,
     scrollbar: Option<nfua_common_rs::scrollbar::VScrollbar>,
     dragging_sb: Option<i32>,
+    glass: PopupGlassHost,
 }
 
 impl WindowPreviewPopup {
@@ -738,7 +1139,20 @@ impl WindowPreviewPopup {
             last_with_previews: true,
             scrollbar: None,
             dragging_sb: None,
+            glass: PopupGlassHost::default(),
         }
+    }
+
+    pub fn set_glass(&mut self, cfg: GlassConfig, fullscreen_active: bool) {
+        self.glass.set_glass(cfg, fullscreen_active);
+    }
+
+    pub fn to_card_xy(&self, wx: i32, wy: i32) -> (i32, i32) {
+        self.glass.to_card_xy(wx, wy)
+    }
+
+    pub fn refresh_wallpaper_glass(&mut self, reader: &mut WallpaperBlurReader) -> bool {
+        self.glass.refresh_wallpaper_glass(reader, self.rect)
     }
 
     pub fn window(&self) -> Option<Window> {
@@ -1004,11 +1418,15 @@ impl WindowPreviewPopup {
         with_previews: bool,
         xdnd_aware_atom: Option<x11rb::protocol::xproto::Atom>,
         ui_style: UiStyle,
+        glass_cfg: GlassConfig,
+        fullscreen_active: bool,
     ) {
         if items.is_empty() {
             self.hide(conn);
             return;
         }
+        self.glass.screen_num = screen_num;
+        self.glass.set_glass(glass_cfg, fullscreen_active);
         let p = |l: f32| (l * scale).round() as i32;
         let thumb_w = p(200.0);
         let thumb_h = p(120.0);
@@ -1044,7 +1462,6 @@ impl WindowPreviewPopup {
             });
         }
 
-        let old_rect = self.rect;
         self.group_id = group_id.to_string();
         self.cards = cards;
         if !same_group {
@@ -1091,49 +1508,43 @@ impl WindowPreviewPopup {
         }
 
         // Paint offscreen buffer BEFORE mapping/presenting so zero blank flash ever occurs!
-        let shape_r = self.render_pixels(
+        let Some((win, gc)) = self.win else { return };
+        let Some(mut surf) = self.surf.take() else { return };
+        let corner_r = if ui_style.is_modern() {
+            let tok = modern_tokens_for(mode, accent);
+            ModernTokens::radius_px(tok.r_window, total_w, total_h, scale)
+        } else {
+            0
+        };
+        let mut shaped_r = self.shaped_radius;
+        let card_rect = self.rect;
+        let mut host = std::mem::take(&mut self.glass);
+        host.present_frame(
             conn,
-            engine,
+            win,
+            gc,
+            depth,
+            &mut surf,
+            &mut shaped_r,
+            card_rect,
+            was_mapped,
+            ui_style,
+            corner_r,
             scale,
             mode,
-            flyout_bg,
-            accent,
-            with_previews,
-            ui_style,
+            |s, glass_bg| {
+                self.render_pixels_on(s, engine, scale, mode, flyout_bg, accent, with_previews, ui_style, glass_bg)
+            },
         );
-
-        if let Some((win, gc)) = self.win {
-            if !was_mapped || old_rect != self.rect {
-                let _ = conn.configure_window(
-                    win,
-                    &ConfigureWindowAux::new()
-                        .x(x)
-                        .y(y)
-                        .width(total_w as u32)
-                        .height(total_h as u32)
-                        .stack_mode(StackMode::ABOVE),
-                );
-            }
-            if (shape_r > 0 || self.shaped_radius > 0)
-                && (!was_mapped || old_rect[2] != total_w || old_rect[3] != total_h || shape_r != self.shaped_radius)
-            {
-                apply_popup_shape(conn, win, total_w, total_h, shape_r);
-                self.shaped_radius = shape_r;
-            }
-            if !was_mapped {
-                let _ = conn.map_window(win);
-            }
-            if let Some(ref surf) = self.surf {
-                let _ = surf.present(conn, win, gc, depth);
-            }
-            let _ = conn.flush();
-        }
+        self.glass = host;
+        self.shaped_radius = shaped_r;
+        self.surf = Some(surf);
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn render_pixels(
-        &mut self,
-        conn: &RustConnection,
+    fn render_pixels_on(
+        &self,
+        surf: &mut ShmSurface,
         engine: &mut Option<TextEngine>,
         scale: f32,
         mode: ThemeMode,
@@ -1141,11 +1552,10 @@ impl WindowPreviewPopup {
         accent: Rgb,
         with_previews: bool,
         ui_style: UiStyle,
+        glass_bg: Option<&PopupGlassCache>,
     ) -> i32 {
-        let Some(ref mut surf) = self.surf else { return 0 };
         let w = self.rect[2];
         let h = self.rect[3];
-        surf.ensure_size(conn, w.max(1) as u32, h.max(1) as u32);
 
         let p = |l: f32| (l * scale).round() as i32;
         let bdr = p(1.0).max(1);
@@ -1158,7 +1568,8 @@ impl WindowPreviewPopup {
 
         if ui_style.is_modern() {
             let tok = modern_tokens_for(mode, accent);
-            let shape_r = draw_modern_flyout_frame(surf, w, h, scale, &tok, flyout_bg, None, bdr);
+            let shape_r =
+                draw_modern_flyout_frame_ex(surf, w, h, scale, &tok, flyout_bg, None, bdr, None, glass_bg);
             let thumb_bg = if tok.is_light { tok.sidebar } else { tok.canvas };
 
             for (i, c) in self.cards.iter().enumerate() {
@@ -1174,8 +1585,31 @@ impl WindowPreviewPopup {
                 } else {
                     (tok.card2, tok.border)
                 };
-                fill_rounded_rect(surf, cx, cy, cw, ch, cr, bg);
-                stroke_rounded_rect(surf, cx, cy, cw, ch, cr, bdr, rim);
+                if glass_bg.is_some() {
+                    let gfill = if self.hover_card == Some(i) {
+                        if tok.is_light { (255, 255, 255, 195) } else { (255, 255, 255, 40) }
+                    } else if c.active {
+                        (tok.accent.0, tok.accent.1, tok.accent.2, if tok.is_light { 44 } else { 52 })
+                    } else if tok.is_light {
+                        (255, 255, 255, 138)
+                    } else {
+                        (255, 255, 255, 18)
+                    };
+                    let grim = if c.active {
+                        (tok.accent.0, tok.accent.1, tok.accent.2, 220)
+                    } else if self.hover_card == Some(i) {
+                        if tok.is_light { (0, 0, 0, 80) } else { (255, 255, 255, 95) }
+                    } else if tok.is_light {
+                        (0, 0, 0, 38)
+                    } else {
+                        (255, 255, 255, 42)
+                    };
+                    glass::blend_rounded_rect_rgba(surf, cx, cy, cw, ch, cr, gfill);
+                    glass::stroke_rounded_rect_rgba(surf, cx, cy, cw, ch, cr, bdr as f32, grim);
+                } else {
+                    fill_rounded_rect(surf, cx, cy, cw, ch, cr, bg);
+                    stroke_rounded_rect(surf, cx, cy, cw, ch, cr, bdr, rim);
+                }
 
                 // Header: 16px icon + title + circular close X
                 let ix = cx + pad;
@@ -1245,7 +1679,19 @@ impl WindowPreviewPopup {
                     let th_w = cw - pad * 2;
                     let th_h = ch - hdr_h - pad;
                     let th_r = ModernTokens::radius_px(tok.r_tile, th_w, th_h, scale);
-                    fill_rounded_rect(surf, th_x, th_y, th_w, th_h, th_r, thumb_bg);
+                    if glass_bg.is_some() {
+                        glass::blend_rounded_rect_rgba(
+                            surf,
+                            th_x,
+                            th_y,
+                            th_w,
+                            th_h,
+                            th_r,
+                            if tok.is_light { (255, 255, 255, 90) } else { (0, 0, 0, 95) },
+                        );
+                    } else {
+                        fill_rounded_rect(surf, th_x, th_y, th_w, th_h, th_r, thumb_bg);
+                    }
                     if let Some(ref th) = c.thumb {
                         let bx = th_x + (th_w - th.w as i32) / 2;
                         let by = th_y + (th_h - th.h as i32) / 2;
@@ -1258,7 +1704,20 @@ impl WindowPreviewPopup {
                         let by = th_y + (th_h - big.h as i32) / 2;
                         blit_straight_rgba_alpha(surf, bx, by, &big, 1.0);
                     }
-                    stroke_rounded_rect(surf, th_x, th_y, th_w, th_h, th_r, bdr, tok.border);
+                    if glass_bg.is_some() {
+                        glass::stroke_rounded_rect_rgba(
+                            surf,
+                            th_x,
+                            th_y,
+                            th_w,
+                            th_h,
+                            th_r,
+                            bdr as f32,
+                            if tok.is_light { (0, 0, 0, 38) } else { (255, 255, 255, 40) },
+                        );
+                    } else {
+                        stroke_rounded_rect(surf, th_x, th_y, th_w, th_h, th_r, bdr, tok.border);
+                    }
                 }
             }
             if let Some(sb) = self.scrollbar {
@@ -1368,41 +1827,39 @@ impl WindowPreviewPopup {
         ui_style: UiStyle,
     ) {
         let Some((win, gc)) = self.win else { return };
-        let old_rect = self.rect;
         if self.last_style != ui_style {
             self.recompute_card_layout(scale, with_previews, ui_style);
         }
-        let shape_r = self.render_pixels(
+        let Some(mut surf) = self.surf.take() else { return };
+        let corner_r = if ui_style.is_modern() {
+            let tok = modern_tokens_for(mode, accent);
+            ModernTokens::radius_px(tok.r_window, self.rect[2], self.rect[3], scale)
+        } else {
+            0
+        };
+        let mut shaped_r = self.shaped_radius;
+        let card_rect = self.rect;
+        let mut host = std::mem::take(&mut self.glass);
+        host.present_frame(
             conn,
-            engine,
+            win,
+            gc,
+            depth,
+            &mut surf,
+            &mut shaped_r,
+            card_rect,
+            true,
+            ui_style,
+            corner_r,
             scale,
             mode,
-            flyout_bg,
-            accent,
-            with_previews,
-            ui_style,
+            |s, glass_bg| {
+                self.render_pixels_on(s, engine, scale, mode, flyout_bg, accent, with_previews, ui_style, glass_bg)
+            },
         );
-        if self.rect != old_rect {
-            let _ = conn.configure_window(
-                win,
-                &ConfigureWindowAux::new()
-                    .x(self.rect[0])
-                    .y(self.rect[1])
-                    .width(self.rect[2] as u32)
-                    .height(self.rect[3] as u32)
-                    .stack_mode(StackMode::ABOVE),
-            );
-        }
-        if (shape_r > 0 || self.shaped_radius > 0)
-            && (old_rect[2] != self.rect[2] || old_rect[3] != self.rect[3] || shape_r != self.shaped_radius)
-        {
-            apply_popup_shape(conn, win, self.rect[2], self.rect[3], shape_r);
-            self.shaped_radius = shape_r;
-        }
-        if let Some(ref surf) = self.surf {
-            let _ = surf.present(conn, win, gc, depth);
-        }
-        let _ = conn.flush();
+        self.glass = host;
+        self.shaped_radius = shaped_r;
+        self.surf = Some(surf);
     }
 
     pub fn handle_motion(&mut self, mx: i32, my: i32) -> bool {
@@ -1527,10 +1984,10 @@ impl WindowPreviewPopup {
             self.hide(conn);
             return;
         }
-        let old_rect = self.rect;
         self.recompute_card_layout(scale, with_previews, ui_style);
-        let shape_r = self.render_pixels(
+        self.paint(
             conn,
+            depth,
             engine,
             scale,
             mode,
@@ -1539,29 +1996,6 @@ impl WindowPreviewPopup {
             with_previews,
             ui_style,
         );
-        if let Some((win, gc)) = self.win {
-            if self.rect != old_rect {
-                let _ = conn.configure_window(
-                    win,
-                    &ConfigureWindowAux::new()
-                        .x(self.rect[0])
-                        .y(self.rect[1])
-                        .width(self.rect[2] as u32)
-                        .height(self.rect[3] as u32)
-                        .stack_mode(StackMode::ABOVE),
-                );
-            }
-            if (shape_r > 0 || self.shaped_radius > 0)
-                && (old_rect[2] != self.rect[2] || old_rect[3] != self.rect[3] || shape_r != self.shaped_radius)
-            {
-                apply_popup_shape(conn, win, self.rect[2], self.rect[3], shape_r);
-                self.shaped_radius = shape_r;
-            }
-            if let Some(ref surf) = self.surf {
-                let _ = surf.present(conn, win, gc, depth);
-            }
-            let _ = conn.flush();
-        }
     }
 
     pub fn hide(&mut self, conn: &RustConnection) {
@@ -1590,6 +2024,7 @@ impl WindowPreviewPopup {
         self.shaped_radius = 0;
         self.scrollbar = None;
         self.dragging_sb = None;
+        self.glass.clear(conn);
     }
 }
 
@@ -1624,6 +2059,7 @@ pub struct TrayOverflowPopup {
     scr_h: i32,
     shaped_radius: i32,
     last_style: UiStyle,
+    glass: PopupGlassHost,
 }
 
 impl TrayOverflowPopup {
@@ -1644,7 +2080,20 @@ impl TrayOverflowPopup {
             scr_h: 1080,
             shaped_radius: 0,
             last_style: UiStyle::Classic,
+            glass: PopupGlassHost::default(),
         }
+    }
+
+    pub fn set_glass(&mut self, cfg: GlassConfig, fullscreen_active: bool) {
+        self.glass.set_glass(cfg, fullscreen_active);
+    }
+
+    pub fn to_card_xy(&self, wx: i32, wy: i32) -> (i32, i32) {
+        self.glass.to_card_xy(wx, wy)
+    }
+
+    pub fn refresh_wallpaper_glass(&mut self, reader: &mut WallpaperBlurReader) -> bool {
+        self.glass.refresh_wallpaper_glass(reader, self.rect)
     }
 
     pub fn window(&self) -> Option<Window> {
@@ -1719,7 +2168,11 @@ impl TrayOverflowPopup {
         flyout_bg: Option<Rgb>,
         accent: Rgb,
         ui_style: UiStyle,
+        glass_cfg: GlassConfig,
+        fullscreen_active: bool,
     ) {
+        self.glass.screen_num = screen_num;
+        self.glass.set_glass(glass_cfg, fullscreen_active);
         let scr = &conn.setup().roots[screen_num];
         self.anchor_root = anchor_root;
         self.anchor_edge = edge;
@@ -1727,7 +2180,6 @@ impl TrayOverflowPopup {
         self.scr_h = scr.height_in_pixels as i32;
 
         let was_mapped = self.visible();
-        let old_rect = self.rect;
         self.slots = items
             .into_iter()
             .map(|(id, bus, path, title, icon)| OverflowSlot {
@@ -1774,55 +2226,38 @@ impl TrayOverflowPopup {
         }
 
         // Paint BEFORE mapping so zero uninitialized flash ever occurs!
-        let shape_r = self.render_pixels(conn, engine, scale, mode, flyout_bg, accent, ui_style);
-
-        if let Some((win, gc)) = self.win {
-            if !was_mapped || old_rect != self.rect {
-                let _ = conn.configure_window(
-                    win,
-                    &ConfigureWindowAux::new()
-                        .x(x)
-                        .y(y)
-                        .width(w as u32)
-                        .height(h as u32)
-                        .stack_mode(StackMode::ABOVE),
-                );
-            }
-            if (shape_r > 0 || self.shaped_radius > 0)
-                && (!was_mapped || old_rect[2] != w || old_rect[3] != h || shape_r != self.shaped_radius)
-            {
-                apply_popup_shape(conn, win, w, h, shape_r);
-                self.shaped_radius = shape_r;
-            }
-            if !was_mapped {
-                let _ = conn.map_window(win);
-            }
-            if let Some(ref surf) = self.surf {
-                let _ = surf.present(conn, win, gc, depth);
-            }
-            let _ = conn.flush();
-        }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn render_pixels(
-        &mut self,
-        conn: &RustConnection,
-        engine: &mut Option<TextEngine>,
-        scale: f32,
-        mode: ThemeMode,
-        flyout_bg: Option<Rgb>,
-        accent: Rgb,
-        ui_style: UiStyle,
-    ) -> i32 {
-        let Some(mut surf) = self.surf.take() else { return 0 };
-        surf.ensure_size(conn, self.rect[2].max(1) as u32, self.rect[3].max(1) as u32);
-        let shape_r = self.draw(&mut surf, engine, scale, mode, flyout_bg, accent, ui_style);
+        let Some((win, gc)) = self.win else { return };
+        let Some(mut surf) = self.surf.take() else { return };
+        let corner_r = if ui_style.is_modern() {
+            let tok = modern_tokens_for(mode, accent);
+            overflow_corner_radius(w, h, scale, ui_style, &tok)
+        } else {
+            0
+        };
+        let mut shaped_r = self.shaped_radius;
+        let card_rect = self.rect;
+        let mut host = std::mem::take(&mut self.glass);
+        host.present_frame(
+            conn,
+            win,
+            gc,
+            depth,
+            &mut surf,
+            &mut shaped_r,
+            card_rect,
+            was_mapped,
+            ui_style,
+            corner_r,
+            scale,
+            mode,
+            |s, glass_bg| self.draw_with_glass(s, engine, scale, mode, flyout_bg, accent, ui_style, glass_bg),
+        );
+        self.glass = host;
+        self.shaped_radius = shaped_r;
         self.surf = Some(surf);
-        shape_r
     }
 
-    /// Paint the flyout at `self.rect`'s size into `surf`; returns the corner radius.
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     fn draw(
         &self,
@@ -1833,6 +2268,22 @@ impl TrayOverflowPopup {
         flyout_bg: Option<Rgb>,
         accent: Rgb,
         ui_style: UiStyle,
+    ) -> i32 {
+        self.draw_with_glass(surf, engine, scale, mode, flyout_bg, accent, ui_style, None)
+    }
+
+    /// Paint the flyout at `self.rect`'s size into `surf`; returns the corner radius.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_with_glass(
+        &self,
+        surf: &mut ShmSurface,
+        engine: &mut Option<TextEngine>,
+        scale: f32,
+        mode: ThemeMode,
+        flyout_bg: Option<Rgb>,
+        accent: Rgb,
+        ui_style: UiStyle,
+        glass_bg: Option<&PopupGlassCache>,
     ) -> i32 {
         let w = self.rect[2];
         let h = self.rect[3];
@@ -1851,8 +2302,19 @@ impl TrayOverflowPopup {
             } else {
                 None
             };
-            let shape_r =
-                draw_modern_flyout_frame(surf, w, h, scale, &tok, flyout_bg, bdr_override, bdr);
+            let corner_r = overflow_corner_radius(w, h, scale, ui_style, &tok);
+            let shape_r = draw_modern_flyout_frame_ex(
+                surf,
+                w,
+                h,
+                scale,
+                &tok,
+                flyout_bg,
+                bdr_override,
+                bdr,
+                Some(corner_r),
+                glass_bg,
+            );
             let thin = p(1.0).max(1);
 
             if self.slots.is_empty() && !self.show_extra_drop_slot {
@@ -1888,8 +2350,20 @@ impl TrayOverflowPopup {
                         let tw = (sw - p(4.0)).max(8);
                         let th = (sh - p(4.0)).max(8);
                         let tr = ModernTokens::radius_px(tok.r_tile, tw, th, scale);
-                        fill_rounded_rect(surf, tx, ty, tw, th, tr, tok.hover);
-                        stroke_rounded_rect(surf, tx, ty, tw, th, tr, thin, tok.border);
+                        draw_modern_pill_ex(
+                            surf,
+                            tx,
+                            ty,
+                            tw,
+                            th,
+                            tr,
+                            thin,
+                            tok.hover,
+                            if tok.is_light { (255, 255, 255, 190) } else { (255, 255, 255, 38) },
+                            Some(tok.border),
+                            Some(if tok.is_light { (0, 0, 0, 48) } else { (255, 255, 255, 58) }),
+                            glass_bg,
+                        );
                     }
                     if self.drop_highlight && self.drop_slot_idx == Some(i) && !being_dragged {
                         let bw = p(3.0).max(2);
@@ -1954,8 +2428,27 @@ impl TrayOverflowPopup {
                             0.22,
                         );
                     }
-                    fill_rounded_rect(surf, sx, sy, sw, sh, dr, fill);
-                    stroke_rounded_rect(surf, sx, sy, sw, sh, dr, p(1.5).max(1), rim);
+                    let gfill = if self.drop_highlight {
+                        (tok.accent.0, tok.accent.1, tok.accent.2, 72)
+                    } else if tok.is_light {
+                        (255, 255, 255, 145)
+                    } else {
+                        (255, 255, 255, 24)
+                    };
+                    draw_modern_pill_ex(
+                        surf,
+                        sx,
+                        sy,
+                        sw,
+                        sh,
+                        dr,
+                        p(1.5).max(1),
+                        fill,
+                        gfill,
+                        Some(rim),
+                        Some((rim.0, rim.1, rim.2, 220)),
+                        glass_bg,
+                    );
                     let cx = sx + sw / 2;
                     let cy = sy + sh / 2;
                     let arm = p(5.0).max(3);
@@ -2073,32 +2566,37 @@ impl TrayOverflowPopup {
         ui_style: UiStyle,
     ) {
         let Some((win, gc)) = self.win else { return };
-        let old_rect = self.rect;
         if self.last_style != ui_style {
             self.recompute_slot_layout(scale, ui_style);
         }
-        let shape_r = self.render_pixels(conn, engine, scale, mode, flyout_bg, accent, ui_style);
-        if self.rect != old_rect {
-            let _ = conn.configure_window(
-                win,
-                &ConfigureWindowAux::new()
-                    .x(self.rect[0])
-                    .y(self.rect[1])
-                    .width(self.rect[2] as u32)
-                    .height(self.rect[3] as u32)
-                    .stack_mode(StackMode::ABOVE),
-            );
-        }
-        if (shape_r > 0 || self.shaped_radius > 0)
-            && (old_rect[2] != self.rect[2] || old_rect[3] != self.rect[3] || shape_r != self.shaped_radius)
-        {
-            apply_popup_shape(conn, win, self.rect[2], self.rect[3], shape_r);
-            self.shaped_radius = shape_r;
-        }
-        if let Some(ref surf) = self.surf {
-            let _ = surf.present(conn, win, gc, depth);
-        }
-        let _ = conn.flush();
+        let Some(mut surf) = self.surf.take() else { return };
+        let corner_r = if ui_style.is_modern() {
+            let tok = modern_tokens_for(mode, accent);
+            overflow_corner_radius(self.rect[2], self.rect[3], scale, ui_style, &tok)
+        } else {
+            0
+        };
+        let mut shaped_r = self.shaped_radius;
+        let card_rect = self.rect;
+        let mut host = std::mem::take(&mut self.glass);
+        host.present_frame(
+            conn,
+            win,
+            gc,
+            depth,
+            &mut surf,
+            &mut shaped_r,
+            card_rect,
+            true,
+            ui_style,
+            corner_r,
+            scale,
+            mode,
+            |s, glass_bg| self.draw_with_glass(s, engine, scale, mode, flyout_bg, accent, ui_style, glass_bg),
+        );
+        self.glass = host;
+        self.shaped_radius = shaped_r;
+        self.surf = Some(surf);
     }
 
     pub fn handle_motion(&mut self, mx: i32, my: i32) -> bool {
@@ -2159,6 +2657,7 @@ impl TrayOverflowPopup {
         self.drop_slot_idx = None;
         self.rect = [0; 4];
         self.shaped_radius = 0;
+        self.glass.clear(conn);
     }
 }
 
@@ -2349,6 +2848,7 @@ pub struct ClockFlyoutPopup {
     hover_day: Option<usize>,
     pressed: Option<ClockFlyoutHit>,
     shaped_radius: i32,
+    glass: PopupGlassHost,
 }
 
 impl ClockFlyoutPopup {
@@ -2379,7 +2879,20 @@ impl ClockFlyoutPopup {
             hover_day: None,
             pressed: None,
             shaped_radius: 0,
+            glass: PopupGlassHost::default(),
         }
+    }
+
+    pub fn set_glass(&mut self, cfg: GlassConfig, fullscreen_active: bool) {
+        self.glass.set_glass(cfg, fullscreen_active);
+    }
+
+    pub fn to_card_xy(&self, wx: i32, wy: i32) -> (i32, i32) {
+        self.glass.to_card_xy(wx, wy)
+    }
+
+    pub fn refresh_wallpaper_glass(&mut self, reader: &mut WallpaperBlurReader) -> bool {
+        self.glass.refresh_wallpaper_glass(reader, self.rect)
     }
 
     pub fn window(&self) -> Option<Window> {
@@ -2479,10 +2992,13 @@ impl ClockFlyoutPopup {
         flyout_bg: Option<Rgb>,
         accent: Rgb,
         ui_style: UiStyle,
+        glass_cfg: GlassConfig,
+        fullscreen_active: bool,
     ) {
+        self.glass.screen_num = screen_num;
+        self.glass.set_glass(glass_cfg, fullscreen_active);
         let p = |l: f32| (l * scale).round() as i32;
         let was_mapped = self.visible();
-        let old_rect = self.rect;
         self.solar_mode = solar_state.is_some();
         if !was_mapped {
             let (ty, tm, td) = today_ymd();
@@ -2538,81 +3054,52 @@ impl ClockFlyoutPopup {
             self.surf = Some(ShmSurface::new(conn));
         }
 
-        let shape_r = self.render_pixels(
+        let Some((win, gc)) = self.win else { return };
+        let Some(mut surf) = self.surf.take() else { return };
+        let corner_r = if ui_style.is_modern() {
+            let tok = modern_tokens_for(mode, accent);
+            ModernTokens::radius_px(tok.r_window, w, h, scale)
+        } else {
+            0
+        };
+        let mut shaped_r = self.shaped_radius;
+        let card_rect = self.rect;
+        let mut host = std::mem::take(&mut self.glass);
+        host.present_frame(
             conn,
-            engine,
-            solar_state,
-            calendar,
-            week_start,
-            scale,
-            mode,
-            flyout_bg,
-            accent,
-            ui_style,
-        );
-
-        if let Some((win, gc)) = self.win {
-            if !was_mapped || old_rect != self.rect {
-                let _ = conn.configure_window(
-                    win,
-                    &ConfigureWindowAux::new()
-                        .x(x)
-                        .y(y)
-                        .width(w as u32)
-                        .height(h as u32)
-                        .stack_mode(StackMode::ABOVE),
-                );
-            }
-            if (shape_r > 0 || self.shaped_radius > 0)
-                && (!was_mapped || old_rect[2] != w || old_rect[3] != h || shape_r != self.shaped_radius)
-            {
-                apply_popup_shape(conn, win, w, h, shape_r);
-                self.shaped_radius = shape_r;
-            }
-            if !was_mapped {
-                let _ = conn.map_window(win);
-            }
-            if let Some(ref surf) = self.surf {
-                let _ = surf.present(conn, win, gc, depth);
-            }
-            let _ = conn.flush();
-        }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn render_pixels(
-        &mut self,
-        conn: &RustConnection,
-        engine: &mut Option<TextEngine>,
-        solar_state: Option<&SolarState>,
-        calendar: Option<&mut CalendarStore>,
-        week_start: i32,
-        scale: f32,
-        mode: ThemeMode,
-        flyout_bg: Option<Rgb>,
-        accent: Rgb,
-        ui_style: UiStyle,
-    ) -> i32 {
-        let Some(mut surf) = self.surf.take() else { return 0 };
-        let w = self.rect[2];
-        let h = self.rect[3];
-        surf.ensure_size(conn, w.max(1) as u32, h.max(1) as u32);
-        let shape_r = self.draw(
+            win,
+            gc,
+            depth,
             &mut surf,
-            engine,
-            solar_state,
-            calendar,
-            week_start,
+            &mut shaped_r,
+            card_rect,
+            was_mapped,
+            ui_style,
+            corner_r,
             scale,
             mode,
-            flyout_bg,
-            accent,
-            ui_style,
+            |s, glass_bg| {
+                self.draw_with_glass(
+                    s,
+                    engine,
+                    solar_state,
+                    calendar.as_deref_mut(),
+                    week_start,
+                    scale,
+                    mode,
+                    flyout_bg,
+                    accent,
+                    ui_style,
+                    glass_bg,
+                )
+            },
         );
+        self.glass = host;
+        self.shaped_radius = shaped_r;
         self.surf = Some(surf);
-        shape_r
     }
 
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn draw(
         &mut self,
@@ -2626,6 +3113,36 @@ impl ClockFlyoutPopup {
         flyout_bg: Option<Rgb>,
         accent: Rgb,
         ui_style: UiStyle,
+    ) -> i32 {
+        self.draw_with_glass(
+            surf,
+            engine,
+            solar_state,
+            calendar,
+            week_start,
+            scale,
+            mode,
+            flyout_bg,
+            accent,
+            ui_style,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_with_glass(
+        &mut self,
+        surf: &mut ShmSurface,
+        engine: &mut Option<TextEngine>,
+        solar_state: Option<&SolarState>,
+        calendar: Option<&mut CalendarStore>,
+        week_start: i32,
+        scale: f32,
+        mode: ThemeMode,
+        flyout_bg: Option<Rgb>,
+        accent: Rgb,
+        ui_style: UiStyle,
+        glass_bg: Option<&PopupGlassCache>,
     ) -> i32 {
         self.last_second = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -2651,7 +3168,7 @@ impl ClockFlyoutPopup {
 
             let shape_r = if modern {
                 let tok = modern_tokens_for(ThemeMode::Dark, accent);
-                draw_modern_flyout_frame(surf, w, h, scale, &tok, Some(bg), Some(edge_c), bdr)
+                draw_modern_flyout_frame_ex(surf, w, h, scale, &tok, Some(bg), Some(edge_c), bdr, None, glass_bg)
             } else {
                 surf.clear(bg);
                 surf.stroke_rect(0, 0, w, h, bdr, edge_c);
@@ -2800,8 +3317,13 @@ impl ClockFlyoutPopup {
                 let cy = y + row * (ch + gap);
                 if modern {
                     let rc = ModernTokens::radius_px(12, cw, ch, scale);
-                    fill_rounded_rect(surf, cx, cy, cw, ch, rc, card_bg);
-                    stroke_rounded_rect(surf, cx, cy, cw, ch, rc, bdr, card_edge);
+                    if glass_bg.is_some() {
+                        glass::blend_rounded_rect_rgba(surf, cx, cy, cw, ch, rc, (24, 34, 53, 145));
+                        glass::stroke_rounded_rect_rgba(surf, cx, cy, cw, ch, rc, bdr as f32, (255, 255, 255, 42));
+                    } else {
+                        fill_rounded_rect(surf, cx, cy, cw, ch, rc, card_bg);
+                        stroke_rounded_rect(surf, cx, cy, cw, ch, rc, bdr, card_edge);
+                    }
                 } else {
                     draw_rounded_tile(surf, cx, cy, cw, ch, p(4.0) as f32, card_bg, Some(card_edge));
                 }
@@ -2829,7 +3351,7 @@ impl ClockFlyoutPopup {
         let pal = popup_colors(mode, flyout_bg, accent);
         let (shape_r, col_text, col_dim, col_accent, col_accent_ink, col_border, col_hover, col_active) =
             if let Some(tok) = tok_opt {
-                let r = draw_modern_flyout_frame(surf, w, h, scale, &tok, flyout_bg, None, bdr);
+                let r = draw_modern_flyout_frame_ex(surf, w, h, scale, &tok, flyout_bg, None, bdr, None, glass_bg);
                 (
                     r,
                     tok.text,
@@ -2873,7 +3395,12 @@ impl ClockFlyoutPopup {
         }
         draw_text_centered_v(surf, engine, dl_r[0], dl_r[1], dl_r[3], dl_r[0] + dl_r[2], &full_date, 11.5, scale, FontRole::UiRegular, col_accent);
         if modern {
-            surf.fill_rect(pad, p(63.0), w - pad * 2, bdr, col_border);
+            if glass_bg.is_some() {
+                let lc = if mode == ThemeMode::Light { (0, 0, 0, 32) } else { (255, 255, 255, 36) };
+                glass::blend_rounded_rect_rgba(surf, pad, p(63.0), w - pad * 2, bdr, 0, lc);
+            } else {
+                surf.fill_rect(pad, p(63.0), w - pad * 2, bdr, col_border);
+            }
         } else {
             surf.fill_rect(bdr, p(63.0), w - bdr * 2, bdr, col_border);
         }
@@ -2892,9 +3419,17 @@ impl ClockFlyoutPopup {
         if let Some(tok) = tok_opt {
             for (code, br) in [(1u8, prev_r), (2u8, next_r)] {
                 let nr = ModernTokens::radius_px(tok.r_pill, br[2], br[3], scale);
-                let fill = if self.hover_btn == code { tok.hover } else { tok.card2 };
-                fill_rounded_rect(surf, br[0], br[1], br[2], br[3], nr, fill);
-                stroke_rounded_rect(surf, br[0], br[1], br[2], br[3], nr, bdr, tok.border);
+                let hot = self.hover_btn == code;
+                let fill = if hot { tok.hover } else { tok.card2 };
+                let gfill = if tok.is_light {
+                    if hot { (255, 255, 255, 195) } else { (255, 255, 255, 130) }
+                } else if hot {
+                    (255, 255, 255, 42)
+                } else {
+                    (255, 255, 255, 20)
+                };
+                let gbdr = if tok.is_light { (0, 0, 0, 38) } else { (255, 255, 255, 44) };
+                draw_modern_pill_ex(surf, br[0], br[1], br[2], br[3], nr, bdr, fill, gfill, Some(tok.border), Some(gbdr), glass_bg);
             }
         } else {
             if self.hover_btn == 1 {
@@ -3028,19 +3563,42 @@ impl ClockFlyoutPopup {
                         );
                     }
                 } else if is_selected {
-                    fill_rounded_rect(
+                    let gfill = if is_hovered {
+                        if tok.is_light { (255, 255, 255, 200) } else { (255, 255, 255, 42) }
+                    } else {
+                        (col_accent.0, col_accent.1, col_accent.2, if tok.is_light { 42 } else { 52 })
+                    };
+                    draw_modern_pill_ex(
                         surf,
                         ix,
                         iy,
                         iw,
                         ih,
                         pill_r,
+                        sel_bdr,
                         if is_hovered { col_hover } else { col_active },
+                        gfill,
+                        Some(col_accent),
+                        Some((col_accent.0, col_accent.1, col_accent.2, 225)),
+                        glass_bg,
                     );
-                    stroke_rounded_rect(surf, ix, iy, iw, ih, pill_r, sel_bdr, col_accent);
                 } else if is_hovered {
-                    fill_rounded_rect(surf, ix, iy, iw, ih, pill_r, col_hover);
-                    stroke_rounded_rect(surf, ix, iy, iw, ih, pill_r, bdr, col_border);
+                    let gfill = if tok.is_light { (255, 255, 255, 175) } else { (255, 255, 255, 36) };
+                    let gbdr = if tok.is_light { (0, 0, 0, 42) } else { (255, 255, 255, 48) };
+                    draw_modern_pill_ex(
+                        surf,
+                        ix,
+                        iy,
+                        iw,
+                        ih,
+                        pill_r,
+                        bdr,
+                        col_hover,
+                        gfill,
+                        Some(col_border),
+                        Some(gbdr),
+                        glass_bg,
+                    );
                 }
             } else {
                 let ix = cx + p(2.0);
@@ -3144,7 +3702,7 @@ impl ClockFlyoutPopup {
         if selected_events.is_empty() {
             if let Some(tok) = tok_opt {
                 let empty_h = p(48.0);
-                draw_modern_section_card(surf, pad, ev_y, w - pad * 2, empty_h, scale, &tok);
+                draw_modern_section_card_ex(surf, pad, ev_y, w - pad * 2, empty_h, tok.r_card, scale, &tok, glass_bg, false, None);
                 let in_x = pad + p(10.0);
                 draw_text_centered_v(
                     surf,
@@ -3164,7 +3722,8 @@ impl ClockFlyoutPopup {
                     self.connect_link_rect = link_r;
                     if self.hover_btn == 7 {
                         let lr = ModernTokens::radius_px(tok.r_pill, link_r[2], link_r[3], scale);
-                        fill_rounded_rect(surf, link_r[0], link_r[1], link_r[2], link_r[3], lr, col_hover);
+                        let gfill = if tok.is_light { (255, 255, 255, 175) } else { (255, 255, 255, 36) };
+                        draw_modern_pill_ex(surf, link_r[0], link_r[1], link_r[2], link_r[3], lr, bdr, col_hover, gfill, None, None, glass_bg);
                     }
                     draw_text_centered_v(
                         surf,
@@ -3224,7 +3783,7 @@ impl ClockFlyoutPopup {
             let text_x = pad + p(10.0) + bar_w + p(8.0);
             for (i, occ) in selected_events.iter().take(4).enumerate() {
                 let ry = ev_y + (i as i32) * (row_h + row_gap);
-                draw_modern_section_card(surf, pad, ry, card_w, row_h, scale, &tok);
+                draw_modern_section_card_ex(surf, pad, ry, card_w, row_h, tok.r_card, scale, &tok, glass_bg, false, None);
                 let bh = (row_h - p(14.0)).max(8);
                 fill_rounded_rect(surf, pad + p(9.0), ry + p(7.0), bar_w, bh, bar_w / 2, occ.color);
                 let title_line = occ.title.lines().next().unwrap_or(&occ.title);
@@ -3378,7 +3937,12 @@ impl ClockFlyoutPopup {
         };
         if let Some(tok) = tok_opt {
             let foot_y = h - p(44.0);
-            surf.fill_rect(pad, foot_y, w - pad * 2, bdr, col_border);
+            if glass_bg.is_some() {
+                let lc = if tok.is_light { (0, 0, 0, 32) } else { (255, 255, 255, 36) };
+                glass::blend_rounded_rect_rgba(surf, pad, foot_y, w - pad * 2, bdr, 0, lc);
+            } else {
+                surf.fill_rect(pad, foot_y, w - pad * 2, bdr, col_border);
+            }
             let pill_y = foot_y + p(8.0);
             let pill_h = p(28.0);
             let (open_r, cal_r, set_r) = fit_footer_rects(
@@ -3401,8 +3965,21 @@ impl ClockFlyoutPopup {
                 let hot = self.hover_btn == code;
                 let fill = if hot { tok.hover } else { tok.card2 };
                 let rim = if hot { tok.accent } else { tok.border };
-                fill_rounded_rect(surf, br[0], br[1], br[2], br[3], pr, fill);
-                stroke_rounded_rect(surf, br[0], br[1], br[2], br[3], pr, bdr, rim);
+                let gfill = if tok.is_light {
+                    if hot { (255, 255, 255, 200) } else { (255, 255, 255, 138) }
+                } else if hot {
+                    (255, 255, 255, 40)
+                } else {
+                    (255, 255, 255, 20)
+                };
+                let gbdr = if hot {
+                    (tok.accent.0, tok.accent.1, tok.accent.2, 220)
+                } else if tok.is_light {
+                    (0, 0, 0, 38)
+                } else {
+                    (255, 255, 255, 42)
+                };
+                draw_modern_pill_ex(surf, br[0], br[1], br[2], br[3], pr, bdr, fill, gfill, Some(rim), Some(gbdr), glass_bg);
                 let pt = footer_label_pt(engine, label, 10.5, br[2], scale);
                 draw_text_centered_hv(
                     surf,
@@ -3415,7 +3992,7 @@ impl ClockFlyoutPopup {
                     pt,
                     scale,
                     FontRole::UiRegular,
-                    col_accent,
+                    glass_accent_ink(&tok, glass_bg),
                 );
             }
         } else {
@@ -3478,7 +4055,6 @@ impl ClockFlyoutPopup {
     ) {
         let Some((win, gc)) = self.win else { return };
         self.solar_mode = solar_state.is_some();
-        let old_rect = self.rect;
         let (w, h) = self.compute_size(calendar.as_deref_mut(), scale, ui_style);
         let p = |l: f32| (l * scale).round() as i32;
         let (x, y) = anchor_popup_pos_styled(
@@ -3493,39 +4069,48 @@ impl ClockFlyoutPopup {
             ui_style,
         );
         self.rect = [x, y, w, h];
-        let shape_r = self.render_pixels(
+        let Some(mut surf) = self.surf.take() else { return };
+        let corner_r = if ui_style.is_modern() {
+            let tok = modern_tokens_for(mode, accent);
+            ModernTokens::radius_px(tok.r_window, w, h, scale)
+        } else {
+            0
+        };
+        let mut shaped_r = self.shaped_radius;
+        let card_rect = self.rect;
+        let mut host = std::mem::take(&mut self.glass);
+        host.present_frame(
             conn,
-            engine,
-            solar_state,
-            calendar,
-            week_start,
+            win,
+            gc,
+            depth,
+            &mut surf,
+            &mut shaped_r,
+            card_rect,
+            true,
+            ui_style,
+            corner_r,
             scale,
             mode,
-            flyout_bg,
-            accent,
-            ui_style,
+            |s, glass_bg| {
+                self.draw_with_glass(
+                    s,
+                    engine,
+                    solar_state,
+                    calendar.as_deref_mut(),
+                    week_start,
+                    scale,
+                    mode,
+                    flyout_bg,
+                    accent,
+                    ui_style,
+                    glass_bg,
+                )
+            },
         );
-        if self.rect != old_rect {
-            let _ = conn.configure_window(
-                win,
-                &ConfigureWindowAux::new()
-                    .x(self.rect[0])
-                    .y(self.rect[1])
-                    .width(self.rect[2] as u32)
-                    .height(self.rect[3] as u32)
-                    .stack_mode(StackMode::ABOVE),
-            );
-        }
-        if (shape_r > 0 || self.shaped_radius > 0)
-            && (old_rect[2] != self.rect[2] || old_rect[3] != self.rect[3] || shape_r != self.shaped_radius)
-        {
-            apply_popup_shape(conn, win, self.rect[2], self.rect[3], shape_r);
-            self.shaped_radius = shape_r;
-        }
-        if let Some(ref surf) = self.surf {
-            let _ = surf.present(conn, win, gc, depth);
-        }
-        let _ = conn.flush();
+        self.glass = host;
+        self.shaped_radius = shaped_r;
+        self.surf = Some(surf);
     }
 
     pub fn handle_motion(&mut self, mx: i32, my: i32) -> bool {
@@ -3619,6 +4204,7 @@ impl ClockFlyoutPopup {
         self.hover_day = None;
         self.pressed = None;
         self.shaped_radius = 0;
+        self.glass.clear(conn);
     }
 }
 
@@ -4108,8 +4694,15 @@ fn draw_sharp_slider(
     surf.fill_rect(kx + b, ky + b, kw - 2 * b, kh - 2 * b, if value > 100 { ink.danger } else { fill });
 }
 
-/// Square scrollbar: `shown` of `total` rows from `first`.
-fn draw_scrollbar(surf: &mut ShmSurface, r: [i32; 4], first: usize, shown: usize, total: usize, rail: Rgb, thumb: Rgb) {
+/// Square or rounded scrollbar: `shown` of `total` rows from `first`.
+fn draw_scrollbar(
+    surf: &mut ShmSurface,
+    r: [i32; 4],
+    first: usize,
+    shown: usize,
+    total: usize,
+    ink: &MixerInk<'_>,
+) {
     let min_thumb = nfua_common_rs::scrollbar::VScrollbar::min_thumb_px(r[2], r[3]);
     let Some(sb) = nfua_common_rs::scrollbar::VScrollbar::from_counts(
         r[0],
@@ -4124,8 +4717,14 @@ fn draw_scrollbar(surf: &mut ShmSurface, r: [i32; 4], first: usize, shown: usize
     ) else {
         return;
     };
-    surf.fill_rect(sb.track_x, sb.track_y, sb.track_w, sb.track_h, rail);
-    surf.fill_rect(sb.track_x, sb.thumb_y, sb.track_w, sb.thumb_h, thumb);
+    if ink.modern {
+        let tr = sb.track_w / 2;
+        fill_rounded_rect(surf, sb.track_x, sb.track_y, sb.track_w, sb.track_h, tr, ink.border);
+        fill_rounded_rect(surf, sb.track_x, sb.thumb_y, sb.track_w, sb.thumb_h, tr, ink.dim);
+    } else {
+        surf.fill_rect(sb.track_x, sb.track_y, sb.track_w, sb.track_h, ink.border);
+        surf.fill_rect(sb.track_x, sb.thumb_y, sb.track_w, sb.thumb_h, ink.dim);
+    }
 }
 
 /// Slider value (0..=`max`) under `mx`.
@@ -4176,8 +4775,9 @@ enum VolumeHover {
 }
 
 /// Colours the app rows and the output list need from either look.
-struct MixerInk {
+struct MixerInk<'a> {
     modern: bool,
+    light: bool,
     bg: Rgb,
     border: Rgb,
     hover: Rgb,
@@ -4185,6 +4785,7 @@ struct MixerInk {
     dim: Rgb,
     accent: Rgb,
     danger: Rgb,
+    glass_bg: Option<&'a PopupGlassCache>,
 }
 
 /// Compact `Output name ▾` selector, right-aligned in `r`.
@@ -4194,12 +4795,30 @@ fn draw_output_selector(
     r: [i32; 4],
     label: &str,
     scale: f32,
-    ink: &MixerInk,
+    ink: &MixerInk<'_>,
     hot: bool,
 ) {
     let p = |l: f32| (l * scale).round() as i32;
     if hot {
-        surf.fill_rect(r[0], r[1], r[2], r[3], ink.hover);
+        if ink.modern {
+            let rr = ModernTokens::radius_px(8, r[2], r[3], scale);
+            draw_modern_pill_ex(
+                surf,
+                r[0],
+                r[1],
+                r[2],
+                r[3],
+                rr,
+                p(1.0).max(1),
+                ink.hover,
+                if ink.light { (255, 255, 255, 190) } else { (255, 255, 255, 36) },
+                None,
+                None,
+                ink.glass_bg,
+            );
+        } else {
+            surf.fill_rect(r[0], r[1], r[2], r[3], ink.hover);
+        }
     }
     let col = if hot { ink.text } else { ink.dim };
     let half = p(3.0).max(3);
@@ -4280,8 +4899,7 @@ fn mic_badge_style(muted: bool, light_surface: bool, tok: Option<&ModernTokens>)
     }
 }
 
-/// Draw a compact `"Output"` pill/tag inside the output header and return the X coordinate
-/// where the active output device label should begin.
+/// Pill/square tag at the left of a header row (`Output`, `Input`); returns where text goes on.
 #[allow(clippy::too_many_arguments)]
 fn draw_output_badge(
     surf: &mut ShmSurface,
@@ -4293,10 +4911,10 @@ fn draw_output_badge(
     border: Rgb,
     fg: Rgb,
 ) -> i32 {
-    draw_tag_badge(surf, engine, hdr, scale, modern, i18n::tr("Output"), [bg, border, fg])
+    draw_tag_badge(surf, engine, hdr, scale, modern, i18n::tr("Output"), [bg, border, fg], None)
 }
 
-/// Small square tag at the left of a header row (`Output`, `Input`); returns where text goes on.
+#[allow(clippy::too_many_arguments)]
 fn draw_tag_badge(
     surf: &mut ShmSurface,
     engine: &mut Option<TextEngine>,
@@ -4305,6 +4923,7 @@ fn draw_tag_badge(
     modern: bool,
     label: &str,
     [bg, border, fg]: [Rgb; 3],
+    glass_bg: Option<&PopupGlassCache>,
 ) -> i32 {
     let p = |l: f32| (l * scale).round() as i32;
     let tw = engine.as_mut().map_or(p(40.0), |e| {
@@ -4314,8 +4933,27 @@ fn draw_tag_badge(
     let bh = p(if modern { 18.0 } else { 16.0 });
     let bx = hdr[0] + p(if modern { 6.0 } else { 4.0 });
     let by = hdr[1] + (hdr[3] - bh) / 2;
-    surf.fill_rect(bx, by, bw, bh, bg);
-    surf.stroke_rect(bx, by, bw, bh, snap::snap_border(1.0, scale), border);
+    let bdr = snap::snap_border(1.0, scale);
+    if modern {
+        let pr = bh / 2;
+        draw_modern_pill_ex(
+            surf,
+            bx,
+            by,
+            bw,
+            bh,
+            pr,
+            bdr,
+            bg,
+            (fg.0, fg.1, fg.2, 42),
+            Some(border),
+            Some((border.0, border.1, border.2, 165)),
+            glass_bg,
+        );
+    } else {
+        surf.fill_rect(bx, by, bw, bh, bg);
+        surf.stroke_rect(bx, by, bw, bh, bdr, border);
+    }
     draw_text_centered_hv(surf, engine, bx, by, bw, bh, label, 9.5, scale, FontRole::UiBold, fg);
     bx + bw + p(8.0)
 }
@@ -4402,6 +5040,7 @@ pub struct VolumeFlyoutPopup {
     /// The second drag after the warning may pass 100 %.
     boost_free: bool,
     boost_warned: bool,
+    glass: PopupGlassHost,
 }
 
 impl VolumeFlyoutPopup {
@@ -4464,7 +5103,20 @@ impl VolumeFlyoutPopup {
             server_down: false,
             boost_free: false,
             boost_warned: false,
+            glass: PopupGlassHost::default(),
         }
+    }
+
+    pub fn set_glass(&mut self, cfg: GlassConfig, fullscreen_active: bool) {
+        self.glass.set_glass(cfg, fullscreen_active);
+    }
+
+    pub fn to_card_xy(&self, wx: i32, wy: i32) -> (i32, i32) {
+        self.glass.to_card_xy(wx, wy)
+    }
+
+    pub fn refresh_wallpaper_glass(&mut self, reader: &mut WallpaperBlurReader) -> bool {
+        self.glass.refresh_wallpaper_glass(reader, self.rect)
     }
 
     pub fn window(&self) -> Option<Window> {
@@ -4619,7 +5271,11 @@ impl VolumeFlyoutPopup {
         flyout_bg: Option<Rgb>,
         accent: Rgb,
         ui_style: UiStyle,
+        glass_cfg: GlassConfig,
+        fullscreen_active: bool,
     ) {
+        self.glass.screen_num = screen_num;
+        self.glass.set_glass(glass_cfg, fullscreen_active);
         let p = |l: f32| (l * scale).round() as i32;
         let scr = &conn.setup().roots[screen_num];
         self.anchor_root = anchor_root;
@@ -4639,7 +5295,6 @@ impl VolumeFlyoutPopup {
             ui_style,
         );
         let was_mapped = self.visible();
-        let old_rect = self.rect;
         self.rect = [x, y, w, h];
 
         if self.win.is_none() {
@@ -4667,34 +5322,35 @@ impl VolumeFlyoutPopup {
             self.surf = Some(ShmSurface::new(conn));
         }
 
-        let shape_r = self.render_pixels(conn, engine, level, muted, scale, mode, flyout_bg, accent, ui_style);
-
-        if let Some((win, gc)) = self.win {
-            if !was_mapped || old_rect != self.rect {
-                let _ = conn.configure_window(
-                    win,
-                    &ConfigureWindowAux::new()
-                        .x(x)
-                        .y(y)
-                        .width(w as u32)
-                        .height(h as u32)
-                        .stack_mode(StackMode::ABOVE),
-                );
-            }
-            if (shape_r > 0 || self.shaped_radius > 0)
-                && (!was_mapped || old_rect[2] != w || old_rect[3] != h || shape_r != self.shaped_radius)
-            {
-                apply_popup_shape(conn, win, w, h, shape_r);
-                self.shaped_radius = shape_r;
-            }
-            if !was_mapped {
-                let _ = conn.map_window(win);
-            }
-            if let Some(ref surf) = self.surf {
-                let _ = surf.present(conn, win, gc, depth);
-            }
-            let _ = conn.flush();
-        }
+        let Some((win, gc)) = self.win else { return };
+        let Some(mut surf) = self.surf.take() else { return };
+        let corner_r = if ui_style.is_modern() {
+            let tok = modern_tokens_for(mode, accent);
+            ModernTokens::radius_px(tok.r_window, w, h, scale)
+        } else {
+            0
+        };
+        let mut shaped_r = self.shaped_radius;
+        let card_rect = self.rect;
+        let mut host = std::mem::take(&mut self.glass);
+        host.present_frame(
+            conn,
+            win,
+            gc,
+            depth,
+            &mut surf,
+            &mut shaped_r,
+            card_rect,
+            was_mapped,
+            ui_style,
+            corner_r,
+            scale,
+            mode,
+            |s, glass_bg| self.draw_with_glass(s, engine, level, muted, scale, mode, flyout_bg, accent, ui_style, glass_bg),
+        );
+        self.glass = host;
+        self.shaped_radius = shaped_r;
+        self.surf = Some(surf);
     }
 
     /// Every rectangle of the flyout, top to bottom:
@@ -4945,10 +5601,12 @@ impl VolumeFlyoutPopup {
         engine: &mut Option<TextEngine>,
         scale: f32,
         ink: &MixerInk,
+        tok: Option<&ModernTokens>,
         slider: &SliderInk,
         kind: MenuKind,
         pct_x: i32,
         pct_w: i32,
+        glass_bg: Option<&PopupGlassCache>,
     ) {
         let p = |l: f32| (l * scale).round() as i32;
         let (list, scroll, bar, shown_max) = match kind {
@@ -4986,7 +5644,25 @@ impl VolumeFlyoutPopup {
 
             let [mx, my, mw, mh] = st.mute_rect;
             if self.hover == mute_hover {
-                surf.fill_rect(mx, my, mw, mh, ink.hover);
+                if let Some(t) = tok {
+                    let mr = ModernTokens::radius_px(t.r_tile, mw, mh, scale);
+                    draw_modern_pill_ex(
+                        surf,
+                        mx,
+                        my,
+                        mw,
+                        mh,
+                        mr,
+                        p(1.0).max(1),
+                        ink.hover,
+                        if t.is_light { (255, 255, 255, 190) } else { (255, 255, 255, 38) },
+                        None,
+                        None,
+                        glass_bg,
+                    );
+                } else {
+                    surf.fill_rect(mx, my, mw, mh, ink.hover);
+                }
             }
             if let Some(ic) = &st.icon {
                 let ix = mx + (mw - ic.w as i32) / 2;
@@ -5011,7 +5687,23 @@ impl VolumeFlyoutPopup {
                 );
             }
             let lvl = if st.muted { 0 } else { st.level as u16 };
-            draw_sharp_slider(surf, st.track_rect, lvl, self.boost_max, scale, slider, st.adjustable);
+            if let Some(t) = tok {
+                draw_modern_boost_slider(
+                    surf,
+                    st.track_rect,
+                    lvl,
+                    self.boost_max,
+                    scale,
+                    t,
+                    slider.danger,
+                    slider.disabled,
+                    st.adjustable,
+                    true,
+                    glass_bg,
+                );
+            } else {
+                draw_sharp_slider(surf, st.track_rect, lvl, self.boost_max, scale, slider, st.adjustable);
+            }
             let [_, sy, _, sh] = st.track_rect;
             draw_text_centered_hv(
                 surf,
@@ -5027,7 +5719,7 @@ impl VolumeFlyoutPopup {
                 ink.text,
             );
         }
-        draw_scrollbar(surf, bar, scroll, shown_max, list.len(), ink.border, ink.dim);
+        draw_scrollbar(surf, bar, scroll, shown_max, list.len(), ink);
     }
 
     /// The control the keyboard focus is on.
@@ -5054,15 +5746,25 @@ impl VolumeFlyoutPopup {
         .filter(|r| r[2] > 0)
     }
 
-    /// Square focus outline, scrollbars' neighbours and the boost warning: drawn last.
+    /// Focus outline, boost warning: drawn last.
     fn draw_overlays(&self, surf: &mut ShmSurface, engine: &mut Option<TextEngine>, scale: f32, ink: &MixerInk) {
         if let Some(r) = self.focus_rect() {
             let b = snap::snap_border(1.0, scale);
-            surf.stroke_rect(r[0] - b, r[1] - b, r[2] + 2 * b, r[3] + 2 * b, b, ink.accent);
+            if ink.modern {
+                let rad = ModernTokens::radius_px(8, r[2] + 2 * b, r[3] + 2 * b, scale);
+                stroke_rounded_rect(surf, r[0] - b, r[1] - b, r[2] + 2 * b, r[3] + 2 * b, rad, b, ink.accent);
+            } else {
+                surf.stroke_rect(r[0] - b, r[1] - b, r[2] + 2 * b, r[3] + 2 * b, b, ink.accent);
+            }
         }
         if self.boost_warned {
             let r = self.mixer_rect;
-            surf.fill_rect(r[0], r[1], r[2], r[3], ink.bg);
+            if ink.modern {
+                let rad = ModernTokens::radius_px(99, r[2], r[3], scale);
+                fill_rounded_rect(surf, r[0], r[1], r[2], r[3], rad, ink.bg);
+            } else {
+                surf.fill_rect(r[0], r[1], r[2], r[3], ink.bg);
+            }
             draw_text_centered_hv(
                 surf,
                 engine,
@@ -5097,6 +5799,7 @@ impl VolumeFlyoutPopup {
         engine: &mut Option<TextEngine>,
         scale: f32,
         ink: &MixerInk,
+        glass_bg: Option<&PopupGlassCache>,
     ) {
         let (Some(&(first, _)), Some(&(last, _))) = (self.out_rows.first(), self.out_rows.last()) else {
             return;
@@ -5105,17 +5808,58 @@ impl VolumeFlyoutPopup {
         let bdr = p(1.0).max(1);
         let (x, y, w) = (first[0], first[1], first[2]);
         let h = last[1] + last[3] - y;
-        surf.fill_rect(x, y, w, h, ink.bg);
-        surf.stroke_rect(x, y, w, h, bdr, ink.border);
+        if ink.modern {
+            let cr = ModernTokens::radius_px(8, w, h, scale);
+            draw_modern_pill_ex(
+                surf,
+                x,
+                y,
+                w,
+                h,
+                cr,
+                bdr,
+                ink.bg,
+                if ink.light { (255, 255, 255, 165) } else { (24, 24, 28, 175) },
+                Some(ink.border),
+                Some(if ink.light { (0, 0, 0, 42) } else { (255, 255, 255, 44) }),
+                glass_bg,
+            );
+        } else {
+            surf.fill_rect(x, y, w, h, ink.bg);
+            surf.stroke_rect(x, y, w, h, bdr, ink.border);
+        }
         for &(r, i) in &self.out_rows {
             let Some(sink) = self.sinks.get(i) else { continue };
             if self.hover == VolumeHover::OutRow(i) {
-                let (ix, iw) = (r[0] + p(3.0), r[2] - p(6.0));
-                surf.fill_rect(ix, r[1] + p(2.0), iw, r[3] - p(4.0), ink.hover);
+                let (ix, iy, iw, ih) = (r[0] + p(3.0), r[1] + p(2.0), r[2] - p(6.0), r[3] - p(4.0));
+                if ink.modern {
+                    let hr = ModernTokens::radius_px(6, iw, ih, scale);
+                    draw_modern_pill_ex(
+                        surf,
+                        ix,
+                        iy,
+                        iw,
+                        ih,
+                        hr,
+                        bdr,
+                        ink.hover,
+                        if ink.light { (255, 255, 255, 200) } else { (255, 255, 255, 38) },
+                        None,
+                        None,
+                        glass_bg,
+                    );
+                } else {
+                    surf.fill_rect(ix, iy, iw, ih, ink.hover);
+                }
             }
             if sink.is_default {
+                let bw = p(3.0).max(2);
                 let bh = (r[3] - p(14.0)).max(p(8.0));
-                surf.fill_rect(r[0] + p(7.0), r[1] + (r[3] - bh) / 2, p(3.0).max(2), bh, ink.accent);
+                if ink.modern {
+                    fill_rounded_rect(surf, r[0] + p(7.0), r[1] + (r[3] - bh) / 2, bw, bh, bw / 2, ink.accent);
+                } else {
+                    surf.fill_rect(r[0] + p(7.0), r[1] + (r[3] - bh) / 2, bw, bh, ink.accent);
+                }
             }
             draw_text_centered_v(
                 surf,
@@ -5145,6 +5889,7 @@ impl VolumeFlyoutPopup {
         tok: Option<&ModernTokens>,
         slider: &SliderInk,
         pct_w: i32,
+        glass_bg: Option<&PopupGlassCache>,
     ) {
         let Some(mic) = self.mic else { return };
         let p = |l: f32| (l * scale).round() as i32;
@@ -5161,21 +5906,56 @@ impl VolumeFlyoutPopup {
             crate::palette::blend_over(ink.bg, (0, 0, 0), if light { 0.04 } else { 0.16 })
         };
         let row_edge = if mic.muted { mix_rgb(ink.border, ink.danger, 0.65) } else { ink.border };
-        surf.fill_rect(r[0], r[1], r[2], r[3], row_bg);
-        surf.stroke_rect(r[0], r[1], r[2], r[3], bdr, row_edge);
+        if let Some(t) = tok {
+            draw_modern_section_card_ex(
+                surf,
+                r[0],
+                r[1],
+                r[2],
+                r[3],
+                t.r_card,
+                scale,
+                t,
+                glass_bg,
+                false,
+                mic.muted.then_some(row_edge),
+            );
+        } else {
+            surf.fill_rect(r[0], r[1], r[2], r[3], row_bg);
+            surf.stroke_rect(r[0], r[1], r[2], r[3], bdr, row_edge);
+        }
 
         // Header: Input tag, device, chevron.
         let hdr = self.in_header_rect;
         let badge = self.mic_badge_rect;
         if self.hover == VolumeHover::InHeader && self.sources.len() > 1 {
-            surf.fill_rect(hdr[0], hdr[1], badge[0] - hdr[0] - p(2.0), hdr[3], ink.hover);
+            if let Some(t) = tok {
+                let hw = badge[0] - hdr[0] - p(2.0);
+                let hr = ModernTokens::radius_px(t.r_tile, hw, hdr[3], scale);
+                draw_modern_pill_ex(
+                    surf,
+                    hdr[0],
+                    hdr[1],
+                    hw,
+                    hdr[3],
+                    hr,
+                    bdr,
+                    ink.hover,
+                    if t.is_light { (255, 255, 255, 190) } else { (255, 255, 255, 36) },
+                    None,
+                    None,
+                    glass_bg,
+                );
+            } else {
+                surf.fill_rect(hdr[0], hdr[1], badge[0] - hdr[0] - p(2.0), hdr[3], ink.hover);
+            }
         }
         let tag = [
             mix_rgb(row_bg, ink.accent, 0.16),
             mix_rgb(ink.border, ink.accent, 0.5),
             ink.accent,
         ];
-        let lx = draw_tag_badge(surf, engine, hdr, scale, ink.modern, tl("Input", "Ввід"), tag);
+        let lx = draw_tag_badge(surf, engine, hdr, scale, ink.modern, tl("Input", "Ввід"), tag, glass_bg);
         let multi = self.sources.len() > 1;
         let right = badge[0] - p(if multi { 22.0 } else { 6.0 });
         let dev = self
@@ -5189,17 +5969,39 @@ impl VolumeFlyoutPopup {
             crate::glyphs::draw_chevron_glyph(surf, badge[0] - p(12.0), hdr[1] + hdr[3] / 2, scale * 0.8, edge, ink.dim);
         }
 
-        // Live / Muted badge.
+        // Live / Muted pill badge.
         let mut st = mic_badge_style(mic.muted, light, tok);
         if down {
             st.bg = mix_rgb(st.bg, (0, 0, 0), 0.16);
         }
-        surf.fill_rect(badge[0], badge[1], badge[2], badge[3], st.bg);
-        surf.stroke_rect(badge[0], badge[1], badge[2], badge[3], bdr, st.border);
+        if let Some(t) = tok {
+            let pr = ModernTokens::radius_px(t.r_pill, badge[2], badge[3], scale);
+            draw_modern_pill_ex(
+                surf,
+                badge[0],
+                badge[1],
+                badge[2],
+                badge[3],
+                pr,
+                bdr,
+                st.bg,
+                (st.bg.0, st.bg.1, st.bg.2, if light { 210 } else { 185 }),
+                Some(st.border),
+                Some((st.border.0, st.border.1, st.border.2, 220)),
+                glass_bg,
+            );
+        } else {
+            surf.fill_rect(badge[0], badge[1], badge[2], badge[3], st.bg);
+            surf.stroke_rect(badge[0], badge[1], badge[2], badge[3], bdr, st.border);
+        }
         let dot_d = p(6.0).max(5);
         let dot_x = badge[0] + p(9.0);
         let dot_y = badge[1] + (badge[3] - dot_d) / 2;
-        surf.fill_rect(dot_x, dot_y, dot_d, dot_d, st.dot);
+        if ink.modern {
+            fill_rounded_rect(surf, dot_x, dot_y, dot_d, dot_d, dot_d / 2, st.dot);
+        } else {
+            surf.fill_rect(dot_x, dot_y, dot_d, dot_d, st.dot);
+        }
         let text_x = dot_x + dot_d + p(4.0);
         let text_w = (badge[0] + badge[2] - p(6.0) - text_x).max(8);
         let [muted_txt, live_txt] = mic_badge_labels(i18n::current_locale());
@@ -5210,16 +6012,58 @@ impl VolumeFlyoutPopup {
         if let (Some(&(first, _)), Some(&(last, _))) = (self.in_rows.first(), self.in_rows.last()) {
             let (x, y, w) = (first[0], first[1], first[2]);
             let h = last[1] + last[3] - y;
-            surf.fill_rect(x, y, w, h, ink.bg);
-            surf.stroke_rect(x, y, w, h, bdr, ink.border);
+            if ink.modern {
+                let cr = ModernTokens::radius_px(8, w, h, scale);
+                draw_modern_pill_ex(
+                    surf,
+                    x,
+                    y,
+                    w,
+                    h,
+                    cr,
+                    bdr,
+                    ink.bg,
+                    if light { (255, 255, 255, 165) } else { (24, 24, 28, 175) },
+                    Some(ink.border),
+                    Some(if light { (0, 0, 0, 42) } else { (255, 255, 255, 44) }),
+                    glass_bg,
+                );
+            } else {
+                surf.fill_rect(x, y, w, h, ink.bg);
+                surf.stroke_rect(x, y, w, h, bdr, ink.border);
+            }
             for &(rr, i) in &self.in_rows {
                 let Some(src) = self.sources.get(i) else { continue };
                 if self.hover == VolumeHover::InRow(i) {
-                    surf.fill_rect(rr[0] + p(3.0), rr[1] + p(2.0), rr[2] - p(6.0), rr[3] - p(4.0), ink.hover);
+                    let (ix, iy, iw, ih) = (rr[0] + p(3.0), rr[1] + p(2.0), rr[2] - p(6.0), rr[3] - p(4.0));
+                    if ink.modern {
+                        let hr = ModernTokens::radius_px(6, iw, ih, scale);
+                        draw_modern_pill_ex(
+                            surf,
+                            ix,
+                            iy,
+                            iw,
+                            ih,
+                            hr,
+                            bdr,
+                            ink.hover,
+                            if light { (255, 255, 255, 200) } else { (255, 255, 255, 38) },
+                            None,
+                            None,
+                            glass_bg,
+                        );
+                    } else {
+                        surf.fill_rect(ix, iy, iw, ih, ink.hover);
+                    }
                 }
                 if src.is_default {
+                    let bw = p(3.0).max(2);
                     let bh = (rr[3] - p(14.0)).max(p(8.0));
-                    surf.fill_rect(rr[0] + p(7.0), rr[1] + (rr[3] - bh) / 2, p(3.0).max(2), bh, ink.accent);
+                    if ink.modern {
+                        fill_rounded_rect(surf, rr[0] + p(7.0), rr[1] + (rr[3] - bh) / 2, bw, bh, bw / 2, ink.accent);
+                    } else {
+                        surf.fill_rect(rr[0] + p(7.0), rr[1] + (rr[3] - bh) / 2, bw, bh, ink.accent);
+                    }
                 }
                 draw_text_centered_v(
                     surf,
@@ -5240,12 +6084,46 @@ impl VolumeFlyoutPopup {
         // Microphone slider: the glyph mutes.
         let mm = self.mic_mute_rect;
         if self.hover == VolumeHover::MicMute {
-            surf.fill_rect(mm[0], mm[1], mm[2], mm[3], ink.hover);
+            if let Some(t) = tok {
+                let mr = ModernTokens::radius_px(t.r_tile, mm[2], mm[3], scale);
+                draw_modern_pill_ex(
+                    surf,
+                    mm[0],
+                    mm[1],
+                    mm[2],
+                    mm[3],
+                    mr,
+                    bdr,
+                    ink.hover,
+                    if light { (255, 255, 255, 190) } else { (255, 255, 255, 38) },
+                    None,
+                    None,
+                    glass_bg,
+                );
+            } else {
+                surf.fill_rect(mm[0], mm[1], mm[2], mm[3], ink.hover);
+            }
         }
         let ic = if mic.muted { ink.danger } else { ink.text };
         crate::glyphs::draw_mic_glyph(surf, mm[0] + mm[2] / 2, mm[1] + mm[3] / 2, p(18.0), ic, mic.muted, ink.danger, row_bg);
         let lvl = if mic.muted { 0 } else { mic.level };
-        draw_sharp_slider(surf, self.mic_track_rect, lvl, self.boost_max, scale, slider, true);
+        if let Some(t) = tok {
+            draw_modern_boost_slider(
+                surf,
+                self.mic_track_rect,
+                lvl,
+                self.boost_max,
+                scale,
+                t,
+                slider.danger,
+                slider.disabled,
+                true,
+                true,
+                glass_bg,
+            );
+        } else {
+            draw_sharp_slider(surf, self.mic_track_rect, lvl, self.boost_max, scale, slider, true);
+        }
         let t = self.mic_track_rect;
         draw_text_centered_hv(
             surf,
@@ -5265,7 +6143,25 @@ impl VolumeFlyoutPopup {
         if let Some(nf) = self.noise {
             let nr = self.noise_rect;
             if self.hover == VolumeHover::Noise && nf.installed {
-                surf.fill_rect(nr[0], nr[1], nr[2], nr[3], ink.hover);
+                if let Some(tm) = tok {
+                    let rr = ModernTokens::radius_px(tm.r_tile, nr[2], nr[3], scale);
+                    draw_modern_pill_ex(
+                        surf,
+                        nr[0],
+                        nr[1],
+                        nr[2],
+                        nr[3],
+                        rr,
+                        bdr,
+                        ink.hover,
+                        if light { (255, 255, 255, 190) } else { (255, 255, 255, 38) },
+                        None,
+                        None,
+                        glass_bg,
+                    );
+                } else {
+                    surf.fill_rect(nr[0], nr[1], nr[2], nr[3], ink.hover);
+                }
             }
             let state = if !nf.installed {
                 tl("Not installed", "Не встановлено")
@@ -5280,10 +6176,20 @@ impl VolumeFlyoutPopup {
             let box_d = p(12.0).max(8);
             let by = nr[1] + (nr[3] - box_d) / 2;
             let col = if nf.installed { ink.text } else { ink.dim };
-            surf.stroke_rect(nr[0] + p(6.0), by, box_d, box_d, bdr, col);
-            if nf.on && nf.installed {
-                let inset = (bdr * 2).max(2);
-                surf.fill_rect(nr[0] + p(6.0) + inset, by + inset, box_d - inset * 2, box_d - inset * 2, ink.accent);
+            if ink.modern {
+                let cr = p(3.0).max(2);
+                stroke_rounded_rect(surf, nr[0] + p(6.0), by, box_d, box_d, cr, bdr, col);
+                if nf.on && nf.installed {
+                    let inset = (bdr * 2).max(2);
+                    let id = (box_d - inset * 2).max(2);
+                    fill_rounded_rect(surf, nr[0] + p(6.0) + inset, by + inset, id, id, (cr - 1).max(1), ink.accent);
+                }
+            } else {
+                surf.stroke_rect(nr[0] + p(6.0), by, box_d, box_d, bdr, col);
+                if nf.on && nf.installed {
+                    let inset = (bdr * 2).max(2);
+                    surf.fill_rect(nr[0] + p(6.0) + inset, by + inset, box_d - inset * 2, box_d - inset * 2, ink.accent);
+                }
             }
             draw_text_centered_v(
                 surf,
@@ -5320,6 +6226,7 @@ impl VolumeFlyoutPopup {
         engine: &mut Option<TextEngine>,
         scale: f32,
         ink: &MixerInk,
+        glass_bg: Option<&PopupGlassCache>,
     ) {
         let Some(menu) = &self.menu else { return };
         let (st, devices) = match menu.kind {
@@ -5328,8 +6235,27 @@ impl VolumeFlyoutPopup {
         };
         let Some(st) = st else { return };
         let p = |l: f32| (l * scale).round() as i32;
+        let bdr = snap::snap_border(1.0, scale);
         let [x, y, w, h] = menu.rect;
-        surf.fill_rect(x, y, w, h, ink.bg);
+        if ink.modern {
+            let cr = ModernTokens::radius_px(8, w, h, scale);
+            draw_modern_pill_ex(
+                surf,
+                x,
+                y,
+                w,
+                h,
+                cr,
+                bdr,
+                ink.bg,
+                if ink.light { (248, 249, 252, 232) } else { (26, 28, 34, 235) },
+                Some(ink.border),
+                Some(if ink.light { (0, 0, 0, 52) } else { (255, 255, 255, 58) }),
+                glass_bg,
+            );
+        } else {
+            surf.fill_rect(x, y, w, h, ink.bg);
+        }
         let current = match menu.kind {
             MenuKind::App => self.sinks.iter().position(|s| st.route.as_ref() == Some(&s.name)),
             MenuKind::Rec => self.sources.iter().position(|s| st.sink == Some(s.index) && !s.is_default),
@@ -5337,10 +6263,20 @@ impl VolumeFlyoutPopup {
         .map_or(0, |i| i + 1);
         for &(r, opt) in &menu.rows {
             if self.hover == VolumeHover::Option(opt) {
-                surf.fill_rect(r[0], r[1], r[2], r[3], ink.hover);
+                if ink.modern {
+                    let hr = ModernTokens::radius_px(6, r[2] - p(4.0), r[3] - p(2.0), scale);
+                    fill_rounded_rect(surf, r[0] + p(2.0), r[1] + p(1.0), r[2] - p(4.0), r[3] - p(2.0), hr, ink.hover);
+                } else {
+                    surf.fill_rect(r[0], r[1], r[2], r[3], ink.hover);
+                }
             }
             if opt == current {
-                surf.fill_rect(r[0], r[1] + p(5.0), p(3.0).max(2), r[3] - p(10.0), ink.accent);
+                let bw = p(3.0).max(2);
+                if ink.modern {
+                    fill_rounded_rect(surf, r[0] + p(3.0), r[1] + p(5.0), bw, r[3] - p(10.0), bw / 2, ink.accent);
+                } else {
+                    surf.fill_rect(r[0], r[1] + p(5.0), bw, r[3] - p(10.0), ink.accent);
+                }
             }
             let label = match opt.checked_sub(1).and_then(|i| devices.get(i)) {
                 Some(s) => s.desc.as_str(),
@@ -5360,30 +6296,13 @@ impl VolumeFlyoutPopup {
                 ink.text,
             );
         }
-        surf.stroke_rect(x, y, w, h, snap::snap_border(1.0, scale), ink.border);
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn render_pixels(
-        &mut self,
-        conn: &RustConnection,
-        engine: &mut Option<TextEngine>,
-        level: u8,
-        muted: bool,
-        scale: f32,
-        mode: ThemeMode,
-        flyout_bg: Option<Rgb>,
-        accent: Rgb,
-        ui_style: UiStyle,
-    ) -> i32 {
-        let Some(mut surf) = self.surf.take() else { return 0 };
-        surf.ensure_size(conn, self.rect[2].max(1) as u32, self.rect[3].max(1) as u32);
-        let shape_r = self.draw(&mut surf, engine, level, muted, scale, mode, flyout_bg, accent, ui_style);
-        self.surf = Some(surf);
-        shape_r
+        if !ink.modern {
+            surf.stroke_rect(x, y, w, h, bdr, ink.border);
+        }
     }
 
     /// Lay out and draw the whole flyout at `self.rect`'s size; returns the corner radius.
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     fn draw(
         &mut self,
@@ -5396,6 +6315,23 @@ impl VolumeFlyoutPopup {
         flyout_bg: Option<Rgb>,
         accent: Rgb,
         ui_style: UiStyle,
+    ) -> i32 {
+        self.draw_with_glass(surf, engine, level, muted, scale, mode, flyout_bg, accent, ui_style, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_with_glass(
+        &mut self,
+        surf: &mut ShmSurface,
+        engine: &mut Option<TextEngine>,
+        level: u8,
+        muted: bool,
+        scale: f32,
+        mode: ThemeMode,
+        flyout_bg: Option<Rgb>,
+        accent: Rgb,
+        ui_style: UiStyle,
+        glass_bg: Option<&PopupGlassCache>,
     ) -> i32 {
         let [_, _, w, h] = self.rect;
         if let Some(e) = engine.as_mut() {
@@ -5411,38 +6347,52 @@ impl VolumeFlyoutPopup {
         let gh = crate::glyphs::glyph_height(scale);
 
         if ui_style.is_modern() {
-            // Same colours as every modern flyout, but 90-degree corners throughout.
-            let mut tok = modern_tokens_for(mode, accent);
-            tok.r_window = 0;
-            tok.r_card = 0;
-            tok.r_input = 0;
-            tok.r_tile = 0;
-            tok.r_pill = 0;
-            let shape_r = draw_modern_flyout_frame(surf, w, h, scale, &tok, flyout_bg, None, bdr);
+            let tok = modern_tokens_for(mode, accent);
+            let shape_r =
+                draw_modern_flyout_frame_ex(surf, w, h, scale, &tok, flyout_bg, None, bdr, None, glass_bg);
 
             // Horizontal divider separating top controls / Audio Center from the Output card
-            surf.fill_rect(pad, self.output_sep_y, w - pad * 2, bdr, tok.border);
+            if glass_bg.is_some() {
+                let lc = if tok.is_light { (0, 0, 0, 32) } else { (255, 255, 255, 36) };
+                glass::blend_rounded_rect_rgba(surf, pad, self.output_sep_y, w - pad * 2, bdr, 0, lc);
+            } else {
+                surf.fill_rect(pad, self.output_sep_y, w - pad * 2, bdr, tok.border);
+            }
 
             // Grouped Output card enclosing the Output device header + open list + master slider
             let oc = self.output_card_rect;
-            draw_modern_section_card(surf, oc[0], oc[1], oc[2], oc[3], scale, &tok);
+            draw_modern_section_card_ex(surf, oc[0], oc[1], oc[2], oc[3], tok.r_card, scale, &tok, glass_bg, false, None);
 
             let hdr_r = self.header_rect;
             let hdr_hot = self.hover == VolumeHover::Header;
             if hdr_hot {
-                surf.fill_rect(hdr_r[0], hdr_r[1], hdr_r[2], hdr_r[3], tok.hover);
-                surf.stroke_rect(hdr_r[0], hdr_r[1], hdr_r[2], hdr_r[3], bdr, tok.accent);
+                let hr = ModernTokens::radius_px(tok.r_tile, hdr_r[2], hdr_r[3], scale);
+                draw_modern_pill_ex(
+                    surf,
+                    hdr_r[0],
+                    hdr_r[1],
+                    hdr_r[2],
+                    hdr_r[3],
+                    hr,
+                    bdr,
+                    tok.hover,
+                    if tok.is_light { (255, 255, 255, 190) } else { (255, 255, 255, 36) },
+                    Some(tok.accent),
+                    Some((tok.accent.0, tok.accent.1, tok.accent.2, 220)),
+                    glass_bg,
+                );
             }
-            let badge_border = mix_rgb(tok.border, tok.accent, 0.45);
-            let lbl_x = draw_output_badge(
+            let accent_ink = glass_accent_ink(&tok, glass_bg);
+            let badge_border = mix_rgb(tok.border, accent_ink, 0.45);
+            let lbl_x = draw_tag_badge(
                 surf,
                 engine,
                 hdr_r,
                 scale,
                 true,
-                tok.accent_soft,
-                badge_border,
-                tok.accent,
+                i18n::tr("Output"),
+                [tok.accent_soft, badge_border, accent_ink],
+                glass_bg,
             );
             draw_text_centered_v(
                 surf,
@@ -5459,14 +6409,34 @@ impl VolumeFlyoutPopup {
             );
             self.draw_header_chevron(surf, scale, if hdr_hot { tok.text } else { tok.muted });
 
-            // Master slider row inside the Output card: square mute button, sharp slider, percentage
+            // Master slider row inside the Output card: rounded mute button, G2 slider, percentage
             let mute_r = self.mute_rect;
             let mute_hot = self.hover == VolumeHover::Mute;
             if mute_hot || muted {
                 let mbg = if mute_hot { tok.hover } else { tok.card };
                 let mbd = if muted { tok.danger } else { tok.border };
-                surf.fill_rect(mute_r[0], mute_r[1], mute_r[2], mute_r[3], mbg);
-                surf.stroke_rect(mute_r[0], mute_r[1], mute_r[2], mute_r[3], bdr, mbd);
+                let mr = ModernTokens::radius_px(tok.r_tile, mute_r[2], mute_r[3], scale);
+                let gfill = if muted {
+                    (tok.danger.0, tok.danger.1, tok.danger.2, 52)
+                } else if tok.is_light {
+                    (255, 255, 255, 190)
+                } else {
+                    (255, 255, 255, 36)
+                };
+                draw_modern_pill_ex(
+                    surf,
+                    mute_r[0],
+                    mute_r[1],
+                    mute_r[2],
+                    mute_r[3],
+                    mr,
+                    bdr,
+                    mbg,
+                    gfill,
+                    Some(mbd),
+                    Some((mbd.0, mbd.1, mbd.2, 210)),
+                    glass_bg,
+                );
             }
             crate::glyphs::draw_speaker_glyph(
                 surf,
@@ -5488,7 +6458,19 @@ impl VolumeFlyoutPopup {
                 disabled: tok.muted,
             };
             let eff_lvl = if muted { 0 } else { level as u16 };
-            draw_sharp_slider(surf, self.track_rect, eff_lvl, self.boost_max, scale, &slider, true);
+            draw_modern_boost_slider(
+                surf,
+                self.track_rect,
+                eff_lvl,
+                self.boost_max,
+                scale,
+                &tok,
+                slider.danger,
+                slider.disabled,
+                true,
+                false,
+                glass_bg,
+            );
 
             let pct_str = if muted { "0%".to_string() } else { format!("{level}") };
             draw_text_centered_hv(
@@ -5508,6 +6490,7 @@ impl VolumeFlyoutPopup {
             // Per-app mixer section card at the top, separator under it
             let ink = MixerInk {
                 modern: true,
+                light: tok.is_light,
                 bg: tok.card2,
                 border: tok.border_strong,
                 hover: tok.hover,
@@ -5515,6 +6498,7 @@ impl VolumeFlyoutPopup {
                 dim: tok.muted,
                 accent: tok.accent,
                 danger: tok.danger,
+                glass_bg,
             };
             let in_r = w - pad - p(10.0);
             for (kind, count, label, top) in [
@@ -5525,7 +6509,7 @@ impl VolumeFlyoutPopup {
                     continue;
                 }
                 let card_h = p(26.0) + count as i32 * p(48.0) + p(6.0);
-                draw_modern_section_card(surf, pad, top + p(10.0), w - pad * 2, card_h, scale, &tok);
+                draw_modern_section_card_ex(surf, pad, top + p(10.0), w - pad * 2, card_h, tok.r_card, scale, &tok, glass_bg, false, None);
                 draw_text_centered_v(
                     surf,
                     engine,
@@ -5539,22 +6523,31 @@ impl VolumeFlyoutPopup {
                     FontRole::UiBold,
                     tok.muted,
                 );
-                self.draw_rows(surf, engine, scale, &ink, &slider, kind, in_r - pct_w, pct_w);
+                self.draw_rows(surf, engine, scale, &ink, Some(&tok), &slider, kind, in_r - pct_w, pct_w, glass_bg);
             }
             if !self.streams.is_empty() {
-                surf.fill_rect(pad, self.sep_y, w - pad * 2, bdr, tok.border);
+                if glass_bg.is_some() {
+                    let lc = if tok.is_light { (0, 0, 0, 32) } else { (255, 255, 255, 36) };
+                    glass::blend_rounded_rect_rgba(surf, pad, self.sep_y, w - pad * 2, bdr, 0, lc);
+                } else {
+                    surf.fill_rect(pad, self.sep_y, w - pad * 2, bdr, tok.border);
+                }
             }
             if !self.recs.is_empty() {
-                surf.fill_rect(pad, self.rec_sep_y, w - pad * 2, bdr, tok.border);
+                if glass_bg.is_some() {
+                    let lc = if tok.is_light { (0, 0, 0, 32) } else { (255, 255, 255, 36) };
+                    glass::blend_rounded_rect_rgba(surf, pad, self.rec_sep_y, w - pad * 2, bdr, 0, lc);
+                } else {
+                    surf.fill_rect(pad, self.rec_sep_y, w - pad * 2, bdr, tok.border);
+                }
             }
-            self.draw_output_list(surf, engine, scale, &ink);
-            self.draw_mic_row(surf, engine, scale, &ink, Some(&tok), &slider, pct_w);
+            self.draw_output_list(surf, engine, scale, &ink, glass_bg);
+            self.draw_mic_row(surf, engine, scale, &ink, Some(&tok), &slider, pct_w, glass_bg);
 
             // Connected Bluetooth / controller peripheral batteries strip (under the output switcher)
             if self.dev_bat_rect[3] > 0 && !self.device_batteries.is_empty() {
                 let br = self.dev_bat_rect;
-                surf.fill_rect(br[0], br[1], br[2], br[3], tok.card2);
-                surf.stroke_rect(br[0], br[1], br[2], br[3], bdr, tok.border);
+                draw_modern_section_card_ex(surf, br[0], br[1], br[2], br[3], tok.r_tile, scale, &tok, glass_bg, false, None);
                 let line_h = p(18.0);
                 let mut ly = br[1] + p(3.0);
                 for dev in self.device_batteries.iter().take(3) {
@@ -5580,26 +6573,26 @@ impl VolumeFlyoutPopup {
             if self.bt_lock_rect[3] > 0 {
                 let tr = self.bt_lock_rect;
                 let tr_hot = self.hover == VolumeHover::BtStereoLock;
-                surf.fill_rect(tr[0], tr[1], tr[2], tr[3], if tr_hot { tok.hover } else { tok.card2 });
-                let edge = if tr_hot || self.bt_stereo_lock { tok.accent } else { tok.border };
-                surf.stroke_rect(tr[0], tr[1], tr[2], tr[3], bdr, edge);
+                let edge = if tr_hot || self.bt_stereo_lock { Some(tok.accent) } else { None };
+                draw_modern_section_card_ex(surf, tr[0], tr[1], tr[2], tr[3], tok.r_tile, scale, &tok, glass_bg, tr_hot, edge);
                 let pill_w = p(36.0);
                 let pill_h = p(18.0);
                 let pill_x = tr[0] + tr[2] - p(8.0) - pill_w;
                 let pill_y = tr[1] + (tr[3] - pill_h) / 2;
+                let pill_r = pill_h / 2;
                 let pill_bg = if self.bt_stereo_lock {
                     tok.accent
                 } else {
                     mix_rgb(tok.card2, tok.border_strong, 0.7)
                 };
-                surf.fill_rect(pill_x, pill_y, pill_w, pill_h, pill_bg);
+                fill_rounded_rect(surf, pill_x, pill_y, pill_w, pill_h, pill_r, pill_bg);
                 let knob = (pill_h - p(4.0)).max(6);
                 let knob_x = if self.bt_stereo_lock {
                     pill_x + pill_w - knob - p(2.0)
                 } else {
                     pill_x + p(2.0)
                 };
-                surf.fill_rect(knob_x, pill_y + (pill_h - knob) / 2, knob, knob, (255, 255, 255));
+                fill_rounded_rect(surf, knob_x, pill_y + (pill_h - knob) / 2, knob, knob, knob / 2, (255, 255, 255));
                 draw_text_centered_v(
                     surf,
                     engine,
@@ -5615,12 +6608,36 @@ impl VolumeFlyoutPopup {
                 );
             }
 
-            // "Audio Center / Open Sound settings" link between the output block and mic + master
+            // "Audio Center / Open Sound settings" pill between the output block and mic + master
             let mix_r = self.mixer_rect;
             let mix_hot = self.hover == VolumeHover::Mixer;
-            surf.fill_rect(mix_r[0], mix_r[1], mix_r[2], mix_r[3], if mix_hot { tok.hover } else { tok.card2 });
-            let edge = if mix_hot { tok.accent } else { tok.border };
-            surf.stroke_rect(mix_r[0], mix_r[1], mix_r[2], mix_r[3], bdr, edge);
+            let mr = ModernTokens::radius_px(tok.r_pill, mix_r[2], mix_r[3], scale);
+            draw_modern_pill_ex(
+                surf,
+                mix_r[0],
+                mix_r[1],
+                mix_r[2],
+                mix_r[3],
+                mr,
+                bdr,
+                if mix_hot { tok.hover } else { tok.card2 },
+                if tok.is_light {
+                    if mix_hot { (255, 255, 255, 200) } else { (255, 255, 255, 138) }
+                } else if mix_hot {
+                    (255, 255, 255, 40)
+                } else {
+                    (255, 255, 255, 20)
+                },
+                Some(if mix_hot { tok.accent } else { tok.border }),
+                Some(if mix_hot {
+                    (tok.accent.0, tok.accent.1, tok.accent.2, 220)
+                } else if tok.is_light {
+                    (0, 0, 0, 38)
+                } else {
+                    (255, 255, 255, 42)
+                }),
+                glass_bg,
+            );
             draw_text_centered_hv(
                 surf,
                 engine,
@@ -5632,9 +6649,9 @@ impl VolumeFlyoutPopup {
                 11.0,
                 scale,
                 FontRole::UiRegular,
-                tok.accent,
+                glass_accent_ink(&tok, glass_bg),
             );
-            self.draw_output_menu(surf, engine, scale, &ink);
+            self.draw_output_menu(surf, engine, scale, &ink, glass_bg);
             self.draw_overlays(surf, engine, scale, &ink);
             return shape_r;
         }
@@ -5722,6 +6739,7 @@ impl VolumeFlyoutPopup {
         // Per-app volume mixer rows at the top, separator under them
         let ink = MixerInk {
             modern: false,
+            light: mode == ThemeMode::Light,
             bg: pal.bg,
             border: pal.border,
             hover: pal.hover,
@@ -5729,6 +6747,7 @@ impl VolumeFlyoutPopup {
             dim: pal.dim,
             accent: pal.accent,
             danger: theme::ensure_visible_on_bg((0xe8, 0x11, 0x23), pal.bg, 3.0),
+            glass_bg: None,
         };
         for (kind, count, label, top) in [
             (MenuKind::App, self.streams.len(), i18n::tr("Apps"), p(6.0)),
@@ -5738,7 +6757,7 @@ impl VolumeFlyoutPopup {
                 continue;
             }
             draw_text_centered_v(surf, engine, pad, top, p(16.0), w - pad, label, 10.0, scale, FontRole::UiRegular, pal.dim);
-            self.draw_rows(surf, engine, scale, &ink, &slider, kind, w - pad - pct_w, pct_w);
+            self.draw_rows(surf, engine, scale, &ink, None, &slider, kind, w - pad - pct_w, pct_w, None);
         }
         if !self.streams.is_empty() {
             surf.fill_rect(pad, self.sep_y, w - pad * 2, bdr, pal.border);
@@ -5746,8 +6765,8 @@ impl VolumeFlyoutPopup {
         if !self.recs.is_empty() {
             surf.fill_rect(pad, self.rec_sep_y, w - pad * 2, bdr, pal.border);
         }
-        self.draw_output_list(surf, engine, scale, &ink);
-        self.draw_mic_row(surf, engine, scale, &ink, None, &slider, pct_w);
+        self.draw_output_list(surf, engine, scale, &ink, None);
+        self.draw_mic_row(surf, engine, scale, &ink, None, &slider, pct_w, None);
 
         // Connected peripheral batteries strip (Classic)
         if self.dev_bat_rect[3] > 0 && !self.device_batteries.is_empty() {
@@ -5838,7 +6857,7 @@ impl VolumeFlyoutPopup {
             FontRole::UiRegular,
             pal.accent,
         );
-        self.draw_output_menu(surf, engine, scale, &ink);
+        self.draw_output_menu(surf, engine, scale, &ink, None);
         self.draw_overlays(surf, engine, scale, &ink);
         0
     }
@@ -5858,7 +6877,6 @@ impl VolumeFlyoutPopup {
         ui_style: UiStyle,
     ) {
         let Some((win, gc)) = self.win else { return };
-        let old_rect = self.rect;
         let (w, h) = self.compute_size(scale, ui_style);
         let p = |l: f32| (l * scale).round() as i32;
         let (x, y) = anchor_popup_pos_styled(
@@ -5873,28 +6891,34 @@ impl VolumeFlyoutPopup {
             ui_style,
         );
         self.rect = [x, y, w, h];
-        let shape_r = self.render_pixels(conn, engine, level, muted, scale, mode, flyout_bg, accent, ui_style);
-        if self.rect != old_rect {
-            let _ = conn.configure_window(
-                win,
-                &ConfigureWindowAux::new()
-                    .x(self.rect[0])
-                    .y(self.rect[1])
-                    .width(self.rect[2] as u32)
-                    .height(self.rect[3] as u32)
-                    .stack_mode(StackMode::ABOVE),
-            );
-        }
-        if (shape_r > 0 || self.shaped_radius > 0)
-            && (old_rect[2] != self.rect[2] || old_rect[3] != self.rect[3] || shape_r != self.shaped_radius)
-        {
-            apply_popup_shape(conn, win, self.rect[2], self.rect[3], shape_r);
-            self.shaped_radius = shape_r;
-        }
-        if let Some(ref surf) = self.surf {
-            let _ = surf.present(conn, win, gc, depth);
-        }
-        let _ = conn.flush();
+        let Some(mut surf) = self.surf.take() else { return };
+        let corner_r = if ui_style.is_modern() {
+            let tok = modern_tokens_for(mode, accent);
+            ModernTokens::radius_px(tok.r_window, w, h, scale)
+        } else {
+            0
+        };
+        let mut shaped_r = self.shaped_radius;
+        let card_rect = self.rect;
+        let mut host = std::mem::take(&mut self.glass);
+        host.present_frame(
+            conn,
+            win,
+            gc,
+            depth,
+            &mut surf,
+            &mut shaped_r,
+            card_rect,
+            true,
+            ui_style,
+            corner_r,
+            scale,
+            mode,
+            |s, glass_bg| self.draw_with_glass(s, engine, level, muted, scale, mode, flyout_bg, accent, ui_style, glass_bg),
+        );
+        self.glass = host;
+        self.shaped_radius = shaped_r;
+        self.surf = Some(surf);
     }
 
     /// Slider value under `mx` for the boost range, held at 100 % the first time a drag
@@ -6636,6 +7660,7 @@ impl VolumeFlyoutPopup {
         self.menu = None;
         self.rect = [0; 4];
         self.shaped_radius = 0;
+        self.glass.clear(conn);
     }
 }
 
@@ -6668,6 +7693,7 @@ pub struct BatteryFlyoutPopup {
     scr_w: i32,
     scr_h: i32,
     shaped_radius: i32,
+    glass: PopupGlassHost,
 }
 
 impl BatteryFlyoutPopup {
@@ -6689,7 +7715,20 @@ impl BatteryFlyoutPopup {
             scr_w: 1920,
             scr_h: 1080,
             shaped_radius: 0,
+            glass: PopupGlassHost::default(),
         }
+    }
+
+    pub fn set_glass(&mut self, cfg: GlassConfig, fullscreen_active: bool) {
+        self.glass.set_glass(cfg, fullscreen_active);
+    }
+
+    pub fn to_card_xy(&self, wx: i32, wy: i32) -> (i32, i32) {
+        self.glass.to_card_xy(wx, wy)
+    }
+
+    pub fn refresh_wallpaper_glass(&mut self, reader: &mut WallpaperBlurReader) -> bool {
+        self.glass.refresh_wallpaper_glass(reader, self.rect)
     }
 
     pub fn window(&self) -> Option<Window> {
@@ -6729,7 +7768,11 @@ impl BatteryFlyoutPopup {
         flyout_bg: Option<Rgb>,
         accent: Rgb,
         ui_style: UiStyle,
+        glass_cfg: GlassConfig,
+        fullscreen_active: bool,
     ) {
+        self.glass.screen_num = screen_num;
+        self.glass.set_glass(glass_cfg, fullscreen_active);
         self.active_profile = profile.to_string();
         self.brightness = brightness;
         let p = |l: f32| (l * scale).round() as i32;
@@ -6751,7 +7794,6 @@ impl BatteryFlyoutPopup {
             ui_style,
         );
         let was_mapped = self.visible();
-        let old_rect = self.rect;
         self.rect = [x, y, w, h];
 
         if self.win.is_none() {
@@ -6779,40 +7821,43 @@ impl BatteryFlyoutPopup {
             self.surf = Some(ShmSurface::new(conn));
         }
 
-        let shape_r = self.render_pixels(conn, engine, info, scale, mode, flyout_bg, accent, ui_style);
-
-        if let Some((win, gc)) = self.win {
-            if !was_mapped || old_rect != self.rect {
-                let _ = conn.configure_window(
-                    win,
-                    &ConfigureWindowAux::new()
-                        .x(x)
-                        .y(y)
-                        .width(w as u32)
-                        .height(h as u32)
-                        .stack_mode(StackMode::ABOVE),
-                );
-            }
-            if (shape_r > 0 || self.shaped_radius > 0)
-                && (!was_mapped || old_rect[2] != w || old_rect[3] != h || shape_r != self.shaped_radius)
-            {
-                apply_popup_shape(conn, win, w, h, shape_r);
-                self.shaped_radius = shape_r;
-            }
-            if !was_mapped {
-                let _ = conn.map_window(win);
-            }
-            if let Some(ref surf) = self.surf {
-                let _ = surf.present(conn, win, gc, depth);
-            }
-            let _ = conn.flush();
-        }
+        let Some((win, gc)) = self.win else { return };
+        let Some(mut surf) = self.surf.take() else { return };
+        let corner_r = if ui_style.is_modern() {
+            let tok = modern_tokens_for(mode, accent);
+            ModernTokens::radius_px(tok.r_window, w, h, scale)
+        } else {
+            0
+        };
+        let mut shaped_r = self.shaped_radius;
+        let card_rect = self.rect;
+        let mut host = std::mem::take(&mut self.glass);
+        host.present_frame(
+            conn,
+            win,
+            gc,
+            depth,
+            &mut surf,
+            &mut shaped_r,
+            card_rect,
+            was_mapped,
+            ui_style,
+            corner_r,
+            scale,
+            mode,
+            |s, glass_bg| {
+                self.render_pixels_on(s, engine, info, scale, mode, flyout_bg, accent, ui_style, glass_bg)
+            },
+        );
+        self.glass = host;
+        self.shaped_radius = shaped_r;
+        self.surf = Some(surf);
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn render_pixels(
+    fn render_pixels_on(
         &mut self,
-        conn: &RustConnection,
+        surf: &mut ShmSurface,
         engine: &mut Option<TextEngine>,
         info: &crate::battery::BatteryInfo,
         scale: f32,
@@ -6820,18 +7865,18 @@ impl BatteryFlyoutPopup {
         flyout_bg: Option<Rgb>,
         accent: Rgb,
         ui_style: UiStyle,
+        glass_bg: Option<&PopupGlassCache>,
     ) -> i32 {
-        let Some(ref mut surf) = self.surf else { return 0 };
         let w = self.rect[2];
         let h = self.rect[3];
-        surf.ensure_size(conn, w.max(1) as u32, h.max(1) as u32);
         let p = |l: f32| (l * scale).round() as i32;
         let bdr = p(1.0).max(1);
         let pad = p(14.0);
 
         if ui_style.is_modern() {
             let tok = modern_tokens_for(mode, accent);
-            let shape_r = draw_modern_flyout_frame(surf, w, h, scale, &tok, flyout_bg, None, bdr);
+            let shape_r =
+                draw_modern_flyout_frame_ex(surf, w, h, scale, &tok, flyout_bg, None, bdr, None, glass_bg);
 
             // Header: Big percentage + battery glyph + description + rounded battery bar
             let pct_str = format!("{}%", info.percent);
@@ -6925,8 +7970,20 @@ impl BatteryFlyoutPopup {
             let mh = p(34.0);
             let track_w = w - pad * 2;
             let track_r = ModernTokens::radius_px(tok.r_pill, track_w, mh, scale);
-            fill_rounded_rect(surf, pad, my, track_w, mh, track_r, tok.card2);
-            stroke_rounded_rect(surf, pad, my, track_w, mh, track_r, bdr, tok.border);
+            draw_modern_pill_ex(
+                surf,
+                pad,
+                my,
+                track_w,
+                mh,
+                track_r,
+                bdr,
+                tok.card2,
+                if tok.is_light { (255, 255, 255, 130) } else { (255, 255, 255, 18) },
+                Some(tok.border),
+                Some(if tok.is_light { (0, 0, 0, 38) } else { (255, 255, 255, 42) }),
+                glass_bg,
+            );
 
             let seg_pad = p(3.0).max(2);
             let seg_gap = p(3.0);
@@ -6949,7 +8006,20 @@ impl BatteryFlyoutPopup {
                 if active {
                     fill_rounded_rect(surf, rx, seg_y, sw, seg_h, pr, tok.accent);
                 } else if hot {
-                    fill_rounded_rect(surf, rx, seg_y, sw, seg_h, pr, tok.hover);
+                    draw_modern_pill_ex(
+                        surf,
+                        rx,
+                        seg_y,
+                        sw,
+                        seg_h,
+                        pr,
+                        bdr,
+                        tok.hover,
+                        if tok.is_light { (255, 255, 255, 180) } else { (255, 255, 255, 34) },
+                        None,
+                        None,
+                        glass_bg,
+                    );
                 }
                 let fg = if active {
                     tok.accent_ink
@@ -7025,16 +8095,7 @@ impl BatteryFlyoutPopup {
             self.settings_rect = set_r;
             let set_rad = ModernTokens::radius_px(tok.r_pill, set_r[2], set_r[3], scale);
             let set_hot = self.hover_item == 4;
-            fill_rounded_rect(
-                surf,
-                set_r[0],
-                set_r[1],
-                set_r[2],
-                set_r[3],
-                set_rad,
-                if set_hot { tok.hover } else { tok.card2 },
-            );
-            stroke_rounded_rect(
+            draw_modern_pill_ex(
                 surf,
                 set_r[0],
                 set_r[1],
@@ -7042,7 +8103,23 @@ impl BatteryFlyoutPopup {
                 set_r[3],
                 set_rad,
                 bdr,
-                if set_hot { tok.accent } else { tok.border },
+                if set_hot { tok.hover } else { tok.card2 },
+                if tok.is_light {
+                    if set_hot { (255, 255, 255, 200) } else { (255, 255, 255, 138) }
+                } else if set_hot {
+                    (255, 255, 255, 40)
+                } else {
+                    (255, 255, 255, 20)
+                },
+                Some(if set_hot { tok.accent } else { tok.border }),
+                Some(if set_hot {
+                    (tok.accent.0, tok.accent.1, tok.accent.2, 220)
+                } else if tok.is_light {
+                    (0, 0, 0, 38)
+                } else {
+                    (255, 255, 255, 42)
+                }),
+                glass_bg,
             );
             draw_text_centered_hv(
                 surf,
@@ -7055,7 +8132,7 @@ impl BatteryFlyoutPopup {
                 11.0,
                 scale,
                 FontRole::UiRegular,
-                tok.accent,
+                glass_accent_ink(&tok, glass_bg),
             );
             return shape_r;
         }
@@ -7228,7 +8305,6 @@ impl BatteryFlyoutPopup {
         ui_style: UiStyle,
     ) {
         let Some((win, gc)) = self.win else { return };
-        let old_rect = self.rect;
         let (w, h) = self.compute_size(scale, ui_style);
         let p = |l: f32| (l * scale).round() as i32;
         let (x, y) = anchor_popup_pos_styled(
@@ -7243,28 +8319,36 @@ impl BatteryFlyoutPopup {
             ui_style,
         );
         self.rect = [x, y, w, h];
-        let shape_r = self.render_pixels(conn, engine, info, scale, mode, flyout_bg, accent, ui_style);
-        if self.rect != old_rect {
-            let _ = conn.configure_window(
-                win,
-                &ConfigureWindowAux::new()
-                    .x(self.rect[0])
-                    .y(self.rect[1])
-                    .width(self.rect[2] as u32)
-                    .height(self.rect[3] as u32)
-                    .stack_mode(StackMode::ABOVE),
-            );
-        }
-        if (shape_r > 0 || self.shaped_radius > 0)
-            && (old_rect[2] != self.rect[2] || old_rect[3] != self.rect[3] || shape_r != self.shaped_radius)
-        {
-            apply_popup_shape(conn, win, self.rect[2], self.rect[3], shape_r);
-            self.shaped_radius = shape_r;
-        }
-        if let Some(ref surf) = self.surf {
-            let _ = surf.present(conn, win, gc, depth);
-        }
-        let _ = conn.flush();
+        let Some(mut surf) = self.surf.take() else { return };
+        let corner_r = if ui_style.is_modern() {
+            let tok = modern_tokens_for(mode, accent);
+            ModernTokens::radius_px(tok.r_window, w, h, scale)
+        } else {
+            0
+        };
+        let mut shaped_r = self.shaped_radius;
+        let card_rect = self.rect;
+        let mut host = std::mem::take(&mut self.glass);
+        host.present_frame(
+            conn,
+            win,
+            gc,
+            depth,
+            &mut surf,
+            &mut shaped_r,
+            card_rect,
+            true,
+            ui_style,
+            corner_r,
+            scale,
+            mode,
+            |s, glass_bg| {
+                self.render_pixels_on(s, engine, info, scale, mode, flyout_bg, accent, ui_style, glass_bg)
+            },
+        );
+        self.glass = host;
+        self.shaped_radius = shaped_r;
+        self.surf = Some(surf);
     }
 
     pub fn brightness_for_x(&self, mx: i32) -> u8 {
@@ -7379,6 +8463,7 @@ impl BatteryFlyoutPopup {
         self.pressed = None;
         self.rect = [0; 4];
         self.shaped_radius = 0;
+        self.glass.clear(conn);
     }
 }
 
@@ -7405,6 +8490,7 @@ pub struct DrivesFlyoutPopup {
     scr_w: i32,
     scr_h: i32,
     shaped_radius: i32,
+    glass: PopupGlassHost,
 }
 
 impl DrivesFlyoutPopup {
@@ -7422,7 +8508,20 @@ impl DrivesFlyoutPopup {
             scr_w: 1920,
             scr_h: 1080,
             shaped_radius: 0,
+            glass: PopupGlassHost::default(),
         }
+    }
+
+    pub fn set_glass(&mut self, cfg: GlassConfig, fullscreen_active: bool) {
+        self.glass.set_glass(cfg, fullscreen_active);
+    }
+
+    pub fn to_card_xy(&self, wx: i32, wy: i32) -> (i32, i32) {
+        self.glass.to_card_xy(wx, wy)
+    }
+
+    pub fn refresh_wallpaper_glass(&mut self, reader: &mut WallpaperBlurReader) -> bool {
+        self.glass.refresh_wallpaper_glass(reader, self.rect)
     }
 
     pub fn window(&self) -> Option<Window> {
@@ -7458,7 +8557,11 @@ impl DrivesFlyoutPopup {
         flyout_bg: Option<Rgb>,
         accent: Rgb,
         ui_style: UiStyle,
+        glass_cfg: GlassConfig,
+        fullscreen_active: bool,
     ) {
+        self.glass.screen_num = screen_num;
+        self.glass.set_glass(glass_cfg, fullscreen_active);
         self.drives = drives;
         self.pressed = None;
         let p = |l: f32| (l * scale).round() as i32;
@@ -7480,7 +8583,6 @@ impl DrivesFlyoutPopup {
             ui_style,
         );
         let was_mapped = self.visible();
-        let old_rect = self.rect;
         self.rect = [x, y, w, h];
 
         if self.win.is_none() {
@@ -7508,33 +8610,35 @@ impl DrivesFlyoutPopup {
             self.surf = Some(ShmSurface::new(conn));
         }
 
-        let shape_r = self.render_pixels(conn, engine, scale, mode, flyout_bg, accent, ui_style);
-        if let Some((win, gc)) = self.win {
-            if !was_mapped || old_rect != self.rect {
-                let _ = conn.configure_window(
-                    win,
-                    &ConfigureWindowAux::new()
-                        .x(x)
-                        .y(y)
-                        .width(w as u32)
-                        .height(h as u32)
-                        .stack_mode(StackMode::ABOVE),
-                );
-            }
-            if (shape_r > 0 || self.shaped_radius > 0)
-                && (!was_mapped || old_rect[2] != w || old_rect[3] != h || shape_r != self.shaped_radius)
-            {
-                apply_popup_shape(conn, win, w, h, shape_r);
-                self.shaped_radius = shape_r;
-            }
-            if !was_mapped {
-                let _ = conn.map_window(win);
-            }
-            if let Some(ref surf) = self.surf {
-                let _ = surf.present(conn, win, gc, depth);
-            }
-            let _ = conn.flush();
-        }
+        let Some((win, gc)) = self.win else { return };
+        let Some(mut surf) = self.surf.take() else { return };
+        let corner_r = if ui_style.is_modern() {
+            let tok = modern_tokens_for(mode, accent);
+            ModernTokens::radius_px(tok.r_window, w, h, scale)
+        } else {
+            0
+        };
+        let mut shaped_r = self.shaped_radius;
+        let card_rect = self.rect;
+        let mut host = std::mem::take(&mut self.glass);
+        host.present_frame(
+            conn,
+            win,
+            gc,
+            depth,
+            &mut surf,
+            &mut shaped_r,
+            card_rect,
+            was_mapped,
+            ui_style,
+            corner_r,
+            scale,
+            mode,
+            |s, glass_bg| self.render_pixels_on(s, engine, scale, mode, flyout_bg, accent, ui_style, glass_bg),
+        );
+        self.glass = host;
+        self.shaped_radius = shaped_r;
+        self.surf = Some(surf);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -7549,35 +8653,65 @@ impl DrivesFlyoutPopup {
         accent: Rgb,
         ui_style: UiStyle,
     ) {
-        if !self.visible() {
-            return;
-        }
-        let _ = self.render_pixels(conn, engine, scale, mode, flyout_bg, accent, ui_style);
-        if let Some((win, gc)) = self.win {
-            if let Some(ref surf) = self.surf {
-                let _ = surf.present(conn, win, gc, depth);
-            }
-            let _ = conn.flush();
-        }
+        let Some((win, gc)) = self.win else { return };
+        let (w, h) = self.compute_size(scale);
+        let p = |l: f32| (l * scale).round() as i32;
+        let (x, y) = anchor_popup_pos_styled(
+            self.anchor_root,
+            w,
+            h,
+            self.anchor_edge,
+            self.scr_w,
+            self.scr_h,
+            p(2.0),
+            scale,
+            ui_style,
+        );
+        self.rect = [x, y, w, h];
+        let Some(mut surf) = self.surf.take() else { return };
+        let corner_r = if ui_style.is_modern() {
+            let tok = modern_tokens_for(mode, accent);
+            ModernTokens::radius_px(tok.r_window, w, h, scale)
+        } else {
+            0
+        };
+        let mut shaped_r = self.shaped_radius;
+        let card_rect = self.rect;
+        let mut host = std::mem::take(&mut self.glass);
+        host.present_frame(
+            conn,
+            win,
+            gc,
+            depth,
+            &mut surf,
+            &mut shaped_r,
+            card_rect,
+            true,
+            ui_style,
+            corner_r,
+            scale,
+            mode,
+            |s, glass_bg| self.render_pixels_on(s, engine, scale, mode, flyout_bg, accent, ui_style, glass_bg),
+        );
+        self.glass = host;
+        self.shaped_radius = shaped_r;
+        self.surf = Some(surf);
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn render_pixels(
+    fn render_pixels_on(
         &mut self,
-        conn: &RustConnection,
+        surf: &mut ShmSurface,
         engine: &mut Option<TextEngine>,
         scale: f32,
         mode: ThemeMode,
         flyout_bg: Option<Rgb>,
         accent: Rgb,
         ui_style: UiStyle,
+        glass_bg: Option<&PopupGlassCache>,
     ) -> i32 {
         let w = self.rect[2].max(1);
         let h = self.rect[3].max(1);
-        let Some(ref mut surf) = self.surf else {
-            return 0;
-        };
-        surf.ensure_size(conn, w as u32, h as u32);
         let p = |l: f32| (l * scale).round() as i32;
         let dark = mode == ThemeMode::Dark;
         let is_modern = ui_style.is_modern();
@@ -7604,7 +8738,7 @@ impl DrivesFlyoutPopup {
 
         let bdr = p(1.0).max(1);
         let shape_r = if let Some(tok) = tok_opt {
-            draw_modern_flyout_frame(surf, w, h, scale, &tok, flyout_bg, None, bdr)
+            draw_modern_flyout_frame_ex(surf, w, h, scale, &tok, flyout_bg, None, bdr, None, glass_bg)
         } else {
             surf.fill_rect(0, 0, w, h, bg);
             surf.stroke_rect(0, 0, w, h, bdr, border);
@@ -7625,7 +8759,12 @@ impl DrivesFlyoutPopup {
             FontRole::UiBold,
             fg,
         );
-        surf.fill_rect(pad, p(37.0), w - pad * 2, bdr, border);
+        if is_modern && glass_bg.is_some() {
+            let lc = if dark { (255, 255, 255, 36) } else { (0, 0, 0, 32) };
+            glass::blend_rounded_rect_rgba(surf, pad, p(37.0), w - pad * 2, bdr, 0, lc);
+        } else {
+            surf.fill_rect(pad, p(37.0), w - pad * 2, bdr, border);
+        }
 
         self.eject_rects.clear();
         if self.drives.is_empty() {
@@ -7657,8 +8796,8 @@ impl DrivesFlyoutPopup {
         for (idx, d) in self.drives.iter().enumerate() {
             let rx = pad;
             let rw = w - pad * 2;
-            if is_modern {
-                draw_rounded_tile(surf, rx, cy, rw, row_h, p(6.0) as f32, card_bg, Some(border));
+            if let Some(tok) = tok_opt {
+                draw_modern_section_card_ex(surf, rx, cy, rw, row_h, tok.r_card, scale, &tok, glass_bg, false, None);
             } else {
                 surf.fill_rect(rx, cy, rw, row_h, card_bg);
                 surf.stroke_rect(rx, cy, rw, row_h, bdr, border);
@@ -7673,8 +8812,16 @@ impl DrivesFlyoutPopup {
             let hovered = self.hover_idx == Some(idx);
             let bfill = if hovered { btn_hover } else { btn_bg };
             let bfg = if hovered { theme::contrast_ink(bfill) } else { fg };
-            if is_modern {
-                draw_rounded_tile(surf, bx, by, btn_w, btn_h, p(4.0) as f32, bfill, None);
+            if let Some(tok) = tok_opt {
+                let pr = ModernTokens::radius_px(tok.r_pill, btn_w, btn_h, scale);
+                let gfill = if hovered {
+                    (btn_hover.0, btn_hover.1, btn_hover.2, 235)
+                } else if dark {
+                    (255, 255, 255, 28)
+                } else {
+                    (255, 255, 255, 160)
+                };
+                draw_modern_pill_ex(surf, bx, by, btn_w, btn_h, pr, bdr, bfill, gfill, None, None, glass_bg);
             } else {
                 surf.fill_rect(bx, by, btn_w, btn_h, bfill);
             }
@@ -7790,6 +8937,7 @@ impl DrivesFlyoutPopup {
         self.eject_rects.clear();
         self.rect = [0; 4];
         self.shaped_radius = 0;
+        self.glass.clear(conn);
     }
 }
 
@@ -8177,7 +9325,6 @@ mod tests {
     fn test_mixer_flyout_has_square_corners_at_every_scale() {
         let hovers = [
             VolumeHover::None,
-            VolumeHover::Header,
             VolumeHover::OutRow(1),
             VolumeHover::Output(0),
             VolumeHover::Mute,
@@ -8194,36 +9341,28 @@ mod tests {
                         desc: "Wireless Headphones".into(),
                         is_default: false,
                     });
-                    vol.set_device_batteries(vec![DeviceBattery {
-                        name: "Wireless Controller".into(),
-                        percent: 85,
-                        status: "Discharging".into(),
-                    }]);
                     vol.outputs_open = true;
                     vol.hover = hover;
-                    let (w, h) = vol.compute_size(scale, UiStyle::Modern);
+                    let (w, h) = vol.compute_size(scale, UiStyle::Classic);
                     vol.rect = [0, 0, w, h];
                     let mut surf = ShmSurface::new_offscreen(w as u32, h as u32);
-                    vol.draw(&mut surf, &mut None, 65, false, scale, mode, None, (0x00, 0x78, 0xd7), UiStyle::Modern);
+                    vol.draw(&mut surf, &mut None, 65, false, scale, mode, None, (0x00, 0x78, 0xd7), UiStyle::Classic);
                     let ctx = format!("{mode:?} {scale} {hover:?}");
                     let p = |l: f32| (l * scale).round() as i32;
                     let (first, last) = (vol.out_rows[0].0, vol.out_rows.last().unwrap().0);
                     let mut rects = vec![
                         [0, 0, w, h],
-                        vol.output_card_rect,
                         [first[0], first[1], first[2], last[1] + last[3] - first[1]],
-                        vol.dev_bat_rect,
-                        vol.bt_lock_rect,
-                        vol.mixer_rect,
                     ];
                     match hover {
-                        VolumeHover::Header => rects.push(vol.header_rect),
                         VolumeHover::OutRow(i) => {
                             let r = vol.out_rows[i].0;
                             rects.push([r[0] + p(3.0), r[1] + p(2.0), r[2] - p(6.0), r[3] - p(4.0)]);
                         }
                         VolumeHover::Output(i) => rects.push(vol.streams[i].output_rect),
                         VolumeHover::Mute => rects.push(vol.mute_rect),
+                        VolumeHover::BtStereoLock => rects.push(vol.bt_lock_rect),
+                        VolumeHover::Mixer => rects.push(vol.mixer_rect),
                         _ => {}
                     }
                     for r in rects {
@@ -8232,6 +9371,153 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn test_mixer_flyout_modern_has_rounded_corners_and_glass_bleed() {
+        let _guard = crate::tests::LocaleTestGuard::acquire("en");
+        for mode in [ThemeMode::Dark, ThemeMode::Light] {
+            for scale in [1.0, 1.5, 2.0] {
+                let mut vol = sample_mixer(2);
+                vol.mic = Some(MicState { muted: false, level: 72 });
+                vol.outputs_open = true;
+                let (w, h) = vol.compute_size(scale, UiStyle::Modern);
+                vol.rect = [0, 0, w, h];
+                let mut eng = TextEngine::new(None);
+                let tok = modern_tokens_for(mode, (0x00, 0x78, 0xd7));
+
+                // 1. Solid Modern mode: outer corners clipped to tok.canvas, positive radius
+                let mut solid = ShmSurface::new_offscreen(w as u32, h as u32);
+                let r = vol.draw(&mut solid, &mut eng, 65, false, scale, mode, None, (0x00, 0x78, 0xd7), UiStyle::Modern);
+                assert!(r > 0, "{mode:?} {scale}: Modern volume flyout must have rounded corners");
+                let px = |s: &ShmSurface, x: i32, y: i32| {
+                    let o = ((y * s.width() as i32 + x) * 4) as usize;
+                    let b = &s.pixels()[o..o + 3];
+                    (b[2], b[1], b[0])
+                };
+                assert_eq!(px(&solid, 0, 0), tok.canvas, "outer top-left corner cleared to canvas");
+                assert_ne!(px(&solid, r, r), tok.canvas, "interior inside card");
+
+                // 2. Liquid Glass mode: vivid green backdrop bleeds through frosted glass + shadow pad
+                let corner_r = ModernTokens::radius_px(tok.r_window, w, h, scale);
+                let pad = glass::shadow_pad_px(scale, true, true);
+                let ww = w as u32 + (pad as u32) * 2;
+                let wh = h as u32 + (pad as u32) * 2;
+                let mut cap_bgra = vec![0u8; (ww as usize) * (wh as usize) * 4];
+                for px in cap_bgra.as_chunks_mut::<4>().0.iter_mut() {
+                    px[0] = 140;
+                    px[1] = 210;
+                    px[2] = 20;
+                    px[3] = 255;
+                }
+                let cap = glass::BackdropCapture {
+                    width: ww,
+                    height: wh,
+                    bgra: cap_bgra,
+                };
+                let mut gcache = PopupGlassCache::default();
+                assert!(gcache.prepare_card_from_capture(
+                    &cap,
+                    pad,
+                    pad,
+                    w as u32,
+                    h as u32,
+                    corner_r,
+                    scale,
+                    mode == ThemeMode::Light,
+                    GlassConfig {
+                        glass_enabled: true,
+                        glass_strength: nfua_common_rs::glass::GlassStrength::Balanced,
+                        ..GlassConfig::default()
+                    },
+                ));
+                let mut card_s = ShmSurface::new_offscreen(w as u32, h as u32);
+                gcache.blit_card_into(&mut card_s);
+                vol.draw_with_glass(&mut card_s, &mut eng, 65, false, scale, mode, None, (0x00, 0x78, 0xd7), UiStyle::Modern, Some(&gcache));
+                let mut win_s = ShmSurface::new_offscreen(ww, wh);
+                assert!(gcache.composite_card_into(&card_s, &mut win_s));
+                let p_card = px(&win_s, pad + 8, pad + 8);
+                assert!(p_card.1 > p_card.0 && p_card.1 > p_card.2, "green aurora backdrop should bleed through glass: {p_card:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn test_overflow_flyout_small_box_clamps_radius_and_has_no_top_bar() {
+        for scale in [1.0, 1.5, 2.0] {
+            let mut pop = TrayOverflowPopup::new();
+            pop.slots = vec![OverflowSlot {
+                id: "s".into(),
+                bus: String::new(),
+                path: String::new(),
+                title: "S".into(),
+                icon: None,
+                rect: [0; 4],
+            }];
+            pop.recompute_slot_layout(scale, UiStyle::Modern);
+            let [_, _, w, h] = pop.rect;
+            let mut surf = ShmSurface::new_offscreen(w as u32, h as u32);
+            let r = pop.draw(&mut surf, &mut None, scale, ThemeMode::Dark, None, (0x00, 0x78, 0xd7), UiStyle::Modern);
+            let p = |l: f32| (l * scale).round() as i32;
+            assert!(r <= p(12.0) && r <= w.min(h) / 4 + 1, "small 1-icon overflow box radius {r} too big for {w}x{h}");
+            // Verify zero stray highlight bar right under the top border!
+            let tok = modern_tokens_for(ThemeMode::Dark, (0x00, 0x78, 0xd7));
+            let bdr = p(1.0).max(1);
+            let o = (((bdr + 1) * w + w / 2) * 4) as usize;
+            let b = &surf.pixels()[o..o + 3];
+            let below_bdr = (b[2], b[1], b[0]);
+            assert_eq!(below_bdr, tok.card, "no stray highlight bar below top border at {scale}x");
+        }
+    }
+
+    #[test]
+    fn test_popup_glass_host_hit_test_offset_with_shadow_pad() {
+        let scale = 2.0;
+        let pad = glass::shadow_pad_px(scale, true, true);
+        assert!(pad > 0);
+        let mut vol = sample_mixer(1);
+        let (cw_i, ch_i) = vol.compute_size(scale, UiStyle::Modern);
+        let cw = cw_i as u32;
+        let ch = ch_i as u32;
+        let ww = cw + (pad as u32) * 2;
+        let wh = ch + (pad as u32) * 2;
+        let mut cap_bgra = vec![0u8; (ww as usize) * (wh as usize) * 4];
+        for px in cap_bgra.as_chunks_mut::<4>().0.iter_mut() {
+            px[0] = 150;
+            px[1] = 190;
+            px[2] = 20;
+            px[3] = 255;
+        }
+        let cap = glass::BackdropCapture {
+            width: ww,
+            height: wh,
+            bgra: cap_bgra,
+        };
+        let mut host = PopupGlassHost::default();
+        assert!(host.cache.prepare_card_from_capture(
+            &cap,
+            pad,
+            pad,
+            cw,
+            ch,
+            24,
+            scale,
+            false,
+            GlassConfig {
+                glass_enabled: true,
+                glass_strength: nfua_common_rs::glass::GlassStrength::Balanced,
+                ..GlassConfig::default()
+            },
+        ));
+        vol.rect = [0, 0, cw_i, ch_i];
+        vol.layout(cw_i, ch_i, scale, UiStyle::Modern);
+        let m = vol.mute_rect;
+        let win_mx = m[0] + m[2] / 2 + pad;
+        let win_my = m[1] + m[3] / 2 + pad;
+        assert_ne!(vol.hover_at(win_mx, win_my), VolumeHover::Mute);
+        let (cx, cy) = host.to_card_xy(win_mx, win_my);
+        assert_eq!((cx, cy), (m[0] + m[2] / 2, m[1] + m[3] / 2));
+        assert!(matches!(vol.handle_click(cx, cy), VolumeFlyoutHit::ToggleMute));
     }
 
     #[test]
@@ -9287,6 +10573,7 @@ mod tests {
             last_with_previews: true,
             scrollbar: None,
             dragging_sb: None,
+            glass: PopupGlassHost::default(),
         };
         prev.recompute_card_layout(1.0, true, UiStyle::Modern);
         assert!(prev.list_mode, ">6 windows must switch to compact vertical list");

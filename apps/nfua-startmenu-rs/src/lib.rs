@@ -1549,6 +1549,92 @@ struct GridDragState {
 // Start Menu Daemon
 // ---------------------------------------------------------------------------
 
+const GLASS_LIVE_REFRESH_INTERVAL: Duration = Duration::from_millis(33);
+
+#[derive(Debug, Clone)]
+struct LiveGlassCoalescer {
+    cfg: glass::GlassConfig,
+    backdrop_dirty: bool,
+    config_dirty: bool,
+    last_refresh: Option<Instant>,
+}
+
+impl LiveGlassCoalescer {
+    fn new(cfg: glass::GlassConfig) -> Self {
+        Self {
+            cfg,
+            backdrop_dirty: false,
+            config_dirty: false,
+            last_refresh: None,
+        }
+    }
+
+    fn sync_config(&mut self, cfg: glass::GlassConfig) {
+        self.cfg = cfg;
+        self.config_dirty = false;
+    }
+
+    fn mark_refreshed_now(&mut self, now: Instant) {
+        self.backdrop_dirty = false;
+        self.last_refresh = Some(now);
+    }
+
+    fn reset_on_hide(&mut self) {
+        self.backdrop_dirty = false;
+        self.config_dirty = false;
+        self.last_refresh = None;
+    }
+
+    /// Coalesce `_NFUA_GLASS_BACKDROP_GEN` / `_NFUA_WALLPAPER_BLUR_SEQ` with 0 I/O and 0 paints.
+    fn on_property_notify(&mut self, is_glass_gen: bool, is_blur_seq: bool) {
+        if is_glass_gen {
+            self.config_dirty = true;
+            self.backdrop_dirty = true;
+        } else if is_blur_seq {
+            self.backdrop_dirty = true;
+        }
+    }
+
+    fn poll_timeout_ms(&self, visible: bool, active: bool, now: Instant) -> Option<libc::c_int> {
+        if !visible || !active || !self.backdrop_dirty {
+            return None;
+        }
+        let rem = match self.last_refresh {
+            None => Duration::ZERO,
+            Some(last) => GLASS_LIVE_REFRESH_INTERVAL.saturating_sub(now.saturating_duration_since(last)),
+        };
+        Some(rem.as_millis().clamp(1, 33) as libc::c_int)
+    }
+
+    fn take_due_refresh(
+        &mut self,
+        visible: bool,
+        active: bool,
+        fullscreen_active: bool,
+        now: Instant,
+    ) -> bool {
+        if !visible || !active || !self.backdrop_dirty {
+            return false;
+        }
+        if self.config_dirty {
+            self.cfg = glass::current_config();
+            self.config_dirty = false;
+        }
+        if !glass::should_refresh_glass(self.cfg.glass_enabled, fullscreen_active) {
+            self.backdrop_dirty = false;
+            return false;
+        }
+        if let Some(last) = self.last_refresh {
+            if now.saturating_duration_since(last) < GLASS_LIVE_REFRESH_INTERVAL {
+                return false;
+            }
+        }
+        self.backdrop_dirty = false;
+        self.last_refresh = Some(now);
+        true
+    }
+}
+
 struct StartMenuDaemon {
     conn: RustConnection,
     screen_num: usize,
@@ -1632,6 +1718,8 @@ struct StartMenuDaemon {
     card_surface: Option<ShmSurface>,
     glass_cache: PopupGlassCache,
     blur_reader: WallpaperBlurReader,
+    glass_coalescer: LiveGlassCoalescer,
+    pending_recent_save: Option<Instant>,
     last_open_ms: f64,
     last_action: String,
     power_confirm: PowerConfirmGuard,
@@ -1818,6 +1906,8 @@ impl StartMenuDaemon {
             card_surface: None,
             glass_cache: PopupGlassCache::new(),
             blur_reader: WallpaperBlurReader::new(),
+            glass_coalescer: LiveGlassCoalescer::new(glass::current_config()),
+            pending_recent_save: None,
             last_open_ms: 0.0,
             last_action: String::new(),
             power_confirm: PowerConfirmGuard::default(),
@@ -1921,6 +2011,7 @@ impl StartMenuDaemon {
         }
         // Theme, locale and settings apply now; the app catalog is rebuilt off the UI thread
         // and swapped in by `poll_catalog_refresh` when it is ready.
+        self.glass_coalescer.sync_config(glass::current_config());
         self.icons.clear();
         self.rebuild_modern_tiles();
         if !self.search_box.is_empty() {
@@ -1971,6 +2062,7 @@ impl StartMenuDaemon {
         self.control_panel_items = snap.control_panel_items;
         self.recent_files = snap.recent_files;
         self.usage = snap.usage;
+        self.glass_coalescer.sync_config(glass::current_config());
         self.icons.clear();
         self.rebuild_modern_tiles();
         self.catalog_reloads += 1;
@@ -2177,6 +2269,8 @@ impl StartMenuDaemon {
         self.win_rect = rect;
         let modern_style = self.ui_style.is_modern();
         let glass_cfg = glass::current_config();
+        self.glass_coalescer.sync_config(glass_cfg);
+        self.glass_coalescer.mark_refreshed_now(Instant::now());
         let glass_corner_r = if modern_style {
             glass::popup_corner_radius(true, rect[2], rect[3], self.scale)
         } else if self.cfg.layout == MenuLayout::Modern {
@@ -2341,6 +2435,8 @@ impl StartMenuDaemon {
         // Release SHM buffer & idle sleep/search workers immediately to keep hidden RSS low!
         self.sleep_lock = None;
         self.search_worker = None;
+        self.flush_pending_recent_save();
+        self.glass_coalescer.reset_on_hide();
         self.glass_cache.clear();
         self.card_surface = None;
         self.surface.release(&self.conn);
@@ -2382,8 +2478,18 @@ impl StartMenuDaemon {
         let _ = self.conn.flush();
     }
 
+    fn flush_pending_recent_save(&mut self) {
+        if self.pending_recent_save.take().is_some() {
+            let mut patch = Map::new();
+            patch.insert("modern_show_recent".into(), json!(self.cfg.modern_show_recent));
+            patch.insert("show_recent".into(), json!(self.cfg.modern_show_recent));
+            let _ = config::merge_write(&config_path(), &patch, &[], false);
+        }
+    }
+
     fn reposition_and_paint(&mut self) {
         self.close_flyout();
+        self.glass_coalescer.reset_on_hide();
         self.glass_cache.clear();
         let rect = self.compute_rect();
         self.win_rect = rect;
@@ -3930,14 +4036,11 @@ impl StartMenuDaemon {
             HitAction::ToggleFullGrid => {
                 self.close_flyout();
                 self.cfg.modern_show_recent = !self.cfg.modern_show_recent;
-                let mut patch = Map::new();
-                patch.insert("modern_show_recent".into(), json!(self.cfg.modern_show_recent));
-                patch.insert("show_recent".into(), json!(self.cfg.modern_show_recent));
                 self.raw_cfg
                     .insert("modern_show_recent".into(), json!(self.cfg.modern_show_recent));
-                let _ = config::merge_write(&config_path(), &patch, &[], false);
                 self.scroll_offset = 0;
                 self.last_action = format!("modern_show_recent:{}", self.cfg.modern_show_recent);
+                self.pending_recent_save = Some(Instant::now() + Duration::from_millis(250));
                 self.paint();
             }
             HitAction::ToggleCategory(cat) => {
@@ -5115,6 +5218,8 @@ impl StartMenuDaemon {
         // Coalesce rapid MotionNotify events in root coordinates for zero-flicker 160 Hz hover/drag
         // across BOTH the main Start Menu window and any open flyout popup window!
         let mut pending_motion_root: Option<(i32, i32)> = None;
+        let mut pending_expose_main = false;
+        let mut pending_expose_flyout = false;
 
         loop {
             let ev = match self.conn.poll_for_event() {
@@ -5191,9 +5296,9 @@ impl StartMenuDaemon {
                 }
                 Event::Expose(ex) if self.visible => {
                     if Some(ex.window) == self.flyout_win && self.open_flyout.is_some() {
-                        self.paint_flyout_window();
-                    } else {
-                        self.paint();
+                        pending_expose_flyout = true;
+                    } else if ex.count == 0 {
+                        pending_expose_main = true;
                     }
                 }
                 // Never dismiss on FocusOut (especially during the 200 ms launch grace window
@@ -5207,17 +5312,10 @@ impl StartMenuDaemon {
                         && self.visible
                         && self.glass_cache.is_active()
                     {
-                        let gcfg = glass::current_config();
-                        if glass::should_refresh_glass(gcfg.glass_enabled, self.fullscreen_active)
-                            && self.glass_cache.refresh_from_wallpaper_shm(
-                                &mut self.blur_reader,
-                                self.win_rect[0],
-                                self.win_rect[1],
-                                gcfg,
-                            )
-                        {
-                            self.paint();
-                        }
+                        self.glass_coalescer.on_property_notify(
+                            pn.atom == self.atom_glass_gen,
+                            pn.atom == self.atom_blur_seq,
+                        );
                     }
                 }
                 Event::FocusOut(_) => {}
@@ -5750,6 +5848,28 @@ impl StartMenuDaemon {
         if let Some((rx, ry)) = pending_motion_root {
             self.apply_pointer_motion(rx, ry);
         }
+        // Apply coalesced live-wallpaper glass refresh (rate-capped to <=30 Hz) AFTER all input!
+        let mut refreshed_glass = false;
+        if self.glass_coalescer.take_due_refresh(
+            self.visible,
+            self.glass_cache.is_active(),
+            self.fullscreen_active,
+            Instant::now(),
+        ) && self.glass_cache.refresh_from_wallpaper_shm(
+            &mut self.blur_reader,
+            self.win_rect[0],
+            self.win_rect[1],
+            self.glass_coalescer.cfg,
+        ) {
+            self.paint();
+            refreshed_glass = true;
+        }
+        if pending_expose_main && !refreshed_glass && self.visible {
+            self.paint();
+        }
+        if pending_expose_flyout && self.visible && self.open_flyout.is_some() {
+            self.paint_flyout_window();
+        }
     }
 
     fn run_loop(&mut self, mut server: Option<&mut LineServer>, exit_on_hide: bool) {
@@ -5918,6 +6038,20 @@ impl StartMenuDaemon {
                 if let Some(pt) = self.power_confirm.remaining_ms(now) {
                     poll_timeout_ms = merge_poll_timeout(poll_timeout_ms, pt as libc::c_int);
                 }
+                if let Some(gt) = self.glass_coalescer.poll_timeout_ms(
+                    self.visible,
+                    self.glass_cache.is_active(),
+                    now,
+                ) {
+                    poll_timeout_ms = merge_poll_timeout(poll_timeout_ms, gt);
+                }
+            }
+            if let Some(due) = self.pending_recent_save {
+                let rem = due
+                    .saturating_duration_since(Instant::now())
+                    .as_millis()
+                    .clamp(1, 500) as libc::c_int;
+                poll_timeout_ms = merge_poll_timeout(poll_timeout_ms, rem);
             }
             let rc = poll_until_signal(&mut fds, poll_timeout_ms);
             if rc < 0 {
@@ -5964,6 +6098,25 @@ impl StartMenuDaemon {
                 // Don't answer IPC from a dead display: a new session's client must see this
                 // instance as gone, not get an "OK" for a menu nobody can see.
                 break;
+            }
+            if self.glass_coalescer.take_due_refresh(
+                self.visible,
+                self.glass_cache.is_active(),
+                self.fullscreen_active,
+                Instant::now(),
+            ) && self.glass_cache.refresh_from_wallpaper_shm(
+                &mut self.blur_reader,
+                self.win_rect[0],
+                self.win_rect[1],
+                self.glass_coalescer.cfg,
+            ) {
+                self.paint();
+            }
+            if self
+                .pending_recent_save
+                .is_some_and(|due| Instant::now() >= due)
+            {
+                self.flush_pending_recent_save();
             }
             self.process_due_hover_timers();
 
@@ -9585,5 +9738,64 @@ mod tests {
             acc_hb.x + acc_hb.w,
             min_footer_btn_x
         );
+    }
+
+    #[test]
+    fn test_live_wallpaper_blur_seq_burst_coalesces_and_never_starves_toggles() {
+        let gcfg = glass::GlassConfig {
+            glass_enabled: true,
+            ..Default::default()
+        };
+        let mut coalescer = LiveGlassCoalescer::new(gcfg);
+        let t0 = Instant::now();
+
+        // Burst 100 consecutive _NFUA_WALLPAPER_BLUR_SEQ notifications in one event-loop drain.
+        for _ in 0..100 {
+            coalescer.on_property_notify(false, true);
+            assert!(
+                !coalescer.config_dirty,
+                "_NFUA_WALLPAPER_BLUR_SEQ must never mark config dirty or re-read theme.json"
+            );
+        }
+
+        // First drain flush executes at most 1 glass refresh.
+        let mut refreshes = 0;
+        if coalescer.take_due_refresh(true, true, false, t0) {
+            refreshes += 1;
+        }
+        assert_eq!(refreshes, 1, "100 blur_seq ticks must coalesce to 1 refresh");
+        assert!(
+            !coalescer.take_due_refresh(true, true, false, t0 + Duration::from_millis(5)),
+            "must not refresh again within 33 ms cooldown"
+        );
+
+        // Second burst within 33 ms cooldown stays deferred without blocking input, then flushes once >=33 ms.
+        for _ in 0..100 {
+            coalescer.on_property_notify(false, true);
+        }
+        assert!(!coalescer.take_due_refresh(true, true, false, t0 + Duration::from_millis(16)));
+        assert_eq!(
+            coalescer.poll_timeout_ms(true, true, t0 + Duration::from_millis(16)),
+            Some(17)
+        );
+        assert!(coalescer.take_due_refresh(true, true, false, t0 + Duration::from_millis(33)));
+        assert_eq!(coalescer.poll_timeout_ms(true, true, t0 + Duration::from_millis(33)), None);
+
+        // Interleaved ToggleAllPrograms / ToggleFullGrid pointer clicks activate immediately without starvation.
+        let hbs = vec![
+            HitBox::new(360, 80, 96, 28, HitAction::ToggleAllPrograms, HitCursor::Pointer),
+            HitBox::new(360, 420, 96, 28, HitAction::ToggleFullGrid, HitCursor::Pointer),
+        ];
+        let mut ptr = PointerInteraction::default();
+        ptr.press(MenuLayout::Modern, PageMode::Home, &hbs, 0, 400, 90);
+        assert!(matches!(
+            ptr.release(&hbs, [0, 0, 500, 600], 1.0, 400, 90),
+            PointerReleaseOutcome::Activate(HitAction::ToggleAllPrograms)
+        ));
+        ptr.press(MenuLayout::Modern, PageMode::Home, &hbs, 1, 400, 430);
+        assert!(matches!(
+            ptr.release(&hbs, [0, 0, 500, 600], 1.0, 400, 430),
+            PointerReleaseOutcome::Activate(HitAction::ToggleFullGrid)
+        ));
     }
 }
