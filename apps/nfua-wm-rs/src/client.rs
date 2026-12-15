@@ -287,6 +287,8 @@ pub struct Client {
     pub painted: Option<crate::frame::TitleLook>,
     /// Rounded corners of the frame.
     pub rounding: Rounding,
+    /// External 4-side click-through drop shadow strips `[T, B, L, R]`.
+    pub shadows: Shadows,
     /// Damage watch (`ReportLevel::NON_EMPTY`) on a client that has not drawn anything since it was
     /// mapped; `NONE` once it has. Until then a window without a background shows only the stale
     /// screen it was mapped over, which the server would carry along with every move.
@@ -370,10 +372,13 @@ impl CornerPhase {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AaCornerCache {
     pub r: i32,
+    pub r_milli: i32,
     pub patch: i32,
     pub outer: (i32, i32, i32, i32),
     pub backdrops: [Vec<crate::frame::Rgb>; 4],
     pub interiors: [crate::frame::Rgb; 4],
+    /// True once bottom/client interior colours have been sampled from a mapped, painted client.
+    pub interiors_sampled: bool,
 }
 
 /// Rounded-corner state of a frame.
@@ -384,12 +389,37 @@ pub struct Rounding {
     pub pieces: [Window; 4],
     /// Frame size and radius the bounding shape was last set for; `None` = the plain rectangle.
     pub applied: Option<(i32, i32, i32)>,
+    /// Exact radius in milli-px (`(r_f * 1000.0).round()`) when `applied` is `Some`.
+    pub r_milli: i32,
     /// Physical border width last applied to the corner pieces.
     pub border: i32,
     /// Active corner rendering phase.
     pub phase: CornerPhase,
     /// Cached behind-frame corner backdrops for settled Modern (Soft) 8-bit AA corners.
     pub aa_cache: Option<AaCornerCache>,
+}
+
+/// Cache key describing the currently rendered & placed external shadow strips.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ShadowKey {
+    pub outer: Rect,
+    pub pads: (i32, i32, i32, i32),
+    pub inset_t: i32,
+    pub inset_b: i32,
+    pub r_milli: i32,
+    pub active: bool,
+    pub scale_pct: u16,
+}
+
+/// External 4-side click-through root-child shadow strips `[Top, Bottom, Left, Right]`.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Shadows {
+    /// Root-child `override_redirect` `INPUT=EMPTY` strip windows (`NONE` until created).
+    pub strips: [Window; 4],
+    /// Whether the 4 strips are currently mapped (`4/4` vs `0/4`).
+    pub shown: bool,
+    /// Last rendered and configured geometry/look key.
+    pub applied: Option<ShadowKey>,
 }
 
 impl Client {

@@ -331,6 +331,11 @@ impl SettingBinding {
 
     pub fn read(&self) -> Value {
         let p = self.path();
+        if self.app == "frames" && self.key == "corner_radius" {
+            return read_dotted(&p, "corner_radius_lpx")
+                .or_else(|| read_dotted(&p, "corner_radius"))
+                .unwrap_or_else(|| self.default_val.clone());
+        }
         read_dotted(&p, self.key).unwrap_or_else(|| self.default_val.clone())
     }
 
@@ -408,7 +413,23 @@ impl SettingBinding {
     /// (only when running outside test sandboxes / dry-run).
     pub fn write(&self, val: Value) -> Result<(), String> {
         let p = self.path();
-        write_dotted(&p, self.key, val.clone())?;
+        if self.app == "frames" && self.key == "corner_radius" {
+            let canonical_val = val
+                .as_i64()
+                .map(Value::from)
+                .or_else(|| {
+                    val.as_str()
+                        .and_then(|s| s.trim().parse::<i64>().ok())
+                        .map(Value::from)
+                })
+                .unwrap_or_else(|| val.clone());
+            let mut changes = Map::new();
+            changes.insert("corner_radius_lpx".to_string(), canonical_val);
+            config::merge_write(&p, &changes, &["corner_radius"], true)
+                .map_err(|e| e.to_string())?;
+        } else {
+            write_dotted(&p, self.key, val.clone())?;
+        }
 
         // Snap Assist is enforced by both nfua-alttab (picker) and nfua-wm (snap trigger).
         if self.app == "alttab" && self.key == "snap_assist" {

@@ -389,8 +389,7 @@ pub fn draw_edit_field(
     let shown = shown_text(ed, masked);
     let v = field_view(text, r, &shown, ed.cursor, right_inset, scale);
     let clip_right = v.tx + v.inner_w;
-    let (asc, desc, _) = text.line_metrics(FIELD_PX, scale, FontRole::UiRegular);
-    let baseline = y + (h + asc - desc) / 2;
+    let baseline = text.optical_baseline_y(y, h, FIELD_PX, scale, FontRole::UiRegular);
 
     if shown.is_empty() {
         let ph = text.elide_right(placeholder, v.inner_w, FIELD_PX, scale, FontRole::UiRegular);

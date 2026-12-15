@@ -17,6 +17,7 @@ use std::path::PathBuf;
 
 use nfua_common_rs::i18n;
 use nfua_common_rs::modern_ui::{self, mix_rgb, ModernTokens};
+use nfua_common_rs::scrollbar::VScrollbar;
 use nfua_common_rs::shm_surface::ShmSurface;
 use nfua_common_rs::text::{FontRole, TextEngine};
 use nfua_common_rs::theme::UiStyle;
@@ -318,7 +319,8 @@ impl EmojiPickerState {
         } else {
             self.sel = self.sel.min(self.items.len() - 1);
         }
-        self.scroll = self.scroll.clamp(0, self.max_scroll());
+        let sb = self.scrollbar();
+        VScrollbar::clamp_to_optional(&mut self.scroll, sb.as_ref());
     }
 
     pub fn shown_text(&self, idx: usize) -> Option<String> {
@@ -358,7 +360,8 @@ impl EmojiPickerState {
         } else if y + h > self.scroll + EMOJI_VIEW_H {
             self.scroll = y + h - EMOJI_VIEW_H;
         }
-        self.scroll = self.scroll.clamp(0, self.max_scroll());
+        let sb = self.scrollbar();
+        VScrollbar::clamp_to_optional(&mut self.scroll, sb.as_ref());
     }
 
     pub fn set_tab(&mut self, t: usize) {
@@ -458,6 +461,7 @@ impl EmojiPickerState {
 
     pub fn scrollbar(&self) -> Option<nfua_common_rs::scrollbar::VScrollbar> {
         let vr = Self::view_rect();
+        let min_thumb = nfua_common_rs::scrollbar::VScrollbar::min_thumb_px(3, EMOJI_VIEW_H);
         nfua_common_rs::scrollbar::VScrollbar::compute(
             EMOJI_W - 5,
             vr.y,
@@ -466,8 +470,8 @@ impl EmojiPickerState {
             EMOJI_VIEW_H,
             self.content_h(),
             self.scroll,
-            24,
-            12,
+            min_thumb,
+            16,
         )
     }
 
@@ -553,7 +557,6 @@ fn draw_centered_text(
     if text.is_empty() {
         return;
     }
-    let (asc, _, lh) = e.line_metrics(px, scale, role);
     let max_w = r_phys.w.max(8);
     let shown = if e.measure_width(text, px, scale, role) > max_w {
         Cow::Owned(e.elide_right(text, max_w, px, scale, role))
@@ -562,7 +565,7 @@ fn draw_centered_text(
     };
     let tw = e.measure_width(&shown, px, scale, role);
     let tx = r_phys.x + ((r_phys.w - tw) / 2).max(0);
-    let ty = r_phys.y + (r_phys.h - lh) / 2 + asc;
+    let ty = e.optical_baseline_y(r_phys.y, r_phys.h, px, scale, role);
     surf.draw_text(e, tx, ty, r_phys.right(), &shown, px, scale, role, color);
 }
 
@@ -583,9 +586,8 @@ fn draw_left_text(
     if text.is_empty() {
         return;
     }
-    let (asc, _, lh) = e.line_metrics(px, scale, role);
     let el = e.elide_right(text, r_phys.w.max(8), px, scale, role);
-    let ty = r_phys.y + (r_phys.h - lh) / 2 + asc;
+    let ty = e.optical_baseline_y(r_phys.y, r_phys.h, px, scale, role);
     surf.draw_text(e, r_phys.x, ty, r_phys.right(), &el, px, scale, role, color);
 }
 
@@ -909,6 +911,8 @@ mod tests {
         st.set_tab(1);
         let sb = st.scrollbar().expect("scrollable kaomoji list");
         assert!(sb.max_scroll > 0);
+        assert!(sb.thumb_h >= nfua_common_rs::scrollbar::VScrollbar::MIN_THUMB_PX);
+        assert!(sb.hit_w >= 16);
         // Hit test in physical pixels at 1.5x hits Scrollbar
         let scale = 1.5f32;
         assert_eq!(

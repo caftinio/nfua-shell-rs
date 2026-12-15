@@ -4,7 +4,7 @@
 //! for zero-flicker uncomposited X11 presentation at 100%-250% HiDPI scaling.
 
 use nfua_common_rs::i18n;
-use nfua_common_rs::scrollbar::clamp_len;
+use nfua_common_rs::scrollbar::VScrollbar;
 use nfua_common_rs::shm_surface::ShmSurface;
 use nfua_common_rs::text::FontRole;
 
@@ -200,6 +200,7 @@ pub struct PaneLayout {
     pub list_viewport: Rect,
     pub scrollbar: Rect,
     pub scrollbar_thumb: Rect,
+    pub vscroll: Option<VScrollbar>,
     pub row_h: i32,
     pub visible_rows: usize,
     pub status_bar: Rect,
@@ -547,24 +548,37 @@ fn compute_pane_layout(
     pl.list_viewport = Rect::new(inner_x, list_y, vp_w, list_h);
 
     if need_sb {
-        pl.scrollbar = Rect::new(inner_x + vp_w, list_y, sb_w, list_h);
-        let total = pane.entries.len() as f32;
-        let frac_vis = (visible_rows as f32 / total).clamp(0.05, 1.0);
-        // Minimum grab size, but never taller than the track on a tiny window.
-        let thumb_h = clamp_len((list_h as f32 * frac_vis).round() as i32, sc(18.0, scale), list_h);
-        let max_scroll = pane.entries.len().saturating_sub(visible_rows).max(1) as f32;
-        let scroll_frac = (pane.scroll_row as f32 / max_scroll).clamp(0.0, 1.0);
-        let thumb_y = list_y + ((list_h - thumb_h) as f32 * scroll_frac).round() as i32;
-        pl.scrollbar_thumb = Rect::new(pl.scrollbar.x + 1, thumb_y, sb_w - 2, thumb_h);
+        let min_thumb = VScrollbar::min_thumb_px(sb_w, list_h);
+        let min_hit = sc(16.0, scale).max(16);
+        pl.vscroll = VScrollbar::from_counts(
+            inner_x + vp_w,
+            list_y,
+            sb_w,
+            list_h,
+            visible_rows as i32,
+            pane.entries.len() as i32,
+            pane.scroll_row as i32,
+            min_thumb,
+            min_hit,
+        );
+        if let Some(sb) = pl.vscroll {
+            pl.scrollbar = Rect::new(sb.track_x, sb.track_y, sb.track_w, sb.track_h);
+            pl.scrollbar_thumb = Rect::new(
+                sb.track_x + 1,
+                sb.thumb_y,
+                (sb.track_w - 2).max(1),
+                sb.thumb_h,
+            );
+        }
     }
 
-    // Column widths (Name takes remaining space, exact 1:1 with ColumnHeader.fit())
-    let min_w = sc(36.0, scale);
+    // Column widths (Name takes remaining space, clamped safely so columns never overflow vp_w)
+    let avail = vp_w.max(0);
+    let min_w = sc(36.0, scale).min(avail / 5).max(1);
     let mut others = match pane.col_widths {
         Some([e, s, d]) => [sc(e as f32, scale), sc(s as f32, scale), sc(d as f32, scale)],
         None => default_col_widths_phys(text, logical_px, scale, panel_role),
     };
-    let avail = vp_w;
     let mut name_w = avail - (others[0] + others[1] + others[2]);
     if name_w < min_w * 2 {
         let need = min_w * 2 - name_w;
@@ -576,7 +590,16 @@ fn compute_pane_layout(
                 *o = (*o - cut.min(s)).max(min_w);
             }
         }
-        name_w = (avail - (others[0] + others[1] + others[2])).max(min_w);
+        // If still over budget on very narrow panes, shrink remaining columns proportionally.
+        let mut other_sum = others[0] + others[1] + others[2];
+        let max_other = (avail - min_w * 2).max(0);
+        if other_sum > max_other && other_sum > 0 {
+            for o in &mut others {
+                *o = ((*o as i64 * max_other as i64) / other_sum as i64) as i32;
+            }
+            other_sum = others[0] + others[1] + others[2];
+        }
+        name_w = (avail - other_sum).max(0);
     }
     let widths = [name_w, others[0], others[1], others[2]];
     let mut cx = inner_x;
@@ -685,11 +708,13 @@ fn hit_test_pane(
             }
         }
     }
-    if pl.scrollbar.w > 0 && pl.scrollbar.contains(px, py) {
-        if pl.scrollbar_thumb.contains(px, py) {
-            return HitTarget::ScrollbarThumb(side);
+    if let Some(sb) = pl.vscroll {
+        if sb.hit_track(px, py) {
+            if sb.hit_thumb(px, py) {
+                return HitTarget::ScrollbarThumb(side);
+            }
+            return HitTarget::ScrollbarTrack(side);
         }
-        return HitTarget::ScrollbarTrack(side);
     }
     if pl.list_viewport.contains(px, py) {
         let rel_y = py - pl.list_viewport.y;
@@ -713,17 +738,17 @@ fn draw_text_clipped(
     text: &mut CommanderFontEngine,
     s: &str,
     x: i32,
-    y_center: i32,
+    y_box: (i32, i32),
     max_w: i32,
     style: TextStyle,
 ) {
+    let (box_top, box_h) = y_box;
     let (logical_px, scale, role, color) = style;
     if s.is_empty() || max_w <= 2 {
         return;
     }
     let clipped = text.elide_right(s, max_w, logical_px, scale, role);
-    let (asc, desc, _lh) = text.line_metrics(logical_px, scale, role);
-    let baseline = y_center + (asc - desc) / 2;
+    let baseline = text.optical_baseline_y(box_top, box_h, logical_px, scale, role);
     let w = surf.width();
     let h = surf.height();
     text.draw_line_bgra(
@@ -732,7 +757,7 @@ fn draw_text_clipped(
         h,
         x,
         baseline,
-        x + max_w,
+        (x + max_w).max(x),
         &clipped,
         logical_px,
         scale,
@@ -746,7 +771,7 @@ fn draw_text_right(
     text: &mut CommanderFontEngine,
     s: &str,
     right_x: i32,
-    y_center: i32,
+    y_box: (i32, i32),
     max_w: i32,
     style: TextStyle,
 ) {
@@ -756,7 +781,7 @@ fn draw_text_right(
     }
     let tw = text.measure_width(s, logical_px, scale, role);
     let x = (right_x - tw).max(right_x - max_w);
-    draw_text_clipped(surf, text, s, x, y_center, max_w, style);
+    draw_text_clipped(surf, text, s, x, y_box, max_w, style);
 }
 
 fn draw_text_centered(
@@ -774,7 +799,7 @@ fn draw_text_centered(
         text,
         s,
         x.max(rect.x + 2),
-        rect.y + rect.h / 2,
+        (rect.y, rect.h),
         rect.w - 4,
         style,
     );
@@ -1008,7 +1033,7 @@ pub fn render(
         text,
         &prompt,
         lay.cmd_label.x + lay.cmd_label.w - 2,
-        lay.cmd_label.y + lay.cmd_label.h / 2,
+        (lay.cmd_label.y, lay.cmd_label.h),
         lay.cmd_label.w,
         (lpx, scale, FontRole::UiRegular, pal.window_text),
     );
@@ -1030,7 +1055,7 @@ pub fn render(
             text,
             &state.cmd.text,
             lay.cmd_input.x + sc(4.0, scale),
-            lay.cmd_input.y + lay.cmd_input.h / 2,
+            (lay.cmd_input.y, lay.cmd_input.h),
             cmd_text_max,
             (lpx, scale, FontRole::UiRegular, pal.text),
         );
@@ -1132,7 +1157,7 @@ fn render_pane(
         text,
         drv_label,
         drv_tx,
-        dc.y + dc.h / 2,
+        (dc.y, dc.h),
         dc.w - (drv_tx - dc.x) - sc(16.0, scale),
         (lpx, scale, FontRole::UiRegular, pal.window_text),
     );
@@ -1159,7 +1184,7 @@ fn render_pane(
         text,
         chosen_free,
         fl.x + free_pad,
-        fl.y + fl.h / 2,
+        (fl.y, fl.h),
         free_room,
         (lpx, scale, FontRole::UiRegular, pal.window_text),
     );
@@ -1250,7 +1275,7 @@ fn render_pane(
             text,
             ed_text,
             er.x + 4,
-            er.y + er.h / 2,
+            (er.y, er.h),
             er.w - 8,
             (lpx, scale, FontRole::UiRegular, if sel_all { pal.highlighted_text } else { pal.text }),
         );
@@ -1266,7 +1291,7 @@ fn render_pane(
             text,
             &ptxt,
             pl.path_label.x + 2,
-            pl.path_label.y + pl.path_label.h / 2,
+            (pl.path_label.y, pl.path_label.h),
             pl.path_label.w - 4,
             (lpx, scale, FontRole::UiRegular, ph_fg),
         );
@@ -1320,8 +1345,8 @@ fn render_pane(
             text,
             &lbl,
             cr.x + sc(3.0, scale),
-            cr.y + cr.h / 2,
-            cr.w - sc(5.0, scale),
+            (cr.y, cr.h),
+            (cr.w - sc(5.0, scale)).max(0),
             (lpx, scale, panel_role, pal.text),
         );
     }
@@ -1392,14 +1417,14 @@ fn render_pane(
             surf.blit_icon(ix, iy, &ic);
         }
         let name_x = ix + row_ic_sz as i32 + sc(2.5, scale);
-        let name_max = (c0.x + c0.w - name_x - sc(2.0, scale)).max(10);
+        let name_max = (c0.x + c0.w - name_x - sc(2.0, scale)).max(0);
         if rh >= pl.row_h / 2 {
             draw_text_clipped(
                 surf,
                 text,
                 &cells[0],
                 name_x,
-                ry + pl.row_h / 2,
+                (ry, pl.row_h),
                 name_max,
                 (lpx, scale, panel_role, fg),
             );
@@ -1410,8 +1435,8 @@ fn render_pane(
                 text,
                 &cells[1],
                 c1.x + sc(2.5, scale),
-                ry + pl.row_h / 2,
-                c1.w - sc(4.0, scale),
+                (ry, pl.row_h),
+                (c1.w - sc(4.0, scale)).max(0),
                 (lpx, scale, panel_role, fg),
             );
             // Col 2: Size (right aligned with 2-en gap before Date)
@@ -1421,8 +1446,8 @@ fn render_pane(
                 text,
                 &cells[2],
                 c2.x + c2.w - size_gap,
-                ry + pl.row_h / 2,
-                c2.w - size_gap - sc(2.0, scale),
+                (ry, pl.row_h),
+                (c2.w - size_gap - sc(2.0, scale)).max(0),
                 (lpx, scale, panel_role, fg),
             );
             // Col 3: Date
@@ -1432,8 +1457,8 @@ fn render_pane(
                 text,
                 &cells[3],
                 c3.x + sc(2.5, scale),
-                ry + pl.row_h / 2,
-                c3.w - sc(4.0, scale),
+                (ry, pl.row_h),
+                (c3.w - sc(4.0, scale)).max(0),
                 (lpx, scale, panel_role, fg),
             );
         }
@@ -1488,7 +1513,7 @@ fn render_pane(
                     text,
                     &sel_text,
                     tx,
-                    er.y + er.h / 2,
+                    (er.y, er.h),
                     tmax,
                     (lpx, scale, panel_role, pal.highlighted_text),
                 );
@@ -1499,7 +1524,7 @@ fn render_pane(
                     text,
                     &rest,
                     tx + sel_w,
-                    er.y + er.h / 2,
+                    (er.y, er.h),
                     tmax - sel_w,
                     (lpx, scale, panel_role, pal.text),
                 );
@@ -1530,7 +1555,7 @@ fn render_pane(
             text,
             &shown,
             qr.x + sc(5.0, scale),
-            qr.y + qr.h / 2,
+            (qr.y, qr.h),
             qr.w - sc(10.0, scale),
             (lpx, scale, FontRole::UiRegular, pal.text),
         );
@@ -1558,7 +1583,7 @@ fn render_pane(
         text,
         &st,
         pl.status_bar.x + sc(3.0, scale),
-        pl.status_bar.y + pl.status_bar.h / 2,
+        (pl.status_bar.y, pl.status_bar.h),
         pl.status_bar.w - sc(6.0, scale),
         (lpx, scale, FontRole::UiRegular, pal.window_text),
     );
@@ -1595,7 +1620,7 @@ fn render_progress_banner(
         text,
         &title,
         bx + sc(10.0, scale),
-        by + sc(18.0, scale),
+        (by + sc(6.0, scale), sc(24.0, scale)),
         bw - sc(20.0, scale),
         (lpx * 0.95, scale, FontRole::UiRegular, pal.window_text),
     );

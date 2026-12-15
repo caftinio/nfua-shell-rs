@@ -179,6 +179,8 @@ pub struct Metrics {
     pub side: ButtonSide,
     /// Outer corner radius of floating frames in physical px, 0 = square.
     pub radius: i32,
+    /// Exact continuous outer corner radius in physical px (`0.0..=24.0 * scale`).
+    pub radius_f: f32,
     /// How the buttons look.
     pub style: ButtonStyle,
     /// Width of one button cell of that style (`button_w` for classic).
@@ -201,6 +203,7 @@ impl Metrics {
             top_grip: px(TOP_GRIP_LPX),
             side: ButtonSide::Right,
             radius: 0,
+            radius_f: 0.0,
             style: ButtonStyle::Classic,
             cell: px(BUTTON_W_LPX),
             lead: 0,
@@ -243,20 +246,37 @@ impl Metrics {
     }
 
     /// The same sizes with the button side and corner radius (logical px, `0..=24`) of the settings.
-    pub fn with_look(mut self, side: ButtonSide, corner_radius_lpx: i32) -> Self {
+    pub fn with_look(self, side: ButtonSide, corner_radius_lpx: i32) -> Self {
+        self.with_look_f(side, corner_radius_lpx as f32)
+    }
+
+    /// The same sizes with the button side and continuous corner radius (`0.0..=24.0` lpx).
+    pub fn with_look_f(mut self, side: ButtonSide, corner_radius_lpx: f32) -> Self {
         self.side = side;
-        let r = corner_radius_lpx.clamp(0, MAX_CORNER_LPX);
-        self.radius = (r as f32 * self.scale).round() as i32;
+        let r = if corner_radius_lpx.is_finite() {
+            corner_radius_lpx.clamp(0.0, MAX_CORNER_LPX as f32)
+        } else {
+            0.0
+        };
+        self.radius_f = r * self.scale;
+        self.radius = self.radius_f.round() as i32;
         self
     }
 
-    /// Floating CSD frames have no titlebar. Only decorated frames need the title height cap.
+    /// Floating CSD frames have no titlebar. Only decorated frames cap against `e.top` (never `e.top/2`
+    /// so full `0.0..=23.6 lpx` corners work identically on SSD and CSD).
     pub fn corner_radius_for(&self, outer: (i32, i32), e: Extents, floating: bool) -> i32 {
+        self.corner_radius_for_f(outer, e, floating).round() as i32
+    }
+
+    /// Continuous-radius variant of [`Self::corner_radius_for`].
+    pub fn corner_radius_for_f(&self, outer: (i32, i32), e: Extents, floating: bool) -> f32 {
         if !floating || (e != Extents::NONE && (e.left == 0 || e.bottom == 0)) {
-            return 0;
+            return 0.0;
         }
-        let radius = self.radius.min(outer.0.min(outer.1) / 2).max(0);
-        if e == Extents::NONE { radius } else { radius.min(e.top / 2) }
+        let max_half = (outer.0.min(outer.1) / 2).max(0) as f32;
+        let radius = self.radius_f.min(max_half).max(0.0);
+        if e == Extents::NONE { radius } else { radius.min(e.top as f32) }
     }
 
     /// `logical` px in physical ones; 0 stays 0.
@@ -382,17 +402,9 @@ impl Buttons {
 // Rounded corners
 // -------------------------------------------------------------------------------------------------
 
-/// Horizontal half-width at height `dy` of the superellipse `|x|^n + |y|^n = rad^n` (exact square
-/// roots for the circle and the `n = 4` squircle).
+/// Horizontal half-width at height `dy` of the superellipse `|x|^n + |y|^n = rad^n`.
 fn superellipse_dx(rad: f32, dy: f32, n: f32) -> f32 {
-    if n == 2.0 {
-        (rad * rad - dy * dy).max(0.0).sqrt()
-    } else if n == 4.0 {
-        let (r2, d2) = (rad * rad, dy * dy);
-        (r2 * r2 - d2 * d2).max(0.0).sqrt().sqrt()
-    } else {
-        (rad.powf(n) - dy.abs().powf(n)).max(0.0).powf(1.0 / n)
-    }
+    nfua_ui::math_ui::superellipse_dx(rad, dy, n)
 }
 
 /// Pixels cut from the start of row `y` (`0..r`, counted from the curved edge) by a superellipse
@@ -520,36 +532,72 @@ pub fn corner_band_n(corner: Corner, r: i32, border: i32, n: f32) -> Vec<Rect> {
 /// - `UiStyle::Modern`: uses `configured_lpx` when non-zero, otherwise [`MODERN_CORNER_RADIUS_LPX`].
 #[inline]
 pub fn effective_corner_radius_lpx(ui_style: UiStyle, configured_lpx: i32) -> i32 {
-    let cfg = configured_lpx.clamp(0, MAX_CORNER_LPX);
+    effective_corner_radius_f(ui_style, configured_lpx as f32).round() as i32
+}
+
+/// Continuous logical corner radius (`0.0..=24.0` lpx) for `ui_style`.
+#[inline]
+pub fn effective_corner_radius_f(ui_style: UiStyle, configured_lpx: f32) -> f32 {
+    let cfg = if configured_lpx.is_finite() {
+        configured_lpx.clamp(0.0, MAX_CORNER_LPX as f32)
+    } else {
+        0.0
+    };
     match ui_style {
         UiStyle::Classic => cfg,
         UiStyle::Modern => {
-            if cfg > 0 {
+            if cfg > 0.0 {
                 cfg
             } else {
-                MODERN_CORNER_RADIUS_LPX
+                MODERN_CORNER_RADIUS_LPX as f32
             }
         }
     }
 }
 
+/// Explicit-aware continuous logical corner radius (`0.0..=24.0` lpx) for `ui_style`.
+///
+/// When the user explicitly configured a radius (`Some(r)`), that value wins verbatim (clamped to
+/// `0.0..=MAX_CORNER_LPX`), allowing `0.0` for razor-sharp 90° corners even in Modern mode.
+/// When unset (`None`), `Classic` defaults to `0.0` and `Modern` defaults to [`MODERN_CORNER_RADIUS_LPX`].
+#[inline]
+pub fn effective_corner_radius_opt_f(ui_style: UiStyle, configured_lpx: Option<f32>) -> f32 {
+    match configured_lpx {
+        Some(r) if r.is_finite() => r.clamp(0.0, MAX_CORNER_LPX as f32),
+        Some(_) => 0.0,
+        None => match ui_style {
+            UiStyle::Classic => 0.0,
+            UiStyle::Modern => MODERN_CORNER_RADIUS_LPX as f32,
+        },
+    }
+}
+
 /// Two straight pixels beyond the tangent for sampling the client edge.
 pub fn g2_corner_patch_side(r: i32) -> i32 {
-    if r > 0 { r + 2 } else { 0 }
+    g2_corner_patch_side_f(r as f32)
+}
+
+/// Continuous-radius variant of [`g2_corner_patch_side`].
+#[inline]
+pub fn g2_corner_patch_side_f(r: f32) -> i32 {
+    if r > 0.0 { r.ceil() as i32 + 2 } else { 0 }
 }
 
 pub fn clamp_g2_radius_for_patch(r: i32, max_patch: i32) -> i32 {
     r.min(max_patch - 2).max(0)
 }
 
+/// Continuous-radius clamp ensuring `g2_corner_patch_side_f(r) <= max_patch`.
+#[inline]
+pub fn clamp_g2_radius_for_patch_f(r: f32, max_patch: i32) -> f32 {
+    if max_patch <= 2 { 0.0 } else { r.min((max_patch - 2) as f32).max(0.0) }
+}
+
 /// Signed distance near the upper-left superellipse rim. Beyond the tangent
 /// the nearest edge is straight, even for samples outside the patch.
 #[inline]
 pub fn g2_corner_sdf(px: f32, py: f32, r: f32) -> f32 {
-    if r <= 0.0 || px >= r || py >= r {
-        return -px.min(py);
-    }
-    nfua_ui::math_ui::sdf_squircle_box(px, py, r, r, r, r, r, nfua_ui::math_ui::WINDOW_N)
+    nfua_ui::math_ui::g2_corner_sdf(px, py, r)
 }
 
 /// Map local `(lx, ly)` in a `patch × patch` corner square to canonical TopLeft `(ux, uy)` where
@@ -563,35 +611,27 @@ fn canonical_corner_xy(corner: Corner, lx: i32, ly: i32, patch: i32) -> (i32, i3
 
 /// Integrate the superellipse over the pixel along its shallower axis.
 /// Only rim pixels need quadrature. Folding about x=y keeps mirrors identical.
-fn outer_coverage(x: i32, y: i32, r: i32, distance: f32) -> f32 {
-    if distance.abs() > std::f32::consts::FRAC_1_SQRT_2 || x.max(y) >= r {
-        return aa_coverage(distance);
-    }
-    let u = (r - x.max(y)) as f32;
-    let v = (r - y.min(x)) as f32;
-    let mut area = 0.0;
-    for i in 0..8 {
-        let offset = u - (i as f32 + 0.5) / 8.0;
-        let span = superellipse_dx(r as f32, offset, nfua_ui::math_ui::WINDOW_N);
-        area += (span - v + 1.0).clamp(0.0, 1.0);
-    }
-    area / 8.0
+#[inline]
+fn outer_coverage_f(x: i32, y: i32, r: f32, distance: f32) -> f32 {
+    nfua_ui::math_ui::g2_outer_coverage(x, y, r, distance)
 }
 
 /// Anti-aliased `(outer_cov, inner_cov)` coverages in `[0.0, 1.0]` for local pixel `(lx, ly)` of
 /// a `patch × patch` G2 curvature-continuous corner of nominal radius `r` and physical `border`.
-///
-/// - `outer_cov`: `0.0` outside the rounded frame, `(0, 1)` on the 1-px outer AA rim, `1.0` inside.
-/// - `inner_cov`: `0.0` in the border/outside, `(0, 1)` on the 1-px inner border-to-interior AA rim,
-///   `1.0` strictly inside the titlebar/client interior.
 #[inline]
 pub fn corner_pixel_coverage(corner: Corner, lx: i32, ly: i32, r: i32, patch: i32, border: i32) -> (f32, f32) {
-    if r <= 0 || patch <= 0 {
+    corner_pixel_coverage_f(corner, lx, ly, r as f32, patch, border)
+}
+
+/// Continuous-radius variant of [`corner_pixel_coverage`].
+#[inline]
+pub fn corner_pixel_coverage_f(corner: Corner, lx: i32, ly: i32, r: f32, patch: i32, border: i32) -> (f32, f32) {
+    if r <= 0.0 || patch <= 0 {
         return (1.0, 1.0);
     }
     let (ux, uy) = canonical_corner_xy(corner, lx, ly, patch);
-    let sd_outer = g2_corner_sdf(ux as f32 + 0.5, uy as f32 + 0.5, r as f32);
-    let outer = outer_coverage(ux, uy, r, sd_outer);
+    let sd_outer = g2_corner_sdf(ux as f32 + 0.5, uy as f32 + 0.5, r);
+    let outer = outer_coverage_f(ux, uy, r, sd_outer);
     let inner = if border > 0 { aa_coverage(sd_outer + border as f32) } else { outer };
     (outer, inner)
 }
@@ -599,9 +639,9 @@ pub fn corner_pixel_coverage(corner: Corner, lx: i32, ly: i32, r: i32, patch: i3
 /// Exact outward unit normal `(nx, ny)` in local corner pixel coordinates pointing from inside the
 /// corner outward toward the cut backdrop region (central-difference gradient of the distance field).
 #[inline]
-fn corner_outward_normal(corner: Corner, lx: i32, ly: i32, r: i32, patch: i32) -> (f32, f32) {
+fn corner_outward_normal_f(corner: Corner, lx: i32, ly: i32, r: f32, patch: i32) -> (f32, f32) {
     let (ux, uy) = canonical_corner_xy(corner, lx, ly, patch);
-    let (px, py, rf) = (ux as f32 + 0.5, uy as f32 + 0.5, r.max(1) as f32);
+    let (px, py, rf) = (ux as f32 + 0.5, uy as f32 + 0.5, r.max(1.0));
     let eps = 0.02f32;
     let gx = g2_corner_sdf(px + eps, py, rf) - g2_corner_sdf(px - eps, py, rf);
     let gy = g2_corner_sdf(px, py + eps, rf) - g2_corner_sdf(px, py - eps, rf);
@@ -616,14 +656,17 @@ fn corner_outward_normal(corner: Corner, lx: i32, ly: i32, r: i32, patch: i32) -
     (nx, ny)
 }
 
-/// Fast 1-bit `XShape` bounding rectangles for a G2 corner frame during active drag/resize
-/// (`sd_outer <= 0.0`, zero stale backdrop pixels at 144 Hz).
+/// Fast 1-bit `XShape` bounding rectangles for a G2 corner frame during active drag/resize.
 pub fn g2_drag_shape(w: i32, h: i32, r: i32) -> Vec<Rect> {
-    let patch = g2_corner_patch_side(r).min(w / 2).min(h / 2);
-    if r <= 0 || patch <= 0 || w <= 0 || h <= 0 {
+    g2_drag_shape_f(w, h, r as f32)
+}
+
+/// Continuous-radius variant of [`g2_drag_shape`].
+pub fn g2_drag_shape_f(w: i32, h: i32, rf: f32) -> Vec<Rect> {
+    let patch = g2_corner_patch_side_f(rf).min(w / 2).min(h / 2);
+    if rf <= 0.0 || patch <= 0 || w <= 0 || h <= 0 {
         return Vec::new();
     }
-    let rf = r as f32;
     let mut top: Vec<Rect> = Vec::new();
     for y in 0..patch {
         let mut inset = patch;
@@ -649,10 +692,14 @@ pub fn g2_drag_shape(w: i32, h: i32, r: i32) -> Vec<Rect> {
 
 /// Solid border corner band in `patch × patch` local coordinates for a G2 corner during active drag.
 pub fn g2_drag_corner_band(corner: Corner, r: i32, patch: i32, border: i32) -> Vec<Rect> {
-    if r <= 0 || patch <= 0 || border <= 0 {
+    g2_drag_corner_band_f(corner, r as f32, patch, border)
+}
+
+/// Continuous-radius variant of [`g2_drag_corner_band`].
+pub fn g2_drag_corner_band_f(corner: Corner, rf: f32, patch: i32, border: i32) -> Vec<Rect> {
+    if rf <= 0.0 || patch <= 0 || border <= 0 {
         return Vec::new();
     }
-    let rf = r as f32;
     let bf = border.max(1) as f32;
     let mut out: Vec<Rect> = Vec::new();
     let mut band: Vec<(i32, i32)> = Vec::new();
@@ -698,19 +745,22 @@ pub fn g2_drag_corner_band(corner: Corner, r: i32, patch: i32, border: i32) -> V
     out
 }
 
-/// Frame bounding `XShape` rectangles for Settled 8-Bit AA G2 corners: keeps every pixel with
-/// `outer_cov >= 0.5/255` (including the entire 1-px outer AA rim painted by the corner pieces)
-/// while cutting strictly-outside pixels (`outer_cov < 0.5/255`) as live transparent holes.
+/// Frame bounding `XShape` rectangles for Settled 8-Bit AA G2 corners.
 pub fn g2_aa_outer_shape(w: i32, h: i32, r: i32) -> Vec<Rect> {
-    let patch = g2_corner_patch_side(r).min(w / 2).min(h / 2);
-    if r <= 0 || patch <= 0 || w <= 0 || h <= 0 {
+    g2_aa_outer_shape_f(w, h, r as f32)
+}
+
+/// Continuous-radius variant of [`g2_aa_outer_shape`].
+pub fn g2_aa_outer_shape_f(w: i32, h: i32, rf: f32) -> Vec<Rect> {
+    let patch = g2_corner_patch_side_f(rf).min(w / 2).min(h / 2);
+    if rf <= 0.0 || patch <= 0 || w <= 0 || h <= 0 {
         return Vec::new();
     }
     let mut top: Vec<Rect> = Vec::new();
     for y in 0..patch {
         let mut inset = patch;
         for x in 0..patch {
-            let (outer_cov, _) = corner_pixel_coverage(Corner::TopLeft, x, y, r, patch, 1);
+            let (outer_cov, _) = corner_pixel_coverage_f(Corner::TopLeft, x, y, rf, patch, 1);
             if outer_cov >= AA_OUTER_CUT_EPS {
                 inset = x;
                 break;
@@ -730,11 +780,14 @@ pub fn g2_aa_outer_shape(w: i32, h: i32, r: i32) -> Vec<Rect> {
     out
 }
 
-/// Corner piece bounding `XShape` rectangles in Settled 8-Bit AA G2 mode: covers ONLY the curved
-/// ring (`outer_cov >= 0.5/255 && inner_cov < 254.5/255`) so the outer corner stays live
-/// transparent and the interior (`c.title` / `c.win`) shows straight through with zero overdraw.
+/// Corner piece bounding `XShape` rectangles in Settled 8-Bit AA G2 mode.
 pub fn g2_aa_corner_piece_shape(corner: Corner, r: i32, patch: i32, border: i32) -> Vec<Rect> {
-    if r <= 0 || patch <= 0 {
+    g2_aa_corner_piece_shape_f(corner, r as f32, patch, border)
+}
+
+/// Continuous-radius variant of [`g2_aa_corner_piece_shape`].
+pub fn g2_aa_corner_piece_shape_f(corner: Corner, rf: f32, patch: i32, border: i32) -> Vec<Rect> {
+    if rf <= 0.0 || patch <= 0 {
         return Vec::new();
     }
     let mut out: Vec<Rect> = Vec::new();
@@ -751,14 +804,14 @@ pub fn g2_aa_corner_piece_shape(corner: Corner, r: i32, patch: i32, border: i32)
         runs.clear();
         let mut x = 0;
         while x < patch {
-            let (oc, ic) = corner_pixel_coverage(corner, x, y, r, patch, border);
+            let (oc, ic) = corner_pixel_coverage_f(corner, x, y, rf, patch, border);
             if !(oc >= AA_OUTER_CUT_EPS && ic < AA_INNER_SOLID_EPS) {
                 x += 1;
                 continue;
             }
             let start = x;
             while x < patch {
-                let (oc2, ic2) = corner_pixel_coverage(corner, x, y, r, patch, border);
+                let (oc2, ic2) = corner_pixel_coverage_f(corner, x, y, rf, patch, border);
                 if !(oc2 >= AA_OUTER_CUT_EPS && ic2 < AA_INNER_SOLID_EPS) {
                     break;
                 }
@@ -840,13 +893,13 @@ impl CornerCapture {
 }
 
 /// True when `(rx, ry)` (relative to the corner patch's `(0, 0)` origin) is guaranteed to lie
-/// OUTSIDE our own frame given `exclude`, `r`, and `patch`, so its root pixel is true backdrop.
+/// OUTSIDE our own frame given `exclude`, `rf`, and `patch`, so its root pixel is true backdrop.
 #[inline]
-fn is_true_backdrop_pixel(
+fn is_true_backdrop_pixel_f(
     corner: Corner,
     rx: i32,
     ry: i32,
-    r: i32,
+    rf: f32,
     patch: i32,
     exclude: BackdropExclude,
 ) -> bool {
@@ -868,11 +921,11 @@ fn is_true_backdrop_pixel(
         return false;
     }
     let (ux, uy) = canonical_corner_xy(corner, rx, ry, patch);
-    let sd_outer = g2_corner_sdf(ux as f32 + 0.5, uy as f32 + 0.5, r as f32);
+    let sd_outer = g2_corner_sdf(ux as f32 + 0.5, uy as f32 + 0.5, rf);
     match exclude {
         BackdropExclude::None => true,
         BackdropExclude::DragShape => sd_outer > 0.0,
-        BackdropExclude::SettledAaShape => outer_coverage(ux, uy, r, sd_outer) < AA_OUTER_CUT_EPS,
+        BackdropExclude::SettledAaShape => outer_coverage_f(ux, uy, rf, sd_outer) < AA_OUTER_CUT_EPS,
     }
 }
 
@@ -882,6 +935,18 @@ fn is_true_backdrop_pixel(
 pub fn extract_corner_backdrop(
     corner: Corner,
     r: i32,
+    patch: i32,
+    capture: Option<&CornerCapture>,
+    exclude: BackdropExclude,
+    fallback: Rgb,
+) -> Vec<Rgb> {
+    extract_corner_backdrop_f(corner, r as f32, patch, capture, exclude, fallback)
+}
+
+/// Continuous-radius variant of [`extract_corner_backdrop`].
+pub fn extract_corner_backdrop_f(
+    corner: Corner,
+    rf: f32,
     patch: i32,
     capture: Option<&CornerCapture>,
     exclude: BackdropExclude,
@@ -904,29 +969,29 @@ pub fn extract_corner_backdrop(
     };
     let vertex_fallback = cap
         .get(vx, vy)
-        .filter(|_| is_true_backdrop_pixel(corner, vx, vy, r, patch, exclude))
+        .filter(|_| is_true_backdrop_pixel_f(corner, vx, vy, rf, patch, exclude))
         .unwrap_or(fallback);
 
     for ly in 0..patch {
         for lx in 0..patch {
             let idx = (ly as usize) * side + (lx as usize);
-            if is_true_backdrop_pixel(corner, lx, ly, r, patch, exclude) {
+            if is_true_backdrop_pixel_f(corner, lx, ly, rf, patch, exclude) {
                 if let Some(c) = cap.get(lx, ly) {
                     out[idx] = c;
                     continue;
                 }
             }
-            let (outer_cov, _) = corner_pixel_coverage(corner, lx, ly, r, patch, 1);
+            let (outer_cov, _) = corner_pixel_coverage_f(corner, lx, ly, rf, patch, 1);
             if outer_cov >= 1.0 - AA_OUTER_CUT_EPS {
                 out[idx] = vertex_fallback;
                 continue;
             }
-            let (nx, ny) = corner_outward_normal(corner, lx, ly, r, patch);
+            let (nx, ny) = corner_outward_normal_f(corner, lx, ly, rf, patch);
             let mut found = None;
             for step in [1.0f32, 1.5, 2.0, 2.5, 3.0] {
                 let px = (lx as f32 + nx * step).round() as i32;
                 let py = (ly as f32 + ny * step).round() as i32;
-                if is_true_backdrop_pixel(corner, px, py, r, patch, exclude) {
+                if is_true_backdrop_pixel_f(corner, px, py, rf, patch, exclude) {
                     if let Some(c) = cap.get(px, py) {
                         found = Some(c);
                         break;
@@ -938,7 +1003,7 @@ pub fn extract_corner_backdrop(
                     for dy in -dist..=dist {
                         for dx in -dist..=dist {
                             let (px, py) = (lx + dx, ly + dy);
-                            if is_true_backdrop_pixel(corner, px, py, r, patch, exclude) {
+                            if is_true_backdrop_pixel_f(corner, px, py, rf, patch, exclude) {
                                 if let Some(c) = cap.get(px, py) {
                                     found = Some(c);
                                     break 'search;
@@ -954,12 +1019,22 @@ pub fn extract_corner_backdrop(
     out
 }
 
-/// Sample the client window's actual corner interior colour from a mapped bottom corner capture so
-/// the inner 1-px AA edge of bottom corners blends seamlessly into the client surface (terminal,
-/// browser, light/dark app) with zero extra X11 round trips.
+/// Sample the client window's actual corner interior colour from a mapped corner capture.
 pub fn sample_client_corner_interior(
     corner: Corner,
     r: i32,
+    patch: i32,
+    border: i32,
+    capture: Option<&CornerCapture>,
+    fallback: Rgb,
+) -> Rgb {
+    sample_client_corner_interior_f(corner, r as f32, patch, border, capture, fallback)
+}
+
+/// Continuous-radius variant of [`sample_client_corner_interior`].
+pub fn sample_client_corner_interior_f(
+    corner: Corner,
+    rf: f32,
     patch: i32,
     border: i32,
     capture: Option<&CornerCapture>,
@@ -969,13 +1044,12 @@ pub fn sample_client_corner_interior(
         return fallback;
     };
     if border == 0 {
-        // CSD owns the border. Sample the straight edge outside our AA overlay.
         let (x, y) = canonical_corner_xy(corner, patch - 1, 0, patch);
         return cap.get(x, y).unwrap_or(fallback);
     }
     let b = border;
     let diagonal = 1.0 - 0.5_f32.powf(1.0 / nfua_ui::math_ui::WINDOW_N);
-    let diag = (r as f32 * diagonal + b as f32 + 1.5).ceil() as i32;
+    let diag = (rf * diagonal + b as f32 + 1.5).ceil() as i32;
     let probe = diag.clamp(b + 1, (patch - 1).max(0));
     let candidates = [
         (probe, probe),
@@ -986,7 +1060,7 @@ pub fn sample_client_corner_interior(
     for (ux, uy) in candidates {
         let lx = if matches!(corner, Corner::TopRight | Corner::BottomRight) { patch - 1 - ux } else { ux };
         let ly = if matches!(corner, Corner::BottomLeft | Corner::BottomRight) { patch - 1 - uy } else { uy };
-        let (_, ic) = corner_pixel_coverage(corner, lx, ly, r, patch, b);
+        let (_, ic) = corner_pixel_coverage_f(corner, lx, ly, rf, patch, b);
         if ic >= AA_INNER_SOLID_EPS {
             if let Some(c) = cap.get(lx, ly) {
                 return c;
@@ -1017,16 +1091,67 @@ pub fn render_aa_corner_bgra(
     interior_rgb: Rgb,
     msb_first: bool,
 ) -> Vec<u8> {
+    render_aa_corner_bgra_f(corner, r as f32, patch, border, backdrop, border_rgb, interior_rgb, msb_first, None)
+}
+
+/// Optional T91 shadow context for seamlessly blending a corner's 1-px outer AA rim onto the
+/// shadowed backdrop (`(outer_rect, pads, scale, active)`).
+#[derive(Debug, Clone, Copy)]
+pub struct CornerShadowContext {
+    pub outer: Rect,
+    pub pads: (i32, i32, i32, i32),
+    pub scale: f32,
+    pub active: bool,
+}
+
+/// Continuous-radius variant of [`render_aa_corner_bgra`] with optional T91 shadow rim blending.
+#[allow(clippy::too_many_arguments)]
+pub fn render_aa_corner_bgra_f(
+    corner: Corner,
+    rf: f32,
+    patch: i32,
+    border: i32,
+    backdrop: &[Rgb],
+    border_rgb: Rgb,
+    interior_rgb: Rgb,
+    msb_first: bool,
+    shadow_ctx: Option<CornerShadowContext>,
+) -> Vec<u8> {
     let side = patch.max(0) as usize;
     let mut out = vec![0u8; side * side * 4];
     if side == 0 {
         return out;
     }
+    let fade_px = shadow_ctx.map_or(0, |s| nfua_ui::math_ui::t91_edge_fade_px(s.scale));
+    let c_origin = shadow_ctx.map(|s| corner.origin(s.outer.w, s.outer.h, patch));
     for ly in 0..patch {
         for lx in 0..patch {
             let idx = (ly as usize) * side + (lx as usize);
-            let bg = backdrop.get(idx).copied().unwrap_or(interior_rgb);
-            let (outer_cov, inner_cov) = corner_pixel_coverage(corner, lx, ly, r, patch, border);
+            let mut bg = backdrop.get(idx).copied().unwrap_or(interior_rgb);
+            let (outer_cov, inner_cov) = corner_pixel_coverage_f(corner, lx, ly, rf, patch, border);
+            if outer_cov < 1.0 {
+                if let (Some(sc), Some((ox, oy))) = (shadow_ctx, c_origin) {
+                    let fx = (ox + lx) as f32 + 0.5;
+                    let fy = (oy + ly) as f32 + 0.5;
+                    let sx = ox + lx + sc.pads.0;
+                    let sy = oy + ly + sc.pads.2;
+                    let sw = sc.outer.w + sc.pads.0 + sc.pads.1;
+                    let sh = sc.outer.h + sc.pads.2 + sc.pads.3;
+                    let dist_outer = sx.min(sw - 1 - sx).min(sy).min(sh - 1 - sy);
+                    let fade = nfua_ui::math_ui::t91_edge_fade_factor(dist_outer, fade_px);
+                    let alpha = nfua_ui::math_ui::t91_shadow_alpha(
+                        fx,
+                        fy,
+                        sc.outer.w as f32,
+                        sc.outer.h as f32,
+                        rf,
+                        sc.scale,
+                        sc.active,
+                        fade,
+                    );
+                    bg = nfua_ui::math_ui::t91_apply_shadow_rgb(bg, alpha, sx, sy);
+                }
+            }
             let inside = blend_rgb_aa(border_rgb, interior_rgb, inner_cov);
             let final_rgb = blend_rgb_aa(bg, inside, outer_cov);
             let o = idx * 4;
@@ -1044,6 +1169,47 @@ pub fn render_aa_corner_bgra(
         }
     }
     out
+}
+
+/// Complete specification for a window's 4 external T91 shadow strips.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ShadowSpec {
+    pub outer: Rect,
+    pub pads: (i32, i32, i32, i32),
+    pub inset_t: i32,
+    pub inset_b: i32,
+    pub r_f: f32,
+    pub active: bool,
+    pub scale: f32,
+}
+
+/// Padded root-space bounding rectangle containing `outer` and all 4 shadow strips.
+#[inline]
+pub fn shadow_bbox(outer: Rect, pads: (i32, i32, i32, i32)) -> Rect {
+    Rect::new(
+        outer.x - pads.0,
+        outer.y - pads.2,
+        outer.w + pads.0 + pads.1,
+        outer.h + pads.2 + pads.3,
+    )
+}
+
+/// Disjoint 4-strip geometries `[Top, Bottom, Left, Right]` around `outer`.
+///
+/// Guarantees **zero overlap** between any two strips (`0` corner L-seam double-darkening) while
+/// extending `Top` and `Bottom` `inset_t`/`inset_b` behind `c.frame`'s rounded corners so cut-out
+/// `G²` corners sit seamlessly over the T91 shadow.
+#[inline]
+pub fn shadow_strip_geoms(outer: Rect, pads: (i32, i32, i32, i32), inset_t: i32, inset_b: i32) -> [Rect; 4] {
+    let (pl, pr, pt, pb) = pads;
+    let full_w = (outer.w + pl + pr).max(1);
+    let mid_h = (outer.h - inset_t - inset_b).max(1);
+    [
+        Rect::new(outer.x - pl, outer.y - pt, full_w, (pt + inset_t).max(1)),
+        Rect::new(outer.x - pl, outer.bottom() - inset_b, full_w, (inset_b + pb).max(1)),
+        Rect::new(outer.x - pl, outer.y + inset_t, pl.max(1), mid_h),
+        Rect::new(outer.right(), outer.y + inset_t, pr.max(1), mid_h),
+    ]
 }
 
 /// Upload an `r × r` ZPixmap buffer as the self-repainting `background_pixmap` of corner `piece`.
@@ -1299,7 +1465,7 @@ pub struct TitleLook {
     pub scale_pct: u16,
 }
 
-/// Draws title strips into one shared scratch surface.
+/// Draws title strips into a shared MIT-SHM scratch surface.
 pub struct Renderer {
     surface: ShmSurface,
     text: Option<TextEngine>,
@@ -2867,7 +3033,7 @@ mod tests {
                 for dy in 0..h {
                     for dx in 0..w {
                         let (rx, ry) = (dx - 1, dy - 1);
-                        let is_bg = is_true_backdrop_pixel(corner, rx, ry, r, patch, exclude);
+                        let is_bg = is_true_backdrop_pixel_f(corner, rx, ry, r as f32, patch, exclude);
                         let col = if is_bg { backdrop } else { poison };
                         let i = ((dy * w + dx) * 3) as usize;
                         rgb[i] = col.0;
@@ -2890,6 +3056,49 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn t91_shadow_strips_are_disjoint_seam_free_and_hit_255_on_white_edges() {
+        for scale in [1.0f32, 1.25, 1.5, 1.75, 2.0] {
+            let m = Metrics::new(scale, 31).with_look_f(ButtonSide::Right, 23.6);
+            let e = m.extents(true, false);
+            let r_ssd = m.corner_radius_for_f((800, 600), e, true);
+            let r_csd = m.corner_radius_for_f((800, 600), Extents::NONE, true);
+            assert!((r_ssd - 23.6 * scale).abs() < 0.05, "scale {scale}: SSD radius {r_ssd} == CSD {r_csd}");
+            assert!((r_csd - 23.6 * scale).abs() < 0.05);
+
+            let patch = g2_corner_patch_side_f(r_ssd);
+            let outer = Rect::new(200, 150, 800, 600);
+            let pads = nfua_ui::math_ui::t91_shadow_pads(scale);
+            let inset_t = patch.min(outer.h / 2 - 1);
+            let inset_b = patch.min(outer.h - inset_t - 1);
+            let geoms = shadow_strip_geoms(outer, pads, inset_t, inset_b);
+            // Strictly zero pairwise overlap across all 4 strips [T, B, L, R]!
+            for i in 0..4 {
+                for j in (i + 1)..4 {
+                    assert!(
+                        geoms[i].intersect(geoms[j]).is_none(),
+                        "scale {scale}: strips {i} and {j} overlap: {:?} vs {:?}",
+                        geoms[i],
+                        geoms[j]
+                    );
+                }
+            }
+            // Verify outermost edge fade hits literal 0 alpha (255 on white) at all 4 outer borders
+            // AND top/bottom seam with left/right is continuous (diff <= 2 LSB).
+            let fade_px = nfua_ui::math_ui::t91_edge_fade_px(scale);
+            let edge_top = nfua_ui::math_ui::t91_shadow_alpha(
+                400.0, -pads.2 as f32 + 0.5, 800.0, 600.0, r_ssd, scale, true,
+                nfua_ui::math_ui::t91_edge_fade_factor(0, fade_px),
+            );
+            assert_eq!(nfua_ui::math_ui::t91_apply_shadow_rgb((255, 255, 255), edge_top, 0, 0), (255, 255, 255));
+            let seam_y_top = inset_t as f32 - 0.5;
+            let seam_y_left = inset_t as f32 + 0.5;
+            let a_top = nfua_ui::math_ui::t91_shadow_alpha(-2.5, seam_y_top, 800.0, 600.0, r_ssd, scale, true, 1.0);
+            let a_left = nfua_ui::math_ui::t91_shadow_alpha(-2.5, seam_y_left, 800.0, 600.0, r_ssd, scale, true, 1.0);
+            assert!((a_top - a_left).abs() < 0.03, "scale {scale}: T/L seam jump {a_top} vs {a_left}");
         }
     }
 }

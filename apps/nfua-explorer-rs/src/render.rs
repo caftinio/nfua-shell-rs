@@ -1545,8 +1545,7 @@ fn draw_line_edit_field(
         0
     };
     let (sel_a, sel_b) = ed.sel_range();
-    let (asc, desc, _) = text.line_metrics(FONT_LOGICAL_PX, scale, FontRole::UiRegular);
-    let baseline = box_y + (box_h + asc - desc) / 2;
+    let baseline = text.optical_baseline_y(box_y, box_h, FONT_LOGICAL_PX, scale, FontRole::UiRegular);
     if sel_a < sel_b {
         let ba = ed.char_to_byte(sel_a);
         let bb = ed.char_to_byte(sel_b);
@@ -1582,7 +1581,9 @@ fn draw_line_edit_field(
     } else {
         pal.text
     };
-    surf.fill_rect(caret_x, box_y + sp(3, scale), thick1, (box_h - sp(6, scale)).max(4), caret_col);
+    let cap_h = text.cap_height_phys(FONT_LOGICAL_PX, scale, FontRole::UiRegular);
+    let (caret_y, caret_h) = nfua_common_rs::text::caret_rect(baseline, cap_h);
+    surf.fill_rect(caret_x, caret_y, thick1, caret_h, caret_col);
     scroll_x
 }
 
@@ -1625,6 +1626,9 @@ pub struct RenderState<'a> {
     pub status_notice: Option<&'a str>,
     pub show_col_tags: bool,
     pub show_col_rating: bool,
+    pub qat_props: bool,
+    pub qat_new_folder: bool,
+    pub show_ribbon: bool,
     pub details_pane: Option<&'a crate::panels_ui::DetailsPaneState>,
     pub secondary_tab: Option<&'a ExplorerTab>,
     pub active_pane: usize,
@@ -1694,8 +1698,7 @@ fn draw_vcentered(
     scale: f32,
     col: Rgb,
 ) -> i32 {
-    let (asc, desc, _) = text.line_metrics(FONT_LOGICAL_PX, scale, FontRole::UiRegular);
-    let baseline = box_y + (box_h + asc - desc) / 2;
+    let baseline = text.optical_baseline_y(box_y, box_h, FONT_LOGICAL_PX, scale, FontRole::UiRegular);
     surf.draw_text(text, x, baseline, clip_max_x, s, FONT_LOGICAL_PX, scale, FontRole::UiRegular, col)
 }
 
@@ -1813,8 +1816,7 @@ fn draw_inline_rename_box(
 
     let scroll_x = rename_scroll_x(text, rename, inner_w, scale);
     let (sel_a, sel_b) = rename.sel_range();
-    let (asc, desc, _) = text.line_metrics(FONT_LOGICAL_PX, scale, FontRole::UiRegular);
-    let baseline = by + (bh + asc - desc) / 2;
+    let baseline = text.optical_baseline_y(by, bh, FONT_LOGICAL_PX, scale, FontRole::UiRegular);
 
     // Selection highlight rectangle (clipped strictly inside the edit box)
     if sel_a < sel_b {
@@ -1858,7 +1860,9 @@ fn draw_inline_rename_box(
     } else {
         pal.edit_text
     };
-    surf.fill_rect(caret_x, by + sp(3, scale), thick1, (bh - sp(6, scale)).max(4), caret_col);
+    let cap_h = text.cap_height_phys(FONT_LOGICAL_PX, scale, FontRole::UiRegular);
+    let (caret_y, caret_h) = nfua_common_rs::text::caret_rect(baseline, cap_h);
+    surf.fill_rect(caret_x, caret_y, thick1, caret_h, caret_col);
 
     out.rename_rect = Some(rect);
 }
@@ -2296,35 +2300,47 @@ fn render_explorer_frame(
         let show_qat = tab.loc != Location::ThisPc;
         let title_x = if show_qat {
             surf.fill_rect(ix + sp(25, scale), y + sp(7, scale), thick1, sp(14, scale), pal.qat_line);
+            let mut qx = ix + sp(33, scale);
 
-            // QAT: Properties button
-            let q_props = (ix + sp(33, scale), y + sp(3, scale), sp(22, scale), sp(21, scale));
-            if st.hover_id == Some("qat:props") {
-                pal.fill_highlight(surf, q_props.0, q_props.1, q_props.2, q_props.3, pal.tab_hover, 6, 0, scale);
+            if st.qat_props {
+                // QAT: Properties button
+                let q_props = (qx, y + sp(3, scale), sp(22, scale), sp(21, scale));
+                if st.hover_id == Some("qat:props") {
+                    pal.fill_highlight(surf, q_props.0, q_props.1, q_props.2, q_props.3, pal.tab_hover, 6, 0, scale);
+                }
+                surf.fill_rect(qx + sp(5, scale), y + sp(7, scale), sp(11, scale), sp(13, scale), pal.qat_sheet);
+                let tt = sp(2, scale).max(1);
+                draw_line_simple(surf, qx + sp(7, scale), y + sp(13, scale), qx + sp(10, scale), y + sp(16, scale), tt, pal.qat_tick);
+                draw_line_simple(surf, qx + sp(10, scale), y + sp(16, scale), qx + sp(15, scale), y + sp(10, scale), tt, pal.qat_tick);
+                out.hits.push(HitRect { id: "qat:props".into(), x: q_props.0, y: q_props.1, w: q_props.2, h: q_props.3 });
+                qx += sp(22, scale);
             }
-            surf.fill_rect(ix + sp(38, scale), y + sp(7, scale), sp(11, scale), sp(13, scale), pal.qat_sheet);
-            let tt = sp(2, scale).max(1);
-            draw_line_simple(surf, ix + sp(40, scale), y + sp(13, scale), ix + sp(43, scale), y + sp(16, scale), tt, pal.qat_tick);
-            draw_line_simple(surf, ix + sp(43, scale), y + sp(16, scale), ix + sp(48, scale), y + sp(10, scale), tt, pal.qat_tick);
-            out.hits.push(HitRect { id: "qat:props".into(), x: q_props.0, y: q_props.1, w: q_props.2, h: q_props.3 });
 
-            // QAT: New folder button
-            let can_new = tab.loc.as_dir().is_some();
-            let q_new = (ix + sp(55, scale), y + sp(3, scale), sp(22, scale), sp(21, scale));
-            if can_new && st.hover_id == Some("qat:newfolder") {
-                pal.fill_highlight(surf, q_new.0, q_new.1, q_new.2, q_new.3, pal.tab_hover, 6, 0, scale);
+            if st.qat_new_folder {
+                // QAT: New folder button
+                let can_new = tab.loc.as_dir().is_some();
+                let q_new = (qx, y + sp(3, scale), sp(22, scale), sp(21, scale));
+                if can_new && st.hover_id == Some("qat:newfolder") {
+                    pal.fill_highlight(surf, q_new.0, q_new.1, q_new.2, q_new.3, pal.tab_hover, 6, 0, scale);
+                }
+                if let Some(pix) = icons.load("folder", px16) {
+                    surf.blit_icon(qx + sp(3, scale), y + sp(6, scale), &pix);
+                }
+                out.hits.push(HitRect { id: "qat:newfolder".into(), x: q_new.0, y: q_new.1, w: q_new.2, h: q_new.3 });
+                qx += sp(22, scale);
             }
-            if let Some(pix) = icons.load("folder", px16) {
-                surf.blit_icon(ix + sp(58, scale), y + sp(6, scale), &pix);
+
+            // QAT customize dropdown button
+            let q_cust = (qx, y + sp(3, scale), sp(16, scale), sp(21, scale));
+            if st.hover_id == Some("qat:customize") {
+                pal.fill_highlight(surf, q_cust.0, q_cust.1, q_cust.2, q_cust.3, pal.tab_hover, 6, 0, scale);
             }
-            out.hits.push(HitRect { id: "qat:newfolder".into(), x: q_new.0, y: q_new.1, w: q_new.2, h: q_new.3 });
+            surf.fill_rect(qx + sp(5, scale), y + sp(11, scale), sp(6, scale), thick1, fg);
+            draw_chevron(surf, qx + sp(8, scale), y + sp(15, scale), 'd', sp(3, scale), thick1, fg);
+            out.hits.push(HitRect { id: "qat:customize".into(), x: q_cust.0, y: q_cust.1, w: q_cust.2, h: q_cust.3 });
+            surf.fill_rect(qx + sp(18, scale), y + sp(7, scale), thick1, sp(14, scale), pal.qat_line);
 
-            // QAT small dropdown glyph
-            surf.fill_rect(ix + sp(81, scale), y + sp(11, scale), sp(6, scale), thick1, fg);
-            draw_chevron(surf, ix + sp(84, scale), y + sp(15, scale), 'd', sp(3, scale), thick1, fg);
-            surf.fill_rect(ix + sp(98, scale), y + sp(7, scale), thick1, sp(14, scale), pal.qat_line);
-
-            ix + sp(106, scale)
+            qx + sp(26, scale)
         } else {
             ix + sp(26, scale)
         };
@@ -2373,54 +2389,56 @@ fn render_explorer_frame(
     // ------------------------------------------------------------------
     // 2. Menubar / Ribbon Tab Row (24px logical)
     // ------------------------------------------------------------------
-    let tab_h = sp(24, scale);
-    surf.fill_rect(ix, y, iw, tab_h, pal.tabrow);
-    surf.fill_rect(ix, y + tab_h - thick1, iw, thick1, pal.tabrow_line);
+    if st.show_ribbon {
+        let tab_h = sp(24, scale);
+        surf.fill_rect(ix, y, iw, tab_h, pal.tabrow);
+        surf.fill_rect(ix, y + tab_h - thick1, iw, thick1, pal.tabrow_line);
 
-    let menu_tabs: &[&str] = if tab.loc == Location::ThisPc {
-        &["File", "Computer", "View"]
-    } else {
-        &["File", "Home", "Share", "View"]
-    };
-    let mut mx = ix;
-    for &tname in menu_tabs {
-        let disp = menubar_tab_display(tname);
-        let lbl_w = text.measure_width(disp.as_ref(), FONT_LOGICAL_PX, scale, FontRole::UiRegular);
-        let tw = if tname == "File" {
-            sp(55, scale).max(lbl_w + sp(20, scale))
+        let menu_tabs: &[&str] = if tab.loc == Location::ThisPc {
+            &["File", "Computer", "View"]
         } else {
-            lbl_w + sp(23, scale)
+            &["File", "Home", "Share", "View"]
         };
-        let id = format!("tab:{tname}");
-        let hov = st.hover_id == Some(id.as_str()) || st.open_menu_tab == Some(tname);
-        if pal.modern && tname == "File" {
-            widgets::draw_hover_pill(surf, mx + sp(1, scale), y + sp(2, scale), tw - sp(2, scale), tab_h - sp(4, scale), if hov { pal.file_hover } else { pal.file }, 6, scale);
-        } else if tname == "File" {
-            surf.fill_rect(mx, y, tw, tab_h, if hov { pal.file_hover } else { pal.file });
-        } else if hov && pal.modern {
-            widgets::draw_hover_pill(surf, mx + sp(1, scale), y + sp(2, scale), tw - sp(2, scale), tab_h - sp(4, scale), pal.tab_hover, 6, scale);
-        } else if hov {
-            surf.fill_rect(mx, y, tw, tab_h, pal.tab_hover);
+        let mut mx = ix;
+        for &tname in menu_tabs {
+            let disp = menubar_tab_display(tname);
+            let lbl_w = text.measure_width(disp.as_ref(), FONT_LOGICAL_PX, scale, FontRole::UiRegular);
+            let tw = if tname == "File" {
+                sp(55, scale).max(lbl_w + sp(20, scale))
+            } else {
+                lbl_w + sp(23, scale)
+            };
+            let id = format!("tab:{tname}");
+            let hov = st.hover_id == Some(id.as_str()) || st.open_menu_tab == Some(tname);
+            if pal.modern && tname == "File" {
+                widgets::draw_hover_pill(surf, mx + sp(1, scale), y + sp(2, scale), tw - sp(2, scale), tab_h - sp(4, scale), if hov { pal.file_hover } else { pal.file }, 6, scale);
+            } else if tname == "File" {
+                surf.fill_rect(mx, y, tw, tab_h, if hov { pal.file_hover } else { pal.file });
+            } else if hov && pal.modern {
+                widgets::draw_hover_pill(surf, mx + sp(1, scale), y + sp(2, scale), tw - sp(2, scale), tab_h - sp(4, scale), pal.tab_hover, 6, scale);
+            } else if hov {
+                surf.fill_rect(mx, y, tw, tab_h, pal.tab_hover);
+            }
+            let tcol = if tname == "File" { theme::contrast_ink(pal.file) } else { pal.text };
+            draw_vcentered(surf, text, disp, mx + (tw - lbl_w) / 2, y, tab_h, mx + tw, scale, tcol);
+            out.hits.push(HitRect { id, x: mx, y, w: tw, h: tab_h });
+            out.menubar_rects.push((tname.to_string(), mx, y, tw, tab_h));
+            mx += tw;
         }
-        let tcol = if tname == "File" { theme::contrast_ink(pal.file) } else { pal.text };
-        draw_vcentered(surf, text, disp, mx + (tw - lbl_w) / 2, y, tab_h, mx + tw, scale, tcol);
-        out.hits.push(HitRect { id, x: mx, y, w: tw, h: tab_h });
-        out.menubar_rects.push((tname.to_string(), mx, y, tw, tab_h));
-        mx += tw;
-    }
 
-    // Right-aligned Help button (? — strict 90° 3x3 H-grid in accent color)
-    let help_w = sp(24, scale);
-    let help_x = ix + iw - help_w;
-    let help_col = theme::ensure_visible_on_bg(
-        if st.hover_id == Some("tab:?") { pal.help_hover } else { pal.accent },
-        pal.tabrow,
-        3.0,
-    );
-    let h_sz = sp(16, scale);
-    draw_help_h(surf, help_x + (help_w - h_sz) / 2, y + (tab_h - h_sz) / 2, h_sz, help_col);
-    out.hits.push(HitRect { id: "tab:?".into(), x: help_x, y, w: help_w, h: tab_h });
-    y += tab_h;
+        // Right-aligned Help button (? — strict 90° 3x3 H-grid in accent color)
+        let help_w = sp(24, scale);
+        let help_x = ix + iw - help_w;
+        let help_col = theme::ensure_visible_on_bg(
+            if st.hover_id == Some("tab:?") { pal.help_hover } else { pal.accent },
+            pal.tabrow,
+            3.0,
+        );
+        let h_sz = sp(16, scale);
+        draw_help_h(surf, help_x + (help_w - h_sz) / 2, y + (tab_h - h_sz) / 2, h_sz, help_col);
+        out.hits.push(HitRect { id: "tab:?".into(), x: help_x, y, w: help_w, h: tab_h });
+        y += tab_h;
+    }
     // Empty space of the title bar and the menu tab row is window caption (drag / double-click).
     out.caption_h_px = if st.native_frame { 0 } else { y };
 
@@ -2562,7 +2580,15 @@ fn render_explorer_frame(
             draw_vcentered(surf, text, "\u{00ab}", cx + sp(3, scale), box_y, box_h, cx + chev_w, scale, pal.text);
             out.hits.push(HitRect { id: "crumb_overflow".into(), x: cx, y: box_y, w: chev_w, h: box_h });
         } else {
+            if st.hover_id == Some("crumb_root") {
+                if pal.modern {
+                    widgets::draw_hover_pill(surf, cx, box_y + sp(3, scale), chev_w, box_h - sp(6, scale), pal.crumb_near, 6, scale);
+                } else {
+                    surf.fill_rect(cx, box_y + thick1, chev_w, box_h - thick1 * 2, pal.crumb_near);
+                }
+            }
             draw_chevron(surf, cx + chev_w / 2, box_y + box_h / 2, 'r', sp(3, scale), thick1, pal.text);
+            out.hits.push(HitRect { id: "crumb_root".into(), x: cx, y: box_y, w: chev_w, h: box_h });
         }
         cx += chev_w;
         for i in start_idx..crumbs.len() {
@@ -2806,6 +2832,7 @@ fn render_explorer_frame(
 
         if need_nav_sb {
             let sbx = ix + nav_w - nav_sb_w;
+            let min_thumb = VScrollbar::min_thumb_px(nav_sb_w, body_h).max(sp(24, scale));
             if let Some(sb) = VScrollbar::compute(
                 sbx,
                 body_y,
@@ -2814,8 +2841,8 @@ fn render_explorer_frame(
                 body_h,
                 total_nav_h,
                 nav_scroll,
-                sp(24, scale),
-                (14.0 * scale).round() as i32,
+                min_thumb,
+                sp(16, scale).max(16),
             ) {
                 surf.fill_rect(sb.track_x, sb.track_y, sb.track_w, sb.track_h, pal.scroll_track);
                 let hcol = if st.hover_id == Some("nav:scroll") || st.dragging_nav_scroll {
@@ -2947,10 +2974,15 @@ fn render_explorer_frame(
             st.quick_filter
         };
         let qcol = if st.quick_filter.is_empty() { pal.disabled } else { pal.text };
-        let qel = text.elide_right(qdisp, (fw - sp(10, scale)).max(0), FONT_LOGICAL_PX, scale, FontRole::UiRegular);
-        let qw = draw_vcentered(surf, text, &qel, fx + sp(6, scale), fy, fh, fx + fw - sp(4, scale), scale, qcol);
-        let caret_x = if st.quick_filter.is_empty() { fx + sp(6, scale) } else { fx + sp(6, scale) + qw + thick1 };
-        surf.fill_rect(caret_x.min(fx + fw - sp(4, scale)), fy + sp(3, scale), thick1, (fh - sp(6, scale)).max(4), pal.text);
+        let qx = fx + sp(6, scale);
+        let qtext_x = if st.quick_filter.is_empty() { qx + thick1 + sp(2, scale) } else { qx };
+        let qel = text.elide_right(qdisp, (fx + fw - sp(4, scale) - qtext_x).max(0), FONT_LOGICAL_PX, scale, FontRole::UiRegular);
+        let qw = draw_vcentered(surf, text, &qel, qtext_x, fy, fh, fx + fw - sp(4, scale), scale, qcol);
+        let caret_x = if st.quick_filter.is_empty() { qx } else { qx + qw + thick1 };
+        let qbase = text.optical_baseline_y(fy, fh, FONT_LOGICAL_PX, scale, FontRole::UiRegular);
+        let qcap = text.cap_height_phys(FONT_LOGICAL_PX, scale, FontRole::UiRegular);
+        let (qcy, qch) = nfua_common_rs::text::caret_rect(qbase, qcap);
+        surf.fill_rect(caret_x.min(fx + fw - sp(4, scale)), qcy, thick1, qch, pal.text);
         let cx_btn = fx + fw + sp(4, scale);
         if st.hover_id == Some("qfilter:close") {
             pal.fill_highlight(surf, cx_btn, fy, close_w, fh, pal.hover, 999, 0, scale);
@@ -3876,6 +3908,7 @@ fn render_details_view(
 
     if need_sb {
         let sbx = rx + rw - sb_w;
+        let min_thumb = VScrollbar::min_thumb_px(sb_w, list_h).max(sp(24, scale));
         if let Some(sb) = VScrollbar::from_counts(
             sbx,
             ry + head_h,
@@ -3884,8 +3917,8 @@ fn render_details_view(
             visible_rows,
             total_rows,
             tab.scroll,
-            sp(24, scale),
-            (14.0 * scale).round() as i32,
+            min_thumb,
+            sp(16, scale).max(16),
         ) {
             surf.fill_rect(sb.track_x, sb.track_y, sb.track_w, sb.track_h, pal.scroll_track);
             let hcol = if st.hover_id == Some("scroll:thumb")
@@ -4080,6 +4113,7 @@ fn render_icon_view(
 
     if need_sb && out.max_scroll > 0 {
         let sbx = rx + rw - sb_w;
+        let min_thumb = VScrollbar::min_thumb_px(sb_w, rh).max(sp(24, scale));
         if let Some(sb) = VScrollbar::from_counts(
             sbx,
             ry,
@@ -4088,8 +4122,8 @@ fn render_icon_view(
             vis_rows,
             total_rows,
             tab.scroll,
-            sp(24, scale),
-            (14.0 * scale).round() as i32,
+            min_thumb,
+            sp(16, scale).max(16),
         ) {
             surf.fill_rect(sb.track_x, sb.track_y, sb.track_w, sb.track_h, pal.scroll_track);
             let hcol = if st.hover_id == Some("scroll:thumb")
@@ -4215,11 +4249,12 @@ fn render_tiles_view(
         }
         let kind_disp = i18n::tr_dyn(&e.kind_label);
         let kind_e = text.elide_right(kind_disp.as_ref(), max_tw, 11.0, scale, FontRole::UiRegular);
-        let (asc, desc, _) = text.line_metrics(11.0, scale, FontRole::UiRegular);
-        surf.draw_text(text, tx, cy + sp(24, scale) + (sp(16, scale) + asc - desc) / 2, cx + bw - sp(4, scale), &kind_e, 11.0, scale, FontRole::UiRegular, pal.dim);
+        let kind_base = text.optical_baseline_y(cy + sp(24, scale), sp(16, scale), 11.0, scale, FontRole::UiRegular);
+        surf.draw_text(text, tx, kind_base, cx + bw - sp(4, scale), &kind_e, 11.0, scale, FontRole::UiRegular, pal.dim);
         if !e.is_dir {
             let sz_s = fs_ops::fmt_size(e.size);
-            surf.draw_text(text, tx, cy + sp(40, scale) + (sp(16, scale) + asc - desc) / 2, cx + bw - sp(4, scale), &sz_s, 11.0, scale, FontRole::UiRegular, pal.dim);
+            let sz_base = text.optical_baseline_y(cy + sp(40, scale), sp(16, scale), 11.0, scale, FontRole::UiRegular);
+            surf.draw_text(text, tx, sz_base, cx + bw - sp(4, scale), &sz_s, 11.0, scale, FontRole::UiRegular, pal.dim);
         }
         // Use full tile pitch (tile_w x tile_h) to eliminate dead 6px hit-test gaps between tiles!
         out.hits.push(HitRect { id: rid, x: cx, y: cy, w: tile_w.min(max_tile_w), h: tile_h });
@@ -4228,6 +4263,7 @@ fn render_tiles_view(
 
     if need_sb && out.max_scroll > 0 {
         let sbx = rx + rw - sb_w;
+        let min_thumb = VScrollbar::min_thumb_px(sb_w, rh).max(sp(24, scale));
         if let Some(sb) = VScrollbar::from_counts(
             sbx,
             ry,
@@ -4236,8 +4272,8 @@ fn render_tiles_view(
             vis_rows,
             total_rows,
             tab.scroll,
-            sp(24, scale),
-            (14.0 * scale).round() as i32,
+            min_thumb,
+            sp(16, scale).max(16),
         ) {
             surf.fill_rect(sb.track_x, sb.track_y, sb.track_w, sb.track_h, pal.scroll_track);
             let hcol = if st.hover_id == Some("scroll:thumb")

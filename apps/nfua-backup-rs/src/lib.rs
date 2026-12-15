@@ -942,7 +942,7 @@ fn run_gui(
     }
 
     // Paint initial frame BEFORE map_window (zero flash!)
-    let mut layout = ui::render(&mut surf, &mut text, &mut state, &pal, scale);
+    let mut layout = ui::render_and_clamp(&mut surf, &mut text, &mut state, &pal, scale);
     let _ = conn.map_window(win.window);
     let _ = surf.present(&conn, win.window, win.gc, win.depth);
     let _ = conn.flush();
@@ -1466,7 +1466,7 @@ fn run_gui(
         }
 
         if need_paint && running {
-            layout = ui::render(&mut surf, &mut text, &mut state, &pal, scale);
+            layout = ui::render_and_clamp(&mut surf, &mut text, &mut state, &pal, scale);
             let _ = surf.present(&conn, win.window, win.gc, win.depth);
             let _ = conn.flush();
             need_paint = false;
@@ -2292,7 +2292,7 @@ fn handle_click(
             let (ox, oy) = window_origin(conn, win.root, win.window);
             loop {
                 state.active_menu = Some(idx);
-                let _ = ui::render(surf, text, state, pal, scale);
+                let _ = ui::render_and_clamp(surf, text, state, pal, scale);
                 let _ = surf.present(conn, win.window, win.gc, win.depth);
                 let _ = conn.flush();
 
@@ -4418,5 +4418,48 @@ mod tests {
         assert!(repo::safe_stage_rel_home("/home/../etc").is_none());
         assert!(repo::safe_stage_rel_home("/").is_none());
         assert!(repo::safe_stage_rel_home("").is_none());
+    }
+
+    #[test]
+    fn w4_backup_optical_baseline_vscrollbar_and_resize_clamp() {
+        let Some(mut text) = TextEngine::new(None) else {
+            return;
+        };
+        let mut st = AppState::new(BackupSettings::default(), None);
+        st.page = Page::Home;
+        st.home_scroll = 260;
+        let pal = current_pal(&st, None, None);
+
+        let mut surf_small = ShmSurface::new_offscreen(760, 360);
+        let lay_small = ui::render_and_clamp(&mut surf_small, &mut text, &mut st, &pal, 1.0);
+        if let Some((_, sb)) = lay_small.active_sb {
+            assert!(sb.hit_w >= 16, "hit width {} < 16", sb.hit_w);
+            assert!(sb.thumb_h >= nfua_common_rs::scrollbar::VScrollbar::min_thumb_px(sb.track_w, sb.track_h));
+            let (grab, jumped) = sb.on_press(sb.hit_x + 1, sb.thumb_y + sb.thumb_h / 2).expect("thumb press");
+            assert!(jumped.is_none());
+            assert_eq!(sb.drag_scroll(sb.track_y + sb.track_h + 300, grab), sb.max_scroll);
+        }
+
+        let mut surf_tall = ShmSurface::new_offscreen(1000, 2200);
+        let lay_tall = ui::render_and_clamp(&mut surf_tall, &mut text, &mut st, &pal, 1.0);
+        assert!(lay_tall.active_sb.is_none());
+        assert_eq!(st.home_scroll, 0);
+
+        let by = text.optical_baseline_y(20, 30, 12.0, 1.0, nfua_common_rs::text::FontRole::UiRegular);
+        assert!(by > 20 && by < 50);
+    }
+
+    #[test]
+    fn w4_backup_versions_narrow_width_renders_cleanly() {
+        let Some(mut text) = TextEngine::new(None) else {
+            return;
+        };
+        let mut st = AppState::new(BackupSettings::default(), None);
+        st.page = Page::Versions;
+        st.versions = vec![qa_version("2026-12-04_003126")];
+        let pal = current_pal(&st, None, None);
+        let mut surf = ShmSurface::new_offscreen(520, 460);
+        let _ = ui::render_and_clamp(&mut surf, &mut text, &mut st, &pal, 1.0);
+        assert!(surf.pixels().iter().any(|&b| b != 0));
     }
 }

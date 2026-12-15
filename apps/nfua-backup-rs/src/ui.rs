@@ -717,6 +717,21 @@ fn localized_count_items(count: usize) -> String {
     }
 }
 
+pub fn render_and_clamp(
+    surf: &mut ShmSurface,
+    text: &mut TextEngine,
+    state: &mut AppState,
+    pal: &Palette,
+    scale: f32,
+) -> LayoutInfo {
+    let prev = (state.home_scroll, state.what_scroll, state.sched_scroll);
+    let layout = render(surf, text, state, pal, scale);
+    if (state.home_scroll, state.what_scroll, state.sched_scroll) != prev {
+        return render(surf, text, state, pal, scale);
+    }
+    layout
+}
+
 pub fn render(
     surf: &mut ShmSurface,
     text: &mut TextEngine,
@@ -4261,17 +4276,26 @@ fn render_page_versions(
     let hdr_files = i18n::tr("Files");
     let hdr_size = i18n::tr("Size");
     let hdr_new = i18n::tr("New Data");
-    let col_res_w = px(102.0, scale)
+    let mut col_res_w = px(102.0, scale)
         .max(text.measure_width(st_comp_lbl, 10.5, scale, FontRole::UiBold) + px(22.0, scale))
         .max(text.measure_width(st_unk_lbl, 10.5, scale, FontRole::UiBold) + px(22.0, scale))
         .max(text.measure_width(hdr_status, 11.0, scale, FontRole::UiBold) + px(14.0, scale));
-    let col_files_w = px(62.0, scale)
+    let mut col_files_w = px(62.0, scale)
         .max(text.measure_width(hdr_files, 11.0, scale, FontRole::UiBold) + px(12.0, scale));
-    let col_size_w = px(78.0, scale)
+    let mut col_size_w = px(78.0, scale)
         .max(text.measure_width(hdr_size, 11.0, scale, FontRole::UiBold) + px(14.0, scale));
-    let col_new_w = px(94.0, scale)
+    let mut col_new_w = px(94.0, scale)
         .max(text.measure_width(hdr_new, 11.0, scale, FontRole::UiBold) + px(14.0, scale));
-    let col_date_w = (tw - col_res_w - col_files_w - col_size_w - col_new_w).max(px(130.0, scale));
+    let min_date_w = px(130.0, scale).min(tw / 3).max(24);
+    let fixed_cap = (tw - min_date_w).max(0);
+    let fixed_sum = col_res_w + col_files_w + col_size_w + col_new_w;
+    if fixed_sum > fixed_cap && fixed_sum > 0 {
+        col_res_w = ((col_res_w as i64 * fixed_cap as i64) / fixed_sum as i64) as i32;
+        col_files_w = ((col_files_w as i64 * fixed_cap as i64) / fixed_sum as i64) as i32;
+        col_size_w = ((col_size_w as i64 * fixed_cap as i64) / fixed_sum as i64) as i32;
+        col_new_w = (fixed_cap - col_res_w - col_files_w - col_size_w).max(0);
+    }
+    let col_date_w = (tw - col_res_w - col_files_w - col_size_w - col_new_w).max(0);
     let cols = [
         (i18n::tr("Date & Time"), col_date_w),
         (hdr_status, col_res_w),
@@ -4527,10 +4551,9 @@ pub fn draw_text_vcenter(
     role: FontRole,
     rgb: Rgb,
 ) {
-    let (asc, _, lh) = text.line_metrics(logical_px, scale, role);
-    let top_y = y + (h - lh) / 2;
+    let baseline = text.optical_baseline_y(y, h, logical_px, scale, role);
     let clip_x = surf.width() as i32;
-    surf.draw_text(text, x, top_y + asc, clip_x, s, logical_px, scale, role, rgb);
+    surf.draw_text(text, x, baseline, clip_x, s, logical_px, scale, role, rgb);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -5133,7 +5156,7 @@ fn draw_vscrollbar(
     viewport_h: i32,
     hover: bool,
 ) -> Option<VScrollbar> {
-    let min_hit_w = (14.0 * scale).round() as i32;
+    let min_hit_w = (16.0 * scale).round().max(16.0) as i32;
     let sb = VScrollbar::compute(
         r.x,
         r.y,
@@ -5142,7 +5165,7 @@ fn draw_vscrollbar(
         viewport_h,
         viewport_h + max_scroll,
         scroll,
-        px(28.0, scale),
+        VScrollbar::min_thumb_px(r.w, r.h),
         min_hit_w,
     )?;
     surf.fill_rect(sb.track_x, sb.track_y, sb.track_w, sb.track_h, pal.scroll_track);

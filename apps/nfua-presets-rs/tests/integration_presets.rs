@@ -129,9 +129,9 @@ impl HiddenXvfb {
             .env("HOME", &self.home)
             .env("XDG_CONFIG_HOME", &self.cfg)
             .env("XDG_STATE_HOME", &self.state)
-            .env("XDG_RUNTIME_DIR", &self.runtime)
+            .env("XDG_RUNTIME_DIR", &self.runtime);
+        nfua_common_rs::test_env::command_with_scale(&mut c, "2")
             .env("QT_SCALE_FACTOR", "2")
-            .env("NFUA_SCALE_FACTOR", "2")
             .env("NFUA_PRESETS_SERVER", self.sock())
             .env("NFUA_HARNESS", "1")
             .env("NFUA_PRESETS_FENCE", &self.root)

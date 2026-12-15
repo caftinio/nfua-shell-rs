@@ -400,7 +400,7 @@ pub fn classify_entry(name: &str, is_dir: bool) -> (String, String, &'static str
             "qa_music".into(),
             "audio-x-generic",
         ),
-        "zip" => ("Compressed (zipped) Folder".into(), "file_tar".into(), "package-x-generic"),
+        "zip" => ("Compressed (zipped) Folder".into(), "zip_folder".into(), "package-x-generic"),
         "7z" => ("7Z Archive".into(), "file_7z".into(), "package-x-generic"),
         "rar" => ("RAR Archive".into(), "file_rar".into(), "package-x-generic"),
         "tar" | "gz" | "tgz" | "bz2" | "xz" | "zst" => (
@@ -1140,8 +1140,10 @@ impl AssetIcons {
             }
         }
         let data_home = paths::xdg_base(XdgKind::Data);
+        icon_dirs.push(data_home.join("nfua").join("nfua-explorer").join("icons"));
         icon_dirs.push(data_home.join("nfua").join("explorer").join("icons"));
         icon_dirs.push(PathBuf::from("/usr/local/share/nfua/explorer/icons"));
+        icon_dirs.push(PathBuf::from("/usr/share/nfua/nfua-explorer/icons"));
         icon_dirs.push(PathBuf::from("/usr/share/nfua/explorer/icons"));
 
         // Discover sibling nfua-explorer/icons relative to the running binary's workspace parent
@@ -1336,6 +1338,14 @@ impl AssetIcons {
                         if p.is_file() {
                             return Some(p);
                         }
+                    }
+                }
+            } else if key == "zip_folder" {
+                let classic = root.join("folders").join("classic");
+                for s in [best_sz, alt_sz, 32, 48, 64, 24, 16] {
+                    let p = classic.join(format!("zip_folder_{s}.png"));
+                    if p.is_file() {
+                        return Some(p);
                     }
                 }
             }
@@ -1709,5 +1719,34 @@ mod tests {
         assert_eq!(natural_cmp(&big, &big), Equal);
         assert_eq!(natural_cmp(&format!("{big}0"), &big), Greater);
         assert_eq!(natural_cmp("Ünïcode", "ünïcode"), Equal);
+    }
+
+    #[test]
+    fn zip_classifies_as_zip_folder_not_tar() {
+        let (type_label, icon_key, gtk_icon) = classify_entry("archive.zip", false);
+        assert_eq!(type_label, "Compressed (zipped) Folder");
+        assert_eq!(icon_key, "zip_folder");
+        assert_ne!(icon_key, "file_tar");
+        assert_eq!(gtk_icon, "package-x-generic");
+    }
+
+    #[test]
+    fn find_asset_png_resolves_zip_folder_in_folders_classic() {
+        let tmp_root = env::temp_dir().join(format!(
+            "nfua_fd_zip_icon_test_{}_{}",
+            std::process::id(),
+            0
+        ));
+        let _ = fs::remove_dir_all(&tmp_root);
+        let classic = tmp_root.join("folders").join("classic");
+        fs::create_dir_all(&classic).expect("create_dir_all");
+        let expected = classic.join("zip_folder_48.png");
+        fs::write(&expected, b"png").expect("write");
+
+        let mut icons = AssetIcons::new();
+        icons.icon_dirs = vec![tmp_root.clone()];
+        let found = icons.find_asset_png("zip_folder", 48);
+        assert_eq!(found, Some(expected));
+        let _ = fs::remove_dir_all(&tmp_root);
     }
 }

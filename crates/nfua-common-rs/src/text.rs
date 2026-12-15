@@ -1610,6 +1610,50 @@ impl TextEngine {
         self.face_metrics(primary, phys_px)
     }
 
+    /// Compute the baseline Y in physical pixels that optically centers the rendered lowercase `'x'`
+    /// glyph ink box inside `[top, top + height)`.
+    ///
+    /// Falls back to `'e'`, `'H'`, or `line_metrics` if `'x'` has an empty bitmap.
+    pub fn optical_baseline_y(
+        &mut self,
+        top: i32,
+        height: i32,
+        logical_px: f32,
+        scale: f32,
+        role: FontRole,
+    ) -> i32 {
+        let phys_px = (logical_px * scale.max(0.5)).round().max(1.0) as u32;
+        for ch in ['x', 'e', 'H'] {
+            let (face_idx, gid) = self.resolve_glyph(role, ch);
+            if gid != 0 {
+                let rg = self.rasterize_cached(face_idx, gid, phys_px);
+                if rg.height > 0 {
+                    return top + (height - rg.height as i32) / 2 + rg.top;
+                }
+            }
+        }
+        let primary = self.role_face_idx(role);
+        let (asc, _, lh) = self.face_metrics(primary, phys_px);
+        top + (height - lh) / 2 + asc
+    }
+
+    /// Return the rendered cap height in physical pixels for `logical_px` at `scale`.
+    pub fn cap_height_phys(&mut self, logical_px: f32, scale: f32, role: FontRole) -> i32 {
+        let phys_px = (logical_px * scale.max(0.5)).round().max(1.0) as u32;
+        for ch in ['H', 'T'] {
+            let (face_idx, gid) = self.resolve_glyph(role, ch);
+            if gid != 0 {
+                let rg = self.rasterize_cached(face_idx, gid, phys_px);
+                if rg.height > 0 {
+                    return rg.height as i32;
+                }
+            }
+        }
+        let primary = self.role_face_idx(role);
+        let (asc, _, _) = self.face_metrics(primary, phys_px);
+        ((asc as f32) * 0.72).round().max(1.0) as i32
+    }
+
     /// Return hinted physical pixel width of `text`.
     pub fn measure_width(&mut self, text: &str, logical_px: f32, scale: f32, role: FontRole) -> i32 {
         self.layout_line(text, logical_px, scale, role).width_phys
@@ -2175,6 +2219,16 @@ impl Drop for TextEngine {
     }
 }
 
+/// Return `(caret_y, caret_h)` in physical pixels, sized to `~1.25 * cap_h` and optically
+/// centered on the `[baseline_y - cap_h, baseline_y)` cap-height band.
+#[must_use]
+pub fn caret_rect(baseline_y: i32, cap_h: i32) -> (i32, i32) {
+    let cap = cap_h.max(1);
+    let caret_h = ((cap as f32) * 1.25).round().max(cap as f32) as i32;
+    let top_ext = (caret_h - cap) / 2;
+    (baseline_y - cap - top_ext, caret_h)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2582,6 +2636,59 @@ mod tests {
             }
             let el = eng.elide_right("🏗️ Build 🚀 Launch", 120, 13.0, 2.0, FontRole::UiRegular);
             assert!(el.ends_with('…'), "emoji elision should end with ellipsis: {el:?}");
+        }
+    }
+
+    #[test]
+    fn test_optical_baseline_and_caret_rect_200_percent() {
+        let mut eng = TextEngine::new(None).expect("libfreetype + libfontconfig available");
+        for mode in [TextMode::HardPixel, TextMode::Smooth] {
+            eng.set_mode(mode);
+            let box_top = 30i32;
+            let box_h = 82i32; // 41 lpx at 200%
+            let by = eng.optical_baseline_y(box_top, box_h, 15.0, 2.0, FontRole::UiRegular);
+
+            let bw = 120u32;
+            let bh = 140u32;
+            for ch_s in ["x", "e"] {
+                let mut buf = vec![0u8; (bw * bh * 4) as usize];
+                eng.draw_line_bgra(
+                    &mut buf,
+                    bw,
+                    bh,
+                    16,
+                    by,
+                    bw as i32,
+                    ch_s,
+                    15.0,
+                    2.0,
+                    FontRole::UiRegular,
+                    (255, 255, 255),
+                );
+                let mut min_y = i32::MAX;
+                let mut max_y = i32::MIN;
+                for y in 0..bh as i32 {
+                    for x in 0..bw as i32 {
+                        let off = ((y as u32 * bw + x as u32) * 4) as usize;
+                        if buf[off] > 0 || buf[off + 1] > 0 || buf[off + 2] > 0 {
+                            min_y = min_y.min(y);
+                            max_y = max_y.max(y);
+                        }
+                    }
+                }
+                assert!(min_y <= max_y, "glyph '{ch_s}' must render ink");
+                let top_gap = min_y - box_top;
+                let bot_gap = (box_top + box_h - 1) - max_y;
+                assert!(
+                    (top_gap - bot_gap).abs() <= 1,
+                    "mode={mode:?} '{ch_s}' top_gap={top_gap} bot_gap={bot_gap} (min_y={min_y}, max_y={max_y})"
+                );
+            }
+
+            let cap_h = eng.cap_height_phys(15.0, 2.0, FontRole::UiRegular);
+            let (cy, ch) = caret_rect(by, cap_h);
+            assert!(ch >= cap_h && (ch as f32) <= (cap_h as f32) * 1.4, "cap_h={cap_h} ch={ch}");
+            assert!(cy < by - cap_h + 1 && cy + ch > by - 1, "caret [{cy}..{}) must bracket cap", cy + ch);
         }
     }
 }

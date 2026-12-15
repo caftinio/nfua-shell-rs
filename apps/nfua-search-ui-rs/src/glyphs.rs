@@ -18,6 +18,32 @@ use tiny_skia::{
 
 use crate::model::{GlyphKind, SearchItem};
 
+fn ink_center(rgba: &[u8], w: u32, h: u32) -> (f32, f32) {
+    let mut min_x = w;
+    let mut max_x = 0u32;
+    let mut min_y = h;
+    let mut max_y = 0u32;
+    for y in 0..h {
+        let row = (y as usize) * (w as usize);
+        for x in 0..w {
+            if rgba[(row + x as usize) * 4 + 3] > 0 {
+                min_x = min_x.min(x);
+                max_x = max_x.max(x);
+                min_y = min_y.min(y);
+                max_y = max_y.max(y);
+            }
+        }
+    }
+    if min_x <= max_x && min_y <= max_y {
+        (
+            (min_x + max_x + 1) as f32 / 2.0,
+            (min_y + max_y + 1) as f32 / 2.0,
+        )
+    } else {
+        (w as f32 / 2.0, h as f32 / 2.0)
+    }
+}
+
 /// Draw a crisp UI-line glyph centered on `(cx, cy)` in physical pixels with `size_px` physical box.
 pub fn draw_glyph(
     surf: &mut ShmSurface,
@@ -33,8 +59,13 @@ pub fn draw_glyph(
     if let Some(resolved) = assets::resolve_slot_png(kind.slot_name(), sz, true) {
         if let Some(path_str) = resolved.path.to_str() {
             if let Some(pix) = icons.load(path_str, sz) {
-                let x = (cx - pix.w as f32 / 2.0).round() as i32;
-                let y = (cy - pix.h as f32 / 2.0).round() as i32;
+                let (icx, icy) = if matches!(kind, GlyphKind::Search) {
+                    ink_center(&pix.rgba, pix.w, pix.h)
+                } else {
+                    (pix.w as f32 / 2.0, pix.h as f32 / 2.0)
+                };
+                let x = (cx - icx).round() as i32;
+                let y = (cy - icy).round() as i32;
                 if resolved.tint {
                     blit_tinted_alpha(surf, x, y, pix, rgb);
                 } else {
@@ -341,8 +372,13 @@ pub fn draw_glyph(
         }
     }
 
-    let x = (cx - sz as f32 / 2.0).round() as i32;
-    let y = (cy - sz as f32 / 2.0).round() as i32;
+    let (icx, icy) = if matches!(kind, GlyphKind::Search) {
+        ink_center(pm.data(), sz, sz)
+    } else {
+        (sz as f32 / 2.0, sz as f32 / 2.0)
+    };
+    let x = (cx - icx).round() as i32;
+    let y = (cy - icy).round() as i32;
     blit_premul_rgba(surf, x, y, sz, sz, pm.data());
 }
 

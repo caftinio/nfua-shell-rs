@@ -20,7 +20,7 @@ from PIL import Image, ImageDraw, ImageFont
 
 ROOT = Path(__file__).resolve().parent.parent
 RUST_BIN = ROOT / "target/release/nfua-photoviewer-rs"
-PY_VIEWER = Path.home() / "src/nfua-photoviewer/viewer.py"
+PY_VIEWER = Path.home() / "Claude/nfua-photoviewer/viewer.py"
 OUT_DIR = ROOT / "bench/out/photoviewer_1to1"
 
 

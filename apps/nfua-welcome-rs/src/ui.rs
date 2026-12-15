@@ -2,10 +2,10 @@
 //! (`ShmSurface`, `TextEngine`, `window_geom`, `CursorManager`, `WheelCoalescer`, `dialogs`).
 
 use crate::draw::{
-    blit_image_cover, draw_checkbox, draw_folder_style_tile, draw_line, draw_mode_tile,
-    draw_modern_card, draw_showcase_backdrop, draw_step_hero_icon, draw_swatch, draw_text_clipped,
-    draw_theme_chip, draw_theme_preset_card, draw_toggle_row, draw_wallpaper_card,
-    fill_rect_clipped, fill_round_rect, is_fully_inside, measure_theme_chip_width, wrap_lines,
+    blit_image_cover, draw_calm_card, draw_line, draw_mode_tile, draw_modern_card,
+    draw_showcase_backdrop, draw_showcase_card, draw_step_hero_icon, draw_style_preset_tile,
+    draw_text_clipped, draw_theme_preset_card, draw_toggle_row, fill_rect_clipped,
+    fill_round_rect, is_fully_inside, optical_center_xy, optical_center_y, wrap_lines,
     DecodedImage, Palette, Rect, Rgb, WallpaperCache,
 };
 use crate::extras::{self, ExtrasState};
@@ -17,7 +17,7 @@ use crate::marker;
 use crate::network::{self, NetworkState};
 use crate::os_update::{self, OsUpdateChoice, UpdateCheck};
 use crate::restore::{self, RestoreState};
-use crate::safety::{self, APP, DISPLAY_NAME, OS_NAME};
+use crate::safety::{self, APP, DISPLAY_NAME};
 use crate::starter::{self, BrowserChoice, StarterState};
 use crate::studio::{self, LookChoice, LookState, ShowcaseWallpaperKind, WallpaperInfo};
 use crate::system_setup::{self, DisplayChoice, PowerChoice, SystemChoice, SystemState};
@@ -81,7 +81,7 @@ const STEPS: &[(&str, &str)] = &[
     ("network", "Internet"),
     ("system", "Display & Power"),
     ("look", "Look & Style"),
-    ("extras", "Apps & Updates"),
+    ("extras", "Apps"),
 ];
 const IDX_NET: usize = 0;
 const IDX_SYS: usize = 1;
@@ -300,7 +300,6 @@ enum HitAction {
     LangModalClose,
     LangModalScrollbar,
     PickThemePreset(String),
-    JumpToStep(usize),
     PickShowcaseWallpaper(String),
     GpuOpenDevmgr,
     GpuShowGuide,
@@ -310,38 +309,20 @@ enum HitAction {
     NetConnect,
     NetRefresh,
     NetOpenSettings,
-    /// Layout & Style control 1: taskbar `alignment` (`left` / `center`).
-    LookTaskbarAlign(String),
-    /// Layout & Style control 2: window `corner_radius` (0 / 4 / 8 / 12).
-    LookCorner(i32),
-    /// Layout & Style control 3: shell `ui_style` (`classic` / `modern`).
-    LookUiStyle(String),
-    /// Layout & Style control 4: Start menu `layout` (`classic` / `modern`).
-    LookStartMenu(String),
     LookMode(String),
-    LookAccent(String),
-    LookAccentSurfaces,
-    LookFolder(String),
-    LookWallpaper(String),
-    LookLiveWallpaper(String),
+    LookStylePreset(String),
+    LookLiveToggle(bool),
+    LookOpenSettings,
     ExOpenWifi,
-    ExOpenNetSettings,
-    ExTogglePack(String),
     ExPickBrowser(String),
     ExBrowserDefaultPin,
-    ExToggleApp(String),
-    ExToggleExtra(String),
-    ExOpenImport,
+    ExOpenStore,
+    ExToggleStoreOnFinish,
     SysPickMaxRate,
     SysCombo(SysCombo),
     SysComboItem(usize),
     SysScale(u32),
     SysPreset(String),
-    SysScroll(u32),
-    SysCursor(u32),
-    SysNumlock,
-    /// Opens the Keyboard layouts page of Settings (layouts come from the installer).
-    SysKeyboardLayouts,
     SysTestSound,
     UpdToggle,
     DoneOpenEntry(String, String),
@@ -362,9 +343,6 @@ enum HitAction {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SysCombo {
     Rate,
-    ScreenOff,
-    Sleep,
-    Lock,
     Sink,
 }
 
@@ -773,13 +751,9 @@ struct WizardState {
     sys_screen_off: u32,
     sys_sleep: u32,
     sys_lock: String,
-    sys_scroll: Option<u32>,
-    sys_cursor: Option<u32>,
-    sys_numlock: Option<bool>,
     sys_sink: Option<String>,
     sys_combo: Option<SysCombo>,
     sys_combo_rect: Rect,
-    sys_kb_note: Option<(String, String)>,
     sys_note: Option<(String, String)>,
 
     // NFUA OS update card
@@ -791,14 +765,13 @@ struct WizardState {
     // Look & Style
     look_state: Option<LookState>,
     chosen_ui_style: Option<String>,
-    /// Result of the last Layout & Style click (text, `good` / `warn` / `dim`).
+    /// Result of the last Look & Style click (text, `good` / `warn` / `dim`).
     look_note: Option<(String, String)>,
     chosen_taskbar_alignment: Option<String>,
     chosen_startmenu_layout: Option<String>,
     chosen_mode: Option<String>,
     chosen_accent: Option<String>,
     chosen_accent_surfaces: bool,
-    chosen_folder_icons: Option<String>,
     chosen_corner_radius: Option<i32>,
     chosen_wallpaper: Option<String>,
     chosen_live_wallpaper: Option<String>,
@@ -821,16 +794,14 @@ struct WizardState {
     /// True once any live theme, layout, wallpaper, or language write succeeded on disk.
     live_changes_written: bool,
 
-    // Apps & Extras
+    // Apps & Browser
     extras_state: Option<ExtrasState>,
     starter_state: Option<StarterState>,
-    checked_extras: HashSet<String>,
-    checked_apps: HashSet<String>,
     chosen_browser: Option<String>,
     browser_default_pin: bool,
-    import_available: bool,
-    import_note: Option<String>,
-    import_last: Option<Value>,
+    open_store_on_finish: bool,
+    store_note: Option<(String, String)>,
+    store_last: Option<Value>,
     entry_last: Option<Value>,
 
     // GPU
@@ -977,13 +948,9 @@ impl WizardState {
             sys_screen_off: 10,
             sys_sleep: 30,
             sys_lock: "sleep".to_string(),
-            sys_scroll: None,
-            sys_cursor: None,
-            sys_numlock: None,
             sys_sink: None,
             sys_combo: None,
             sys_combo_rect: Rect::default(),
-            sys_kb_note: None,
             sys_note: None,
 
             upd_check: None,
@@ -998,7 +965,6 @@ impl WizardState {
             chosen_mode: None,
             chosen_accent: None,
             chosen_accent_surfaces: false,
-            chosen_folder_icons: None,
             chosen_corner_radius: None,
             chosen_wallpaper: None,
             chosen_live_wallpaper: None,
@@ -1021,13 +987,11 @@ impl WizardState {
 
             extras_state: None,
             starter_state: None,
-            checked_extras: HashSet::new(),
-            checked_apps: HashSet::new(),
             chosen_browser: None,
             browser_default_pin: false,
-            import_available: extras::import_available(),
-            import_note: None,
-            import_last: None,
+            open_store_on_finish: false,
+            store_note: None,
+            store_last: None,
             entry_last: None,
 
             gpu_state: None,
@@ -1104,14 +1068,6 @@ impl WizardState {
             .unwrap_or(100)
     }
 
-    /// The cursor size (24/32/48) shown as picked: the user's pick, else the saved one.
-    fn sys_cursor_now(&self) -> Option<u32> {
-        self.sys_cursor.or_else(|| {
-            let st = self.sys_state.as_ref()?;
-            system_setup::cursor_logical_from(st.cursor_size, st.scale_percent)
-        })
-    }
-
     fn sys_sink_now(&self) -> Option<String> {
         self.sys_sink
             .clone()
@@ -1137,15 +1093,6 @@ impl WizardState {
         }
         c.scale = self.sys_scale.filter(|s| *s != st.scale_percent);
         c.power = Some(self.sys_power_choice());
-        c.scroll_lines = self.sys_scroll.filter(|n| *n != st.scroll_lines);
-        c.cursor_size = self.sys_cursor.filter(|n| {
-            system_setup::cursor_logical_from(st.cursor_size, st.scale_percent) != Some(*n)
-        });
-        // A scale change moves the pixel size of the pointer too: keep the picked size.
-        if c.cursor_size.is_none() && c.scale.is_some() {
-            c.cursor_size = system_setup::cursor_logical_from(st.cursor_size, st.scale_percent);
-        }
-        c.numlock = self.sys_numlock.filter(|n| *n != st.numlock);
         c.audio_sink = self
             .sys_sink
             .clone()
@@ -1216,6 +1163,7 @@ impl WizardState {
         studio::current_live_wallpaper()
     }
 
+    #[cfg(test)]
     fn current_taskbar_alignment(&self) -> String {
         if let Some(ref a) = self.chosen_taskbar_alignment {
             return a.clone();
@@ -1228,6 +1176,7 @@ impl WizardState {
         studio::current_taskbar_alignment()
     }
 
+    #[cfg(test)]
     fn current_startmenu_layout(&self) -> String {
         if let Some(ref l) = self.chosen_startmenu_layout {
             return l.clone();
@@ -1240,42 +1189,12 @@ impl WizardState {
         studio::current_startmenu_layout()
     }
 
-    fn current_folder_id(&self) -> &str {
-        if let Some(ref f) = self.chosen_folder_icons {
-            return f.as_str();
-        }
-        if let Some(ref st) = self.look_state {
-            if st.folder_icons_available && !st.folder_icons.is_empty() {
-                return st.folder_icons.as_str();
-            }
-            if st.icon_style_available {
-                return if st.icon_style == "sharp" {
-                    "esports"
-                } else {
-                    "classic"
-                };
-            }
-        }
-        "esports"
-    }
-
+    #[cfg(test)]
     fn current_corner_radius(&self) -> i32 {
         if let Some(r) = self.chosen_corner_radius {
             return r;
         }
         self.look_state.as_ref().map(|s| s.corner_radius).unwrap_or(0)
-    }
-
-    fn current_accent_hex(&self) -> String {
-        if let Some(ref a) = self.chosen_accent {
-            return a.clone();
-        }
-        if let Some(ref st) = self.look_state {
-            if !st.accent.is_empty() {
-                return st.accent.to_ascii_lowercase();
-            }
-        }
-        theme::current_theme().accent.to_ascii_lowercase()
     }
 
     fn current_wallpaper_id(&self) -> &str {
@@ -1285,6 +1204,14 @@ impl WizardState {
             }
         }
         studio::DEFAULT_WALLPAPER_ID
+    }
+
+    fn current_style_preset_id(&self) -> &'static str {
+        if self.current_ui_style_id() == "modern" {
+            "modern"
+        } else {
+            "classic"
+        }
     }
 
     fn look_choice(&self) -> Option<LookChoice> {
@@ -1342,18 +1269,6 @@ impl WizardState {
                 c.startmenu_layout = Some(l.clone());
             }
         }
-        if let Some(ref fid) = self.chosen_folder_icons {
-            let want_is = studio::icon_style_for_folder_style(fid);
-            let fi_diff = st
-                .map(|s| s.folder_icons_available && s.folder_icons != *fid)
-                .unwrap_or(false);
-            let is_diff = st
-                .map(|s| s.icon_style_available && want_is != Some(s.icon_style.as_str()))
-                .unwrap_or(false);
-            if fi_diff || is_diff {
-                c.folder_icons = Some(fid.clone());
-            }
-        }
         if let Some(cr) = self.chosen_corner_radius {
             if st
                 .map(|s| s.corner_radius_available && s.corner_radius != cr)
@@ -1367,24 +1282,6 @@ impl WizardState {
         } else {
             Some(c)
         }
-    }
-
-    fn ex_choice(&self) -> Option<Vec<String>> {
-        if self.skipped.contains("extras") || self.checked_extras.is_empty() {
-            return None;
-        }
-        let mut ids: Vec<String> = self.checked_extras.iter().cloned().collect();
-        ids.sort();
-        Some(ids)
-    }
-
-    fn apps_choice(&self) -> Option<Vec<String>> {
-        if self.skipped.contains("extras") || self.checked_apps.is_empty() {
-            return None;
-        }
-        let mut ids: Vec<String> = self.checked_apps.iter().cloned().collect();
-        ids.sort();
-        Some(ids)
     }
 
     fn browser_choice(&self) -> Option<BrowserChoice> {
@@ -1402,60 +1299,12 @@ impl WizardState {
     fn choice(&self) -> Choice {
         Choice {
             look: self.look_choice(),
-            extras: self.ex_choice(),
-            apps: self.apps_choice(),
+            extras: None,
+            apps: None,
             browser: self.browser_choice(),
             system: self.system_choice(),
+            open_store: !self.skipped.contains("extras") && self.open_store_on_finish,
             os_update: self.os_update_choice(),
-        }
-    }
-
-    fn is_pack_active(&self, pack_id: &str) -> bool {
-        let Some(st) = self.starter_state.as_ref() else {
-            return false;
-        };
-        let Some(pack) = st.packs.iter().find(|p| p.id == pack_id) else {
-            return false;
-        };
-        let targets: Vec<&str> = pack
-            .apps
-            .iter()
-            .filter(|aid| {
-                st.categories.iter().any(|c| {
-                    c.items
-                        .iter()
-                        .any(|it| it.id == **aid && !it.installed)
-                })
-            })
-            .map(String::as_str)
-            .collect();
-        !targets.is_empty() && targets.iter().all(|aid| self.checked_apps.contains(*aid))
-    }
-
-    fn toggle_pack(&mut self, pack_id: &str) {
-        let Some(st) = self.starter_state.as_ref() else {
-            return;
-        };
-        let Some(pack) = st.packs.iter().find(|p| p.id == pack_id) else {
-            return;
-        };
-        let targets: Vec<String> = pack
-            .apps
-            .iter()
-            .filter(|aid| {
-                st.categories
-                    .iter()
-                    .any(|c| c.items.iter().any(|it| it.id == **aid && !it.installed))
-            })
-            .cloned()
-            .collect();
-        let all_on = !targets.is_empty() && targets.iter().all(|a| self.checked_apps.contains(a));
-        for aid in targets {
-            if all_on {
-                self.checked_apps.remove(&aid);
-            } else {
-                self.checked_apps.insert(aid);
-            }
         }
     }
 
@@ -1518,13 +1367,15 @@ impl WizardState {
                 "settings_last": self.net_open_last,
             },
             "import": {
-                "shown": self.import_available,
-                "last": self.import_last,
+                "shown": false,
+                "last": Value::Null,
             },
             "starter": {
-                "apps": self.apps_choice().unwrap_or_default(),
+                "apps": Vec::<String>::new(),
                 "browser": self.chosen_browser,
                 "entry_last": self.entry_last,
+                "open_store_on_finish": self.open_store_on_finish,
+                "store_last": self.store_last,
             },
             "gpu": {
                 "warning": gpu_warn,
@@ -1539,7 +1390,7 @@ impl WizardState {
                 "last": self.restore_last,
             },
             "mode": if self.light { "light" } else { "dark" },
-            "accent": self.current_accent_hex(),
+            "accent": self.chosen_accent.as_deref().unwrap_or("#2563eb"),
             "ui_style": self.current_ui_style_id(),
             "live_wallpaper": self.current_live_wallpaper_id(),
             "locale": self.active_locale,
@@ -1712,9 +1563,9 @@ const SKIP_STEP_LABEL: (&str, &str) = ("Skip this step", "Skip");
 
 /// Logical size limits of the centred wizard card.
 const CARD_MAX_W: f32 = 920.0;
-/// Tall enough that the Look & Style page (the longest one) fits without scrolling on a
-/// 1080-logical-px screen (1080p at 100 %, 4K at 200 %); smaller screens scroll the body.
-const CARD_MAX_H: f32 = 1000.0;
+/// Balanced calm window height so every page fits with zero scrollbar on 1080p/4K and
+/// leaves generous breathing margin above the taskbar so the footer is never clipped.
+const CARD_MAX_H: f32 = 820.0;
 
 /// The centred wizard card for a `sw × sh` device-pixel surface at scale `s`: up to
 /// `CARD_MAX_W × CARD_MAX_H` logical px, keeping a margin on screens that are smaller
@@ -1728,6 +1579,7 @@ pub(crate) fn wizard_card_rect(sw: i32, sh: i32, s: f32) -> Rect {
 
 /// Flow `widths` left to right from `x`, wrapping to a new row before anything would cross
 /// `x + w`. Returns each item's `(dx, row)`; an item wider than `w` gets a row of its own.
+#[cfg(test)]
 pub(crate) fn flow_rows(widths: &[i32], w: i32, gap: i32) -> Vec<(i32, i32)> {
     let mut out = Vec::with_capacity(widths.len());
     let mut cx = 0;
@@ -1780,7 +1632,10 @@ fn spawn_initial_loads(tx: &BgTx, wp_list: &[WallpaperInfo], backdrop_path: Opti
         let tx = tx.clone();
         std::thread::spawn(move || {
             let ex = extras::now();
-            let st = starter::now();
+            let mut st = starter::now();
+            if st.browsers.is_empty() {
+                st.browsers = starter::detect_featured_browsers();
+            }
             let _ = tx.send(BgMsg::ExtrasLoaded(ex, st));
         });
     }
@@ -1866,6 +1721,16 @@ fn set_frameless(conn: &RustConnection, win: Window) {
     }
 }
 
+fn step3_tr(loc: &str, en: &'static str, uk: &'static str) -> &'static str {
+    if loc == "uk" {
+        uk
+    } else if loc == "en" {
+        en
+    } else {
+        i18n::tr_locale(loc, en)
+    }
+}
+
 fn localized_step_title(locale: &str, idx: usize) -> String {
     if locale == "en" {
         return STEPS.get(idx).map(|s| s.1).unwrap_or("").to_string();
@@ -1874,11 +1739,7 @@ fn localized_step_title(locale: &str, idx: usize) -> String {
         IDX_NET => lang::tr(locale, MsgKey::Network).to_string(),
         IDX_SYS => lang::tr(locale, MsgKey::System).to_string(),
         IDX_LOOK => lang::tr(locale, MsgKey::Themes).to_string(),
-        IDX_EXTRAS => format!(
-            "{} & {}",
-            i18n::tr_locale(locale, "Apps"),
-            lang::tr(locale, MsgKey::Updates)
-        ),
+        IDX_EXTRAS => i18n::tr_locale(locale, "Apps").to_string(),
         _ => STEPS.get(idx).map(|s| s.1).unwrap_or("").to_string(),
     }
 }
@@ -1978,8 +1839,7 @@ fn render_wizard(st: &mut WizardState, surf: &mut ShmSurface, text: &mut TextEng
         // Live corners are clipped by XShape. Paint through the outer edge.
         0
     };
-    fill_rounded_rect(surf, card.x, card.y, card.w, card.h, r_win_px, pal.card);
-    stroke_rounded_rect(surf, card.x, card.y, card.w, card.h, r_win_px, bw_1, pal.panel_line);
+    draw_calm_card(surf, card, r_win_px as f32, pal.card, Some((pal.panel_line, bw_1 as f32)), None);
 
     let mut cur_y = card.y + bw_1;
 
@@ -2064,13 +1924,13 @@ fn render_wizard(st: &mut WizardState, surf: &mut ShmSurface, text: &mut TextEng
     let hl = layout::header_layout(&hspec, s);
     dialogs::draw_nfua_logo_3x3(surf, hl.logo.x, hl.logo.y, hl.logo.w);
     if let Some(hello_x) = hl.title_x {
-        let (_, _, h0_lh) = text.line_metrics(13.0, s, FontRole::UiBold);
+        let ty = optical_center_y(text, header, hello_str, 13.0, s, FontRole::UiBold);
         draw_text_clipped(
             surf,
             text,
             hello_str,
             hello_x,
-            header.y + (header.h - h0_lh) / 2,
+            ty,
             13.0,
             s,
             FontRole::UiBold,
@@ -2080,18 +1940,24 @@ fn render_wizard(st: &mut WizardState, surf: &mut ShmSurface, text: &mut TextEng
     }
 
     if let Some(sr) = hl.skip {
-        let (_, _, slh) = text.line_metrics(11.5, s, FontRole::UiRegular);
         if st.hovered == Some(HitAction::SkipSetup) {
-            let r_p = ModernTokens::radius_px(pal.tok.r_pill, sr.w, sr.h, s);
-            fill_rounded_rect(surf, sr.x, sr.y, sr.w, sr.h, r_p, pal.tok.hover);
-            stroke_rounded_rect(surf, sr.x, sr.y, sr.w, sr.h, r_p, bw_1, pal.tok.border_strong);
+            let r_p = ModernTokens::radius_px(pal.tok.r_pill, sr.w, sr.h, s) as f32;
+            fill_round_rect(
+                surf,
+                sr,
+                r_p,
+                pal.tok.hover,
+                Some((pal.tok.border_strong, bw_1 as f32)),
+                None,
+            );
         }
+        let (stx, sty) = optical_center_xy(text, sr, skip_lbl, 11.5, s, FontRole::UiRegular);
         draw_text_clipped(
             surf,
             text,
             skip_lbl,
-            sr.x + px(9.0),
-            sr.y + (sr.h - slh) / 2,
+            stx,
+            sty,
             11.5,
             s,
             FontRole::UiRegular,
@@ -2117,29 +1983,26 @@ fn render_wizard(st: &mut WizardState, surf: &mut ShmSurface, text: &mut TextEng
             (
                 if is_hov { pal.tok.hover } else { pal.pill_bg },
                 pal.good,
-                Some(if is_hov { pal.good } else { pal.pill_border }),
+                Some((if is_hov { pal.good } else { pal.panel_line }, bw_1 as f32)),
                 FontRole::UiBold,
             )
         } else {
             (
                 if is_hov { pal.tok.hover } else { pal.pill_bg },
-                if is_hov { pal.text } else { pal.step_off },
-                Some(if is_hov { pal.tok.border_strong } else { pal.pill_border }),
+                if is_hov { pal.heading } else { pal.step_off },
+                Some((if is_hov { pal.tok.border_strong } else { pal.panel_line }, bw_1 as f32)),
                 FontRole::UiRegular,
             )
         };
-        let pr_rad = ModernTokens::radius_px(pal.tok.r_pill, pr.w, pr.h, s);
-        fill_rounded_rect(surf, pr.x, pr.y, pr.w, pr.h, pr_rad, bg);
-        if let Some(bc) = border {
-            stroke_rounded_rect(surf, pr.x, pr.y, pr.w, pr.h, pr_rad, bw_1, bc);
-        }
-        let (_, _, lh) = text.line_metrics(pill_font, s, role);
+        let pr_rad = ModernTokens::radius_px(pal.tok.r_pill, pr.w, pr.h, s) as f32;
+        fill_round_rect(surf, pr, pr_rad, bg, border, None);
+        let (ptx, pty) = optical_center_xy(text, pr, &lbl, pill_font, s, role);
         draw_text_clipped(
             surf,
             text,
             &lbl,
-            pr.x + hl.pad_x,
-            pr.y + (pr.h - lh) / 2,
+            ptx,
+            pty,
             pill_font,
             s,
             role,
@@ -2156,8 +2019,8 @@ fn render_wizard(st: &mut WizardState, surf: &mut ShmSurface, text: &mut TextEng
         }
     }
 
-    // 5. Card Footer
-    let footer_h = px(56.0);
+    // 5. Card Footer (60 lpx tall -> 13 lpx breathing room around 34 lpx footer buttons)
+    let footer_h = px(60.0);
     let footer = Rect::new(card.x + bw_1, card.bottom() - footer_h - bw_1, card.w - bw_1 * 2, footer_h);
     fill_round_rect(surf, footer, (r_win_px - bw_1).max(0) as f32, pal.card_footer, None, Some(footer));
     if !st.offline_backdrop {
@@ -2222,8 +2085,9 @@ fn render_wizard(st: &mut WizardState, surf: &mut ShmSurface, text: &mut TextEng
 
     if let Some(pr) = fl.plan {
         let (_, _, plh) = text.line_metrics(11.5, s, FontRole::UiRegular);
-        let ty = pr.y + (pr.h - plh) / 2;
-        draw_text_clipped(surf, text, &pick(PLAN_LABEL), pr.x, ty, 11.5, s, FontRole::UiRegular, pal.link, None);
+        let plan_str = pick(PLAN_LABEL);
+        let ty = optical_center_y(text, pr, &plan_str, 11.5, s, FontRole::UiRegular);
+        draw_text_clipped(surf, text, &plan_str, pr.x, ty, 11.5, s, FontRole::UiRegular, pal.link, None);
         if st.hovered == Some(HitAction::ShowPlan) {
             fill_rect_clipped(surf, Rect::new(pr.x, ty + plh - px(1.0), pr.w, bw_1), pal.link, None);
         }
@@ -2386,19 +2250,29 @@ fn render_wizard(st: &mut WizardState, surf: &mut ShmSurface, text: &mut TextEng
         IDX_SYS => (
             "system",
             if loc == "en" { "Display & Power" } else { lang::tr(loc, MsgKey::Display) },
-            "Set up during install \u{2014} fine-tune scale, refresh rate, power, themes and language in one click.",
+            "Fine-tune display scale, refresh rate, power mode, and audio output.",
             pal.accent,
         ),
         IDX_LOOK => (
             "look",
             if loc == "en" { "Look & Style" } else { lang::tr(loc, MsgKey::Themes) },
-            "Curated 1-click themes, layout, colours, icons and live 4K wallpaper.",
+            "Choose your appearance, desktop style, signature theme, and 4K wallpaper.",
             pal.accent,
         ),
         IDX_EXTRAS => (
             "extras",
-            if loc == "en" { "Apps & Updates" } else { lang::tr(loc, MsgKey::Updates) },
-            "Keep NFUA OS current, then pick a starter pack, browser, or apps; NFUA Store confirms first.",
+            if loc == "en" {
+                "You're Ready"
+            } else if loc == "uk" {
+                "Усе готово"
+            } else {
+                i18n::tr_locale(loc, "Apps")
+            },
+            step3_tr(
+                loc,
+                "Pick an optional browser, or open NFUA Store anytime for your apps.",
+                "Оберіть браузер за бажанням або відкривайте NFUA Store для програм будь-коли.",
+            ),
             pal.accent,
         ),
         IDX_WORKING => (
@@ -2472,18 +2346,21 @@ fn render_wizard(st: &mut WizardState, surf: &mut ShmSurface, text: &mut TextEng
         None,
     );
     if show_hero_lang {
-        draw_seg_button(
-            surf,
-            text,
-            lang_pill_r,
-            &lang_pill_lbl,
-            st.lang_modal.is_some(),
-            true,
-            st.hovered == Some(HitAction::OpenLangModal),
-            &pal,
-            s,
-            None,
-        );
+        let open_lang = st.lang_modal.is_some();
+        let hov_lang = st.hovered == Some(HitAction::OpenLangModal);
+        let lrad = ModernTokens::radius_px(pal.tok.r_pill, lang_pill_r.w, lang_pill_r.h, s) as f32;
+        let (lbg, lfg, lbd) = if open_lang {
+            (pal.tok.accent_soft, pal.heading, (pal.ring, (1.5 * s).max(1.5)))
+        } else if hov_lang {
+            (pal.tok.hover, pal.heading, (pal.tok.border_strong, bw_1 as f32))
+        } else {
+            (pal.pill_bg, pal.text, (pal.panel_line, bw_1 as f32))
+        };
+        fill_round_rect(surf, lang_pill_r, lrad, lbg, Some(lbd), None);
+        let role = if open_lang { FontRole::UiBold } else { FontRole::UiRegular };
+        let lelided = text.elide_right(&lang_pill_lbl, (lang_pill_r.w - px(14.0)).max(10), 11.5, s, role);
+        let (ltx, lty) = optical_center_xy(text, lang_pill_r, &lelided, 11.5, s, role);
+        draw_text_clipped(surf, text, &lelided, ltx, lty, 11.5, s, role, lfg, None);
         st.hits.push(HitRegion {
             rect: lang_pill_r,
             action: HitAction::OpenLangModal,
@@ -2507,13 +2384,13 @@ fn render_wizard(st: &mut WizardState, surf: &mut ShmSurface, text: &mut TextEng
         None,
     );
 
-    let content_top = (y + h1_lh + sub_lh + px(8.0)).max(icon_r.bottom() + px(8.0));
-    let content_bottom = footer.y - px(8.0);
+    let content_top = (y + h1_lh + sub_lh + px(12.0)).max(icon_r.bottom() + px(12.0));
+    let content_bottom = footer.y - px(10.0);
     let scroll_clip = Rect::new(body_x, content_top, body_w, (content_bottom - content_top).max(40));
     st.body_clip = scroll_clip;
 
-    let sb_w = px(12.0);
-    let inner_w = body_w - sb_w - px(8.0);
+    let sb_w = px(8.0);
+    let inner_w = body_w;
     let scroll_y = st.body_scroll[st.step];
     let content_start_y = content_top - scroll_y;
 
@@ -2543,10 +2420,10 @@ fn render_wizard(st: &mut WizardState, surf: &mut ShmSurface, text: &mut TextEng
     }
 
     // Draw vertical scrollbar if scrollable (draggable thumb + track click-jump + generous hit strip)
-    let min_hit_w = px(14.0).max(14);
+    let min_hit_w = px(16.0).max(16);
     st.body_scrollbar = if max_sc > 0 {
         VScrollbar::compute(
-            scroll_clip.right() - sb_w,
+            card.right() - bw_1 - px(22.0),
             scroll_clip.y,
             sb_w,
             scroll_clip.h,
@@ -3140,44 +3017,27 @@ fn draw_button(
     s: f32,
     clip: Option<Rect>,
 ) {
-    let bw = (1.0 * s).round().max(1.0) as i32;
-    let rad = ModernTokens::radius_px(pal.tok.r_pill, r.w, r.h, s);
-    let (bg, fg, bcol, role) = if primary {
+    let bw = (1.0 * s).round().max(1.0);
+    let rad = ModernTokens::radius_px(pal.tok.r_pill, r.w, r.h, s) as f32;
+    let (bg, fg, border, role) = if primary {
         if !enabled {
-            (pal.button, pal.text_disabled, pal.panel_line, FontRole::UiBold)
+            (pal.button, pal.text_disabled, Some((pal.panel_line, bw)), FontRole::UiBold)
         } else if hovered {
-            (pal.accent_hover, pal.accent_fg, pal.accent_hover, FontRole::UiBold)
+            (pal.accent_hover, pal.accent_fg, None, FontRole::UiBold)
         } else {
-            (pal.accent, pal.accent_fg, pal.accent, FontRole::UiBold)
+            (pal.accent, pal.accent_fg, None, FontRole::UiBold)
         }
     } else if !enabled {
-        (pal.panel, pal.text_disabled, pal.panel_line, FontRole::UiRegular)
+        (pal.panel, pal.text_disabled, Some((pal.panel_line, bw)), FontRole::UiRegular)
     } else if hovered {
-        (pal.button_hover, pal.heading, pal.accent, FontRole::UiRegular)
+        (pal.button_hover, pal.heading, Some((pal.tok.border_strong, bw)), FontRole::UiRegular)
     } else {
-        (pal.button, pal.text, pal.button_border, FontRole::UiRegular)
+        (pal.button, pal.text, Some((pal.button_border, bw)), FontRole::UiRegular)
     };
-    if is_fully_inside(r, clip) {
-        fill_rounded_rect(surf, r.x, r.y, r.w, r.h, rad, bg);
-        stroke_rounded_rect(surf, r.x, r.y, r.w, r.h, rad, bw, bcol);
-    } else {
-        fill_round_rect(surf, r, rad as f32, bg, Some((bcol, bw as f32)), clip);
-    }
+    fill_round_rect(surf, r, rad, bg, border, clip);
     let elided = text.elide_right(label, (r.w - (16.0 * s) as i32).max(10), 12.0, s, role);
-    let tw = text.measure_width(&elided, 12.0, s, role);
-    let (_, _, lh) = text.line_metrics(12.0, s, role);
-    draw_text_clipped(
-        surf,
-        text,
-        &elided,
-        r.x + (r.w - tw) / 2,
-        r.y + (r.h - lh) / 2,
-        12.0,
-        s,
-        role,
-        fg,
-        clip,
-    );
+    let (tx, ty) = optical_center_xy(text, r, &elided, 12.0, s, role);
+    draw_text_clipped(surf, text, &elided, tx, ty, 12.0, s, role, fg, clip);
 }
 
 fn language_pill_width(text: &mut TextEngine, label: &str, s: f32) -> i32 {
@@ -3199,38 +3059,22 @@ fn draw_seg_button(
     s: f32,
     clip: Option<Rect>,
 ) {
-    let bw = (1.0 * s).round().max(1.0) as i32;
-    let rad = ModernTokens::radius_px(pal.tok.r_pill, r.w, r.h, s);
-    let (bg, fg, bcol, role) = if !enabled {
-        (pal.pill_bg, pal.text_disabled, pal.panel_line, FontRole::UiRegular)
+    let bw = (1.0 * s).round().max(1.0);
+    let ring_w = (1.5 * s).max(1.5);
+    let rad = ModernTokens::radius_px(pal.tok.r_input, r.w, r.h, s) as f32;
+    let (bg, fg, border, role) = if !enabled {
+        (pal.pill_bg, pal.text_disabled, (pal.panel_line, bw), FontRole::UiRegular)
     } else if checked {
-        (pal.accent, pal.accent_fg, pal.accent, FontRole::UiBold)
+        (pal.tok.accent_soft, pal.heading, (pal.ring, ring_w), FontRole::UiBold)
     } else if hovered {
-        (pal.tok.hover, pal.heading, pal.accent, FontRole::UiRegular)
+        (pal.tok.hover, pal.heading, (pal.tok.border_strong, bw), FontRole::UiRegular)
     } else {
-        (pal.pill_bg, pal.text, pal.tok.border_strong, FontRole::UiRegular)
+        (pal.pill_bg, pal.text, (pal.panel_line, bw), FontRole::UiRegular)
     };
-    if is_fully_inside(r, clip) {
-        fill_rounded_rect(surf, r.x, r.y, r.w, r.h, rad, bg);
-        stroke_rounded_rect(surf, r.x, r.y, r.w, r.h, rad, bw, bcol);
-    } else {
-        fill_round_rect(surf, r, rad as f32, bg, Some((bcol, bw as f32)), clip);
-    }
+    fill_round_rect(surf, r, rad, bg, Some(border), clip);
     let elided = text.elide_right(label, (r.w - (14.0 * s) as i32).max(10), 11.5, s, role);
-    let tw = text.measure_width(&elided, 11.5, s, role);
-    let (_, _, lh) = text.line_metrics(11.5, s, role);
-    draw_text_clipped(
-        surf,
-        text,
-        &elided,
-        r.x + (r.w - tw) / 2,
-        r.y + (r.h - lh) / 2,
-        11.5,
-        s,
-        role,
-        fg,
-        clip,
-    );
+    let (tx, ty) = optical_center_xy(text, r, &elided, 11.5, s, role);
+    draw_text_clipped(surf, text, &elided, tx, ty, 11.5, s, role, fg, clip);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3395,7 +3239,7 @@ fn draw_badge(
         return 0;
     }
     let px = |v: f32| (v * s).round() as i32;
-    let bw_px = (1.0 * s).round().max(1.0) as i32;
+    let bw_px = (1.0 * s).round().max(1.0);
     let role = if bold {
         FontRole::UiBold
     } else {
@@ -3403,37 +3247,13 @@ fn draw_badge(
     };
     let tw = text.measure_width(label, 10.5, s, role);
     let (_, _, lh) = text.line_metrics(10.5, s, role);
-    let bw = tw + px(16.0);
-    let bh = lh + px(5.0);
+    let bw = tw + px(18.0);
+    let bh = lh + px(6.0);
     let r = Rect::new(right_x - bw, center_y - bh / 2, bw, bh);
-    let rad = ModernTokens::radius_px(999, r.w, r.h, s);
-    if is_fully_inside(r, clip) {
-        fill_rounded_rect(surf, r.x, r.y, r.w, r.h, rad, bg);
-        if let Some(bc) = border {
-            stroke_rounded_rect(surf, r.x, r.y, r.w, r.h, rad, bw_px, bc);
-        }
-    } else {
-        fill_round_rect(
-            surf,
-            r,
-            rad as f32,
-            bg,
-            border.map(|c| (c, bw_px as f32)),
-            clip,
-        );
-    }
-    draw_text_clipped(
-        surf,
-        text,
-        label,
-        r.x + px(8.0),
-        r.y + (r.h - lh) / 2,
-        10.5,
-        s,
-        role,
-        fg,
-        clip,
-    );
+    let rad = ModernTokens::radius_px(999, r.w, r.h, s) as f32;
+    fill_round_rect(surf, r, rad, bg, border.map(|c| (c, bw_px)), clip);
+    let (tx, ty) = optical_center_xy(text, r, label, 10.5, s, role);
+    draw_text_clipped(surf, text, label, tx, ty, 10.5, s, role, fg, clip);
     bw
 }
 
@@ -3452,18 +3272,6 @@ fn sys_combo_items(st: &WizardState, which: SysCombo) -> (Vec<String>, Option<us
             let sel = d.rates.iter().position(|r| (r - cur).abs() < 0.005);
             (d.rates.iter().map(|r| system_setup::rate_label(*r)).collect(), sel)
         }
-        SysCombo::ScreenOff => (
-            system_setup::SCREEN_OFF_TIMES.iter().map(|m| system_setup::minutes_label(*m)).collect(),
-            system_setup::SCREEN_OFF_TIMES.iter().position(|m| *m == st.sys_screen_off),
-        ),
-        SysCombo::Sleep => (
-            system_setup::SLEEP_TIMES.iter().map(|m| system_setup::minutes_label(*m)).collect(),
-            system_setup::SLEEP_TIMES.iter().position(|m| *m == st.sys_sleep),
-        ),
-        SysCombo::Lock => (
-            system_setup::LOCK_MODES.iter().map(|(_, l)| l.to_string()).collect(),
-            system_setup::LOCK_MODES.iter().position(|(k, _)| *k == st.sys_lock),
-        ),
         SysCombo::Sink => {
             let Some(s) = st.sys_state.as_ref() else {
                 return (Vec::new(), None);
@@ -3486,21 +3294,6 @@ fn pick_sys_combo_item(st: &mut WizardState, which: SysCombo, idx: usize) {
                 .and_then(|d| d.rates.get(idx).copied())
             {
                 st.sys_rate = Some(r);
-            }
-        }
-        SysCombo::ScreenOff => {
-            if let Some(m) = system_setup::SCREEN_OFF_TIMES.get(idx) {
-                st.sys_screen_off = *m;
-            }
-        }
-        SysCombo::Sleep => {
-            if let Some(m) = system_setup::SLEEP_TIMES.get(idx) {
-                st.sys_sleep = *m;
-            }
-        }
-        SysCombo::Lock => {
-            if let Some((k, _)) = system_setup::LOCK_MODES.get(idx) {
-                st.sys_lock = (*k).to_string();
             }
         }
         SysCombo::Sink => {
@@ -3531,24 +3324,26 @@ fn draw_dropdown(
     clip: Option<Rect>,
 ) {
     let px = |v: f32| (v * s).round() as i32;
-    let bw = px(1.0).max(1);
-    let rad = ModernTokens::radius_px(pal.tok.r_input, r.w, r.h, s);
-    let bcol = if !enabled {
-        pal.panel_line
-    } else if open || hovered {
-        pal.accent
+    let bw = (1.0 * s).round().max(1.0);
+    let rad = ModernTokens::radius_px(pal.tok.r_input, r.w, r.h, s) as f32;
+    let (bcol, bwf) = if !enabled {
+        (pal.panel_line, bw)
+    } else if open {
+        (pal.ring, (1.5 * s).max(1.5))
+    } else if hovered {
+        (pal.tok.border_strong, bw)
     } else {
-        pal.field_border
+        (pal.panel_line, bw)
     };
-    fill_round_rect(surf, r, rad as f32, if enabled { pal.field } else { pal.panel }, Some((bcol, bw as f32)), clip);
-    let (_, _, lh) = text.line_metrics(12.0, s, FontRole::UiRegular);
+    fill_round_rect(surf, r, rad, if enabled { pal.field } else { pal.panel }, Some((bcol, bwf)), clip);
     let elided = text.elide_right(label, (r.w - px(36.0)).max(10), 12.0, s, FontRole::UiRegular);
+    let ty = optical_center_y(text, r, &elided, 12.0, s, FontRole::UiRegular);
     draw_text_clipped(
         surf,
         text,
         &elided,
-        r.x + px(10.0),
-        r.y + (r.h - lh) / 2,
+        r.x + px(12.0),
+        ty,
         12.0,
         s,
         FontRole::UiRegular,
@@ -3625,256 +3420,6 @@ fn push_hit(st: &mut WizardState, r: Rect, clip: Rect, action: HitAction, enable
     }
 }
 
-fn measure_showcase_pill_w(text: &mut TextEngine, title: &str, s: f32) -> i32 {
-    let px = |v: f32| (v * s).round() as i32;
-    let tw = text.measure_width(title, 11.0, s, FontRole::UiBold);
-    px(10.0) + px(7.0) + px(6.0) + tw + px(10.0)
-}
-
-#[allow(clippy::too_many_arguments)]
-fn draw_showcase_pill(
-    surf: &mut ShmSurface,
-    text: &mut TextEngine,
-    r: Rect,
-    spec: &studio::ShowcaseWallpaperSpec,
-    checked: bool,
-    hovered: bool,
-    pal: &Palette,
-    s: f32,
-    clip: Option<Rect>,
-) {
-    let px = |v: f32| (v * s).round() as i32;
-    let bw = (1.0 * s).round().max(1.0) as i32;
-    let rad = ModernTokens::radius_px(pal.tok.r_pill, r.w, r.h, s);
-    let (bg, fg, bcol, role) = if checked {
-        (pal.accent, pal.accent_fg, pal.accent, FontRole::UiBold)
-    } else if hovered {
-        (pal.tok.hover, pal.heading, pal.accent, FontRole::UiRegular)
-    } else {
-        (pal.pill_bg, pal.text, pal.tok.border_strong, FontRole::UiRegular)
-    };
-    if is_fully_inside(r, clip) {
-        fill_rounded_rect(surf, r.x, r.y, r.w, r.h, rad, bg);
-        stroke_rounded_rect(surf, r.x, r.y, r.w, r.h, rad, bw, bcol);
-    } else {
-        fill_round_rect(surf, r, rad as f32, bg, Some((bcol, bw as f32)), clip);
-    }
-    let dot_sz = px(7.0).max(4);
-    let dx = r.x + px(9.0);
-    let dy = r.y + (r.h - dot_sz) / 2;
-    let dot_col = if checked { pal.accent_fg } else { spec.badge_rgb };
-    fill_round_rect(surf, Rect::new(dx, dy, dot_sz, dot_sz), (dot_sz / 2) as f32, dot_col, None, clip);
-
-    let tx = dx + dot_sz + px(6.0);
-    let max_tw = (r.right() - tx - px(8.0)).max(10);
-    let el = text.elide_right(spec.short_title, max_tw, 11.0, s, role);
-    let (_, _, lh) = text.line_metrics(11.0, s, role);
-    draw_text_clipped(surf, text, &el, tx, r.y + (r.h - lh) / 2, 11.0, s, role, fg, clip);
-}
-
-#[allow(clippy::too_many_arguments)]
-fn render_showcase_wallpaper_row(
-    st: &mut WizardState,
-    surf: &mut ShmSurface,
-    text: &mut TextEngine,
-    pal: &Palette,
-    bx: i32,
-    y: i32,
-    avail_w: i32,
-    row_h: i32,
-    clip: Rect,
-) -> i32 {
-    let s = st.scale;
-    let px = |v: f32| (v * s).round() as i32;
-    let seg_gap = px(6.0);
-    let cur_id = st.current_showcase_wallpaper_id();
-    let widths: Vec<i32> = studio::SHOWCASE_WALLPAPERS
-        .iter()
-        .map(|spec| measure_showcase_pill_w(text, spec.short_title, s).min(avail_w))
-        .collect();
-    let flow = flow_rows(&widths, avail_w, seg_gap);
-    let rows = flow.iter().map(|(_, r)| *r).max().unwrap_or(0) + 1;
-    for ((spec, bw), (dx, row)) in studio::SHOWCASE_WALLPAPERS.iter().zip(widths).zip(flow) {
-        let r = Rect::new(bx + dx, y + row * (row_h + seg_gap), bw, row_h);
-        let act = HitAction::PickShowcaseWallpaper(spec.id.to_string());
-        let checked = cur_id == Some(spec.id);
-        let hovered = st.hovered.as_ref() == Some(&act);
-        draw_showcase_pill(surf, text, r, spec, checked, hovered, pal, s, Some(clip));
-        push_hit(st, r, clip, act, true);
-    }
-    rows * (row_h + seg_gap) - seg_gap
-}
-
-/// Title of the quick setup card. No release number: a hard-coded one goes stale with the next
-/// release (Beta 9.0 showed "NFUA OS 5.0").
-fn quick_card_title(preset: Option<&str>, themes_label: &str) -> String {
-    format!("{OS_NAME} \u{b7} {}", preset.unwrap_or(themes_label))
-}
-
-/// Quick Setup Showcase Card at the top of the opening Display & Power page:
-/// exposes the 50-language switcher, 6 flagship 1-click theme presets, and 5 live 4K wallpapers.
-#[allow(clippy::too_many_arguments)]
-fn render_quick_setup_card(
-    st: &mut WizardState,
-    surf: &mut ShmSurface,
-    text: &mut TextEngine,
-    pal: &Palette,
-    x: i32,
-    y: i32,
-    w: i32,
-    clip: Rect,
-) -> i32 {
-    let s = st.scale;
-    let px = |v: f32| (v * s).round() as i32;
-    let bw_1 = px(1.0).max(1);
-    let cl = Some(clip);
-    let pad = px(14.0);
-    let seg_gap = px(6.0);
-    let row_h = px(26.0);
-    let (_, _, lh13) = text.line_metrics(13.5, s, FontRole::UiBold);
-    let (_, _, lh12) = text.line_metrics(12.0, s, FontRole::UiRegular);
-    let (_, _, lh11) = text.line_metrics(11.0, s, FontRole::UiRegular);
-
-    let loc_owned = st.active_locale.clone();
-    let loc = loc_owned.as_str();
-    let lbl_lang = lang::tr(loc, MsgKey::Language);
-    let lbl_themes = lang::tr(loc, MsgKey::Themes);
-    let lbl_live = lang::tr(loc, MsgKey::LiveWallpaper);
-    let q_lbl_w = ([lbl_lang, lbl_themes, lbl_live]
-        .iter()
-        .map(|l| text.measure_width(l, 11.5, s, FontRole::UiBold))
-        .max()
-        .unwrap_or(0)
-        + px(14.0))
-    .min(px(150.0));
-    let avail = (w - pad * 2 - q_lbl_w).max(px(120.0));
-
-    // Precompute flowing row layouts so Card 0 sizes cleanly around its wrapped pills
-    let quick_langs = lang::quick_locales();
-    let all50_label = nfua_common_rs::i18n::tr_locale(loc, "All {count} languages…")
-        .replace("{count}", &lang::all_locales().len().to_string());
-    let mut lang_widths: Vec<i32> = quick_langs
-        .iter()
-        .map(|m| language_pill_width(text, m.native_name, s).min(avail))
-        .collect();
-    lang_widths.push(language_pill_width(text, &all50_label, s).min(avail));
-    let lang_flow = flow_rows(&lang_widths, avail, seg_gap);
-    let lang_rows = lang_flow.iter().map(|(_, r)| *r).max().unwrap_or(0) + 1;
-    let lang_block_h = lang_rows * (row_h + seg_gap) - seg_gap;
-
-    let flagships = studio::flagship_themes();
-    let theme_widths: Vec<i32> = flagships
-        .iter()
-        .map(|p| measure_theme_chip_width(text, p.name, s).min(avail))
-        .collect();
-    let theme_flow = flow_rows(&theme_widths, avail, seg_gap);
-    let theme_rows = theme_flow.iter().map(|(_, r)| *r).max().unwrap_or(0) + 1;
-    let theme_block_h = theme_rows * (row_h + seg_gap) - seg_gap;
-
-    let wp_widths: Vec<i32> = studio::SHOWCASE_WALLPAPERS
-        .iter()
-        .map(|spec| measure_showcase_pill_w(text, spec.short_title, s).min(avail))
-        .collect();
-    let wp_flow = flow_rows(&wp_widths, avail, seg_gap);
-    let wp_rows = wp_flow.iter().map(|(_, r)| *r).max().unwrap_or(0) + 1;
-    let wp_block_h = wp_rows * (row_h + seg_gap) - seg_gap;
-
-    let note_pair = st.showcase_note.clone().or_else(|| st.locale_note.clone());
-    let note_h = if note_pair.is_some() { px(6.0) + lh11 } else { 0 };
-    let card_h = px(10.0)
-        + lh13
-        + px(8.0)
-        + lang_block_h
-        + px(8.0)
-        + theme_block_h
-        + px(8.0)
-        + wp_block_h
-        + note_h
-        + px(12.0);
-    let cr = Rect::new(x, y, w, card_h);
-    draw_modern_card(surf, cr, Some(pal.panel), Some((pal.panel_line, bw_1)), pal, s, cl);
-
-    // Header line: "NFUA OS · Themes" (or the active preset) + right link "All 10 themes ->"
-    let all10_lbl = nfua_common_rs::i18n::tr_locale(loc, "All 10 themes →");
-    let all10_w = text.measure_width(all10_lbl, 11.5, s, FontRole::UiBold);
-    let title_str = quick_card_title(st.active_preset.as_ref().map(|p| p.name), lbl_themes);
-    let max_title_w = (cr.w - pad * 2 - all10_w - px(16.0)).max(px(120.0));
-    let title_el = text.elide_right(&title_str, max_title_w, 13.5, s, FontRole::UiBold);
-    draw_text_clipped(surf, text, &title_el, cr.x + pad, cr.y + px(10.0), 13.5, s, FontRole::UiBold, pal.heading, cl);
-
-    let all10_x = cr.right() - pad - all10_w;
-    let all10_y = cr.y + px(10.0) + (lh13 - lh11) / 2;
-    if all10_x > cr.x + pad + px(140.0) {
-        draw_text_clipped(surf, text, all10_lbl, all10_x, all10_y, 11.5, s, FontRole::UiBold, pal.link, cl);
-        if st.hovered == Some(HitAction::JumpToStep(IDX_LOOK)) {
-            fill_rect_clipped(surf, Rect::new(all10_x, all10_y + lh11, all10_w, bw_1), pal.link, cl);
-        }
-        push_hit(
-            st,
-            Rect::new(all10_x - px(4.0), cr.y + px(8.0), all10_w + px(8.0), lh13 + px(4.0)),
-            clip,
-            HitAction::JumpToStep(IDX_LOOK),
-            true,
-        );
-    }
-
-    let mut ly = cr.y + px(10.0) + lh13 + px(8.0);
-    let bx = cr.x + pad + q_lbl_w;
-
-    let max_q_lbl_w = (q_lbl_w - px(10.0)).max(px(40.0));
-    let lbl_lang_el = text.elide_right(lbl_lang, max_q_lbl_w, 11.5, s, FontRole::UiBold);
-    let lbl_themes_el = text.elide_right(lbl_themes, max_q_lbl_w, 11.5, s, FontRole::UiBold);
-    let lbl_live_el = text.elide_right(lbl_live, max_q_lbl_w, 11.5, s, FontRole::UiBold);
-
-    // Row 1: Quick top-7 languages + "All N languages..."
-    draw_text_clipped(surf, text, &lbl_lang_el, cr.x + pad, ly + (row_h - lh12) / 2, 11.5, s, FontRole::UiBold, pal.text_dim, cl);
-    for (i, &bw) in lang_widths.iter().enumerate() {
-        let (dx, row) = lang_flow[i];
-        let r = Rect::new(bx + dx, ly + row * (row_h + seg_gap), bw, row_h);
-        if let Some(meta) = quick_langs.get(i) {
-            let act = HitAction::PickLocale(meta.code.to_string());
-            let checked = st.active_locale == meta.code;
-            draw_seg_button(surf, text, r, meta.native_name, checked, true, st.hovered.as_ref() == Some(&act), pal, s, cl);
-            push_hit(st, r, clip, act, true);
-        } else {
-            let act = HitAction::OpenLangModal;
-            let other_active = !quick_langs.iter().any(|m| m.code == st.active_locale);
-            draw_seg_button(surf, text, r, &all50_label, other_active || st.lang_modal.is_some(), true, st.hovered.as_ref() == Some(&act), pal, s, cl);
-            push_hit(st, r, clip, act, true);
-        }
-    }
-    ly += lang_block_h + px(8.0);
-
-    // Row 2: 6 curated 1-click flagship theme chips
-    draw_text_clipped(surf, text, &lbl_themes_el, cr.x + pad, ly + (row_h - lh12) / 2, 11.5, s, FontRole::UiBold, pal.text_dim, cl);
-    for (i, preset) in flagships.iter().enumerate() {
-        let (dx, row) = theme_flow[i];
-        let r = Rect::new(bx + dx, ly + row * (row_h + seg_gap), theme_widths[i], row_h);
-        let act = HitAction::PickThemePreset(preset.id.to_string());
-        let active = st.active_preset_id.as_deref() == Some(preset.id);
-        draw_theme_chip(surf, text, r, preset, active, st.hovered.as_ref() == Some(&act), pal, s, cl);
-        push_hit(st, r, clip, act, true);
-    }
-    ly += theme_block_h + px(8.0);
-
-    // Row 3: 5 Live 4K Wallpapers quick-toggle pills
-    draw_text_clipped(surf, text, &lbl_live_el, cr.x + pad, ly + (row_h - lh12) / 2, 11.5, s, FontRole::UiBold, pal.text_dim, cl);
-    render_showcase_wallpaper_row(st, surf, text, pal, bx, ly, avail, row_h, clip);
-    ly += wp_block_h;
-
-    if let Some((ref ntxt, ref nkind)) = note_pair {
-        let col = match nkind.as_str() {
-            "good" => pal.good,
-            "warn" => pal.warn,
-            _ => pal.text_dim,
-        };
-        let el = text.elide_right(ntxt, cr.w - pad * 2, 11.0, s, FontRole::UiRegular);
-        draw_text_clipped(surf, text, &el, cr.x + pad, ly + px(6.0), 11.0, s, FontRole::UiRegular, col, cl);
-    }
-
-    cr.bottom() + px(10.0)
-}
-
 #[allow(clippy::too_many_arguments)]
 fn render_page_system(
     st: &mut WizardState,
@@ -3888,58 +3433,86 @@ fn render_page_system(
 ) -> i32 {
     let s = st.scale;
     let px = |v: f32| (v * s).round() as i32;
-    let bw_1 = px(1.0).max(1);
+    let pxf = |v: f32| v * s;
     let mut y = start_y;
     let (_, _, lh13) = text.line_metrics(13.5, s, FontRole::UiBold);
     let (_, _, lh12) = text.line_metrics(12.0, s, FontRole::UiRegular);
     let (_, _, lh11) = text.line_metrics(11.0, s, FontRole::UiRegular);
-    let (_, _, lh105) = text.line_metrics(10.5, s, FontRole::UiBold);
+    let (_, _, lh105) = text.line_metrics(10.5, s, FontRole::UiRegular);
     let cl = Some(clip);
     let loc_owned = st.active_locale.clone();
     let loc = loc_owned.as_str();
 
-    // ---- Card 0: Quick Setup (50 Languages, Flagship Themes & Live 4K Wallpapers)
-    y = render_quick_setup_card(st, surf, text, pal, x, y, w, clip);
-
     let Some(mut sys) = st.sys_state.clone() else {
-        draw_text_clipped(surf, text, i18n::tr_locale(loc, "Reading your display, power, mouse and sound settings..."), x, y, 12.0, s, FontRole::UiRegular, pal.text_dim, cl);
+        draw_text_clipped(
+            surf,
+            text,
+            i18n::tr_locale(loc, "Reading your display, power and sound settings..."),
+            x,
+            y,
+            12.0,
+            s,
+            FontRole::UiRegular,
+            pal.text_dim,
+            cl,
+        );
         return y + lh12 + px(10.0);
     };
-    let pad = px(14.0);
-    let row_h = px(28.0);
+
+    let pad = px(18.0);
+    let card_gap = px(14.0);
+    let row_h = px(32.0);
     let seg_gap = px(6.0);
-    // One label column for every row, wide enough for the longest label, so all the controls
-    // line up.
-    let label_w = ["Refresh rate", "Display scale", "Wheel scroll speed", "Cursor size"]
+    let label_w = ["Refresh rate", "Display scale"]
         .iter()
         .map(|l| text.measure_width(i18n::tr_locale(loc, l), 12.0, s, FontRole::UiRegular))
         .max()
         .unwrap_or(0)
-        .max(px(112.0))
+        .max(px(108.0))
         + px(18.0);
 
-    // ---- Card 1: Display (as the installer set it up) ------------------------------------
+    // ---- Card 1: Display ---------------------------------------------------------------
     {
-        let card_h = px(10.0) + lh13 + px(4.0) + lh12 + px(10.0) + row_h + px(8.0) + row_h + px(12.0);
+        let card_h = px(14.0) + lh13 + px(5.0) + lh12 + px(14.0) + row_h + px(10.0) + row_h + px(16.0);
         let cr = Rect::new(x, y, w, card_h);
-        draw_modern_card(surf, cr, Some(pal.panel), Some((pal.panel_line, bw_1)), pal, s, cl);
-        draw_text_clipped(surf, text, lang::tr(&st.active_locale, MsgKey::Display), cr.x + pad, cr.y + px(10.0), 13.5, s, FontRole::UiBold, pal.heading, cl);
-        // Accent hint pill: one click picks the highest rate.
+        draw_calm_card(surf, cr, pxf(12.0), pal.panel, Some((pal.panel_line, 1.0)), cl);
+        draw_text_clipped(
+            surf,
+            text,
+            lang::tr(loc, MsgKey::Display),
+            cr.x + pad,
+            cr.y + px(14.0),
+            13.5,
+            s,
+            FontRole::UiBold,
+            pal.heading,
+            cl,
+        );
+        // Subtle calm Max-Hz hint pill on top right (never shouting neon)
         let hint = sys.display.as_ref().and_then(system_setup::max_rate_hint);
         if let Some((max, ref label)) = hint {
             let picked_max = st.sys_rate.is_some_and(|r| (r - max).abs() < 0.005);
-            let lbl = if picked_max { format!("{} \u{2713}", system_setup::rate_label(max)) } else { label.clone() };
-            let tw = text.measure_width(&lbl, 10.5, s, FontRole::UiBold) + px(16.0);
-            let bh = lh105 + px(5.0);
-            let cy = cr.y + px(10.0) + lh13 / 2;
+            let lbl = if picked_max {
+                format!("{} \u{2713}", system_setup::rate_label(max))
+            } else {
+                label.clone()
+            };
+            let tw = text.measure_width(&lbl, 10.5, s, FontRole::UiRegular) + px(18.0);
+            let bh = lh105 + px(6.0);
+            let cy = cr.y + px(14.0) + lh13 / 2;
             let hovered = st.hovered == Some(HitAction::SysPickMaxRate);
-            let bg = if hovered { pal.accent_hover } else { pal.accent };
-            draw_badge(surf, text, cr.right() - pad, cy, &lbl, bg, pal.accent_fg, None, true, s, cl);
+            let (bg, fg, bcol) = if picked_max {
+                (pal.tok.accent_soft, pal.heading, pal.ring)
+            } else if hovered {
+                (pal.tok.hover, pal.heading, pal.tok.border_strong)
+            } else {
+                (pal.pill_bg, pal.text_dim, pal.panel_line)
+            };
+            draw_badge(surf, text, cr.right() - pad, cy, &lbl, bg, fg, Some(bcol), false, s, cl);
             push_hit(st, Rect::new(cr.right() - pad - tw, cy - bh / 2, tw, bh), clip, HitAction::SysPickMaxRate, true);
         }
-        let mut ly = cr.y + px(10.0) + lh13 + px(4.0);
-        // Use the pending selection for both labels, keeping the probed rate
-        // intact for change detection when the wizard applies the settings.
+
+        let mut ly = cr.y + px(14.0) + lh13 + px(5.0);
         if let (Some(d), Some(rate)) = (&mut sys.display, st.sys_rate) {
             d.rate = rate;
         }
@@ -3949,11 +3522,13 @@ fn render_page_system(
             (None, None) => "No monitor information.".to_string(),
         };
         draw_text_clipped(surf, text, &line, cr.x + pad, ly, 12.0, s, FontRole::UiRegular, pal.text_dim, cl);
-        ly += lh12 + px(10.0);
+        ly += lh12 + px(14.0);
 
         // Refresh rate dropdown
-        draw_text_clipped(surf, text, i18n::tr_locale(loc, "Refresh rate"), cr.x + pad, ly + (row_h - lh12) / 2, 12.0, s, FontRole::UiRegular, pal.text, cl);
-        let dd = Rect::new(cr.x + pad + label_w, ly, px(170.0), row_h);
+        let rr_row = Rect::new(cr.x + pad, ly, label_w, row_h);
+        let rr_ty = optical_center_y(text, rr_row, i18n::tr_locale(loc, "Refresh rate"), 12.0, s, FontRole::UiRegular);
+        draw_text_clipped(surf, text, i18n::tr_locale(loc, "Refresh rate"), cr.x + pad, rr_ty, 12.0, s, FontRole::UiRegular, pal.text, cl);
+        let dd = Rect::new(cr.x + pad + label_w, ly, px(200.0).min((cr.w - pad * 2 - label_w).max(px(100.0))), row_h);
         let cur_rate = sys.display.as_ref().map(|d| d.rate);
         let rate_lbl = cur_rate.map(system_setup::rate_label).unwrap_or_else(|| "\u{2014}".into());
         let en = sys.display.as_ref().is_some_and(|d| d.rates.len() > 1);
@@ -3963,15 +3538,16 @@ fn render_page_system(
             st.sys_combo_rect = dd;
         }
         push_hit(st, dd, clip, HitAction::SysCombo(SysCombo::Rate), en);
-        ly += row_h + px(8.0);
+        ly += row_h + px(10.0);
 
-        // Display scale pills
-        draw_text_clipped(surf, text, i18n::tr_locale(loc, "Display scale"), cr.x + pad, ly + (row_h - lh12) / 2, 12.0, s, FontRole::UiRegular, pal.text, cl);
+        // Display scale segmented control (100% | 125% | 150% | 175% | 200%)
+        let sc_row = Rect::new(cr.x + pad, ly, label_w, row_h);
+        let sc_ty = optical_center_y(text, sc_row, i18n::tr_locale(loc, "Display scale"), 12.0, s, FontRole::UiRegular);
+        draw_text_clipped(surf, text, i18n::tr_locale(loc, "Display scale"), cr.x + pad, sc_ty, 12.0, s, FontRole::UiRegular, pal.text, cl);
         let cur_scale = st.sys_scale_now();
         let mut sx = cr.x + pad + label_w;
-        // Narrow cards share the row out evenly instead of running past the card edge.
         let n_sc = system_setup::SCALES.len() as i32;
-        let pw = px(62.0).min((cr.right() - pad - sx - seg_gap * (n_sc - 1)) / n_sc.max(1)).max(px(40.0));
+        let pw = px(68.0).min((cr.right() - pad - sx - seg_gap * (n_sc - 1)) / n_sc.max(1)).max(px(42.0));
         for &pct in system_setup::SCALES {
             let lbl = format!("{pct}%");
             let r = Rect::new(sx, ly, pw, row_h);
@@ -3981,141 +3557,62 @@ fn render_page_system(
             sx += pw + seg_gap;
         }
         let later = "next sign-in";
-        let later_fits = sx + px(4.0) + text.measure_width(later, 11.0, s, FontRole::UiRegular) <= cr.right() - pad;
+        let later_fits = sx + px(8.0) + text.measure_width(later, 11.0, s, FontRole::UiRegular) <= cr.right() - pad;
         if later_fits && st.sys_scale.is_some_and(|p| p != sys.scale_percent) {
-            draw_text_clipped(surf, text, later, sx + px(4.0), ly + (row_h - lh11) / 2, 11.0, s, FontRole::UiRegular, pal.text_dim, cl);
+            let l_r = Rect::new(sx + px(8.0), ly, cr.right() - pad - sx - px(8.0), row_h);
+            let l_ty = optical_center_y(text, l_r, later, 11.0, s, FontRole::UiRegular);
+            draw_text_clipped(surf, text, later, sx + px(8.0), l_ty, 11.0, s, FontRole::UiRegular, pal.text_dim, cl);
         }
-        y = cr.bottom() + px(10.0);
+        y = cr.bottom() + card_gap;
     }
 
-    // ---- Card 2: Screen off, sleep & lock -------------------------------------------------
+    // ---- Card 2: Power (2-option segmented bar; Custom lives in Settings) ---------------
     {
         let preset = st.sys_preset_id().to_string();
-        let custom = preset == "custom";
         let values = system_setup::power_values(&st.sys_power_choice()).ok();
-        let card_h = px(10.0) + lh13 + px(8.0) + row_h + px(8.0) + lh11
-            + if custom { px(10.0) + lh11 + px(4.0) + row_h } else { 0 }
-            + px(12.0);
+        let card_h = px(14.0) + lh13 + px(12.0) + row_h + px(10.0) + lh11 + px(16.0);
         let cr = Rect::new(x, y, w, card_h);
-        draw_modern_card(surf, cr, Some(pal.panel), Some((pal.panel_line, bw_1)), pal, s, cl);
-        draw_text_clipped(surf, text, i18n::tr_locale(loc, "Screen off, sleep & lock"), cr.x + pad, cr.y + px(10.0), 13.5, s, FontRole::UiBold, pal.heading, cl);
-        let det = if sys.laptop { "Detected: laptop" } else { "Detected: desktop PC" };
+        draw_calm_card(surf, cr, pxf(12.0), pal.panel, Some((pal.panel_line, 1.0)), cl);
+        draw_text_clipped(surf, text, i18n::tr_locale(loc, "Power"), cr.x + pad, cr.y + px(14.0), 13.5, s, FontRole::UiBold, pal.heading, cl);
+        let det = if sys.laptop { "Laptop" } else { "Desktop" };
         let dw = text.measure_width(det, 11.0, s, FontRole::UiRegular);
-        draw_text_clipped(surf, text, det, cr.right() - pad - dw, cr.y + px(10.0) + (lh13 - lh11) / 2, 11.0, s, FontRole::UiRegular, pal.text_dim, cl);
-        let mut ly = cr.y + px(10.0) + lh13 + px(8.0);
+        draw_text_clipped(surf, text, det, cr.right() - pad - dw, cr.y + px(14.0) + (lh13 - lh11) / 2, 11.0, s, FontRole::UiRegular, pal.text_dim, cl);
+
+        let mut ly = cr.y + px(14.0) + lh13 + px(12.0);
+        let presets: Vec<(&str, &str)> = system_setup::POWER_PRESETS.iter().take(2).copied().collect();
+        let avail_bar_w = (cr.w - pad * 2).max(px(160.0));
+        let seg_w = ((avail_bar_w - seg_gap) / 2).min(px(230.0));
         let mut sx = cr.x + pad;
-        for (id, label) in system_setup::POWER_PRESETS {
-            let pw = text.measure_width(label, 11.5, s, FontRole::UiBold) + px(28.0);
-            let r = Rect::new(sx, ly, pw, row_h);
-            let act = HitAction::SysPreset((*id).to_string());
-            draw_seg_button(surf, text, r, label, preset == *id, true, st.hovered.as_ref() == Some(&act), pal, s, cl);
+        for (id, label) in presets {
+            let r = Rect::new(sx, ly, seg_w, row_h);
+            let act = HitAction::SysPreset(id.to_string());
+            draw_seg_button(surf, text, r, label, preset == id, true, st.hovered.as_ref() == Some(&act), pal, s, cl);
             push_hit(st, r, clip, act, true);
-            sx += pw + seg_gap;
+            sx += seg_w + seg_gap;
         }
-        ly += row_h + px(8.0);
+        ly += row_h + px(10.0);
         let summary = values.as_ref().map(system_setup::power_summary).unwrap_or_default();
-        draw_text_clipped(surf, text, &summary, cr.x + pad, ly, 11.0, s, FontRole::UiRegular, pal.text_dim, cl);
-        ly += lh11;
-        if custom {
-            ly += px(10.0);
-            let gap = px(10.0);
-            let col_w = (cr.w - pad * 2 - gap * 2) / 3;
-            let cols = [
-                ("Turn off screen", SysCombo::ScreenOff, system_setup::minutes_label(st.sys_screen_off)),
-                ("Put PC to sleep", SysCombo::Sleep, system_setup::minutes_label(st.sys_sleep)),
-                ("Lock screen", SysCombo::Lock, system_setup::lock_label(&st.sys_lock).to_string()),
-            ];
-            for (i, (title, which, value)) in cols.into_iter().enumerate() {
-                let cx = cr.x + pad + (i as i32) * (col_w + gap);
-                draw_text_clipped(surf, text, title, cx, ly, 11.0, s, FontRole::UiRegular, pal.text_dim, cl);
-                let dd = Rect::new(cx, ly + lh11 + px(4.0), col_w, row_h);
-                let open = st.sys_combo == Some(which);
-                draw_dropdown(surf, text, dd, &value, open, st.hovered == Some(HitAction::SysCombo(which)), true, pal, s, cl);
-                if open {
-                    st.sys_combo_rect = dd;
-                }
-                push_hit(st, dd, clip, HitAction::SysCombo(which), true);
-            }
-        }
-        y = cr.bottom() + px(10.0);
+        let sum_el = text.elide_right(&summary, (cr.w - pad * 2).max(px(120.0)), 11.0, s, FontRole::UiRegular);
+        draw_text_clipped(surf, text, &sum_el, cr.x + pad, ly, 11.0, s, FontRole::UiRegular, pal.text_dim, cl);
+        y = cr.bottom() + card_gap;
     }
 
-    // ---- Card 3: Mouse & keyboard ---------------------------------------------------------
+    // ---- Card 3: Audio -----------------------------------------------------------------
     {
-        let kb_note_h = if st.sys_kb_note.is_some() { px(6.0) + lh11 } else { 0 };
-        let card_h = px(10.0) + lh13 + px(8.0) + row_h + px(8.0) + row_h + px(8.0) + px(26.0) + kb_note_h + px(10.0);
+        let note_h = if st.sys_note.is_some() { px(8.0) + lh11 } else { 0 };
+        let card_h = px(14.0) + lh13 + px(12.0) + row_h + note_h + px(16.0);
         let cr = Rect::new(x, y, w, card_h);
-        draw_modern_card(surf, cr, Some(pal.panel), Some((pal.panel_line, bw_1)), pal, s, cl);
-        draw_text_clipped(surf, text, i18n::tr_locale(loc, "Mouse & keyboard"), cr.x + pad, cr.y + px(10.0), 13.5, s, FontRole::UiBold, pal.heading, cl);
-        let acc = "Pointer acceleration stays flat (raw)";
-        let aw = text.measure_width(acc, 11.0, s, FontRole::UiRegular);
-        draw_text_clipped(surf, text, acc, cr.right() - pad - aw, cr.y + px(10.0) + (lh13 - lh11) / 2, 11.0, s, FontRole::UiRegular, pal.text_dim, cl);
-        let mut ly = cr.y + px(10.0) + lh13 + px(8.0);
-
-        draw_text_clipped(surf, text, i18n::tr_locale(loc, "Wheel scroll speed"), cr.x + pad, ly + (row_h - lh12) / 2, 12.0, s, FontRole::UiRegular, pal.text, cl);
-        let cur_lines = st.sys_scroll.unwrap_or(sys.scroll_lines);
-        let mut sx = cr.x + pad + label_w;
-        for (n, label) in system_setup::SCROLL_LINES {
-            let pw = text.measure_width(label, 11.5, s, FontRole::UiBold) + px(26.0);
-            let r = Rect::new(sx, ly, pw, row_h);
-            let act = HitAction::SysScroll(*n);
-            draw_seg_button(surf, text, r, label, *n == cur_lines, true, st.hovered.as_ref() == Some(&act), pal, s, cl);
-            push_hit(st, r, clip, act, true);
-            sx += pw + seg_gap;
-        }
-        ly += row_h + px(8.0);
-
-        draw_text_clipped(surf, text, i18n::tr_locale(loc, "Cursor size"), cr.x + pad, ly + (row_h - lh12) / 2, 12.0, s, FontRole::UiRegular, pal.text, cl);
-        let cur_cursor = st.sys_cursor_now();
-        let mut sx = cr.x + pad + label_w;
-        for (n, label) in system_setup::CURSOR_SIZES {
-            let pw = text.measure_width(label, 11.5, s, FontRole::UiBold) + px(26.0);
-            let r = Rect::new(sx, ly, pw, row_h);
-            let act = HitAction::SysCursor(*n);
-            draw_seg_button(surf, text, r, label, cur_cursor == Some(*n), true, st.hovered.as_ref() == Some(&act), pal, s, cl);
-            push_hit(st, r, clip, act, true);
-            sx += pw + seg_gap;
-        }
-        ly += row_h + px(8.0);
-
-        let nl = "NumLock on at sign-in";
-        let tr = Rect::new(cr.x + pad, ly, px(48.0) + text.measure_width(nl, 12.0, s, FontRole::UiRegular), px(26.0));
-        let on = st.sys_numlock.unwrap_or(sys.numlock);
-        draw_toggle_row(surf, text, tr, nl, on, true, st.hovered == Some(HitAction::SysNumlock), pal, s, cl);
-        push_hit(st, tr, clip, HitAction::SysNumlock, true);
-
-        // Layouts and the switch key come from the installer; this is a quiet way to change them.
-        let kl = "Keyboard layouts\u{2026}";
-        let kw = text.measure_width(kl, 11.5, s, FontRole::UiRegular);
-        let ky = ly + (px(26.0) - lh11) / 2;
-        let kx = cr.right() - pad - kw;
-        if kx > tr.right() + px(16.0) {
-            draw_text_clipped(surf, text, kl, kx, ky, 11.5, s, FontRole::UiRegular, pal.link, cl);
-            if st.hovered == Some(HitAction::SysKeyboardLayouts) {
-                fill_rect_clipped(surf, Rect::new(kx, ky + lh11, kw, bw_1), pal.link, cl);
-            }
-            push_hit(st, Rect::new(kx - px(4.0), ly, kw + px(8.0), px(26.0)), clip, HitAction::SysKeyboardLayouts, true);
-        }
-        if let Some((ref msg, ref kind)) = st.sys_kb_note {
-            let col = if kind == "warn" { pal.warn } else { pal.text_dim };
-            draw_text_clipped(surf, text, msg, cr.x + pad, ly + px(26.0) + px(6.0), 11.0, s, FontRole::UiRegular, col, cl);
-        }
-        y = cr.bottom() + px(10.0);
-    }
-
-    // ---- Card 4: Sound output ---------------------------------------------------------------
-    {
-        let note_h = if st.sys_note.is_some() { px(6.0) + lh11 } else { 0 };
-        let card_h = px(10.0) + lh13 + px(8.0) + row_h + note_h + px(12.0);
-        let cr = Rect::new(x, y, w, card_h);
-        draw_modern_card(surf, cr, Some(pal.panel), Some((pal.panel_line, bw_1)), pal, s, cl);
-        draw_text_clipped(surf, text, i18n::tr_locale(loc, "Sound output"), cr.x + pad, cr.y + px(10.0), 13.5, s, FontRole::UiBold, pal.heading, cl);
-        let ly = cr.y + px(10.0) + lh13 + px(8.0);
+        draw_calm_card(surf, cr, pxf(12.0), pal.panel, Some((pal.panel_line, 1.0)), cl);
+        draw_text_clipped(surf, text, i18n::tr_locale(loc, "Sound output"), cr.x + pad, cr.y + px(14.0), 13.5, s, FontRole::UiBold, pal.heading, cl);
+        let ly = cr.y + px(14.0) + lh13 + px(12.0);
         if sys.sinks.is_empty() {
-            draw_text_clipped(surf, text, i18n::tr_locale(loc, "No speakers or headphones were found (you can pick them later in Sound settings)."), cr.x + pad, ly + (row_h - lh12) / 2, 12.0, s, FontRole::UiRegular, pal.text_dim, cl);
+            let empty_msg = i18n::tr_locale(loc, "No speakers or headphones were found (you can pick them later in Sound settings).");
+            let empty_el = text.elide_right(empty_msg, (cr.w - pad * 2).max(px(120.0)), 12.0, s, FontRole::UiRegular);
+            let empty_ty = optical_center_y(text, Rect::new(cr.x + pad, ly, cr.w - pad * 2, row_h), &empty_el, 12.0, s, FontRole::UiRegular);
+            draw_text_clipped(surf, text, &empty_el, cr.x + pad, empty_ty, 12.0, s, FontRole::UiRegular, pal.text_dim, cl);
         } else {
-            let test_w = px(90.0);
-            let dd_w = (cr.w - pad * 2 - test_w - px(10.0)).min(px(460.0));
+            let test_w = px(94.0);
+            let dd_w = (cr.w - pad * 2 - test_w - px(10.0)).min(px(500.0));
             let dd = Rect::new(cr.x + pad, ly, dd_w, row_h);
             let cur = st.sys_sink_now();
             let label = sys
@@ -4137,9 +3634,9 @@ fn render_page_system(
         }
         if let Some((ref msg, ref kind)) = st.sys_note {
             let col = if kind == "warn" { pal.warn } else { pal.text_dim };
-            draw_text_clipped(surf, text, msg, cr.x + pad, ly + row_h + px(6.0), 11.0, s, FontRole::UiRegular, col, cl);
+            draw_text_clipped(surf, text, msg, cr.x + pad, ly + row_h + px(8.0), 11.0, s, FontRole::UiRegular, col, cl);
         }
-        y = cr.bottom() + px(10.0);
+        y = cr.bottom() + px(8.0);
     }
     y
 }
@@ -4508,55 +4005,127 @@ fn render_page_look(
 ) -> i32 {
     let s = st.scale;
     let px = |v: f32| (v * s).round() as i32;
+    let cl = Some(clip);
     let mut y = start_y;
 
-    let (_, _, lh14) = text.line_metrics(14.0, s, FontRole::UiBold);
+    let (_, _, lh13) = text.line_metrics(13.5, s, FontRole::UiBold);
     let (_, _, lh12) = text.line_metrics(12.0, s, FontRole::UiRegular);
     let loc_owned = st.active_locale.clone();
     let loc = loc_owned.as_str();
 
-    // 0. Curated 1-Click Themes Gallery (`themes_gallery::all_themes()`, 5×2 on desktop)
-    let th_heading = lang::tr(loc, MsgKey::Themes);
-    let thw = draw_text_clipped(
-        surf,
-        text,
-        th_heading,
-        x,
-        y,
-        14.0,
-        s,
-        FontRole::UiBold,
-        pal.heading,
-        Some(clip),
-    );
-    let th_hint = text.elide_right(
-        "(1-click presets \u{2014} cozy warm, soft pastel, esports dark & classic)",
-        (w - thw - px(10.0)).max(px(80.0)),
-        11.0,
-        s,
-        FontRole::UiRegular,
-    );
-    draw_text_clipped(
-        surf,
-        text,
-        &th_hint,
-        x + thw + px(8.0),
-        y + (lh14 - lh12) / 2,
-        11.0,
-        s,
-        FontRole::UiRegular,
-        pal.text_dim,
-        Some(clip),
-    );
-    y += lh14 + px(5.0);
+    let sig_themes = studio::signature_themes();
+    let side_by_side = w >= px(520.0);
+    let th_cols = if w >= px(600.0) { 5 } else if w >= px(420.0) { 3 } else { 2 };
+    let sc_cols = if w >= px(600.0) { 5 } else if w >= px(420.0) { 3 } else { 2 };
+    let th_rows = (sig_themes.len() as i32 + th_cols - 1) / th_cols;
+    let sc_rows = (studio::SHOWCASE_WALLPAPERS.len() as i32 + sc_cols - 1) / sc_cols;
+    let tog_h = px(28.0);
 
-    let presets = studio::curated_themes();
-    let th_cols = if w >= px(680.0) { 5 } else if w >= px(460.0) { 3 } else { 2 };
-    let th_gap = px(6.0);
+    // Responsive vertical sizing: fill the Look & Style viewport cleanly (116-124 / 102-112 / 116-128 lpx)
+    // with zero dead void on 1080p/4K and zero accidental overflow across 100%-200% scales.
+    let (tile_h, th_card_h, sc_h, sec_gap, lbl_gap) = if side_by_side && th_rows == 1 && sc_rows == 1 {
+        let avail_lpx = (clip.h as f32) / s;
+        let fixed_lpx = ((lh13 * 2 + tog_h + lh12) as f32 / s) + 16.0;
+        if avail_lpx >= 575.0 {
+            (px(124.0), px(112.0), px(128.0), px(28.0), px(10.0))
+        } else if avail_lpx >= 544.0 {
+            (px(122.0), px(110.0), px(126.0), px(25.0), px(9.0))
+        } else {
+            let t = ((avail_lpx - 420.0) / (544.0 - 420.0)).clamp(0.0, 1.0);
+            let sg_lpx = 14.0 + 11.0 * t;
+            let lg_lpx = 6.0 + 3.0 * t;
+            let budget = (avail_lpx - fixed_lpx - 2.0 * sg_lpx - 3.0 * lg_lpx).max(264.0);
+            let k = (budget / 358.0).min(1.0);
+            (
+                px((122.0 * k).max(88.0)),
+                px((110.0 * k).max(82.0)),
+                px((126.0 * k).max(94.0)),
+                px(sg_lpx),
+                px(lg_lpx),
+            )
+        }
+    } else {
+        (px(108.0), px(98.0), px(110.0), px(20.0), px(8.0))
+    };
+
+    // ---- Row 1: Appearance (Dark / Light) + Style Preset (Classic / Modern) -------------
+    let col_gap = px(18.0);
+    let tile_gap = px(10.0);
+    let group_w = if side_by_side { (w - col_gap) / 2 } else { w };
+    let tile_w = (group_w - tile_gap) / 2;
+
+    let app_lbl = lang::tr(loc, MsgKey::Appearance);
+    let style_lbl = if loc == "uk" { "Стиль робочого столу" } else { "Style Preset" };
+    draw_text_clipped(surf, text, app_lbl, x, y, 13.5, s, FontRole::UiBold, pal.heading, cl);
+    let style_x = if side_by_side { x + group_w + col_gap } else { x };
+    let style_y = if side_by_side {
+        y
+    } else {
+        y + lh13 + lbl_gap + tile_h + px(16.0)
+    };
+    draw_text_clipped(surf, text, style_lbl, style_x, style_y, 13.5, s, FontRole::UiBold, pal.heading, cl);
+
+    let app_row_y = y + lh13 + lbl_gap;
+    for (i, (m, lbl, is_light)) in [
+        ("dark", lang::tr(loc, MsgKey::Dark), false),
+        ("light", lang::tr(loc, MsgKey::Light), true),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let r = Rect::new(x + (i as i32) * (tile_w + tile_gap), app_row_y, tile_w, tile_h);
+        let act = HitAction::LookMode((*m).to_string());
+        let checked = st.light == *is_light;
+        draw_mode_tile(surf, text, r, *is_light, lbl, checked, st.hovered.as_ref() == Some(&act), pal, s, cl);
+        push_hit(st, r, clip, act, true);
+    }
+
+    let style_row_y = style_y + lh13 + lbl_gap;
+    let cur_style = st.current_style_preset_id();
+    for (i, (id, lbl, is_modern)) in [
+        ("classic", if loc == "uk" { "Класичний" } else { "Classic" }, false),
+        ("modern", if loc == "uk" { "Сучасний" } else { "Modern" }, true),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let r = Rect::new(style_x + (i as i32) * (tile_w + tile_gap), style_row_y, tile_w, tile_h);
+        let act = HitAction::LookStylePreset((*id).to_string());
+        let checked = cur_style == *id;
+        draw_style_preset_tile(surf, text, r, *is_modern, lbl, checked, st.hovered.as_ref() == Some(&act), pal, s, cl);
+        push_hit(st, r, clip, act, true);
+    }
+    y = style_row_y + tile_h + sec_gap;
+
+    // ---- Row 2: Signature Themes (5 curated cards + quiet Settings link) ---------------
+    let th_title = if loc == "uk" { "Фірмові теми" } else { "Signature Themes" };
+    draw_text_clipped(surf, text, th_title, x, y, 13.5, s, FontRole::UiBold, pal.heading, cl);
+    let more_lbl = if loc == "uk" {
+        "Більше тем і акцентів у Налаштуваннях \u{2192}"
+    } else {
+        "More themes & accent colours in Settings \u{2192}"
+    };
+    let mw = text.measure_width(more_lbl, 11.5, s, FontRole::UiRegular);
+    let mx = x + w - mw;
+    if mx > x + text.measure_width(th_title, 13.5, s, FontRole::UiBold) + px(16.0) {
+        let my = y + (lh13 - lh12) / 2;
+        draw_text_clipped(surf, text, more_lbl, mx, my, 11.5, s, FontRole::UiRegular, pal.link, cl);
+        if st.hovered == Some(HitAction::LookOpenSettings) {
+            fill_rect_clipped(surf, Rect::new(mx, my + lh12 - px(1.0), mw, px(1.0).max(1)), pal.link, cl);
+        }
+        push_hit(
+            st,
+            Rect::new(mx - px(4.0), y - px(2.0), mw + px(8.0), lh13 + px(6.0)),
+            clip,
+            HitAction::LookOpenSettings,
+            true,
+        );
+    }
+    y += lh13 + lbl_gap;
+
+    let th_gap = px(10.0);
     let th_card_w = (w - th_gap * (th_cols - 1)) / th_cols;
-    let th_card_h = px(56.0);
-    let th_rows = (presets.len() as i32 + th_cols - 1) / th_cols;
-    for (idx, preset) in presets.iter().enumerate() {
+    for (idx, preset) in sig_themes.iter().enumerate() {
         let row = (idx as i32) / th_cols;
         let col = (idx as i32) % th_cols;
         let r = Rect::new(
@@ -4567,154 +4136,76 @@ fn render_page_look(
         );
         let act = HitAction::PickThemePreset(preset.id.to_string());
         let active = st.active_preset_id.as_deref() == Some(preset.id);
-        draw_theme_preset_card(
+        draw_theme_preset_card(surf, text, r, preset, active, st.hovered.as_ref() == Some(&act), pal, s, cl);
+        push_hit(st, r, clip, act, true);
+    }
+    y += th_rows * (th_card_h + th_gap) - th_gap + sec_gap;
+
+    // ---- Row 3: Wallpaper (5 curated 4K Showcase cards + clean Off / Live toggle) ------
+    let wp_heading = if loc == "en" { "Wallpaper" } else { lang::tr(loc, MsgKey::Background) };
+    let tog_seg_w = px(56.0);
+    let tog_gap = px(6.0);
+    let live_on = st.current_live_wallpaper_id() != "off";
+    let heading_y = y + (tog_h - lh13) / 2;
+    draw_text_clipped(surf, text, wp_heading, x, heading_y, 13.5, s, FontRole::UiBold, pal.heading, cl);
+
+    let off_r = Rect::new(x + w - tog_seg_w * 2 - tog_gap, y, tog_seg_w, tog_h);
+    let live_r = Rect::new(x + w - tog_seg_w, y, tog_seg_w, tog_h);
+    let off_lbl = if loc == "uk" { "Вимк" } else { "Off" };
+    let live_lbl = if loc == "uk" { "Живі" } else { "Live" };
+    draw_seg_button(surf, text, off_r, off_lbl, !live_on, true, st.hovered == Some(HitAction::LookLiveToggle(false)), pal, s, cl);
+    push_hit(st, off_r, clip, HitAction::LookLiveToggle(false), true);
+    draw_seg_button(surf, text, live_r, live_lbl, live_on, true, st.hovered == Some(HitAction::LookLiveToggle(true)), pal, s, cl);
+    push_hit(st, live_r, clip, HitAction::LookLiveToggle(true), true);
+    y += tog_h + lbl_gap;
+
+    let sc_gap = px(10.0);
+    let sc_w = (w - sc_gap * (sc_cols - 1)) / sc_cols;
+    let cur_sc = st.current_showcase_wallpaper_id();
+    for (idx, spec) in studio::SHOWCASE_WALLPAPERS.iter().enumerate() {
+        let row = (idx as i32) / sc_cols;
+        let col = (idx as i32) % sc_cols;
+        let r = Rect::new(
+            x + col * (sc_w + sc_gap),
+            y + row * (sc_h + sc_gap),
+            sc_w,
+            sc_h,
+        );
+        let (wp_path, is_live) = match spec.kind {
+            ShowcaseWallpaperKind::StaticAsset(stem) => {
+                let p = st
+                    .wp_list
+                    .iter()
+                    .find(|w| w.id == stem)
+                    .map(|w| w.path.clone())
+                    .or_else(|| studio::resolve_wallpaper(stem));
+                (p, false)
+            }
+            ShowcaseWallpaperKind::LiveScene { .. } => (None, true),
+        };
+        let act = HitAction::PickShowcaseWallpaper(spec.id.to_string());
+        let checked = cur_sc == Some(spec.id);
+        draw_showcase_card(
             surf,
             text,
+            &mut st.wp_cache,
             r,
-            preset,
-            active,
+            spec.id,
+            wp_path.as_deref(),
+            spec.short_title,
+            spec.badge_rgb,
+            is_live,
+            checked,
             st.hovered.as_ref() == Some(&act),
             pal,
             s,
-            Some(clip),
+            cl,
         );
         push_hit(st, r, clip, act, true);
     }
-    y += th_rows * (th_card_h + th_gap) - th_gap + px(8.0);
+    y += sc_rows * (sc_h + sc_gap) - sc_gap + px(10.0);
 
-    // 1. Layout & Style: four independent, live-applying rows (same order and wording as
-    //    Desktop Personalize). Each row writes only its own key, so any mix works.
-    let ls_heading = if loc == "en" {
-        "Layout & Style"
-    } else {
-        lang::tr(loc, MsgKey::LayoutAndStyle)
-    };
-    let hw = draw_text_clipped(
-        surf,
-        text,
-        ls_heading,
-        x,
-        y,
-        14.0,
-        s,
-        FontRole::UiBold,
-        pal.heading,
-        Some(clip),
-    );
-    let ls_hint = text.elide_right(
-        "(each choice applies at once and changes nothing else)",
-        (w - hw - px(10.0)).max(px(80.0)),
-        11.5,
-        s,
-        FontRole::UiRegular,
-    );
-    draw_text_clipped(
-        surf,
-        text,
-        &ls_hint,
-        x + hw + px(8.0),
-        y + (lh14 - lh12) / 2,
-        11.5,
-        s,
-        FontRole::UiRegular,
-        pal.text_dim,
-        Some(clip),
-    );
-    y += lh14 + px(6.0);
-
-    let cur_align = st.current_taskbar_alignment();
-    let cur_cr = st.current_corner_radius();
-    let cur_ui_style = st.current_ui_style_id();
-    let cur_sm = st.current_startmenu_layout();
-    let rows: [Vec<(HitAction, &str, bool)>; 4] = [
-        studio::TASKBAR_ALIGNMENTS
-            .iter()
-            .map(|(id, t)| (HitAction::LookTaskbarAlign((*id).to_string()), *t, cur_align == *id))
-            .collect(),
-        studio::CORNER_RADII
-            .iter()
-            .map(|c| (HitAction::LookCorner(c.value), c.title, cur_cr == c.value))
-            .collect(),
-        studio::UI_STYLES
-            .iter()
-            .map(|u| (HitAction::LookUiStyle(u.id.to_string()), u.title, cur_ui_style == u.id))
-            .collect(),
-        studio::START_MENU_LAYOUTS
-            .iter()
-            .map(|(id, t)| (HitAction::LookStartMenu((*id).to_string()), *t, cur_sm == *id))
-            .collect(),
-    ];
-    let (_, _, lh_lbl) = text.line_metrics(12.0, s, FontRole::UiBold);
-    let lbl_col = LAYOUT_ROW_TITLES
-        .iter()
-        .map(|t| text.measure_width(t, 12.0, s, FontRole::UiBold))
-        .max()
-        .unwrap_or(0)
-        + px(16.0);
-    let seg_h = px(30.0);
-    let seg_gap = px(6.0);
-    let row_widths: Vec<Vec<i32>> = rows
-        .iter()
-        .map(|items| {
-            items
-                .iter()
-                .map(|(_, t, _)| (text.measure_width(t, 11.5, s, FontRole::UiBold) + px(24.0)).max(px(72.0)))
-                .collect()
-        })
-        .collect();
-    // Label column beside the buttons when every row fits on one line there; else each label on
-    // its own line above full-width buttons (which still wrap rather than clip if need be).
-    let side_labels = row_widths
-        .iter()
-        .all(|ws| ws.iter().sum::<i32>() + seg_gap * (ws.len() as i32 - 1) <= w - lbl_col);
-    for ((title, items), widths) in LAYOUT_ROW_TITLES.iter().zip(rows).zip(row_widths) {
-        let (bx, avail) = if side_labels {
-            draw_text_clipped(
-                surf,
-                text,
-                title,
-                x,
-                y + (seg_h - lh_lbl) / 2,
-                12.0,
-                s,
-                FontRole::UiBold,
-                pal.text,
-                Some(clip),
-            );
-            (x + lbl_col, w - lbl_col)
-        } else {
-            draw_text_clipped(surf, text, title, x, y, 12.0, s, FontRole::UiBold, pal.text, Some(clip));
-            y += lh_lbl + px(4.0);
-            (x, w)
-        };
-        let flow = flow_rows(&widths, avail, seg_gap);
-        let nrows = flow.iter().map(|(_, r)| *r).max().unwrap_or(0) + 1;
-        for (((act, lbl, active), bw), (dx, row)) in items.into_iter().zip(widths).zip(flow) {
-            let r = Rect::new(bx + dx, y + row * (seg_h + seg_gap), bw.min(avail), seg_h);
-            draw_seg_button(
-                surf,
-                text,
-                r,
-                lbl,
-                active,
-                true,
-                st.hovered.as_ref() == Some(&act),
-                pal,
-                s,
-                Some(clip),
-            );
-            if let Some(hr) = r.intersect(clip) {
-                st.hits.push(HitRegion {
-                    rect: hr,
-                    action: act,
-                    cursor: CursorKind::Pointer,
-                    enabled: true,
-                });
-            }
-        }
-        y += nrows * (seg_h + seg_gap) - seg_gap + px(4.0);
-    }
-
+    // ---- Constant 1-line status slot ---------------------------------------------------
     if let Some((ref ntxt, ref nkind)) = st.look_note {
         let col = match nkind.as_str() {
             "good" => pal.good,
@@ -4722,389 +4213,42 @@ fn render_page_look(
             _ => pal.text_dim,
         };
         let el = text.elide_right(ntxt, w, 11.5, s, FontRole::UiRegular);
-        draw_text_clipped(surf, text, &el, x, y, 11.5, s, FontRole::UiRegular, col, Some(clip));
-    }
-    // Always reserve a constant 1-line slot so setting/clearing look_note never shifts
-    // controls below it under the cursor.
-    y += lh12 + px(4.0);
-
-    // 3. Appearance (left) + Accent colour (right; below Appearance when the card is narrow)
-    let tile_w = px(124.0).min((w - px(24.0)) / 4).max(px(96.0)).min((w - px(8.0)) / 2);
-    let tile_h = px(78.0);
-    let sw_sz = px(28.0);
-    let sw_gap = px(4.0);
-    let grid8_w = 8 * sw_sz + 7 * sw_gap;
-    let acc_beside = tile_w * 2 + px(24.0) + grid8_w <= w;
-    let app_lbl = lang::tr(loc, MsgKey::Appearance);
-    let acc_lbl = if loc == "en" { "Accent colour" } else { lang::tr(loc, MsgKey::AccentColor) };
-    draw_text_clipped(surf, text, app_lbl, x, y, 14.0, s, FontRole::UiBold, pal.heading, Some(clip));
-    let (acc_x, acc_y) = if acc_beside {
-        let ax = x + tile_w * 2 + px(24.0);
-        draw_text_clipped(surf, text, acc_lbl, ax, y, 14.0, s, FontRole::UiBold, pal.heading, Some(clip));
-        (ax, y + lh14 + px(5.0))
-    } else {
-        let hy = y + lh14 + px(5.0) + tile_h + px(8.0);
-        draw_text_clipped(surf, text, acc_lbl, x, hy, 14.0, s, FontRole::UiBold, pal.heading, Some(clip));
-        (x, hy + lh14 + px(5.0))
-    };
-    let acc_w = x + w - acc_x;
-    let acc_cols = ((acc_w + sw_gap) / (sw_sz + sw_gap)).clamp(1, 8);
-    let acc_rows = (studio::ACCENTS.len() as i32 + acc_cols - 1) / acc_cols;
-    y += lh14 + px(5.0);
-
-    for (i, (m, lbl, is_light)) in [
-        ("dark", lang::tr(loc, MsgKey::Dark), false),
-        ("light", lang::tr(loc, MsgKey::Light), true),
-    ]
-    .iter()
-    .enumerate()
-    {
-        let r = Rect::new(x + (i as i32) * (tile_w + px(8.0)), y, tile_w, tile_h);
-        let act = HitAction::LookMode((*m).to_string());
-        let checked = st.light == *is_light;
-        draw_mode_tile(
-            surf,
-            text,
-            r,
-            *is_light,
-            lbl,
-            checked,
-            st.hovered.as_ref() == Some(&act),
-            pal,
-            s,
-            Some(clip),
-        );
-        if let Some(hr) = r.intersect(clip) {
-            st.hits.push(HitRegion {
-                rect: hr,
-                action: act,
-                cursor: CursorKind::Pointer,
-                enabled: true,
-            });
-        }
-    }
-
-    let cur_acc = st.current_accent_hex();
-    for (i, &col_hex) in studio::ACCENTS.iter().enumerate() {
-        let row = i as i32 / acc_cols;
-        let col = i as i32 % acc_cols;
-        let r = Rect::new(
-            acc_x + col * (sw_sz + sw_gap),
-            acc_y + row * (sw_sz + sw_gap),
-            sw_sz,
-            sw_sz,
-        );
-        let act = HitAction::LookAccent(col_hex.to_string());
-        draw_swatch(
-            surf,
-            r,
-            col_hex,
-            cur_acc == col_hex,
-            st.hovered.as_ref() == Some(&act),
-            pal,
-            s,
-            Some(clip),
-        );
-        if let Some(hr) = r.intersect(clip) {
-            st.hits.push(HitRegion {
-                rect: hr,
-                action: act,
-                cursor: CursorKind::Pointer,
-                enabled: true,
-            });
-        }
-    }
-    let surf_cb_r = Rect::new(acc_x, acc_y + acc_rows * (sw_sz + sw_gap) + px(4.0), acc_w, px(24.0));
-    draw_toggle_row(
-        surf,
-        text,
-        surf_cb_r,
-        "Accent colour on taskbar and title bars",
-        st.chosen_accent_surfaces,
-        true,
-        st.hovered == Some(HitAction::LookAccentSurfaces),
-        pal,
-        s,
-        Some(clip),
-    );
-    if let Some(hr) = surf_cb_r.intersect(clip) {
-        st.hits.push(HitRegion {
-            rect: hr,
-            action: HitAction::LookAccentSurfaces,
-            cursor: CursorKind::Pointer,
-            enabled: true,
-        });
-    }
-    y = (y + tile_h).max(surf_cb_r.bottom()) + px(8.0);
-
-    // 4. Icon & folder style
-    let cur_fi = st.current_folder_id().to_string();
-    let ft_h = px(44.0);
-    draw_text_clipped(
-        surf,
-        text,
-        if loc == "en" { "Icon & folder style" } else { lang::tr(loc, MsgKey::DesktopAndIcons) },
-        x,
-        y,
-        14.0,
-        s,
-        FontRole::UiBold,
-        pal.heading,
-        Some(clip),
-    );
-    y += lh14 + px(5.0);
-    let folder_widths: Vec<i32> = studio::FOLDER_STYLES
-        .iter()
-        .map(|spec| {
-            let tw = text.measure_width(spec.title, 11.0, s, FontRole::UiBold);
-            (px(42.0) + tw + px(16.0)).max(px(116.0)).min(w)
-        })
-        .collect();
-    let folder_flow = flow_rows(&folder_widths, w, px(8.0));
-    let folder_rows = folder_flow.iter().map(|(_, r)| *r).max().unwrap_or(0) + 1;
-    for (idx, spec) in studio::FOLDER_STYLES.iter().enumerate() {
-        let (dx, row) = folder_flow[idx];
-        let r = Rect::new(x + dx, y + row * (ft_h + px(8.0)), folder_widths[idx], ft_h);
-        let act = HitAction::LookFolder(spec.id.to_string());
-        draw_folder_style_tile(
-            surf,
-            text,
-            r,
-            spec.id,
-            spec.title,
-            cur_fi == spec.id,
-            st.hovered.as_ref() == Some(&act),
-            pal,
-            s,
-            Some(clip),
-        );
-        if let Some(hr) = r.intersect(clip) {
-            st.hits.push(HitRegion {
-                rect: hr,
-                action: act,
-                cursor: CursorKind::Pointer,
-                enabled: true,
-            });
-        }
-    }
-    y += folder_rows * (ft_h + px(8.0)) - px(8.0) + px(8.0);
-
-    // 5. Wallpaper & Live Wallpaper (Off + all 12 shipped live scenes)
-    let cur_lw = st.current_live_wallpaper_id();
-    let lw_h = px(28.0);
-    let mut lw_specs = Vec::new();
-    let mut total_lw_w = 0;
-    for spec in studio::LIVE_WALLPAPERS {
-        let bw = text.measure_width(spec.title, 11.5, s, FontRole::UiBold) + px(22.0);
-        lw_specs.push((spec.id, spec.title, bw));
-        total_lw_w += bw;
-    }
-    if lw_specs.len() > 1 {
-        total_lw_w += px(6.0) * (lw_specs.len() as i32 - 1);
-    }
-    let lw_lbl_buf = format!("{}:", lang::tr(loc, MsgKey::LiveWallpaper));
-    let lw_lbl = lw_lbl_buf.as_str();
-    let lw_lbl_w = text.measure_width(lw_lbl, 12.0, s, FontRole::UiBold);
-    let inline_lw = w >= px(150.0) + lw_lbl_w + total_lw_w + px(20.0);
-
-    draw_text_clipped(
-        surf,
-        text,
-        if loc == "en" { "Wallpaper" } else { lang::tr(loc, MsgKey::Background) },
-        x,
-        y + (lw_h - lh14) / 2,
-        14.0,
-        s,
-        FontRole::UiBold,
-        pal.heading,
-        Some(clip),
-    );
-    if inline_lw {
-        let mut lwx = x + w - total_lw_w;
-        draw_text_clipped(
-            surf,
-            text,
-            lw_lbl,
-            lwx - lw_lbl_w - px(8.0),
-            y + (lw_h - lh12) / 2,
-            12.0,
-            s,
-            FontRole::UiBold,
-            pal.text_dim,
-            Some(clip),
-        );
-        for (lwid, lwtitle, bw) in lw_specs {
-            let r = Rect::new(lwx, y, bw, lw_h);
-            let act = HitAction::LookLiveWallpaper(lwid.to_string());
-            draw_seg_button(
-                surf,
-                text,
-                r,
-                lwtitle,
-                cur_lw == lwid,
-                true,
-                st.hovered.as_ref() == Some(&act),
-                pal,
-                s,
-                Some(clip),
-            );
-            if let Some(hr) = r.intersect(clip) {
-                st.hits.push(HitRegion {
-                    rect: hr,
-                    action: act,
-                    cursor: CursorKind::Pointer,
-                    enabled: true,
-                });
-            }
-            lwx += bw + px(6.0);
-        }
-        y += lw_h + px(6.0);
-    } else {
-        // Narrow: "Live Wallpaper:" under the heading, then the buttons, wrapping as needed so
-        // none of them is cut off at the right edge.
-        y += lh14 + px(5.0);
-        let lbl_inline = lw_lbl_w + px(8.0) + total_lw_w <= w;
-        draw_text_clipped(
-            surf,
-            text,
-            lw_lbl,
-            x,
-            y + (lw_h - lh12) / 2,
-            12.0,
-            s,
-            FontRole::UiBold,
-            pal.text_dim,
-            Some(clip),
-        );
-        let (bx, bw_avail) = if lbl_inline {
-            (x + lw_lbl_w + px(8.0), w - lw_lbl_w - px(8.0))
-        } else {
-            y += lw_h + px(4.0);
-            (x, w)
-        };
-        let widths: Vec<i32> = lw_specs.iter().map(|(_, _, bw)| *bw).collect();
-        let flow = flow_rows(&widths, bw_avail, px(6.0));
-        let rows = flow.iter().map(|(_, r)| *r).max().unwrap_or(0) + 1;
-        for ((lwid, lwtitle, bw), (dx, row)) in lw_specs.into_iter().zip(flow) {
-            let r = Rect::new(bx + dx, y + row * (lw_h + px(6.0)), bw, lw_h);
-            let act = HitAction::LookLiveWallpaper(lwid.to_string());
-            draw_seg_button(
-                surf,
-                text,
-                r,
-                lwtitle,
-                cur_lw == lwid,
-                true,
-                st.hovered.as_ref() == Some(&act),
-                pal,
-                s,
-                Some(clip),
-            );
-            if let Some(hr) = r.intersect(clip) {
-                st.hits.push(HitRegion {
-                    rect: hr,
-                    action: act,
-                    cursor: CursorKind::Pointer,
-                    enabled: true,
-                });
-            }
-        }
-        y += rows * (lw_h + px(6.0)) + px(2.0);
-    }
-
-    // 4K Live Wallpaper quick-toggle showcase pills
-    {
-        let sc_lbl = "4K Showcase:";
-        let sc_lbl_w = text.measure_width(sc_lbl, 11.5, s, FontRole::UiBold);
-        let sc_h = px(25.0);
-        let sc_avail = w - sc_lbl_w - px(8.0);
-        let sc_widths: Vec<i32> = studio::SHOWCASE_WALLPAPERS
-            .iter()
-            .map(|spec| measure_showcase_pill_w(text, spec.short_title, s).min(w))
-            .collect();
-        let total_sc_w: i32 = sc_widths.iter().sum::<i32>() + px(6.0) * (sc_widths.len().saturating_sub(1) as i32);
-        let (sc_bx, sc_avail_w) = if total_sc_w <= sc_avail {
-            draw_text_clipped(
-                surf,
-                text,
-                sc_lbl,
-                x,
-                y + (sc_h - lh12) / 2,
-                11.5,
-                s,
-                FontRole::UiBold,
-                pal.text_dim,
-                Some(clip),
-            );
-            (x + sc_lbl_w + px(8.0), sc_avail)
-        } else {
-            draw_text_clipped(surf, text, sc_lbl, x, y, 11.5, s, FontRole::UiBold, pal.text_dim, Some(clip));
-            y += lh12 + px(4.0);
-            (x, w)
-        };
-        let used_h = render_showcase_wallpaper_row(st, surf, text, pal, sc_bx, y, sc_avail_w, sc_h, clip);
-        y += used_h + px(6.0);
-    }
-
-    if !st.wp_list.is_empty() {
-        let wp_gap = px(8.0);
-        let count = st.wp_list.len().max(1) as i32;
-        let wp_w = ((w - (count - 1) * wp_gap) / count).clamp(px(108.0), px(158.0)).min(w);
-        let wp_h = px(80.0);
-        let cur_wp = st.current_wallpaper_id().to_string();
-        let wps = st.wp_list.clone();
-        // Wrap onto a second row on a narrow card instead of running past the right edge.
-        let flow = flow_rows(&vec![wp_w; wps.len()], w, wp_gap);
-        let rows = flow.iter().map(|(_, r)| *r).max().unwrap_or(0) + 1;
-        for (i, wp) in wps.iter().enumerate() {
-            let (dx, row) = flow[i];
-            let r = Rect::new(x + dx, y + row * (wp_h + wp_gap), wp_w, wp_h);
-            let act = HitAction::LookWallpaper(wp.id.clone());
-            draw_wallpaper_card(
-                surf,
-                text,
-                &mut st.wp_cache,
-                r,
-                &wp.path,
-                &wp.title,
-                cur_wp == wp.id,
-                st.hovered.as_ref() == Some(&act),
-                pal,
-                s,
-                Some(clip),
-            );
-            if let Some(hr) = r.intersect(clip) {
-                st.hits.push(HitRegion {
-                    rect: hr,
-                    action: act,
-                    cursor: CursorKind::Pointer,
-                    enabled: true,
-                });
-            }
-        }
-        y += rows * (wp_h + wp_gap) - wp_gap + px(10.0);
-    }
-
-    if let Some(ref ls) = st.look_state {
+        draw_text_clipped(surf, text, &el, x, y, 11.5, s, FontRole::UiRegular, col, cl);
+    } else if let Some(ref ls) = st.look_state {
         if !ls.available || ls.error.is_some() {
-            let msg = format!(
-                "{} The look stays as it is; you can change it later in NFUA Studio.",
-                ls.error.as_deref().unwrap_or("NFUA Studio did not answer.")
-            );
-            for line in wrap_lines(text, &msg, 11.5, s, FontRole::UiRegular, w) {
-                draw_text_clipped(surf, text, &line, x, y, 11.5, s, FontRole::UiRegular, pal.text_dim, Some(clip));
-                y += lh12;
-            }
-            y += px(6.0);
+            let msg = ls.error.as_deref().unwrap_or("NFUA Studio did not answer.");
+            let el = text.elide_right(msg, w, 11.5, s, FontRole::UiRegular);
+            draw_text_clipped(surf, text, &el, x, y, 11.5, s, FontRole::UiRegular, pal.text_dim, cl);
         }
     }
-
-    y
+    y + lh12 + px(6.0)
 }
 
 // ---------------------------------------------------------------------------
-// Page 3: Apps & Updates
+// Page 3: You're Ready / Apps (Apple-minimal: 2 calm cards, zero scrollbar)
 // ---------------------------------------------------------------------------
+const FEATURED_BROWSERS: [(&str, &str, &str); 3] = [
+    ("chrome", "Fast, familiar browser", "Швидкий звичний браузер"),
+    ("firefox", "Private, open-source", "Приватний і відкритий"),
+    ("brave", "Built-in ad blocker", "Вбудований блокувальник"),
+];
+
+fn featured_browser_rows(st: &WizardState) -> Vec<(starter::BrowserRow, &'static str, &'static str)> {
+    let defaults = starter::default_browsers();
+    let loaded = st.starter_state.as_ref().map(|s| s.browsers.as_slice()).unwrap_or(&[]);
+    FEATURED_BROWSERS
+        .iter()
+        .filter_map(|&(id, sub_en, sub_uk)| {
+            let row = loaded
+                .iter()
+                .find(|b| b.id == id)
+                .or_else(|| defaults.iter().find(|b| b.id == id))
+                .cloned()?;
+            Some((row, sub_en, sub_uk))
+        })
+        .collect()
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_page_extras(
     st: &mut WizardState,
@@ -5118,855 +4262,369 @@ fn render_page_extras(
 ) -> i32 {
     let s = st.scale;
     let px = |v: f32| (v * s).round() as i32;
+    let pxf = |v: f32| v * s;
     let bw_1 = px(1.0).max(1);
+    let cl = Some(clip);
+    let pad = px(18.0);
     let mut y = start_y;
 
-    let (_, _, lh14) = text.line_metrics(14.0, s, FontRole::UiBold);
+    let (_, _, lh13) = text.line_metrics(13.5, s, FontRole::UiBold);
     let (_, _, lh12) = text.line_metrics(12.0, s, FontRole::UiRegular);
     let (_, _, lh11) = text.line_metrics(11.0, s, FontRole::UiRegular);
     let loc_owned = st.active_locale.clone();
     let loc = loc_owned.as_str();
 
-    // NFUA OS System Update card (read-only check started once online)
-    y = render_update_card(st, surf, text, pal, x, y, w, clip);
-
-    // Offline banner if offline
-    if st.net_state.as_ref().and_then(|n| n.online) == Some(false) {
-        let msg = "Offline \u{2014} Connect to Wi-Fi. An internet connection is needed to download and install components.";
-        let lines = wrap_lines(text, msg, 12.0, s, FontRole::UiRegular, w - px(24.0));
-        let bh = px(18.0) + (lines.len() as i32) * lh12 + px(34.0);
-        let br = Rect::new(x, y, w, bh);
-        draw_modern_card(surf, br, Some(pal.panel), Some((pal.warn, bw_1)), pal, s, Some(clip));
-        let mut by = br.y + px(10.0);
-        for l in &lines {
-            draw_text_clipped(surf, text, l, br.x + px(12.0), by, 12.0, s, FontRole::UiRegular, pal.warn, Some(clip));
-            by += lh12;
-        }
-        by += px(6.0);
-        let wbtn = Rect::new(br.x + px(12.0), by, px(134.0), px(28.0));
-        draw_button(
-            surf,
-            text,
-            wbtn,
-            i18n::tr_locale(loc, "Connect to Wi-Fi"),
-            false,
-            true,
-            st.hovered == Some(HitAction::ExOpenWifi),
-            pal,
-            s,
-            Some(clip),
-        );
-        if let Some(hr) = wbtn.intersect(clip) {
-            st.hits.push(HitRegion {
-                rect: hr,
-                action: HitAction::ExOpenWifi,
-                cursor: CursorKind::Pointer,
-                enabled: true,
-            });
-        }
-        let nbtn = Rect::new(wbtn.right() + px(8.0), by, px(140.0), px(28.0));
-        draw_button(
-            surf,
-            text,
-            nbtn,
-            i18n::tr_locale(loc, "Network Settings..."),
-            false,
-            true,
-            st.hovered == Some(HitAction::ExOpenNetSettings),
-            pal,
-            s,
-            Some(clip),
-        );
-        if let Some(hr) = nbtn.intersect(clip) {
-            st.hits.push(HitRegion {
-                rect: hr,
-                action: HitAction::ExOpenNetSettings,
-                cursor: CursorKind::Pointer,
-                enabled: true,
-            });
-        }
-        y = br.bottom() + px(10.0);
-    }
-
-    // Compact "Included in NFUA OS" flagship highlight card
+    // ---- Card A: Optional Web Browser ----------------------------------------------------
     {
-        let inc_msg = "NFUA Studio, Backup & Restore, Audio Center, Overlay Panel (Alt+Z), High & Maximum Performance Power Options, Taskbar Calendar & NFUA Security are already built in.";
-        let inc_lines = wrap_lines(text, inc_msg, 11.0, s, FontRole::UiRegular, w - px(28.0));
-        let inc_h = px(32.0) + (inc_lines.len() as i32) * lh11 + px(10.0);
-        let inc_r = Rect::new(x, y, w, inc_h);
-        draw_modern_card(surf, inc_r, Some(pal.tok.accent_soft), Some((pal.accent, bw_1)), pal, s, Some(clip));
+        let browsers = featured_browser_rows(st);
+        let ready_browser = browsers.iter().find(|(b, _, _)| b.installed).map(|(b, _, _)| b);
+        let bcard_h = px(50.0);
+        let toggle_h = px(24.0);
+        let card_a_h = px(12.0) + lh13 + px(10.0) + bcard_h + px(10.0) + toggle_h + px(12.0);
+        let card_a = Rect::new(x, y, w, card_a_h);
+        draw_calm_card(surf, card_a, pxf(12.0), pal.panel, Some((pal.panel_line, 1.0)), cl);
+
+        let a_title = step3_tr(loc, "Optional Web Browser", "Веббраузер (за бажанням)");
         draw_text_clipped(
             surf,
             text,
-            i18n::tr_locale(loc, "Built-in Pure-Rust NFUA OS Tools"),
-            inc_r.x + px(14.0),
-            inc_r.y + px(9.0),
-            12.5,
-            s,
-            FontRole::UiBold,
-            pal.heading,
-            Some(clip),
-        );
-        draw_badge(
-            surf,
-            text,
-            inc_r.right() - px(12.0),
-            inc_r.y + px(17.0),
-            "Ready now",
-            pal.accent,
-            pal.accent_fg,
-            None,
-            true,
-            s,
-            Some(clip),
-        );
-        let mut iy = inc_r.y + px(30.0);
-        for l in &inc_lines {
-            draw_text_clipped(surf, text, l, inc_r.x + px(14.0), iy, 11.0, s, FontRole::UiRegular, pal.text_dim, Some(clip));
-            iy += lh11;
-        }
-        y = inc_r.bottom() + px(10.0);
-    }
-
-    let ex_avail = st
-        .extras_state
-        .as_ref()
-        .map(|e| e.available && e.error.is_none())
-        .unwrap_or(false);
-
-    if !st.ready_extras {
-        draw_text_clipped(
-            surf,
-            text,
-            i18n::tr_locale(loc, "Asking NFUA Store what is available..."),
-            x,
-            y,
-            12.0,
-            s,
-            FontRole::UiRegular,
-            pal.text_dim,
-            Some(clip),
-        );
-        y += lh12 + px(10.0);
-    } else if !ex_avail {
-        let err = st
-            .extras_state
-            .as_ref()
-            .and_then(|e| e.error.as_deref())
-            .unwrap_or("NFUA Store did not answer.");
-        let msg = format!("{err} Nothing to add here now; NFUA Store can add components later.");
-        for l in wrap_lines(text, &msg, 12.0, s, FontRole::UiRegular, w) {
-            draw_text_clipped(surf, text, &l, x, y, 12.0, s, FontRole::UiRegular, pal.text_dim, Some(clip));
-            y += lh12;
-        }
-        y += px(10.0);
-    } else {
-        let st_cat = st.starter_state.clone().unwrap_or_default();
-        let ex_cat = st.extras_state.clone().unwrap_or_default();
-
-        // 1. Quick Starter Packs
-        if !st_cat.packs.is_empty() {
-            let pw = draw_text_clipped(
-                surf,
-                text,
-                i18n::tr_locale(loc, "Quick Starter Packs"),
-                x,
-                y,
-                14.0,
-                s,
-                FontRole::UiBold,
-                pal.heading,
-                Some(clip),
-            );
-            draw_text_clipped(
-                surf,
-                text,
-                i18n::tr_locale(loc, "(1-click select \u{2014} adjust any app below)"),
-                x + pw + px(8.0),
-                y + (lh14 - lh11) / 2,
-                11.0,
-                s,
-                FontRole::UiRegular,
-                pal.text_dim,
-                Some(clip),
-            );
-            y += lh14 + px(6.0);
-
-            let gap = px(10.0);
-            let card_w = (w - gap) / 2;
-            let card_h = px(90.0);
-            for (i, pack) in st_cat.packs.iter().enumerate() {
-                let r = Rect::new(x + (i as i32) * (card_w + gap), y, card_w, card_h);
-                let active = st.is_pack_active(&pack.id);
-                let bg = if active { pal.tok.accent_soft } else { pal.panel };
-                let bcol = if active { pal.accent } else { pal.panel_line };
-                let bw = if active { px(2.0).max(2) } else { bw_1 };
-                draw_modern_card(surf, r, Some(bg), Some((bcol, bw)), pal, s, Some(clip));
-                draw_text_clipped(
-                    surf,
-                    text,
-                    &pack.title,
-                    r.x + px(14.0),
-                    r.y + px(10.0),
-                    13.5,
-                    s,
-                    FontRole::UiBold,
-                    pal.heading,
-                    Some(clip),
-                );
-                let sub_lines = wrap_lines(
-                    text,
-                    &pack.subtitle,
-                    11.0,
-                    s,
-                    FontRole::UiRegular,
-                    r.w - px(28.0),
-                );
-                let mut sy = r.y + px(30.0);
-                for sl in sub_lines.iter().take(2) {
-                    draw_text_clipped(
-                        surf,
-                        text,
-                        sl,
-                        r.x + px(14.0),
-                        sy,
-                        11.0,
-                        s,
-                        FontRole::UiRegular,
-                        pal.text_dim,
-                        Some(clip),
-                    );
-                    sy += lh11;
-                }
-                let act = HitAction::ExTogglePack(pack.id.clone());
-                let btn_lbl = if active { "Selected \u{2713}" } else { "Select pack" };
-                let btn_w = text.measure_width(btn_lbl, 11.5, s, FontRole::UiBold) + px(26.0);
-                let br = Rect::new(r.x + px(14.0), r.bottom() - px(35.0), btn_w, px(26.0));
-                draw_seg_button(
-                    surf,
-                    text,
-                    br,
-                    btn_lbl,
-                    active,
-                    true,
-                    st.hovered.as_ref() == Some(&act),
-                    pal,
-                    s,
-                    Some(clip),
-                );
-                if let Some(hr) = br.intersect(clip) {
-                    st.hits.push(HitRegion {
-                        rect: hr,
-                        action: act,
-                        cursor: CursorKind::Pointer,
-                        enabled: true,
-                    });
-                }
-            }
-            y += card_h + px(10.0);
-        }
-
-        // 2. Web browser picker
-        if !st_cat.browsers.is_empty() {
-            draw_text_clipped(
-                surf,
-                text,
-                i18n::tr_locale(loc, "Web browser"),
-                x,
-                y,
-                14.0,
-                s,
-                FontRole::UiBold,
-                pal.heading,
-                Some(clip),
-            );
-            y += lh14 + px(6.0);
-
-            let rows_n = st_cat.browsers.len().div_ceil(3) as i32;
-            let btn_h = px(28.0);
-            let bgap = px(6.0);
-            let card_h = px(20.0) + rows_n * (btn_h + bgap) + px(28.0) + lh12 + px(8.0);
-            let bcard = Rect::new(x, y, w, card_h);
-            draw_modern_card(surf, bcard, Some(pal.panel), Some((pal.panel_line, bw_1)), pal, s, Some(clip));
-            let col_w = (bcard.w - px(28.0) - 2 * bgap) / 3;
-            for (idx, b) in st_cat.browsers.iter().enumerate() {
-                let r_i = (idx / 3) as i32;
-                let c_i = (idx % 3) as i32;
-                let br = Rect::new(
-                    bcard.x + px(14.0) + c_i * (col_w + bgap),
-                    bcard.y + px(12.0) + r_i * (btn_h + bgap),
-                    col_w,
-                    btn_h,
-                );
-                let txt = if b.installed {
-                    format!("{} (installed)", b.title)
-                } else {
-                    b.title.clone()
-                };
-                let act = HitAction::ExPickBrowser(b.id.clone());
-                let checked = st.chosen_browser.as_deref() == Some(b.id.as_str());
-                draw_seg_button(
-                    surf,
-                    text,
-                    br,
-                    &txt,
-                    checked,
-                    true,
-                    st.hovered.as_ref() == Some(&act),
-                    pal,
-                    s,
-                    Some(clip),
-                );
-                if let Some(hr) = br.intersect(clip) {
-                    st.hits.push(HitRegion {
-                        rect: hr,
-                        action: act,
-                        cursor: CursorKind::Pointer,
-                        enabled: true,
-                    });
-                }
-            }
-            let dp_y = bcard.y + px(12.0) + rows_n * (btn_h + bgap) + px(4.0);
-            let dp_r = Rect::new(bcard.x + px(14.0), dp_y, bcard.w - px(28.0), px(24.0));
-            let dp_en = st.chosen_browser.is_some();
-            draw_toggle_row(
-                surf,
-                text,
-                dp_r,
-                "Set chosen browser as default and pin to taskbar",
-                st.browser_default_pin,
-                dp_en,
-                st.hovered == Some(HitAction::ExBrowserDefaultPin),
-                pal,
-                s,
-                Some(clip),
-            );
-            if let Some(hr) = dp_r.intersect(clip) {
-                st.hits.push(HitRegion {
-                    rect: hr,
-                    action: HitAction::ExBrowserDefaultPin,
-                    cursor: if dp_en { CursorKind::Pointer } else { CursorKind::Arrow },
-                    enabled: dp_en,
-                });
-            }
-            let bnote = match &st.chosen_browser {
-                None => "Optional \u{2014} pick a browser to install or set as default.".to_string(),
-                Some(bid) => {
-                    let b = st_cat.browsers.iter().find(|x| &x.id == bid);
-                    let title = b.map(|x| x.title.as_str()).unwrap_or(bid.as_str());
-                    let inst = b.map(|x| x.installed).unwrap_or(false);
-                    if inst {
-                        if st.browser_default_pin {
-                            format!("{title} is installed \u{2014} will be set as default and pinned on Finish.")
-                        } else {
-                            format!("{title} is already installed.")
-                        }
-                    } else if st.browser_default_pin {
-                        format!("{title} will open in NFUA Store on Finish (set default & pin from Start after install).")
-                    } else {
-                        format!("{title} will open in NFUA Store on Finish.")
-                    }
-                }
-            };
-            let bnote_el = text.elide_right(&bnote, bcard.w - px(28.0), 11.5, s, FontRole::UiRegular);
-            draw_text_clipped(
-                surf,
-                text,
-                &bnote_el,
-                bcard.x + px(14.0),
-                dp_r.bottom() + px(4.0),
-                11.5,
-                s,
-                FontRole::UiRegular,
-                pal.text_dim,
-                Some(clip),
-            );
-            y = bcard.bottom() + px(10.0);
-        }
-
-        // 3. Curated Categories
-        let voice_comp = ex_cat.components.iter().find(|c| c.id == "voice").cloned();
-        let mut used_comp_ids = HashSet::new();
-        for cat in &st_cat.categories {
-            draw_text_clipped(surf, text, &cat.title, x, y, 14.0, s, FontRole::UiBold, pal.heading, Some(clip));
-            y += lh14 + px(6.0);
-
-            for it in cat.items.iter().filter(|i| i.prominent) {
-                let h = render_app_card(st, surf, text, pal, Rect::new(x, y, w, px(56.0)), it, clip);
-                y += h + px(8.0);
-            }
-
-            let mut grid_cards: Vec<Result<&starter::AppItem, &extras::ExtraComponent>> = cat
-                .items
-                .iter()
-                .filter(|i| !i.prominent)
-                .map(Ok)
-                .collect();
-            if cat.id == "work" {
-                if let Some(ref vc) = voice_comp {
-                    used_comp_ids.insert("voice".to_string());
-                    grid_cards.push(Err(vc));
-                }
-            }
-            let gap = px(8.0);
-            let col_w = (w - gap) / 2;
-            let row_card_h = px(58.0);
-            for chunk in grid_cards.chunks(2) {
-                for (ci, item) in chunk.iter().enumerate() {
-                    let r = Rect::new(x + (ci as i32) * (col_w + gap), y, col_w, row_card_h);
-                    match item {
-                        Ok(app_it) => {
-                            render_app_card(st, surf, text, pal, r, app_it, clip);
-                        }
-                        Err(comp) => {
-                            render_extra_card(
-                                st,
-                                surf,
-                                text,
-                                pal,
-                                r,
-                                &comp.id,
-                                &comp.name,
-                                &comp.detail,
-                                &comp.state,
-                                Some("NFUA tool"),
-                                clip,
-                            );
-                        }
-                    }
-                }
-                y += row_card_h + gap;
-            }
-            y += px(6.0);
-        }
-
-        // 4. Bundles & remaining single components
-        if !ex_cat.bundles.is_empty() {
-            draw_text_clipped(surf, text, i18n::tr_locale(loc, "Ready-made sets"), x, y, 14.0, s, FontRole::UiBold, pal.heading, Some(clip));
-            y += lh14 + px(6.0);
-            for b in &ex_cat.bundles {
-                let parts: Vec<String> = b
-                    .parts
-                    .iter()
-                    .map(|p| {
-                        if let Some(rest) = p.strip_prefix("apt:") {
-                            rest.to_string()
-                        } else {
-                            ex_cat
-                                .components
-                                .iter()
-                                .find(|c| c.id == *p)
-                                .map(|c| c.name.clone())
-                                .unwrap_or_else(|| p.clone())
-                        }
-                    })
-                    .collect();
-                let r = Rect::new(x, y, w, px(54.0));
-                render_extra_card(st, surf, text, pal, r, &b.id, &b.name, &parts.join(", "), "", None, clip);
-                y += r.h + px(8.0);
-            }
-            y += px(4.0);
-        }
-
-        let rem_comps: Vec<&extras::ExtraComponent> = ex_cat
-            .components
-            .iter()
-            .filter(|c| !used_comp_ids.contains(&c.id))
-            .collect();
-        if !rem_comps.is_empty() {
-            draw_text_clipped(surf, text, i18n::tr_locale(loc, "Single components"), x, y, 14.0, s, FontRole::UiBold, pal.heading, Some(clip));
-            y += lh14 + px(6.0);
-            for c in rem_comps {
-                let r = Rect::new(x, y, w, px(54.0));
-                render_extra_card(st, surf, text, pal, r, &c.id, &c.name, &c.detail, &c.state, None, clip);
-                y += r.h + px(8.0);
-            }
-        }
-
-        draw_text_clipped(
-            surf,
-            text,
-            i18n::tr_locale(loc, "NFUA Store opens after Finish with your picks and confirms before installing."),
-            x,
-            y + px(2.0),
-            11.5,
-            s,
-            FontRole::UiRegular,
-            pal.text_dim,
-            Some(clip),
-        );
-        y += lh12 + px(10.0);
-    }
-
-    // Photos and videos import card (when nfua-import is installed)
-    if st.import_available {
-        let bh = px(66.0) + if st.import_note.is_some() { lh11 + px(4.0) } else { 0 };
-        let r = Rect::new(x, y, w, bh);
-        draw_modern_card(surf, r, Some(pal.panel), Some((pal.panel_line, bw_1)), pal, s, Some(clip));
-        draw_text_clipped(
-            surf,
-            text,
-            i18n::tr_locale(loc, "Photos and videos"),
-            r.x + px(14.0),
-            r.y + px(10.0),
+            a_title,
+            card_a.x + pad,
+            card_a.y + px(12.0),
             13.5,
             s,
             FontRole::UiBold,
             pal.heading,
-            Some(clip),
+            cl,
         );
-        let imp_sub = text.elide_right(
-            "Copy new photos and videos from a phone, camera or card into Pictures & Videos.",
-            (r.w - px(214.0)).max(px(120.0)),
-            11.0,
-            s,
-            FontRole::UiRegular,
-        );
-        draw_text_clipped(
-            surf,
-            text,
-            &imp_sub,
-            r.x + px(14.0),
-            r.y + px(31.0),
-            11.0,
-            s,
-            FontRole::UiRegular,
-            pal.text_dim,
-            Some(clip),
-        );
-        if let Some(ref note) = st.import_note {
+        if let Some(inst_b) = ready_browser {
+            let ready_word = step3_tr(loc, "Ready", "Готово");
+            let badge_lbl = format!("{} \u{b7} {ready_word}", inst_b.title);
+            draw_badge(
+                surf,
+                text,
+                card_a.right() - pad,
+                card_a.y + px(12.0) + lh13 / 2,
+                &badge_lbl,
+                pal.pill_bg,
+                pal.good,
+                Some(pal.panel_line),
+                true,
+                s,
+                cl,
+            );
+        } else {
+            let opt_lbl = step3_tr(loc, "Optional", "За бажанням");
+            let ow = text.measure_width(opt_lbl, 11.0, s, FontRole::UiRegular);
             draw_text_clipped(
                 surf,
                 text,
-                note,
-                r.x + px(14.0),
-                r.y + px(47.0),
+                opt_lbl,
+                card_a.right() - pad - ow,
+                card_a.y + px(12.0) + (lh13 - lh11) / 2,
                 11.0,
                 s,
                 FontRole::UiRegular,
                 pal.text_dim,
-                Some(clip),
+                cl,
             );
         }
-        let btn_w = px(184.0);
-        let br = Rect::new(r.right() - btn_w - px(14.0), r.y + (r.h - px(30.0)) / 2, btn_w, px(30.0));
-        draw_button(
-            surf,
-            text,
-            br,
-            i18n::tr_locale(loc, "Import photos & videos..."),
-            false,
-            true,
-            st.hovered == Some(HitAction::ExOpenImport),
-            pal,
-            s,
-            Some(clip),
-        );
-        if let Some(hr) = br.intersect(clip) {
-            st.hits.push(HitRegion {
-                rect: hr,
-                action: HitAction::ExOpenImport,
-                cursor: CursorKind::Pointer,
-                enabled: true,
-            });
-        }
-        y = r.bottom() + px(8.0);
-    }
 
-    y
-}
+        let row_x = card_a.x + pad;
+        let row_w = (card_a.w - 2 * pad).max(px(180.0));
+        let row_y = card_a.y + px(12.0) + lh13 + px(10.0);
+        let gap = px(10.0);
+        let avail_w = (row_w - 2 * gap).max(3);
+        let col_edges = [
+            (0, avail_w / 3),
+            (avail_w / 3 + gap, (avail_w * 2) / 3 + gap),
+            ((avail_w * 2) / 3 + 2 * gap, row_w),
+        ];
 
-/// The live "NFUA OS System Update" card at the top of the Apps & Updates page.
-#[allow(clippy::too_many_arguments)]
-fn render_update_card(
-    st: &mut WizardState,
-    surf: &mut ShmSurface,
-    text: &mut TextEngine,
-    pal: &Palette,
-    x: i32,
-    y: i32,
-    w: i32,
-    clip: Rect,
-) -> i32 {
-    let s = st.scale;
-    let px = |v: f32| (v * s).round() as i32;
-    let bw_1 = px(1.0).max(1);
-    let cl = Some(clip);
-    let pad = px(14.0);
-    let (_, _, lh13) = text.line_metrics(13.0, s, FontRole::UiBold);
-    let (_, _, lh12) = text.line_metrics(12.0, s, FontRole::UiRegular);
-    let (_, _, lh11) = text.line_metrics(11.0, s, FontRole::UiRegular);
-    let chk = st.upd_check.clone().unwrap_or(UpdateCheck::Checking);
-    let title = "NFUA OS System Update";
-    match chk {
-        UpdateCheck::Available { ref items, size } => {
-            let card_h = px(10.0) + lh13 + px(6.0) + lh12 + px(4.0) + (items.len() as i32) * lh11 + px(10.0) + px(26.0) + px(12.0);
-            let cr = Rect::new(x, y, w, card_h);
-            draw_modern_card(surf, cr, Some(pal.tok.accent_soft), Some((pal.accent, px(2.0).max(2))), pal, s, cl);
-            draw_text_clipped(surf, text, title, cr.x + pad, cr.y + px(10.0), 13.0, s, FontRole::UiBold, pal.heading, cl);
-            draw_badge(surf, text, cr.right() - pad, cr.y + px(10.0) + lh13 / 2, &os_update::format_size(size), pal.accent, pal.accent_fg, None, true, s, cl);
-            let mut ly = cr.y + px(10.0) + lh13 + px(6.0);
-            let headline_col = nfua_common_rs::theme::ensure_visible_on_bg(pal.accent, pal.tok.accent_soft, 4.5);
-            draw_text_clipped(surf, text, &chk.headline(), cr.x + pad, ly, 12.0, s, FontRole::UiBold, headline_col, cl);
-            ly += lh12 + px(4.0);
-            for it in items {
-                let line = format!("{}: {} \u{2192} {}", it.package, it.installed, it.latest);
-                draw_text_clipped(surf, text, &line, cr.x + pad, ly, 11.0, s, FontRole::UiRegular, pal.text_dim, cl);
-                ly += lh11;
-            }
-            ly += px(10.0);
-            let lbl = "Update NFUA OS to the latest build on Finish (recommended)";
-            let tr = Rect::new(cr.x + pad, ly, px(48.0) + text.measure_width(lbl, 12.0, s, FontRole::UiRegular), px(26.0));
-            draw_toggle_row(surf, text, tr, lbl, st.upd_enabled, true, st.hovered == Some(HitAction::UpdToggle), pal, s, cl);
-            push_hit(st, tr, clip, HitAction::UpdToggle, true);
-            cr.bottom() + px(10.0)
-        }
-        UpdateCheck::UpToDate { .. } => {
-            let card_h = px(10.0) + lh13 + px(12.0);
-            let cr = Rect::new(x, y, w, card_h);
-            draw_modern_card(surf, cr, Some(pal.panel), Some((pal.good, bw_1)), pal, s, cl);
-            draw_text_clipped(surf, text, title, cr.x + pad, cr.y + px(10.0), 13.0, s, FontRole::UiBold, pal.heading, cl);
-            draw_badge(surf, text, cr.right() - pad, cr.y + px(10.0) + lh13 / 2, &format!("\u{2713} {}", chk.headline()), pal.good, nfua_common_rs::theme::contrast_ink(pal.good), None, true, s, cl);
-            cr.bottom() + px(10.0)
-        }
-        other => {
-            let card_h = px(10.0) + lh13 + px(4.0) + lh12 + px(12.0);
-            let cr = Rect::new(x, y, w, card_h);
-            draw_modern_card(surf, cr, Some(pal.panel), Some((pal.panel_line, bw_1)), pal, s, cl);
-            draw_text_clipped(surf, text, title, cr.x + pad, cr.y + px(10.0), 13.0, s, FontRole::UiBold, pal.heading, cl);
-            draw_text_clipped(surf, text, &other.headline(), cr.x + pad, cr.y + px(10.0) + lh13 + px(4.0), 12.0, s, FontRole::UiRegular, pal.text_dim, cl);
-            cr.bottom() + px(10.0)
-        }
-    }
-}
+        for ((b, sub_en, sub_uk), (x0, x1)) in browsers.iter().zip(col_edges.iter()) {
+            let br = Rect::new(row_x + *x0, row_y, (*x1 - *x0).max(px(40.0)), bcard_h);
+            let checked = st.chosen_browser.as_deref() == Some(b.id.as_str());
+            let act = HitAction::ExPickBrowser(b.id.clone());
+            let hov = st.hovered.as_ref() == Some(&act);
+            let bg = if checked {
+                pal.tok.accent_soft
+            } else if hov {
+                pal.tok.hover
+            } else {
+                pal.field
+            };
+            let border = if checked {
+                (pal.ring, (1.5 * s).max(1.5))
+            } else if hov {
+                (pal.tok.border_strong, 1.0)
+            } else {
+                (pal.panel_line, 1.0)
+            };
+            draw_calm_card(surf, br, pxf(10.0), bg, Some(border), cl);
 
-#[allow(clippy::too_many_arguments)]
-fn render_app_card(
-    st: &mut WizardState,
-    surf: &mut ShmSurface,
-    text: &mut TextEngine,
-    pal: &Palette,
-    r: Rect,
-    item: &starter::AppItem,
-    clip: Rect,
-) -> i32 {
-    let s = st.scale;
-    let px = |v: f32| (v * s).round() as i32;
-    let bw_1 = px(1.0).max(1);
-    let checked = item.installed || st.checked_apps.contains(&item.id);
-    let act = HitAction::ExToggleApp(item.id.clone());
-    let hov = !item.installed && st.hovered.as_ref() == Some(&act);
-    let bg = if checked && !item.installed {
-        pal.tok.accent_soft
-    } else if hov {
-        pal.tok.hover
-    } else {
-        pal.panel
-    };
-    let bcol = if (item.prominent && !item.installed) || (checked && !item.installed) {
-        pal.accent
-    } else if hov {
-        pal.tok.border_strong
-    } else {
-        pal.panel_line
-    };
-    draw_modern_card(surf, r, Some(bg), Some((bcol, bw_1)), pal, s, Some(clip));
-    let badge_w = if item.installed {
-        draw_badge(
-            surf,
-            text,
-            r.right() - px(12.0),
-            r.y + px(19.0),
-            "Installed",
-            pal.pill_bg,
-            pal.good,
-            Some(pal.pill_border),
-            true,
-            s,
-            Some(clip),
-        )
-    } else if item.prominent {
-        draw_badge(
-            surf,
-            text,
-            r.right() - px(12.0),
-            r.y + px(19.0),
-            "Recommended",
-            pal.accent,
-            pal.accent_fg,
-            None,
-            true,
-            s,
-            Some(clip),
-        )
-    } else {
-        draw_badge(
-            surf,
-            text,
-            r.right() - px(12.0),
-            r.y + px(19.0),
-            &item.source,
-            pal.pill_bg,
-            pal.text_dim,
-            Some(pal.pill_border),
-            false,
-            s,
-            Some(clip),
-        )
-    };
-
-    let cb_r = Rect::new(
-        r.x + px(12.0),
-        r.y + px(8.0),
-        (r.w - px(28.0) - badge_w).max(px(60.0)),
-        px(22.0),
-    );
-    draw_checkbox(
-        surf,
-        text,
-        cb_r,
-        &item.title,
-        checked,
-        !item.installed,
-        hov,
-        pal,
-        s,
-        Some(clip),
-    );
-    if !item.installed {
-        if let Some(hr) = r.intersect(clip) {
-            st.hits.push(HitRegion {
-                rect: hr,
-                action: act,
-                cursor: CursorKind::Pointer,
-                enabled: true,
-            });
-        }
-    }
-
-    let sub = text.elide_right(&item.summary, r.w - px(44.0), 10.5, s, FontRole::UiRegular);
-    draw_text_clipped(
-        surf,
-        text,
-        &sub,
-        r.x + px(34.0),
-        r.y + px(32.0),
-        10.5,
-        s,
-        FontRole::UiRegular,
-        pal.text_dim,
-        Some(clip),
-    );
-    r.h
-}
-
-#[allow(clippy::too_many_arguments)]
-fn render_extra_card(
-    st: &mut WizardState,
-    surf: &mut ShmSurface,
-    text: &mut TextEngine,
-    pal: &Palette,
-    r: Rect,
-    eid: &str,
-    title: &str,
-    subtitle: &str,
-    state: &str,
-    badge: Option<&str>,
-    clip: Rect,
-) {
-    let s = st.scale;
-    let px = |v: f32| (v * s).round() as i32;
-    let bw_1 = px(1.0).max(1);
-    let enabled = state != "installed" && state != "not available";
-    let checked = state == "installed" || st.checked_extras.contains(eid);
-    let act = HitAction::ExToggleExtra(eid.to_string());
-    let hov = enabled && st.hovered.as_ref() == Some(&act);
-    let bg = if checked && enabled {
-        pal.tok.accent_soft
-    } else if hov {
-        pal.tok.hover
-    } else {
-        pal.panel
-    };
-    let bcol = if checked && enabled {
-        pal.accent
-    } else if hov {
-        pal.tok.border_strong
-    } else {
-        pal.panel_line
-    };
-    draw_modern_card(surf, r, Some(bg), Some((bcol, bw_1)), pal, s, Some(clip));
-    let lbl = if state == "installed" {
-        format!("{title} (installed)")
-    } else if state == "not available" {
-        format!("{title} (not available: {})", if subtitle.is_empty() { "not now" } else { subtitle })
-    } else {
-        title.to_string()
-    };
-    let bw = if enabled {
-        if let Some(b) = badge {
-            draw_badge(
+            let (status_txt, status_col) = if b.installed {
+                (format!("\u{2713} {}", step3_tr(loc, "Ready", "Готово")), pal.good)
+            } else if checked {
+                ("\u{2713}".to_string(), pal.accent)
+            } else {
+                (String::new(), pal.text_dim)
+            };
+            let status_w = if status_txt.is_empty() {
+                0
+            } else {
+                let sw = text.measure_width(&status_txt, 10.5, s, FontRole::UiBold);
+                draw_text_clipped(
+                    surf,
+                    text,
+                    &status_txt,
+                    br.right() - px(10.0) - sw,
+                    br.y + px(10.0),
+                    10.5,
+                    s,
+                    FontRole::UiBold,
+                    status_col,
+                    cl,
+                );
+                sw + px(6.0)
+            };
+            let title_max_w = (br.w - px(22.0) - status_w).max(px(40.0));
+            let title_el = text.elide_right(&b.title, title_max_w, 12.5, s, FontRole::UiBold);
+            draw_text_clipped(
                 surf,
                 text,
-                r.right() - px(12.0),
-                r.y + px(19.0),
-                b,
-                pal.pill_bg,
-                pal.text_dim,
-                Some(pal.pill_border),
-                false,
+                &title_el,
+                br.x + px(11.0),
+                br.y + px(9.0),
+                12.5,
                 s,
-                Some(clip),
-            )
-        } else {
-            0
+                FontRole::UiBold,
+                pal.heading,
+                cl,
+            );
+            let sub_raw = if b.installed {
+                step3_tr(loc, "Installed", "Встановлено")
+            } else {
+                step3_tr(loc, sub_en, sub_uk)
+            };
+            let sub_el = text.elide_right(sub_raw, (br.w - px(22.0)).max(px(40.0)), 11.0, s, FontRole::UiRegular);
+            draw_text_clipped(
+                surf,
+                text,
+                &sub_el,
+                br.x + px(11.0),
+                br.y + px(30.0),
+                11.0,
+                s,
+                FontRole::UiRegular,
+                pal.text_dim,
+                cl,
+            );
+            push_hit(st, br, clip, act, true);
         }
-    } else {
-        0
-    };
-    let cb_r = Rect::new(
-        r.x + px(12.0),
-        r.y + px(8.0),
-        (r.w - px(28.0) - bw).max(px(60.0)),
-        px(22.0),
-    );
-    draw_checkbox(
-        surf,
-        text,
-        cb_r,
-        &lbl,
-        checked,
-        enabled,
-        hov,
-        pal,
-        s,
-        Some(clip),
-    );
-    if enabled {
-        if let Some(hr) = r.intersect(clip) {
-            st.hits.push(HitRegion {
-                rect: hr,
-                action: act,
-                cursor: CursorKind::Pointer,
-                enabled: true,
-            });
-        }
+
+        let dp_y = row_y + bcard_h + px(10.0);
+        let dp_en = st.chosen_browser.is_some();
+        let dp_lbl = step3_tr(
+            loc,
+            "Set as default browser and pin to taskbar",
+            "Зробити типовим і закріпити на панелі",
+        );
+        let dp_w = (px(48.0) + text.measure_width(dp_lbl, 12.0, s, FontRole::UiRegular)).min(row_w);
+        let dp_r = Rect::new(row_x, dp_y, dp_w, toggle_h);
+        draw_toggle_row(
+            surf,
+            text,
+            dp_r,
+            dp_lbl,
+            st.browser_default_pin,
+            dp_en,
+            st.hovered == Some(HitAction::ExBrowserDefaultPin),
+            pal,
+            s,
+            cl,
+        );
+        push_hit(st, dp_r, clip, HitAction::ExBrowserDefaultPin, dp_en);
+
+        y = card_a.bottom() + px(8.0);
     }
-    if !subtitle.is_empty() && state != "not available" {
-        let sub = text.elide_right(subtitle, r.w - px(44.0), 10.5, s, FontRole::UiRegular);
+
+    // ---- Card B: Get Apps in NFUA Store --------------------------------------------------
+    {
+        let btn_lbl = step3_tr(loc, "Open NFUA Store", "Відкрити NFUA Store");
+        let btn_w = (text.measure_width(btn_lbl, 12.0, s, FontRole::UiBold) + px(30.0))
+            .max(px(148.0))
+            .min((w - 2 * pad) / 2);
+        let btn_h = px(32.0);
+        let sub_raw = step3_tr(
+            loc,
+            "Steam, Discord, OBS, VLC, and more \u{2014} install anytime in one click",
+            "Steam, Discord, OBS, VLC та інші \u{2014} встановлюйте в один клік будь-коли",
+        );
+        let text_avail_w = (w - 2 * pad - btn_w - px(18.0)).max(px(160.0));
+        let sub_lines = wrap_lines(text, sub_raw, 12.0, s, FontRole::UiRegular, text_avail_w);
+        let sub_h = (sub_lines.len().max(1) as i32) * lh12;
+        let top_block_h = (lh13 + px(5.0) + sub_h).max(btn_h);
+        let toggle_h = px(24.0);
+        let note_h = if st.store_note.is_some() { lh11 + px(5.0) } else { 0 };
+        let card_b_h = px(12.0) + top_block_h + px(10.0) + toggle_h + note_h + px(12.0);
+        let card_b = Rect::new(x, y, w, card_b_h);
+        draw_calm_card(surf, card_b, pxf(12.0), pal.panel, Some((pal.panel_line, 1.0)), cl);
+
+        let b_title = step3_tr(loc, "Get Apps in NFUA Store", "Програми в NFUA Store");
         draw_text_clipped(
             surf,
             text,
-            &sub,
-            r.x + px(34.0),
-            r.y + px(32.0),
-            10.5,
+            b_title,
+            card_b.x + pad,
+            card_b.y + px(12.0),
+            13.5,
             s,
-            FontRole::UiRegular,
-            pal.text_dim,
-            Some(clip),
+            FontRole::UiBold,
+            pal.heading,
+            cl,
         );
+        let mut sy = card_b.y + px(12.0) + lh13 + px(5.0);
+        for line in &sub_lines {
+            draw_text_clipped(
+                surf,
+                text,
+                line,
+                card_b.x + pad,
+                sy,
+                12.0,
+                s,
+                FontRole::UiRegular,
+                pal.text_dim,
+                cl,
+            );
+            sy += lh12;
+        }
+
+        let btn_r = Rect::new(
+            card_b.right() - pad - btn_w,
+            card_b.y + px(12.0) + (top_block_h - btn_h) / 2,
+            btn_w,
+            btn_h,
+        );
+        draw_button(
+            surf,
+            text,
+            btn_r,
+            btn_lbl,
+            true,
+            true,
+            st.hovered == Some(HitAction::ExOpenStore),
+            pal,
+            s,
+            cl,
+        );
+        push_hit(st, btn_r, clip, HitAction::ExOpenStore, true);
+
+        let tog_y = card_b.y + px(12.0) + top_block_h + px(10.0);
+        let tog_lbl = step3_tr(
+            loc,
+            "Open NFUA Store after Finish",
+            "Відкрити NFUA Store після завершення",
+        );
+        let tog_w = (px(48.0) + text.measure_width(tog_lbl, 12.0, s, FontRole::UiRegular))
+            .min(card_b.w - 2 * pad);
+        let tog_r = Rect::new(card_b.x + pad, tog_y, tog_w, toggle_h);
+        draw_toggle_row(
+            surf,
+            text,
+            tog_r,
+            tog_lbl,
+            st.open_store_on_finish,
+            true,
+            st.hovered == Some(HitAction::ExToggleStoreOnFinish),
+            pal,
+            s,
+            cl,
+        );
+        push_hit(st, tog_r, clip, HitAction::ExToggleStoreOnFinish, true);
+
+        if let Some((ref ntxt, ref nkind)) = st.store_note {
+            let col = match nkind.as_str() {
+                "good" => pal.good,
+                "warn" => pal.warn,
+                _ => pal.text_dim,
+            };
+            let nel = text.elide_right(ntxt, (card_b.w - 2 * pad).max(px(80.0)), 11.0, s, FontRole::UiRegular);
+            draw_text_clipped(
+                surf,
+                text,
+                &nel,
+                card_b.x + pad,
+                tog_r.bottom() + px(5.0),
+                11.0,
+                s,
+                FontRole::UiRegular,
+                col,
+                cl,
+            );
+        }
+
+        y = card_b.bottom() + px(6.0);
     }
+
+    // ---- Calm single-line status (only when relevant) ------------------------------------
+    if st.net_state.as_ref().and_then(|n| n.online) == Some(false) {
+        let msg = step3_tr(
+            loc,
+            "Offline \u{2014} connect to Wi-Fi to install a browser or apps.",
+            "Офлайн \u{2014} підключіться до Wi-Fi для встановлення браузера чи програм.",
+        );
+        let link_lbl = i18n::tr_locale(loc, "Connect to Wi-Fi");
+        let link_w = text.measure_width(link_lbl, 11.5, s, FontRole::UiRegular);
+        let msg_max_w = (w - link_w - px(20.0)).max(px(140.0));
+        let msg_el = text.elide_right(msg, msg_max_w, 11.5, s, FontRole::UiRegular);
+        let mw = draw_text_clipped(surf, text, &msg_el, x, y, 11.5, s, FontRole::UiRegular, pal.warn, cl);
+        let lx = x + mw + px(10.0);
+        if lx + link_w <= x + w {
+            draw_text_clipped(surf, text, link_lbl, lx, y, 11.5, s, FontRole::UiRegular, pal.link, cl);
+            if st.hovered == Some(HitAction::ExOpenWifi) {
+                fill_rect_clipped(surf, Rect::new(lx, y + lh12, link_w, bw_1), pal.link, cl);
+            }
+            push_hit(st, Rect::new(lx - px(4.0), y - px(2.0), link_w + px(8.0), lh12 + px(4.0)), clip, HitAction::ExOpenWifi, true);
+        }
+        y += lh12 + px(4.0);
+    } else if let Some(ref chk) = st.upd_check {
+        match chk {
+            UpdateCheck::Available { size, .. } => {
+                let sz = os_update::format_size(*size);
+                let lbl = if loc == "uk" {
+                    format!("Доступне оновлення системи ({sz}) \u{2014} встановити після завершення")
+                } else {
+                    format!("System update available ({sz}) \u{2014} install on Finish")
+                };
+                let tr_w = (px(48.0) + text.measure_width(&lbl, 11.5, s, FontRole::UiRegular)).min(w);
+                let tr = Rect::new(x, y, tr_w, px(24.0));
+                draw_toggle_row(
+                    surf,
+                    text,
+                    tr,
+                    &lbl,
+                    st.upd_enabled,
+                    true,
+                    st.hovered == Some(HitAction::UpdToggle),
+                    pal,
+                    s,
+                    cl,
+                );
+                push_hit(st, tr, clip, HitAction::UpdToggle, true);
+                y += px(24.0) + px(4.0);
+            }
+            UpdateCheck::UpToDate { .. } => {
+                let cw = draw_text_clipped(surf, text, "\u{2713}", x, y, 11.5, s, FontRole::UiBold, pal.good, cl);
+                let msg = step3_tr(loc, "NFUA OS is up to date", "NFUA OS оновлено");
+                draw_text_clipped(surf, text, msg, x + cw + px(6.0), y, 11.5, s, FontRole::UiRegular, pal.text_dim, cl);
+                y += lh12 + px(4.0);
+            }
+            UpdateCheck::Checking | UpdateCheck::Offline { .. } | UpdateCheck::NotInstalled => {}
+        }
+    }
+
+    y
 }
 
 // ---------------------------------------------------------------------------
@@ -6093,7 +4751,7 @@ fn render_page_done(
     for (key, name) in [
         ("system", "Display & Power"),
         ("look", "Look & Style"),
-        ("extras", "Apps & Extras"),
+        ("extras", "Apps"),
         ("os_update", "NFUA OS update"),
     ] {
         if key == "os_update" && parts.get(key).is_none() {
@@ -6165,6 +4823,8 @@ fn render_page_done(
                     );
                 } else if let Some(le) = p.get("launched_entry").and_then(|v| v.as_str()) {
                     draw_done_summary_row(surf, text, pal, x, w, s, clip, name, &format!("NFUA Store opened on {le}"), pal.good, &mut y);
+                } else if p.get("open_store").and_then(|v| v.as_bool()) == Some(true) {
+                    draw_done_summary_row(surf, text, pal, x, w, s, clip, name, "NFUA Store opened", pal.good, &mut y);
                 } else {
                     draw_done_summary_row(surf, text, pal, x, w, s, clip, name, "Selected apps are ready", pal.good, &mut y);
                 }
@@ -6370,7 +5030,7 @@ fn render_page_done(
         y = r.bottom() + px(10.0);
     }
 
-    // Explore NFUA OS — Flagship Pure-Rust Quick Launchers
+    // Explore NFUA OS — Built-in Quick Launchers
     y += px(4.0);
     let ew = draw_text_clipped(
         surf,
@@ -6387,7 +5047,7 @@ fn render_page_done(
     draw_text_clipped(
         surf,
         text,
-        i18n::tr_locale(loc, "(flagship Pure-Rust tools ready now)"),
+        step3_tr(loc, "(built-in tools ready now)", "(вбудовані інструменти готові)"),
         x + ew + px(8.0),
         y + (lh14 - lh11) / 2,
         11.0,
@@ -6663,91 +5323,44 @@ fn next_focus(st: &WizardState, back: bool) -> FocusField {
     order[idx].clone()
 }
 
-/// One of the four independent Layout & Style controls.
-#[derive(Debug, Clone, PartialEq)]
-enum LayoutControl {
-    TaskbarAlign(String),
-    Corners(i32),
-    ShellUi(String),
-    StartMenu(String),
-}
-
-/// The four Layout & Style rows, top to bottom (same wording as Desktop Personalize).
-const LAYOUT_ROW_TITLES: [&str; 4] = ["Taskbar alignment", "Corners", "Shell UI style", "Start menu style"];
-
-/// Apply one Layout & Style control live. It records and writes only its own setting (its own
-/// key in its own file), so the other three stay exactly as they are. In read-only mode it only
-/// previews the choice.
-fn apply_layout_control(st: &mut WizardState, ctl: LayoutControl) {
-    let (title, label): (&str, String) = match &ctl {
-        LayoutControl::TaskbarAlign(a) => {
-            let Some(a) = studio::parse_taskbar_alignment(a) else { return };
-            st.chosen_taskbar_alignment = Some(a.to_string());
-            let lbl = studio::TASKBAR_ALIGNMENTS.iter().find(|(id, _)| *id == a).map(|(_, t)| *t);
-            (LAYOUT_ROW_TITLES[0], lbl.unwrap_or(a).to_string())
-        }
-        LayoutControl::Corners(r) => {
-            let Some(spec) = studio::CORNER_RADII.iter().find(|c| c.value == *r) else { return };
-            st.chosen_corner_radius = Some(*r);
-            (LAYOUT_ROW_TITLES[1], spec.title.to_string())
-        }
-        LayoutControl::ShellUi(us) => {
-            let Some(parsed) = UiStyle::from_str_opt(us) else { return };
-            st.chosen_ui_style = Some(parsed.as_str().to_string());
-            let lbl = studio::UI_STYLES.iter().find(|u| u.id == parsed.as_str()).map(|u| u.title);
-            (LAYOUT_ROW_TITLES[2], lbl.unwrap_or(parsed.as_str()).to_string())
-        }
-        LayoutControl::StartMenu(l) => {
-            let Some(l) = studio::parse_startmenu_layout(l) else { return };
-            st.chosen_startmenu_layout = Some(l.to_string());
-            let lbl = studio::START_MENU_LAYOUTS.iter().find(|(id, _)| *id == l).map(|(_, t)| *t);
-            (LAYOUT_ROW_TITLES[3], lbl.unwrap_or(l).to_string())
-        }
+/// Apply a curated desktop style preset ("classic" or "modern") setting balanced defaults.
+/// In read-only mode it only previews the choice.
+fn apply_style_preset(st: &mut WizardState, style_id: &str) {
+    let is_modern = style_id == "modern";
+    let (ui_str, cr, align, sm, label) = if is_modern {
+        ("modern", 12, "center", "modern", "Modern")
+    } else {
+        ("classic", 0, "left", "classic", "Classic")
     };
+    st.chosen_ui_style = Some(ui_str.to_string());
+    st.chosen_corner_radius = Some(cr);
+    st.chosen_taskbar_alignment = Some(align.to_string());
+    st.chosen_startmenu_layout = Some(sm.to_string());
+
     if st.gate_text.is_some() {
         st.look_note = Some((
-            format!("Preview: {title} \u{2192} {label} (nothing written in read-only mode)."),
+            format!("Preview: Style \u{2192} {label} (nothing written in read-only mode)."),
             "dim".into(),
         ));
         return;
     }
-    let res = match &ctl {
-        LayoutControl::TaskbarAlign(_) => {
-            let a = st.chosen_taskbar_alignment.clone().unwrap_or_default();
-            studio::write_taskbar_alignment(&a).map(|()| {
-                if let Some(ref mut ls) = st.look_state {
-                    ls.taskbar_alignment = a;
-                }
-            })
-        }
-        LayoutControl::Corners(r) => studio::write_corner_radius(*r).map(|()| {
-            if let Some(ref mut ls) = st.look_state {
-                ls.corner_radius = *r;
-            }
-        }),
-        LayoutControl::ShellUi(us) => match UiStyle::from_str_opt(us) {
-            Some(parsed) => studio::write_ui_style(parsed).map(|()| {
-                if let Some(ref mut ls) = st.look_state {
-                    ls.ui_style = parsed.as_str().to_string();
-                }
-            }),
-            None => Ok(()),
-        },
-        LayoutControl::StartMenu(_) => {
-            let l = st.chosen_startmenu_layout.clone().unwrap_or_default();
-            studio::write_startmenu_layout(&l).map(|()| {
-                if let Some(ref mut ls) = st.look_state {
-                    ls.startmenu_layout = l;
-                }
-            })
-        }
-    };
+    let ui_enum = if is_modern { UiStyle::Modern } else { UiStyle::Classic };
+    let res = studio::write_ui_style(ui_enum)
+        .and_then(|()| studio::write_corner_radius(cr))
+        .and_then(|()| studio::write_taskbar_alignment(align))
+        .and_then(|()| studio::write_startmenu_layout(sm));
     st.look_note = Some(match res {
         Ok(()) => {
             st.live_changes_written = true;
-            (format!("{title}: {label} \u{2014} applied live."), "good".into())
+            if let Some(ref mut ls) = st.look_state {
+                ls.ui_style = ui_str.to_string();
+                ls.corner_radius = cr;
+                ls.taskbar_alignment = align.to_string();
+                ls.startmenu_layout = sm.to_string();
+            }
+            (format!("Style preset: {label} \u{2014} applied live."), "good".into())
         }
-        Err(e) => (format!("{title}: {}", e.0), "warn".into()),
+        Err(e) => (format!("Style preset: {}", e.0), "warn".into()),
     });
 }
 
@@ -7025,12 +5638,6 @@ fn handle_action(
             let side = (surf.width().max(surf.height())).clamp(640, 1920);
             apply_pick_theme_preset(st, &id, Some(side), Some(tx));
         }
-        HitAction::JumpToStep(idx) => {
-            if !st.busy && idx < STEPS.len() {
-                st.step = idx;
-                st.focus = FocusField::None;
-            }
-        }
         HitAction::PickShowcaseWallpaper(id) => {
             let side = (surf.width().max(surf.height())).clamp(640, 1920);
             apply_pick_showcase_wallpaper(st, &id, Some(side), Some(tx));
@@ -7130,7 +5737,7 @@ fn handle_action(
                 let _ = tx.send(BgMsg::NetRefreshed(network::now(true)));
             });
         }
-        HitAction::NetOpenSettings | HitAction::ExOpenNetSettings => {
+        HitAction::NetOpenSettings => {
             let r = network::open_settings();
             let ok = r.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
             let msg = if ok {
@@ -7144,10 +5751,6 @@ fn handle_action(
             st.net_note = Some((msg, if ok { "dim".into() } else { "warn".into() }));
             st.net_open_last = Some(r);
         }
-        HitAction::LookTaskbarAlign(a) => apply_layout_control(st, LayoutControl::TaskbarAlign(a)),
-        HitAction::LookCorner(r) => apply_layout_control(st, LayoutControl::Corners(r)),
-        HitAction::LookUiStyle(us) => apply_layout_control(st, LayoutControl::ShellUi(us)),
-        HitAction::LookStartMenu(l) => apply_layout_control(st, LayoutControl::StartMenu(l)),
         HitAction::LookMode(m) => {
             st.light = m == "light";
             st.chosen_mode = Some(m);
@@ -7156,50 +5759,30 @@ fn handle_action(
                 st.active_preset_id = None;
             }
         }
-        HitAction::LookAccent(hex) => {
-            st.chosen_accent = Some(hex);
-        }
-        HitAction::LookAccentSurfaces => {
-            st.chosen_accent_surfaces = !st.chosen_accent_surfaces;
-        }
-        HitAction::LookFolder(fid) => {
-            st.chosen_folder_icons = Some(fid);
-        }
-        HitAction::LookLiveWallpaper(lwid) => {
-            if lwid == "off" {
-                st.backdrop_live_scene = None;
-            } else {
-                let col = st.chosen_live_color.clone().unwrap_or_else(|| "default".to_string());
-                st.backdrop_live_scene = Some((lwid.clone(), col));
-                st.backdrop_solid = None;
-            }
-            st.chosen_live_wallpaper = Some(lwid);
-        }
-        HitAction::LookWallpaper(wid) => {
-            if let Some(wp) = st.wp_list.iter().find(|w| w.id == wid) {
-                let path = wp.path.clone();
-                st.chosen_wallpaper = Some(path.clone());
-                st.backdrop_path = Some(path.clone());
-                st.backdrop_live_scene = None;
-                st.backdrop_solid = None;
-                let target_side = (surf.width().max(surf.height())).clamp(640, 1920);
-                if st.wp_cache.get_cached(&path, target_side).is_none() {
-                    let tx = tx.clone();
-                    std::thread::spawn(move || {
-                        if let Some(img) = DecodedImage::decode_file(&path, target_side) {
-                            let _ = tx.send(BgMsg::WallpaperDecoded(path, target_side, img));
-                        }
-                    });
+        HitAction::LookStylePreset(id) => apply_style_preset(st, &id),
+        HitAction::LookLiveToggle(on) => {
+            let side = (surf.width().max(surf.height())).clamp(640, 1920);
+            if on {
+                if st.current_live_wallpaper_id() == "off" {
+                    apply_pick_showcase_wallpaper(st, "aurora-borealis", Some(side), Some(tx));
                 }
+            } else {
+                apply_pick_showcase_wallpaper(st, "crimson-chevron", Some(side), Some(tx));
             }
+        }
+        HitAction::LookOpenSettings => {
+            let r = extras::open_tool("nfua-settings", None, &["appearance"], "Settings");
+            st.look_note = Some(if r.get("ok").and_then(Value::as_bool).unwrap_or(false) {
+                ("Opened Appearance settings.".to_string(), "dim".to_string())
+            } else {
+                let err = r.get("error").and_then(Value::as_str).unwrap_or("Settings did not start.");
+                (err.to_string(), "warn".to_string())
+            });
         }
         HitAction::ExOpenWifi => {
             st.net_user_opened = true;
             st.net_auto_skipped = false;
             st.step = IDX_NET;
-        }
-        HitAction::ExTogglePack(pid) => {
-            st.toggle_pack(&pid);
         }
         HitAction::ExPickBrowser(bid) => {
             if st.chosen_browser.as_deref() == Some(bid.as_str()) {
@@ -7213,28 +5796,27 @@ fn handle_action(
                 st.browser_default_pin = !st.browser_default_pin;
             }
         }
-        HitAction::ExToggleApp(aid) => {
-            if !st.checked_apps.remove(&aid) {
-                st.checked_apps.insert(aid);
-            }
-        }
-        HitAction::ExToggleExtra(eid) => {
-            if !st.checked_extras.remove(&eid) {
-                st.checked_extras.insert(eid);
-            }
-        }
-        HitAction::ExOpenImport => {
-            let r = extras::open_import();
+        HitAction::ExOpenStore => {
+            let r = extras::open_tool("nfua-install", None, &[], "NFUA Store");
             let ok = r.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
-            st.import_note = Some(if ok {
-                "Import photos and videos is open.".to_string()
+            st.store_note = Some(if ok {
+                (
+                    step3_tr(&st.active_locale, "NFUA Store is open.", "NFUA Store відкрито.").to_string(),
+                    "good".into(),
+                )
             } else {
-                r.get("error")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("Import photos and videos did not start.")
-                    .to_string()
+                (
+                    r.get("error")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("NFUA Store did not start.")
+                        .to_string(),
+                    "warn".into(),
+                )
             });
-            st.import_last = Some(r);
+            st.store_last = Some(r);
+        }
+        HitAction::ExToggleStoreOnFinish => {
+            st.open_store_on_finish = !st.open_store_on_finish;
         }
         HitAction::SysPickMaxRate => {
             if let Some((max, _)) = st
@@ -7259,18 +5841,6 @@ fn handle_action(
         }
         HitAction::SysPreset(id) => {
             st.sys_preset = Some(id);
-        }
-        HitAction::SysScroll(n) => {
-            st.sys_scroll = Some(n);
-        }
-        HitAction::SysCursor(n) => {
-            st.sys_cursor = Some(n);
-        }
-        HitAction::SysNumlock => {
-            let now = st
-                .sys_numlock
-                .unwrap_or_else(|| st.sys_state.as_ref().map(|s| s.numlock).unwrap_or(true));
-            st.sys_numlock = Some(!now);
         }
         HitAction::SysTestSound => {
             let Some(sink) = st.sys_sink_now() else {
@@ -7326,15 +5896,6 @@ fn handle_action(
                 )
             });
             st.entry_last = Some(r);
-        }
-        HitAction::SysKeyboardLayouts => {
-            let r = extras::open_tool("nfua-settings", None, &["keyboard-layouts"], "Settings");
-            st.sys_kb_note = Some(if r.get("ok").and_then(Value::as_bool).unwrap_or(false) {
-                ("Opened Keyboard layouts in Settings.".to_string(), "dim".to_string())
-            } else {
-                let err = r.get("error").and_then(Value::as_str).unwrap_or("Settings did not start.");
-                (err.to_string(), "warn".to_string())
-            });
         }
         HitAction::DoneOpenTool(tid) => {
             if let Some(tool) = FLAGSHIP_TOOLS.iter().find(|t| t.id == tid) {
@@ -8523,12 +7084,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn quick_card_title_carries_no_stale_release_number() {
-        assert_eq!(quick_card_title(None, "Themes"), "NFUA OS \u{b7} Themes");
-        assert_eq!(quick_card_title(Some("Obsidian"), "Themes"), "NFUA OS \u{b7} Obsidian");
-        assert_eq!(quick_card_title(None, "Теми"), "NFUA OS \u{b7} Теми");
+    fn no_stale_release_number_in_welcome_ui() {
         let src = include_str!("ui.rs");
         assert!(!src.contains(&format!("{} 5.0", "{OS_NAME}")), "no hard-coded release number");
+        assert!(!src.contains(concat!("Pure", "-", "Rust")), "zero marketing hype");
     }
 
     #[test]
@@ -8616,14 +7175,14 @@ mod tests {
     #[test]
     fn test_hover_follows_controls_that_moved_under_a_still_pointer() {
         let mut st = dummy_wizard(2);
-        st.hits = vec![hit(100, 100, 50, 50, HitAction::LookAccent("#b146c2".into()), true)];
+        st.hits = vec![hit(100, 100, 50, 50, HitAction::PickThemePreset("midnight-neon".into()), true)];
         st.pointer = Some((120, 120));
         st.hovered = None;
         assert_eq!(refresh_hover(&mut st), Some(CursorKind::Pointer));
-        assert_eq!(st.hovered, Some(HitAction::LookAccent("#b146c2".into())));
+        assert_eq!(st.hovered, Some(HitAction::PickThemePreset("midnight-neon".into())));
 
-        // Wheel scroll: the swatch moved away, the pointer did not -> hover is dropped
-        st.hits = vec![hit(100, 400, 50, 50, HitAction::LookAccent("#b146c2".into()), true)];
+        // Wheel scroll: the card moved away, the pointer did not -> hover is dropped
+        st.hits = vec![hit(100, 400, 50, 50, HitAction::PickThemePreset("midnight-neon".into()), true)];
         assert_eq!(refresh_hover(&mut st), Some(CursorKind::Arrow));
         assert_eq!(st.hovered, None);
         assert_eq!(refresh_hover(&mut st), None, "no change -> no extra repaint");
@@ -8951,14 +7510,16 @@ mod tests {
         assert!(flow_rows(&[], 100, 6).is_empty());
     }
 
-    /// Render the Look & Style page on an offscreen surface with real JPEG thumbnails and
-    /// check its geometry: nothing clipped, nothing past the right edge, no overlap.
+    /// Render the calm curated Look & Style page and verify zero overlap, zero clipping, and real JPEG thumbnails.
     fn check_look_layout(sw: u32, sh: u32, s: f32, expect_no_scroll: bool) {
         let Some(mut text) = TextEngine::new(None) else {
             eprintln!("no fonts: layout check skipped");
             return;
         };
-        let (dir, list) = look_fixture(&format!("{sw}x{sh}"));
+        let (dir, mut list) = look_fixture(&format!("{sw}x{sh}"));
+        if let Some(first) = list.first_mut() {
+            first.id = "nfua-crimson-chevron-4k".into();
+        }
         let mut st = dummy_wizard(IDX_LOOK);
         st.scale = s;
         st.step = IDX_LOOK;
@@ -8981,8 +7542,6 @@ mod tests {
         if expect_no_scroll {
             assert_eq!(max_sc, 0, "{sw}x{sh}@{s}: the whole page fits without scrolling");
         }
-        // Scroll through the page; keep each control's largest visible rect in page coordinates
-        // (a control cut by the scroll clip at one offset is whole at another).
         let mut best: Vec<(HitAction, Rect)> = Vec::new();
         let mut sc = 0;
         loop {
@@ -9004,83 +7563,57 @@ mod tests {
         let hits = |f: &dyn Fn(&HitAction) -> bool| -> Vec<Rect> {
             best.iter().filter(|(a, _)| f(a)).map(|(_, r)| *r).collect()
         };
-        let right_edge = clip.right() - px(12.0);
-        // The four Layout & Style rows: Taskbar alignment, Corners, Shell UI style, Start menu style.
-        let rows = [
-            hits(&|a| matches!(a, HitAction::LookTaskbarAlign(_))),
-            hits(&|a| matches!(a, HitAction::LookCorner(_))),
-            hits(&|a| matches!(a, HitAction::LookUiStyle(_))),
-            hits(&|a| matches!(a, HitAction::LookStartMenu(_))),
-        ];
-        assert_eq!(rows.iter().map(Vec::len).collect::<Vec<_>>(), vec![2, 4, 2, 2], "{sw}x{sh}@{s}");
-        for (i, row) in rows.iter().enumerate() {
-            for r in row {
-                assert_eq!(r.h, px(30.0), "{sw}x{sh}@{s}: {} button {r:?} clipped", LAYOUT_ROW_TITLES[i]);
-                assert!(r.x >= clip.x && r.right() <= right_edge, "{sw}x{sh}@{s}: {r:?} past the edge");
-            }
-            if i + 1 < rows.len() {
-                let bottom = row.iter().map(|r| r.bottom()).max().unwrap();
-                let next_top = rows[i + 1].iter().map(|r| r.y).min().unwrap();
-                assert!(bottom < next_top, "{sw}x{sh}@{s}: {} sits above {}", LAYOUT_ROW_TITLES[i], LAYOUT_ROW_TITLES[i + 1]);
-            }
-        }
+        let right_edge = clip.right();
         let modes = hits(&|a| matches!(a, HitAction::LookMode(_)));
-        let layout_bottom = rows[3].iter().map(|r| r.bottom()).max().unwrap();
-        assert!(modes.iter().all(|m| m.y > layout_bottom), "Appearance sits below the four controls");
-        for r in hits(&|a| matches!(a, HitAction::LookMode(_) | HitAction::LookAccent(_) | HitAction::LookFolder(_))) {
-            assert!(r.x >= clip.x && r.right() <= right_edge, "{sw}x{sh}@{s}: {r:?} past the edge");
-        }
-        let live = hits(&|a| matches!(a, HitAction::LookLiveWallpaper(_)));
-        assert_eq!(
-            live.len(),
-            studio::LIVE_WALLPAPERS.len(),
-            "{sw}x{sh}@{s}: Off + all 12 shipped live wallpapers shown"
-        );
-        for r in &live {
-            assert!(r.right() <= right_edge, "{sw}x{sh}@{s}: live wallpaper pill {r:?} past {right_edge}");
-            assert!(r.w > px(30.0) && r.h == px(28.0), "pill not clipped: {r:?}");
-        }
-        let wps = hits(&|a| matches!(a, HitAction::LookWallpaper(_)));
-        assert_eq!(wps.len(), list.len());
-        for r in &wps {
-            assert!(r.right() <= right_edge && r.h == px(80.0), "{sw}x{sh}@{s}: wallpaper card {r:?}");
-        }
-        // No two clickable things on the page overlap.
+        let styles = hits(&|a| matches!(a, HitAction::LookStylePreset(_)));
+        let themes = hits(&|a| matches!(a, HitAction::PickThemePreset(_)));
+        let live_tog = hits(&|a| matches!(a, HitAction::LookLiveToggle(_)));
+        let showcase = hits(&|a| matches!(a, HitAction::PickShowcaseWallpaper(_)));
+        let open_settings = hits(&|a| matches!(a, HitAction::LookOpenSettings));
+
+        assert_eq!(modes.len(), 2, "{sw}x{sh}@{s}: Dark/Light mode cards");
+        assert_eq!(styles.len(), 2, "{sw}x{sh}@{s}: Classic/Modern style cards");
+        assert_eq!(themes.len(), studio::SIGNATURE_THEME_IDS.len(), "{sw}x{sh}@{s}: 5 signature themes");
+        assert_eq!(live_tog.len(), 2, "{sw}x{sh}@{s}: Off/Live toggle");
+        assert_eq!(showcase.len(), studio::SHOWCASE_WALLPAPERS.len(), "{sw}x{sh}@{s}: 5 showcase wallpapers");
+        assert_eq!(open_settings.len(), 1, "{sw}x{sh}@{s}: More themes link");
+
         let page: Vec<Rect> = best
             .iter()
             .filter(|(a, _)| {
                 matches!(
                     a,
-                    HitAction::LookTaskbarAlign(_)
-                        | HitAction::LookCorner(_)
-                        | HitAction::LookUiStyle(_)
-                        | HitAction::LookStartMenu(_)
-                        | HitAction::LookMode(_)
-                        | HitAction::LookAccent(_)
-                        | HitAction::LookFolder(_)
-                        | HitAction::LookAccentSurfaces
-                        | HitAction::LookLiveWallpaper(_)
-                        | HitAction::LookWallpaper(_)
+                    HitAction::LookMode(_)
+                        | HitAction::LookStylePreset(_)
+                        | HitAction::PickThemePreset(_)
+                        | HitAction::LookLiveToggle(_)
+                        | HitAction::PickShowcaseWallpaper(_)
+                        | HitAction::LookOpenSettings
                 )
             })
             .map(|(_, r)| *r)
             .collect();
+        for r in &page {
+            assert!(r.x >= clip.x && r.right() <= right_edge, "{sw}x{sh}@{s}: {r:?} past the edge");
+        }
         for (i, a) in page.iter().enumerate() {
             for b in &page[i + 1..] {
                 assert!(a.intersect(*b).is_none(), "{sw}x{sh}@{s}: {a:?} overlaps {b:?}");
             }
         }
-        // The thumbnails show the JPEG's colours (not an empty / black card).
+        // Static Crimson Chevron thumbnail shows the JPEG's crimson pixel.
+        let r0 = showcase[0];
+        let vis_sc = (r0.y - clip.y).clamp(0, max_sc);
+        if vis_sc != sc {
+            st.body_scroll[IDX_LOOK] = vis_sc;
+            render_wizard(&mut st, &mut surf, &mut text);
+        }
         let pix = surf.pixels();
         let stride = sw as usize * 4;
-        let r0 = wps[0];
-        let (cx, cy) = ((r0.x + r0.w / 2) as usize, (r0.y - sc + px(28.0)) as usize);
+        let (cx, cy) = ((r0.x + r0.w / 2) as usize, (r0.y - vis_sc + px(24.0)) as usize);
         let o = cy * stride + cx * 4;
         let (b, g, r) = (pix[o], pix[o + 1], pix[o + 2]);
         assert!(r > 150 && g < 90 && b < 110, "{sw}x{sh}@{s}: crimson thumbnail pixel is ({r},{g},{b})");
-        let r1 = wps[3];
-        let o = (r1.y - sc + px(28.0)) as usize * stride + (r1.x + r1.w / 2) as usize * 4;
-        assert!(pix[o + 1] > 120 && pix[o + 2] < 100, "emerald thumbnail is green");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -9088,7 +7621,6 @@ mod tests {
     fn look_page_layout_fits_at_100_and_200_percent() {
         check_look_layout(1920, 1080, 1.0, true);
         check_look_layout(3840, 2160, 2.0, true);
-        // Small screens scroll, but still never clip a card or push a pill off the edge.
         check_look_layout(1366, 768, 1.0, false);
         check_look_layout(1280, 800, 1.5, false);
     }
@@ -9096,7 +7628,6 @@ mod tests {
     #[test]
     fn look_page_layout_has_no_overlap_or_clipping_from_100_to_200_percent() {
         for s in [1.0f32, 1.25, 1.5, 1.75, 2.0] {
-            // The window's own minimum size at this scale, then common screens.
             let min = ((560.0 * s).round() as u32, (440.0 * s).round() as u32);
             for (sw, sh) in [min, (1024, 768), (1600, 900)] {
                 if sw < min.0 || sh < min.1 {
@@ -9131,109 +7662,35 @@ mod tests {
     }
 
     #[test]
-    fn layout_controls_are_four_rows_in_order() {
-        assert_eq!(LAYOUT_ROW_TITLES, ["Taskbar alignment", "Corners", "Shell UI style", "Start menu style"]);
-        fn lbl(v: &[(&'static str, &'static str)]) -> Vec<&'static str> {
-            v.iter().map(|(_, t)| *t).collect()
-        }
-        assert_eq!(lbl(studio::TASKBAR_ALIGNMENTS), ["Left", "Centered"]);
-        assert_eq!(
-            studio::CORNER_RADII.iter().map(|c| (c.value, c.title)).collect::<Vec<_>>(),
-            [(0, "Sharp (Square)"), (4, "Small"), (8, "Medium"), (12, "Large")]
-        );
-        assert_eq!(studio::UI_STYLES.iter().map(|u| u.title).collect::<Vec<_>>(), ["Classic", "Titanium Neon"]);
-        assert_eq!(lbl(studio::START_MENU_LAYOUTS), ["Classic (2-column)", "Modern (Grid)"]);
-    }
-
-    #[test]
-    fn each_layout_control_changes_only_its_own_setting() {
+    fn style_preset_controls_set_balanced_classic_and_modern_defaults() {
         let mut st = dummy_wizard(IDX_LOOK);
-        st.gate_text = Some("read-only test".into()); // preview only: nothing is written
+        st.gate_text = Some("read-only test".into());
         st.look_state = Some(look_state_fixture());
-        let base = layout_snapshot(&st);
-        assert_eq!(base, ("left".to_string(), 0, "classic".to_string(), "classic".to_string()));
+        assert_eq!(
+            layout_snapshot(&st),
+            ("left".to_string(), 0, "classic".to_string(), "classic".to_string())
+        );
+        assert_eq!(st.current_style_preset_id(), "classic");
 
-        apply_layout_control(&mut st, LayoutControl::TaskbarAlign("center".into()));
-        assert_eq!(layout_snapshot(&st), ("center".into(), 0, "classic".into(), "classic".into()));
-        apply_layout_control(&mut st, LayoutControl::Corners(0));
-        apply_layout_control(&mut st, LayoutControl::Corners(8));
-        assert_eq!(layout_snapshot(&st), ("center".into(), 8, "classic".into(), "classic".into()));
-        apply_layout_control(&mut st, LayoutControl::ShellUi("modern".into()));
-        assert_eq!(layout_snapshot(&st), ("center".into(), 8, "modern".into(), "classic".into()));
-        apply_layout_control(&mut st, LayoutControl::StartMenu("modern".into()));
-        assert_eq!(layout_snapshot(&st), ("center".into(), 8, "modern".into(), "modern".into()));
-        assert!(st.look_note.as_ref().is_some_and(|(t, k)| t.contains("Start menu style") && k == "dim"));
-
-        // Unknown values are ignored and change nothing.
-        apply_layout_control(&mut st, LayoutControl::TaskbarAlign("right".into()));
-        apply_layout_control(&mut st, LayoutControl::Corners(5));
-        apply_layout_control(&mut st, LayoutControl::ShellUi("neon".into()));
-        apply_layout_control(&mut st, LayoutControl::StartMenu("tiles".into()));
-        assert_eq!(layout_snapshot(&st), ("center".into(), 8, "modern".into(), "modern".into()));
-
-        // Every one of the 32 combinations is reachable, one click per control, and each click
-        // leaves the other three exactly as they were.
-        for a in studio::TASKBAR_ALIGNMENTS {
-            for c in studio::CORNER_RADII {
-                for u in studio::UI_STYLES {
-                    for m in studio::START_MENU_LAYOUTS {
-                        let before = layout_snapshot(&st);
-                        apply_layout_control(&mut st, LayoutControl::TaskbarAlign(a.0.into()));
-                        let s1 = layout_snapshot(&st);
-                        assert_eq!((s1.1, &s1.2, &s1.3), (before.1, &before.2, &before.3));
-                        apply_layout_control(&mut st, LayoutControl::Corners(c.value));
-                        let s2 = layout_snapshot(&st);
-                        assert_eq!((&s2.0, &s2.2, &s2.3), (&s1.0, &s1.2, &s1.3));
-                        apply_layout_control(&mut st, LayoutControl::ShellUi(u.id.into()));
-                        let s3 = layout_snapshot(&st);
-                        assert_eq!((&s3.0, s3.1, &s3.3), (&s2.0, s2.1, &s2.3));
-                        apply_layout_control(&mut st, LayoutControl::StartMenu(m.0.into()));
-                        let s4 = layout_snapshot(&st);
-                        assert_eq!((&s4.0, s4.1, &s4.2), (&s3.0, s3.1, &s3.2));
-                        assert_eq!(s4, (a.0.to_string(), c.value, u.id.to_string(), m.0.to_string()));
-                    }
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn finish_choice_carries_only_the_changed_layout_control() {
-        let fresh = || {
-            let mut st = dummy_wizard(IDX_LOOK);
-            st.gate_text = Some("read-only test".into());
-            st.look_state = Some(look_state_fixture());
-            st
-        };
-        let mut st = fresh();
-        apply_layout_control(&mut st, LayoutControl::TaskbarAlign("center".into()));
-        let c = st.look_choice().expect("a change");
-        assert_eq!(c.taskbar_alignment.as_deref(), Some("center"));
-        assert!(c.corner_radius.is_none() && c.ui_style.is_none() && c.startmenu_layout.is_none());
-
-        let mut st = fresh();
-        apply_layout_control(&mut st, LayoutControl::Corners(12));
-        let c = st.look_choice().expect("a change");
-        assert_eq!(c.corner_radius, Some(12));
-        assert!(c.taskbar_alignment.is_none() && c.ui_style.is_none() && c.startmenu_layout.is_none());
-
-        let mut st = fresh();
-        apply_layout_control(&mut st, LayoutControl::ShellUi("modern".into()));
-        let c = st.look_choice().expect("a change");
+        apply_style_preset(&mut st, "modern");
+        assert_eq!(st.current_style_preset_id(), "modern");
+        assert_eq!(
+            layout_snapshot(&st),
+            ("center".into(), 12, "modern".into(), "modern".into())
+        );
+        let c = st.look_choice().expect("modern choice recorded");
         assert_eq!(c.ui_style.as_deref(), Some("modern"));
-        assert!(c.taskbar_alignment.is_none() && c.corner_radius.is_none() && c.startmenu_layout.is_none());
-
-        let mut st = fresh();
-        apply_layout_control(&mut st, LayoutControl::StartMenu("modern".into()));
-        let c = st.look_choice().expect("a change");
+        assert_eq!(c.corner_radius, Some(12));
+        assert_eq!(c.taskbar_alignment.as_deref(), Some("center"));
         assert_eq!(c.startmenu_layout.as_deref(), Some("modern"));
-        assert!(c.taskbar_alignment.is_none() && c.corner_radius.is_none() && c.ui_style.is_none());
 
-        // Picking the value that is already set is no change at all.
-        let mut st = fresh();
-        apply_layout_control(&mut st, LayoutControl::TaskbarAlign("left".into()));
-        apply_layout_control(&mut st, LayoutControl::StartMenu("classic".into()));
-        assert!(st.look_choice().is_none());
+        apply_style_preset(&mut st, "classic");
+        assert_eq!(st.current_style_preset_id(), "classic");
+        assert_eq!(
+            layout_snapshot(&st),
+            ("left".into(), 0, "classic".into(), "classic".into())
+        );
+        assert!(st.look_choice().is_none(), "returning to fixture baseline clears diff");
     }
 
     /// An online PC: the Internet page skipped itself, as it does at the first sign-in.
@@ -9248,10 +7705,10 @@ mod tests {
     fn welcome_has_exactly_three_steps_and_no_keyboard_step() {
         let st = online_wizard(IDX_SYS);
         let names: Vec<&str> = st.visible_steps().iter().map(|&j| STEPS[j].1).collect();
-        assert_eq!(names, ["Display & Power", "Look & Style", "Apps & Updates"]);
+        assert_eq!(names, ["Display & Power", "Look & Style", "Apps"]);
         assert_eq!(st.first_step_idx(), IDX_SYS, "Welcome opens on Display & Power");
         assert!(STEPS.iter().all(|(id, title)| !id.contains("keyboard") && !title.contains("Keyboard")));
-        // Indices line up with the table: the last step is Apps & Updates (Finish), then the
+        // Indices line up with the table: the last step is Apps (Finish), then the
         // Working and Done pages.
         assert_eq!(STEPS[IDX_SYS].0, "system");
         assert_eq!(STEPS[IDX_LOOK].0, "look");
@@ -9365,7 +7822,7 @@ mod tests {
     }
 
     #[test]
-    fn display_page_shows_the_detected_display_and_a_keyboard_layouts_link() {
+    fn display_page_fits_three_calm_cards_without_clutter() {
         let Some(mut text) = TextEngine::new(None) else {
             eprintln!("no fonts: Display & Power check skipped");
             return;
@@ -9389,7 +7846,6 @@ mod tests {
             });
             st.ready_sys = true;
             let mut surf = ShmSurface::new_offscreen(sw, sh);
-            // Scroll through the page and collect every control at its largest visible size.
             let mut seen: Vec<(HitAction, Rect)> = Vec::new();
             let mut sc = 0;
             loop {
@@ -9411,12 +7867,17 @@ mod tests {
                 sc = (sc + (40.0 * s) as i32).min(max_sc);
             }
             let what = format!("{sw}x{sh}@{s}");
-            assert!(seen.iter().any(|(a, _)| *a == HitAction::SysKeyboardLayouts), "{what}: Keyboard layouts link");
+            assert_eq!(st.body_max_scroll[IDX_SYS], 0, "{what}: 3 calm cards fit cleanly without scrollbar");
+            assert!(seen.iter().any(|(a, _)| *a == HitAction::SysCombo(SysCombo::Rate)), "{what}: Refresh rate dropdown");
+            assert_eq!(seen.iter().filter(|(a, _)| matches!(a, HitAction::SysScale(_))).count(), 5, "{what}: 5 scale presets");
+            assert_eq!(seen.iter().filter(|(a, _)| matches!(a, HitAction::SysPreset(_))).count(), 2, "{what}: Always On + Balanced presets only");
+            assert!(seen.iter().any(|(a, _)| *a == HitAction::SysCombo(SysCombo::Sink)), "{what}: Sound output dropdown");
+            assert!(!seen.iter().any(|(a, _)| matches!(a, HitAction::PickLocale(_))), "{what}: no duplicated language pills on Step 1");
+            assert!(!seen.iter().any(|(a, _)| matches!(a, HitAction::PickThemePreset(_))), "{what}: no duplicated themes on Step 1");
             let right = st.body_clip.right();
             for (a, r) in &seen {
                 assert!(r.right() <= right, "{what}: {a:?} {r:?} runs past the page edge {right}");
             }
-            // Controls on the same row never overlap.
             for (i, (a, r)) in seen.iter().enumerate() {
                 for (b, q) in &seen[i + 1..] {
                     assert!(r.intersect(*q).is_none(), "{what}: {a:?} overlaps {b:?}");
@@ -9430,26 +7891,18 @@ mod tests {
         let Some(mut text) = TextEngine::new(None) else {
             return;
         };
-        let mut st = online_wizard(IDX_SYS);
+        let mut st = online_wizard(IDX_LOOK);
         st.gate_text = Some("read-only test".into());
-        st.sys_state = Some(SystemState {
-            scale_percent: 100,
-            ..Default::default()
-        });
-        st.ready_sys = true;
+        st.ready_look = true;
 
         let mut surf = ShmSurface::new_offscreen(1920, 1080);
         render_wizard(&mut st, &mut surf, &mut text);
 
-        // Quick Setup Card exposes 7 quick languages, All-languages button, 6 flagship themes, and 5 showcase wallpapers
-        assert_eq!(
-            st.hits.iter().filter(|h| matches!(h.action, HitAction::PickLocale(_))).count(),
-            7
-        );
+        // Hero keeps the single top-right language modal trigger; Step 2 has 5 Signature Themes and 5 Showcase wallpapers
         assert!(st.hits.iter().any(|h| h.action == HitAction::OpenLangModal));
         assert_eq!(
             st.hits.iter().filter(|h| matches!(h.action, HitAction::PickThemePreset(_))).count(),
-            6
+            5
         );
         assert_eq!(
             st.hits.iter().filter(|h| matches!(h.action, HitAction::PickShowcaseWallpaper(_))).count(),
@@ -9546,7 +7999,7 @@ mod tests {
     }
 
     #[test]
-    fn look_page_renders_all_10_curated_themes_and_5_showcase_wallpapers() {
+    fn look_page_renders_5_signature_themes_and_5_showcase_wallpapers() {
         let Some(mut text) = TextEngine::new(None) else {
             return;
         };
@@ -9584,7 +8037,7 @@ mod tests {
                 .iter()
                 .filter_map(|(a, r)| matches!(a, HitAction::PickShowcaseWallpaper(_)).then_some(r))
                 .collect();
-            assert_eq!(themes.len(), 10, "{sw}x{sh}@{s}: expected all 10 curated themes");
+            assert_eq!(themes.len(), 5, "{sw}x{sh}@{s}: expected 5 signature themes");
             assert_eq!(showcase.len(), 5, "{sw}x{sh}@{s}: expected all 5 showcase 4K wallpapers");
 
             let right = st.body_clip.right();
@@ -9655,10 +8108,11 @@ mod tests {
         };
         let mut surf = ShmSurface::new_offscreen(1400, 960);
 
-        // 1. Non-English Apps & Updates step title + zero Skip setup vs Skip this step collision
+        // 1. Non-English Apps step title + zero Skip setup vs Skip this step collision
         for loc in ["en", "uk", "de", "fr", "es", "ja", "ar"] {
             let step_lbl = localized_step_title(loc, IDX_EXTRAS);
-            assert!(step_lbl.contains('&'), "{loc}: IDX_EXTRAS title must include Apps & Updates, got {step_lbl:?}");
+            assert!(!step_lbl.is_empty(), "{loc}: IDX_EXTRAS title must not be empty");
+            assert_eq!(step_lbl, i18n::tr_locale(loc, "Apps"));
             let skip_setup = localized_skip_setup(loc);
             let (skip_mid, _) = localized_skip_step_pair(loc, false);
             let (skip_final, _) = localized_skip_step_pair(loc, true);
@@ -9745,13 +8199,40 @@ mod tests {
             "batch Done view should show one clear batch CTA instead of 3 duplicate buttons"
         );
 
-        // 4. Keyboard layouts status note lives in Card 3 (sys_kb_note), separate from Sound output (sys_note)
-        let mut st_sys = dummy_wizard(IDX_SYS);
-        st_sys.scale = 1.0;
-        st_sys.sys_kb_note = Some(("Opened Keyboard layouts in Settings.".into(), "dim".into()));
-        st_sys.sys_note = None;
-        render_wizard(&mut st_sys, &mut surf, &mut text);
-        assert!(st_sys.sys_kb_note.is_some() && st_sys.sys_note.is_none());
+        // 4. Optical vertical and horizontal centering in buttons & segmented pills (|top_gap - bot_gap| <= 1 px)
+        for s in [1.0f32, 2.0f32] {
+            let pal = Palette::for_mode(false, None);
+            let mut bsurf = ShmSurface::new_offscreen((320.0 * s) as u32, (80.0 * s) as u32);
+            let (bw, bh) = (bsurf.width() as i32, bsurf.height() as i32);
+            fill_rect_clipped(&mut bsurf, Rect::new(0, 0, bw, bh), pal.card, None);
+            let br = Rect::new((20.0 * s) as i32, (20.0 * s) as i32, (120.0 * s) as i32, (34.0 * s) as i32);
+            draw_button(&mut bsurf, &mut text, br, "Next", true, true, false, &pal, s, None);
+            let mut min_y = i32::MAX;
+            let mut max_y = i32::MIN;
+            let mut min_x = i32::MAX;
+            let mut max_x = i32::MIN;
+            let pix = bsurf.pixels();
+            let stride = bsurf.width() as usize;
+            for py in (br.y + 4)..(br.bottom() - 4) {
+                for px_i in (br.x + 4)..(br.right() - 4) {
+                    let o = (py as usize * stride + px_i as usize) * 4;
+                    let (b, g, r) = (pix[o], pix[o + 1], pix[o + 2]);
+                    if r.abs_diff(pal.accent.0) > 25 || g.abs_diff(pal.accent.1) > 25 || b.abs_diff(pal.accent.2) > 25 {
+                        min_y = min_y.min(py);
+                        max_y = max_y.max(py);
+                        min_x = min_x.min(px_i);
+                        max_x = max_x.max(px_i);
+                    }
+                }
+            }
+            assert!(min_y <= max_y, "rendered text glyph ink inside button at {s}x");
+            let top_gap = min_y - br.y;
+            let bot_gap = (br.bottom() - 1) - max_y;
+            let left_gap = min_x - br.x;
+            let right_gap = (br.right() - 1) - max_x;
+            assert!((top_gap - bot_gap).abs() <= 1, "vertical optical center {s}x: top={top_gap} bot={bot_gap}");
+            assert!((left_gap - right_gap).abs() <= 1, "horizontal optical center {s}x: left={left_gap} right={right_gap}");
+        }
     }
 
     #[test]
@@ -9818,5 +8299,279 @@ mod tests {
         let tk = TypedKeys::from_parts(87, 4, vec![0xff9c, 0xffb1, 0, 0]);
         assert_eq!(tk.decode(87, 0), None);
         assert_eq!(tk.decode(87, xkb::STATE_MOD2), Some('1'));
+    }
+
+    #[test]
+    fn step3_apple_minimal_two_cards_zero_scroll_and_clean_chrome() {
+        let Some(mut text) = TextEngine::new(None) else {
+            return;
+        };
+        let mut browsers = starter::default_browsers();
+        for b in &mut browsers {
+            b.installed = b.id == "chrome";
+        }
+        let starter_fixture = StarterState {
+            available: true,
+            packs: starter::default_packs(),
+            browsers,
+            categories: Vec::new(),
+            can_set_default: true,
+            can_pin: true,
+            error: None,
+        };
+
+        for (sw, sh, s) in [
+            (1366, 768, 1.0),
+            (1280, 800, 1.0),
+            (1280, 800, 1.5),
+            (1920, 1080, 1.25),
+            (1920, 1080, 1.5),
+            (2560, 1440, 1.75),
+            (3840, 2160, 2.0),
+        ] {
+            for loc in ["en", "uk"] {
+                for upd in [
+                    Some(UpdateCheck::NotInstalled),
+                    Some(UpdateCheck::UpToDate {
+                        installed: std::collections::BTreeMap::new(),
+                    }),
+                    Some(UpdateCheck::Available {
+                        items: vec![os_update::UpdateItem {
+                            package: "nfua-shell-rs".into(),
+                            installed: "1.0".into(),
+                            latest: "1.1".into(),
+                            size: 12_500_000,
+                        }],
+                        size: 12_500_000,
+                    }),
+                ] {
+                    let mut st = online_wizard(IDX_EXTRAS);
+                    st.gate_text = Some("read-only test".into());
+                    st.scale = s;
+                    st.active_locale = loc.into();
+                    st.starter_state = Some(starter_fixture.clone());
+                    st.ready_extras = true;
+                    st.upd_check = upd.clone();
+
+                    let mut surf = ShmSurface::new_offscreen(sw, sh);
+                    render_wizard(&mut st, &mut surf, &mut text);
+
+                    let what = format!("{sw}x{sh}@{s} loc={loc} upd={:?}", upd.as_ref().map(UpdateCheck::headline));
+                    assert_eq!(st.body_max_scroll[IDX_EXTRAS], 0, "{what}: Step 3 must fit without a scrollbar");
+                    assert!(st.body_scrollbar.is_none(), "{what}: Step 3 must show zero scrollbar");
+
+                    let browser_hits: Vec<String> = st
+                        .hits
+                        .iter()
+                        .filter_map(|h| match &h.action {
+                            HitAction::ExPickBrowser(id) => Some(id.clone()),
+                            _ => None,
+                        })
+                        .collect();
+                    assert_eq!(browser_hits, vec!["chrome", "firefox", "brave"], "{what}");
+
+                    let pin_hit = st
+                        .hits
+                        .iter()
+                        .find(|h| h.action == HitAction::ExBrowserDefaultPin)
+                        .expect("ExBrowserDefaultPin hit");
+                    assert!(!pin_hit.enabled, "{what}: toggle disabled until browser picked");
+
+                    assert!(
+                        st.hits.iter().any(|h| h.action == HitAction::ExOpenStore && h.enabled),
+                        "{what}: Open NFUA Store CTA present"
+                    );
+                    assert!(
+                        st.hits.iter().any(|h| h.action == HitAction::ExToggleStoreOnFinish && h.enabled),
+                        "{what}: Open NFUA Store after Finish toggle present"
+                    );
+
+                    let has_upd_toggle = st.hits.iter().any(|h| h.action == HitAction::UpdToggle);
+                    assert_eq!(
+                        has_upd_toggle,
+                        matches!(upd, Some(UpdateCheck::Available { .. })),
+                        "{what}: UpdToggle shown only when update is available"
+                    );
+
+                    // No body hit extends outside body_clip or overlaps another body hit.
+                    let body_hits: Vec<&HitRegion> = st
+                        .hits
+                        .iter()
+                        .filter(|h| {
+                            matches!(
+                                h.action,
+                                HitAction::ExPickBrowser(_)
+                                    | HitAction::ExBrowserDefaultPin
+                                    | HitAction::ExOpenStore
+                                    | HitAction::ExToggleStoreOnFinish
+                                    | HitAction::ExOpenWifi
+                                    | HitAction::UpdToggle
+                            )
+                        })
+                        .collect();
+                    for (i, h) in body_hits.iter().enumerate() {
+                        assert!(
+                            h.rect.x >= st.body_clip.x
+                                && h.rect.y >= st.body_clip.y
+                                && h.rect.right() <= st.body_clip.right()
+                                && h.rect.bottom() <= st.body_clip.bottom(),
+                            "{what}: {:?} clipped by body_clip {:?}",
+                            h.action,
+                            st.body_clip
+                        );
+                        for other in &body_hits[i + 1..] {
+                            assert!(
+                                h.rect.intersect(other.rect).is_none(),
+                                "{what}: {:?} overlaps {:?}",
+                                h.action,
+                                other.action
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        // Choosing a browser + toggling "Open NFUA Store after Finish" feeds into Choice and finish::plan/text.
+        let mut st = online_wizard(IDX_EXTRAS);
+        st.chosen_browser = Some("firefox".into());
+        st.browser_default_pin = true;
+        st.open_store_on_finish = true;
+        let ch = st.choice();
+        assert!(ch.extras.is_none());
+        assert!(ch.apps.is_none());
+        assert!(ch.open_store);
+        assert_eq!(ch.browser.as_ref().map(|b| (b.id.as_str(), b.set_default, b.pin)), Some(("firefox", true, true)));
+        let plan = finish::plan(&ch).unwrap();
+        assert_eq!(plan["parts"]["extras"]["open_store"], json!(true));
+        let lines = finish::text(&plan);
+        assert!(lines.iter().any(|l| l.contains("NFUA Store")), "{lines:?}");
+    }
+
+    #[test]
+    fn look_page_fills_viewport_without_dead_void_or_overflow() {
+        let Some(mut text) = TextEngine::new(None) else {
+            return;
+        };
+        for (sw, sh, s) in [
+            (1920, 1080, 1.0),
+            (1920, 1080, 1.25),
+            (3840, 2160, 2.0),
+            (1366, 768, 1.0),
+        ] {
+            let mut st = online_wizard(IDX_LOOK);
+            st.scale = s;
+            st.offline_backdrop = true;
+            st.ready_look = true;
+            let mut surf = ShmSurface::new_offscreen(sw, sh);
+            render_wizard(&mut st, &mut surf, &mut text);
+
+            let what = format!("{sw}x{sh}@{s}");
+            assert_eq!(st.body_max_scroll[IDX_LOOK], 0, "{what}: Look & Style must fit with zero scrollbar");
+            assert!(st.body_scrollbar.is_none(), "{what}: no scrollbar");
+
+            let max_bot = st
+                .hits
+                .iter()
+                .filter(|h| matches!(h.action, HitAction::PickShowcaseWallpaper(_)))
+                .map(|h| h.rect.bottom())
+                .max()
+                .expect("showcase hits");
+            let used_h = max_bot - st.body_clip.y;
+            let fill_pct = (used_h as f32 / st.body_clip.h.max(1) as f32) * 100.0;
+            assert!(
+                fill_pct >= 70.0 && used_h <= st.body_clip.h,
+                "{what}: Look & Style fill {fill_pct:.1}% ({used_h}/{}) must be >= 70% with zero overflow",
+                st.body_clip.h
+            );
+
+            let mode_h = st
+                .hits
+                .iter()
+                .find(|h| matches!(h.action, HitAction::LookMode(_)))
+                .map(|h| h.rect.h as f32 / s)
+                .unwrap_or(0.0);
+            let theme_h = st
+                .hits
+                .iter()
+                .find(|h| matches!(h.action, HitAction::PickThemePreset(_)))
+                .map(|h| h.rect.h as f32 / s)
+                .unwrap_or(0.0);
+            let sc_h = st
+                .hits
+                .iter()
+                .find(|h| matches!(h.action, HitAction::PickShowcaseWallpaper(_)))
+                .map(|h| h.rect.h as f32 / s)
+                .unwrap_or(0.0);
+            if sh >= 1080 {
+                assert!(mode_h >= 116.0, "{what}: mode tile_h={mode_h} should not be squished");
+                assert!(theme_h >= 102.0, "{what}: theme card_h={theme_h} should not be squished");
+                assert!(sc_h >= 116.0, "{what}: showcase sc_h={sc_h} should not be squished");
+            }
+        }
+    }
+
+    #[test]
+    fn showcase_wallpaper_thumbnails_have_rich_multi_tone_artwork() {
+        let Some(mut text) = TextEngine::new(None) else {
+            return;
+        };
+        let sw = 3840u32;
+        let sh = 2160u32;
+        let s = 2.0f32;
+        let mut st = online_wizard(IDX_LOOK);
+        st.scale = s;
+        st.offline_backdrop = true;
+        st.wp_list.clear();
+        st.ready_look = true;
+        let mut surf = ShmSurface::new_offscreen(sw, sh);
+        render_wizard(&mut st, &mut surf, &mut text);
+
+        let cards: Vec<(String, Rect)> = st
+            .hits
+            .iter()
+            .filter_map(|h| match &h.action {
+                HitAction::PickShowcaseWallpaper(id) => Some((id.clone(), h.rect)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(cards.len(), 5);
+
+        let pix = surf.pixels();
+        let stride = sw as usize * 4;
+        for (id, r) in cards {
+            let x0 = r.x + 18;
+            let x1 = r.right() - 18;
+            let y0 = r.y + 16;
+            let y1 = r.bottom() - 56;
+            let mut distinct = std::collections::HashSet::new();
+            let mut min_luma = 255u8;
+            let mut max_luma = 0u8;
+            let mut max_red = 0u8;
+            for py in (y0..y1).step_by(2) {
+                for px in (x0..x1).step_by(2) {
+                    let o = py as usize * stride + px as usize * 4;
+                    let (b, g, red) = (pix[o], pix[o + 1], pix[o + 2]);
+                    let q = ((red >> 3) as u16) << 10 | ((g >> 3) as u16) << 5 | (b >> 3) as u16;
+                    distinct.insert(q);
+                    let luma = ((red as u32 * 54 + g as u32 * 183 + b as u32 * 19) >> 8) as u8;
+                    min_luma = min_luma.min(luma);
+                    max_luma = max_luma.max(luma);
+                    max_red = max_red.max(red);
+                }
+            }
+            assert!(
+                distinct.len() >= 18,
+                "{id}: thumbnail looks flat/placeholder (only {} quantized tones)",
+                distinct.len()
+            );
+            assert!(
+                max_luma.saturating_sub(min_luma) >= 45,
+                "{id}: thumbnail lacks tonal contrast (luma {min_luma}..{max_luma})"
+            );
+            if id == "crimson-chevron" {
+                assert!(max_red >= 130, "crimson-chevron missing bright crimson rim (max_red={max_red})");
+            }
+        }
     }
 }

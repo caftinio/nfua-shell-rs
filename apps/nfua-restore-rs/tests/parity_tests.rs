@@ -506,17 +506,14 @@ fn test_live_x11_wizard_navigation_and_geom_persistence() {
     let (conn, screen_num) = RustConnection::connect(Some(&xvfb.disp)).unwrap();
     let xroot = conn.setup().roots[screen_num].root;
 
-    let mut child = ChildGuard(
-        clean_cmd(&home, &root, &proc_dir)
-            .env("DISPLAY", &xvfb.disp)
-            .env("NFUA_SCALE_FACTOR", "2")
-            .env("NFUA_SHELL_THEME", "dark")
-            .args(["--standalone", "--wizard"])
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .spawn()
-            .expect("spawn nfua-restore-rs wizard"),
-    );
+    let mut wiz_cmd = clean_cmd(&home, &root, &proc_dir);
+    nfua_common_rs::test_env::command_with_scale(&mut wiz_cmd, "2")
+        .env("DISPLAY", &xvfb.disp)
+        .env("NFUA_SHELL_THEME", "dark")
+        .args(["--standalone", "--wizard"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+    let mut child = ChildGuard(wiz_cmd.spawn().expect("spawn nfua-restore-rs wizard"));
 
     // Wait for window to map
     let deadline = Instant::now() + Duration::from_secs(5);
@@ -655,17 +652,14 @@ fn test_live_x11_mouse_clicks_scan_and_create_typing() {
     let xroot = conn.setup().roots[screen_num].root;
 
     // 1. Wizard: click Next -> List, click "Show more restore points" checkbox, click "Scan" -> Scan view, Escape -> close
-    let mut child = ChildGuard(
-        clean_cmd(&home, &root, &proc_dir)
-            .env("DISPLAY", &xvfb.disp)
-            .env("NFUA_SCALE_FACTOR", "2")
-            .env("NFUA_SHELL_THEME", "dark")
-            .args(["--standalone", "--wizard"])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap(),
-    );
+    let mut wiz_cmd = clean_cmd(&home, &root, &proc_dir);
+    nfua_common_rs::test_env::command_with_scale(&mut wiz_cmd, "2")
+        .env("DISPLAY", &xvfb.disp)
+        .env("NFUA_SHELL_THEME", "dark")
+        .args(["--standalone", "--wizard"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    let mut child = ChildGuard(wiz_cmd.spawn().unwrap());
 
     let deadline = Instant::now() + Duration::from_secs(5);
     let mut win = None;
@@ -718,17 +712,14 @@ fn test_live_x11_mouse_clicks_scan_and_create_typing() {
     drop(child);
 
     // 2. CreateDialog: real typing changes pixels & enables Create, Escape exits cleanly
-    let mut create_child = ChildGuard(
-        clean_cmd(&home, &root, &proc_dir)
-            .env("DISPLAY", &xvfb.disp)
-            .env("NFUA_SCALE_FACTOR", "2")
-            .env("NFUA_SHELL_THEME", "light")
-            .args(["--standalone", "--create-dialog"])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap(),
-    );
+    let mut create_cmd = clean_cmd(&home, &root, &proc_dir);
+    nfua_common_rs::test_env::command_with_scale(&mut create_cmd, "2")
+        .env("DISPLAY", &xvfb.disp)
+        .env("NFUA_SHELL_THEME", "light")
+        .args(["--standalone", "--create-dialog"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    let mut create_child = ChildGuard(create_cmd.spawn().unwrap());
 
     let dl2 = Instant::now() + Duration::from_secs(5);
     let mut cwin = None;

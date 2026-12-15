@@ -45,6 +45,7 @@ use nfua_common_rs::lockwatch;
 use nfua_common_rs::modern_ui::ModernTokens;
 use nfua_common_rs::monitor_scale;
 use nfua_common_rs::paths::{self, XdgKind};
+use nfua_common_rs::scrollbar::VScrollbar;
 use nfua_common_rs::shm_surface::{
     self, create_popup_window, detect_scale_strict, PhysicalKeys, ShmSurface, XK_DELETE, XK_DOWN,
     XK_ESCAPE, XK_RETURN, XK_TAB, XK_UP,
@@ -1374,7 +1375,7 @@ fn run_daemon(show_immediately: bool) -> i32 {
     let mut hover: Option<PanelHit> = None;
     let mut pressed: Option<PanelHit> = None;
     let mut drag: Option<PanelHit> = None;
-    let mut sb_drag: Option<(i32, i32, f32)> = None;
+    let mut sb_drag: Option<i32> = None;
     let mut swipe: Option<(u64, i32, i32)> = None; // (uid, start_x_logical, dx_logical)
     let mut tile_drag: Option<(String, (i32, i32), bool)> = None;
     let mut scroll: i32 = 0;
@@ -2003,6 +2004,7 @@ fn run_daemon(show_immediately: bool) -> i32 {
                     layout = compute_panel_layout(&store, &anchored_state, &mut text_engine, scale);
                 }
             }
+            VScrollbar::clamp_to_optional(&mut scroll, layout.scrollbar.as_ref());
             scroll = scroll.clamp(0, layout.max_scroll);
             let state2 = PanelRenderState { scroll, ..state };
             let is_light = th.shell_mode == ThemeMode::Light;
@@ -2816,11 +2818,13 @@ fn run_daemon(show_immediately: bool) -> i32 {
                             pressed = None;
                             need_panel_repaint = true;
                         }
-                        if let Some((y0, s0, k)) = sb_drag {
-                            scroll = (s0 as f32 + (ly - y0) as f32 * k).round() as i32;
-                            scroll = scroll.clamp(0, layout.max_scroll);
-                            need_panel_repaint = true;
-                            continue;
+                        if let Some(grab) = sb_drag {
+                            if let Some(ref sb) = layout.scrollbar {
+                                scroll = sb.drag_scroll(ly, grab);
+                                need_panel_repaint = true;
+                                continue;
+                            }
+                            sb_drag = None;
                         }
                         if let Some(ref d) = drag {
                             match d {
@@ -3490,17 +3494,17 @@ fn run_daemon(show_immediately: bool) -> i32 {
 
                     // Left button press
                     if matches!(h, Some(PanelHit::Scrollbar)) {
-                        let vr = layout.view_rect;
-                        let th = (vr.h * vr.h / layout.content_h.max(1)).max(30);
-                        let k = layout.max_scroll as f32 / (vr.h - th).max(1) as f32;
-                        let ty = vr.y + ((vr.h - th) * scroll) / layout.max_scroll.max(1);
-                        if !(ty <= ly && ly < ty + th) {
-                            scroll = ((ly - vr.y - th / 2) as f32 * k).round() as i32;
-                            scroll = scroll.clamp(0, layout.max_scroll);
+                        if let Some(ref sb) = layout.scrollbar {
+                            let sx = lx.clamp(sb.hit_x, sb.hit_x + sb.hit_w - 1);
+                            if let Some((grab, jumped)) = sb.on_press(sx, ly) {
+                                if let Some(new_scroll) = jumped {
+                                    scroll = new_scroll;
+                                }
+                                sb_drag = Some(grab);
+                                need_panel_repaint = true;
+                                continue;
+                            }
                         }
-                        sb_drag = Some((ly, scroll, k));
-                        need_panel_repaint = true;
-                        continue;
                     }
                     if matches!(h, Some(PanelHit::Vol) | Some(PanelHit::Bri) | Some(PanelHit::AppVol(_))) {
                         drag = h.clone();
@@ -6924,6 +6928,22 @@ mod tests {
         let anchor_sy = lay.view_rect.y + 40;
         let anchored = scroll_for_more_anchor(&lay, "appone", anchor_sy);
         assert!(anchored.is_some());
+
+        // Interactive VScrollbar: >= 24px min thumb, >= 16px hit strip, zero-jump thumb drag,
+        // track jump, and clamp_to_optional when panel grows tall enough to remove overflow.
+        let sb = lay.scrollbar.expect("overflowing list must populate VScrollbar");
+        assert!(sb.thumb_h >= VScrollbar::MIN_THUMB_PX);
+        assert!(sb.hit_w >= 16);
+        let (grab, jumped) = sb.on_press(sb.hit_x + 1, sb.thumb_y + 2).expect("thumb hit");
+        assert_eq!(jumped, None, "thumb press must not jump");
+        let dragged = sb.drag_scroll(sb.thumb_y + 30, grab);
+        assert!(dragged > 0 && dragged <= sb.max_scroll);
+        let tall = PanelRenderState { height: 2400, scroll: dragged, ..state };
+        let lay_tall = compute_panel_layout(&st, &tall, &mut eng, 2.0);
+        assert!(lay_tall.scrollbar.is_none());
+        let mut s = dragged;
+        VScrollbar::clamp_to_optional(&mut s, lay_tall.scrollbar.as_ref());
+        assert_eq!(s, 0);
 
         let _ = fs::remove_dir_all(&tmp);
     }

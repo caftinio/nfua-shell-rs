@@ -271,10 +271,8 @@ fn draw_button_toned(
         FontRole::UiRegular
     };
     let tw = text_eng.measure_width(label, 12.0, scale, role);
-    let (asc, _desc, lh) = text_eng.line_metrics(12.0, scale, role);
-    let tx = x + (w - tw) / 2;
-    let ty = y + (h - lh) / 2 + asc;
-    draw_txt(surf, text_eng, tx, ty, label, 12.0, scale, role, fg);
+    let ty = text_eng.optical_baseline_y(y, h, 12.0, scale, role);
+    draw_txt(surf, text_eng, x + (w - tw) / 2, ty, label, 12.0, scale, role, fg);
 }
 
 /// Draw a radio button circle + label.
@@ -305,9 +303,8 @@ fn draw_radio(
             }
         }
     }
-    let (asc, _desc, lh) = text_eng.line_metrics(12.0, scale, FontRole::UiRegular);
     let tx = x + r * 2 + (6.0 * scale).round() as i32;
-    let ty = y + ((20.0 * scale).round() as i32 - lh) / 2 + asc;
+    let ty = text_eng.optical_baseline_y(y, (20.0 * scale).round() as i32, 12.0, scale, FontRole::UiRegular);
     draw_txt(surf, text_eng, tx, ty, label, 12.0, scale, FontRole::UiRegular, pal.text);
 }
 
@@ -343,9 +340,8 @@ fn draw_checkbox(
         modern_ui::fill_rounded_rect(surf, x, by, sz, sz, r, pal.field);
         modern_ui::stroke_rounded_rect(surf, x, by, sz, sz, r, px1, pal.border_strong);
     }
-    let (asc, _desc, lh) = text_eng.line_metrics(12.0, scale, FontRole::UiRegular);
     let tx = x + sz + (6.0 * scale).round() as i32;
-    let ty = y + ((20.0 * scale).round() as i32 - lh) / 2 + asc;
+    let ty = text_eng.optical_baseline_y(y, (20.0 * scale).round() as i32, 12.0, scale, FontRole::UiRegular);
     draw_txt(surf, text_eng, tx, ty, label, 12.0, scale, FontRole::UiRegular, pal.text);
 }
 
@@ -2223,11 +2219,12 @@ pub fn show_changes_dialog(ctx: &mut DialogCtx<'_>, entries: &[JournalEntry]) ->
         modern_ui::fill_rounded_rect(&mut modal.surf, table_rect.0, table_rect.1, table_rect.2, table_rect.3, tr, pal.table);
         modal.surf.fill_rect(table_rect.0 + px1, table_rect.1 + px1, table_rect.2 - px1 * 2, hdr_h, pal.table_header);
         let mut cx = table_rect.0 + px1;
+        let hdr_ty = text.optical_baseline_y(table_rect.1, hdr_h, 11.5, scale, FontRole::UiBold);
         for (ci, &hlabel) in headers.iter().enumerate() {
             draw_txt(&mut modal.surf, 
                 text,
                 cx + s(4),
-                table_rect.1 + (hdr_h - lh) / 2 + asc,
+                hdr_ty,
                 hlabel,
                 11.5,
                 scale,
@@ -2253,13 +2250,14 @@ pub fn show_changes_dialog(ctx: &mut DialogCtx<'_>, entries: &[JournalEntry]) ->
                 modal.surf.fill_rect(table_rect.0 + px1, ry, table_rect.2 - px1 * 2, row_h, pal.row_alt);
             }
             let mut rx = table_rect.0 + px1;
+            let row_ty = text.optical_baseline_y(ry, row_h, 11.5, scale, FontRole::UiRegular);
             for (ci, cell) in r.iter().enumerate() {
                 let cw = cols_w[ci] - s(8);
                 let el = text.elide_right(cell, cw.max(1), 11.5, scale, FontRole::UiRegular);
                 draw_txt(&mut modal.surf, 
                     text,
                     rx + s(4),
-                    ry + (row_h - lh) / 2 + asc,
+                    row_ty,
                     &el,
                     11.5,
                     scale,
@@ -2404,8 +2402,9 @@ pub fn show_import_preview_dialog(
         modern_ui::fill_rounded_rect(&mut modal.surf, table_rect.0, table_rect.1, table_rect.2, table_rect.3, tr, pal.table);
         modal.surf.fill_rect(table_rect.0 + px1, table_rect.1 + px1, table_rect.2 - px1 * 2, hdr_h, pal.table_header);
         let mut cx = table_rect.0 + px1;
+        let hdr_ty = text.optical_baseline_y(table_rect.1, hdr_h, 11.5, scale, FontRole::UiBold);
         for (ci, &hlabel) in headers.iter().enumerate() {
-            draw_txt(&mut modal.surf, text, cx + s(4), table_rect.1 + (hdr_h - lh) / 2 + asc, hlabel, 11.5, scale, FontRole::UiBold, pal.text_dim);
+            draw_txt(&mut modal.surf, text, cx + s(4), hdr_ty, hlabel, 11.5, scale, FontRole::UiBold, pal.text_dim);
             cx += cols_w[ci];
             if ci + 1 < headers.len() {
                 modal.surf.fill_rect(cx - px1, table_rect.1 + px1, px1, hdr_h, pal.header_line);
@@ -2432,6 +2431,7 @@ pub fn show_import_preview_dialog(
                 r.note.as_str(),
             ];
             let mut rx = table_rect.0 + px1;
+            let row_ty = text.optical_baseline_y(ry, row_h, 11.5, scale, FontRole::UiRegular);
             for (ci, cell) in cells.iter().enumerate() {
                 let cw = cols_w[ci] - s(8);
                 let el = text.elide_right(cell, cw.max(1), 11.5, scale, FontRole::UiRegular);
@@ -2440,7 +2440,7 @@ pub fn show_import_preview_dialog(
                 } else {
                     pal.table_text
                 };
-                draw_txt(&mut modal.surf, text, rx + s(4), ry + (row_h - lh) / 2 + asc, &el, 11.5, scale, FontRole::UiRegular, fg);
+                draw_txt(&mut modal.surf, text, rx + s(4), row_ty, &el, 11.5, scale, FontRole::UiRegular, fg);
                 rx += cols_w[ci];
             }
         }

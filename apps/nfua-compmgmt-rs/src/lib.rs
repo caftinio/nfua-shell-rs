@@ -795,7 +795,7 @@ mod tests {
         };
         let dir = std::env::temp_dir().join(format!("nfua-compmgmt-render-{}", std::process::id()));
         let _ = fs::create_dir_all(&dir);
-        let mut app = ui::CompMgmtApp::new(dir.join("settings.json"), build_keys(), 2.0);
+        let mut app = ui::CompMgmtApp::new_isolated(dir.join("settings.json"), build_keys(), 2.0);
         let mut ic = icons::MmcIcons::new();
 
         let warm = themes_gallery::find_theme("warm-cream").unwrap();

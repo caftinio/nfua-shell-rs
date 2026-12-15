@@ -229,6 +229,7 @@ pub enum UpdateCheck {
     NotInstalled,
 }
 
+#[cfg(test)]
 impl UpdateCheck {
     /// Short line for the card / status.
     pub fn headline(&self) -> String {

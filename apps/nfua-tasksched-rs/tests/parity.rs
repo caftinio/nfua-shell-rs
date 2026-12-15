@@ -386,16 +386,13 @@ fn live_x11_window_ipc_and_input_on_hidden_xvfb() {
     }
     assert!(x11_sock.exists(), "Xvfb {disp} did not start");
 
-    let mut app_guard = ChildGuard::new(
-        env.cmd()
-            .env("DISPLAY", disp)
-            .env("NFUA_SCALE_FACTOR", "2")
-            .env("NFUA_TASKSCHED_SERVER", &sock)
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .spawn()
-            .expect("spawn nfua-tasksched-rs"),
-    );
+    let mut app_cmd = env.cmd();
+    nfua_common_rs::test_env::command_with_scale(&mut app_cmd, "2")
+        .env("DISPLAY", disp)
+        .env("NFUA_TASKSCHED_SERVER", &sock)
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+    let mut app_guard = ChildGuard::new(app_cmd.spawn().expect("spawn nfua-tasksched-rs"));
 
     // Wait for socket server to come up
     let deadline = Instant::now() + Duration::from_secs(6);

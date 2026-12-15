@@ -929,7 +929,7 @@ pub fn paint_modern_with_glass(
                 let sb_w = p(8).max(6);
                 let sb_x = w - pad - sb_w;
                 let track_h = (grid_bottom - grid_top).max(20);
-                let min_hit_w = p(14).max(14);
+                let min_hit_w = p(16).max(16);
                 if let Some(sb) = VScrollbar::from_counts(
                     sb_x,
                     grid_top,
@@ -938,7 +938,7 @@ pub fn paint_modern_with_glass(
                     vis_rows as i32,
                     total_rows as i32,
                     clamped_row_off as i32,
-                    p(24),
+                    VScrollbar::min_thumb_px(sb_w, track_h).max(p(24)),
                     min_hit_w,
                 ) {
                     let sb_idx = hit_boxes.len();
@@ -1365,7 +1365,7 @@ pub fn paint_modern_with_glass(
                 let sb_w = p(8).max(6);
                 let sb_x = w - pad - sb_w;
                 let track_h = (mid_bottom - list_top).max(20);
-                let min_hit_w = p(14).max(14);
+                let min_hit_w = p(16).max(16);
                 if let Some(sb) = VScrollbar::from_counts(
                     sb_x,
                     list_top,
@@ -1374,7 +1374,7 @@ pub fn paint_modern_with_glass(
                     max_vis as i32,
                     rows.len() as i32,
                     off as i32,
-                    p(24),
+                    VScrollbar::min_thumb_px(sb_w, track_h).max(p(24)),
                     min_hit_w,
                 ) {
                     let sb_idx = hit_boxes.len();
@@ -1622,7 +1622,7 @@ pub fn paint_modern_with_glass(
                     let sb_w = p(8).max(6);
                     let sb_x = w - pad - sb_w;
                     let track_h = (mid_bottom - list_top).max(20);
-                    let min_hit_w = p(14).max(14);
+                    let min_hit_w = p(16).max(16);
                     if let Some(sb) = VScrollbar::from_counts(
                         sb_x,
                         list_top,
@@ -1631,7 +1631,7 @@ pub fn paint_modern_with_glass(
                         max_vis as i32,
                         rows.len() as i32,
                         off as i32,
-                        p(24),
+                        VScrollbar::min_thumb_px(sb_w, track_h).max(p(24)),
                         min_hit_w,
                     ) {
                         let sb_idx = hit_boxes.len();

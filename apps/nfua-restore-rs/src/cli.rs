@@ -14,6 +14,7 @@ use crate::config;
 use crate::data::{self, Ctx, PlanErr};
 use crate::dbus_client::{self, RestoreClient, ServiceError};
 use crate::names;
+use crate::sandbox_boot;
 
 pub const REFUSED: i32 = 4;
 
@@ -24,6 +25,7 @@ pub const USAGE: &str = r#"Command line of Restore points (nfua-restore):
     nfua-restore --after-sign-in              shows the result of a restore once (autostart; quiet otherwise)
     nfua-restore --list [--json]              restore points, newest first
     nfua-restore --status [--json]            protection, engine, space, scheduled restore, last result, helper
+    nfua-restore --sandbox-status [--json]    disposable Btrfs sandbox session state and readiness
     nfua-restore --scan ID [--json]           affected programs: what a restore to ID removes, puts back, changes
     nfua-restore --plan create | restore ID | delete ID... | configure KEY=VALUE...
                                               a dry run (JSON); changes nothing; allowed from an automation session
@@ -77,6 +79,7 @@ pub enum CliMode {
     Configure,
     TryOnce,
     Describe,
+    SandboxStatus,
 }
 
 #[derive(Debug, Clone)]
@@ -122,6 +125,7 @@ pub fn parse(argv: &[String]) -> Result<ParsedArgs, i32> {
             "--after-sign-in" => mode = Some(CliMode::Window(WindowMode::AfterSignIn)),
             "--list" => mode = Some(CliMode::List),
             "--status" => mode = Some(CliMode::Status),
+            "--sandbox-status" => mode = Some(CliMode::SandboxStatus),
             "--result" => mode = Some(CliMode::Result),
             "--version" => mode = Some(CliMode::Version),
             "--cancel-restore" => mode = Some(CliMode::CancelRestore),
@@ -290,6 +294,7 @@ pub fn run_cli(parsed: &ParsedArgs) -> Option<i32> {
                 m.insert("limit_bytes".into(), lim);
                 m.insert("last_point".into(), newest);
                 m.insert("read_only".into(), json!(names::gate_refusal().is_some()));
+                m.insert("sandbox".into(), sandbox_boot::SandboxStatus::inspect(&ctx).to_json());
             }
             if parsed.json {
                 println!(
@@ -327,6 +332,23 @@ pub fn run_cli(parsed: &ParsedArgs) -> Option<i32> {
                     "Helper: {}",
                     if inst { "installed" } else { "not installed" }
                 );
+            }
+            Some(0)
+        }
+        CliMode::SandboxStatus => {
+            let sb = sandbox_boot::SandboxStatus::inspect(&ctx);
+            if parsed.json {
+                let v = sb.to_json();
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&v).unwrap_or_else(|_| v.to_string())
+                );
+            } else if let Some(ref name) = sb.active_sandbox {
+                println!("Disposable sandbox: ACTIVE ({name})");
+            } else if sb.can_launch {
+                println!("Disposable sandbox: ready (Btrfs @ root)");
+            } else {
+                println!("Disposable sandbox: unavailable ({} engine)", sb.engine);
             }
             Some(0)
         }

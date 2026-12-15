@@ -1057,7 +1057,7 @@ fn draw_modal_button(
     let lpx = 11.5f32;
     let tw = text.measure_width(label, lpx, scale, role);
     let tx = r.x + ((r.w - tw) / 2).max(px(6, scale));
-    let ty = r.y + (r.h + px(8, scale)) / 2;
+    let ty = text.optical_baseline_y(r.y, r.h, lpx, scale, role);
     draw_ellipsized(surf, text, tx, ty, (r.w - px(10, scale)).max(8), label, lpx, scale, role, fg);
 }
 

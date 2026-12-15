@@ -1906,9 +1906,9 @@ mod tests {
         for &(k, _) in EFFECTS {
             assert!(matches!(e.get(k), Some(Some(_))), "{k} is greyed out");
         }
-        // A clean system draws sharp text: smoothing is off until the user turns it on.
+        // A clean system inherits `theme::DEFAULT_FONT_SMOOTHING`.
         let expect = effect_map(&[
-            ("font_smoothing", false),
+            ("font_smoothing", nfua_common_rs::theme::DEFAULT_FONT_SMOOTHING.is_smooth()),
             ("rounded_corners", false),
             ("window_physics", false),
             ("edge_snap", true),
@@ -1939,7 +1939,7 @@ mod tests {
         sb.seed("nfua/desktop/config.json", json!({"label": {"color": "#ffffff"}, "icon_size": 48}));
         sb.seed("nfua/explorer/config.json", json!({"view": "details"}));
         sb.seed("nfua/shell/theme.json", json!({"accent": "#00ffcc", "shell": "dark"}));
-        sb.seed("nfua/shell/fonts.json", json!({"ui_size": 10}));
+        sb.seed("nfua/shell/fonts.json", json!({"ui_size": 10, "smoothing": "off"}));
 
         let flipped: BTreeMap<String, bool> = current().into_iter().map(|(k, v)| (k, !v)).collect();
         let res = set_effects_with(&flipped, false);

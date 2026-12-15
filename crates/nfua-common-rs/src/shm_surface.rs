@@ -941,6 +941,115 @@ impl ShmSurface {
         self.present_slot_fallback(slot_idx, conn, window, gc, depth)
     }
 
+    /// Blit sub-rectangle `(rx, ry, rw, rh)` from this surface onto `(dst_x, dst_y)` of `window`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn present_subrect_to(
+        &self,
+        conn: &RustConnection,
+        window: Window,
+        gc: u32,
+        depth: u8,
+        rx: i32,
+        ry: i32,
+        dst_x: i32,
+        dst_y: i32,
+        rw: i32,
+        rh: i32,
+    ) -> Result<(), String> {
+        if self.width == 0 || self.height == 0 || rw <= 0 || rh <= 0 {
+            return Ok(());
+        }
+        let x0 = rx.clamp(0, self.width as i32);
+        let y0 = ry.clamp(0, self.height as i32);
+        let x1 = (rx + rw).clamp(0, self.width as i32);
+        let y1 = (ry + rh).clamp(0, self.height as i32);
+        let w = x1 - x0;
+        let h = y1 - y0;
+        if w <= 0 || h <= 0 {
+            return Ok(());
+        }
+        let slot_idx = self.rect_source_slot_index();
+        let slot = &self.slots[slot_idx];
+        if slot.unrendered {
+            return Ok(());
+        }
+        if let Some((mode, strength)) = crate::a11y::active_color_filter() {
+            let src = slot.pixels();
+            let stride = (self.width as usize) * 4;
+            let row_bytes = (w as usize) * 4;
+            let mut rect_buf = Vec::with_capacity(row_bytes * (h as usize));
+            for row in y0..y1 {
+                let start = (row as usize) * stride + (x0 as usize) * 4;
+                rect_buf.extend_from_slice(&src[start..start + row_bytes]);
+            }
+            crate::a11y::daltonize_bgra_inplace(&mut rect_buf, mode, strength);
+            self.upload_bgra_rect(
+                conn,
+                window,
+                gc,
+                depth,
+                dst_x as i16,
+                dst_y as i16,
+                w as u32,
+                h as u32,
+                &rect_buf,
+            )?;
+            if self.back_dirty.get() {
+                self.front_idx.set(slot_idx);
+            }
+            return Ok(());
+        }
+        if let Some(ref b) = slot.shm {
+            shm::put_image(
+                conn,
+                window,
+                gc,
+                self.width as u16,
+                self.height as u16,
+                x0 as u16,
+                y0 as u16,
+                w as u16,
+                h as u16,
+                dst_x as i16,
+                dst_y as i16,
+                depth,
+                ImageFormat::Z_PIXMAP.into(),
+                false,
+                b.seg,
+                0,
+            )
+            .map_err(|e| format!("shm::put_image(subrect): {e}"))?;
+            slot.pending_sync.store(true, Ordering::Release);
+            if self.back_dirty.get() {
+                self.front_idx.set(slot_idx);
+            }
+            return Ok(());
+        }
+        let src = slot.pixels();
+        let stride = (self.width as usize) * 4;
+        let row_bytes = (w as usize) * 4;
+        let mut rect_buf = Vec::with_capacity(row_bytes * (h as usize));
+        for row in y0..y1 {
+            let start = (row as usize) * stride + (x0 as usize) * 4;
+            rect_buf.extend_from_slice(&src[start..start + row_bytes]);
+        }
+        self.upload_bgra_rect(
+            conn,
+            window,
+            gc,
+            depth,
+            dst_x as i16,
+            dst_y as i16,
+            w as u32,
+            h as u32,
+            &rect_buf,
+        )?;
+        if self.back_dirty.get() {
+            self.front_idx.set(slot_idx);
+        }
+        Ok(())
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn upload_bgra_rect(
         &self,

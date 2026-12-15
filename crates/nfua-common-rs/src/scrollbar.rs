@@ -23,6 +23,35 @@ pub struct VScrollbar {
 }
 
 impl VScrollbar {
+    /// Minimum vertical scrollbar thumb length in physical pixels (`24 px`).
+    pub const MIN_THUMB_PX: i32 = 24;
+
+    /// Compute the minimum vertical scrollbar thumb length for a bar width and track height,
+    /// enforcing the `>= 24 px` floor when the track is tall enough (`min(track_h.max(0))`).
+    #[inline]
+    pub fn min_thumb_px(bar_w: i32, track_h: i32) -> i32 {
+        bar_w
+            .saturating_mul(2)
+            .max(Self::MIN_THUMB_PX)
+            .min(track_h.max(0))
+    }
+
+    /// Clamp a pixel scroll offset into `0..=(content_h - viewport_h).max(0)`.
+    #[inline]
+    pub fn clamp_scroll_px(scroll_px: i32, viewport_h: i32, content_h: i32) -> i32 {
+        let max_scroll = content_h.saturating_sub(viewport_h).max(0);
+        scroll_px.clamp(0, max_scroll)
+    }
+
+    /// Clamp a mutable pixel scroll offset against an optional active [`VScrollbar`].
+    ///
+    /// Resets `*scroll_px` to `0` when `sb` is `None` so resize-grow to no-overflow
+    /// never strands a stale scroll offset.
+    #[inline]
+    pub fn clamp_to_optional(scroll_px: &mut i32, sb: Option<&VScrollbar>) {
+        *scroll_px = sb.map_or(0, |s| (*scroll_px).clamp(0, s.max_scroll.max(0)));
+    }
+
     /// Compute vertical scrollbar geometry for pixel-scrolled content.
     ///
     /// Returns `None` when content fits (`content_h <= viewport_h`) or track height is invalid.
@@ -277,5 +306,41 @@ mod tests {
         let (grab, jump) = sb.on_press(300, 495).unwrap();
         assert!(jump.unwrap() > 300);
         assert_eq!(sb.drag_scroll(400, grab), 600);
+    }
+
+    #[test]
+    fn test_vscrollbar_min_thumb_px_floors_and_caps_to_track() {
+        assert_eq!(VScrollbar::MIN_THUMB_PX, 24);
+        assert_eq!(VScrollbar::min_thumb_px(6, 400), 24);
+        assert_eq!(VScrollbar::min_thumb_px(16, 400), 32);
+        // Tiny track caps below 24 px cleanly without underflow.
+        assert_eq!(VScrollbar::min_thumb_px(6, 10), 10);
+        // Zero and negative tracks return 0.
+        assert_eq!(VScrollbar::min_thumb_px(6, 0), 0);
+        assert_eq!(VScrollbar::min_thumb_px(6, -12), 0);
+    }
+
+    #[test]
+    fn test_vscrollbar_clamp_scroll_px_and_optional() {
+        assert_eq!(VScrollbar::clamp_scroll_px(-40, 400, 1200), 0);
+        assert_eq!(VScrollbar::clamp_scroll_px(350, 400, 1200), 350);
+        assert_eq!(VScrollbar::clamp_scroll_px(9999, 400, 1200), 800);
+        assert_eq!(VScrollbar::clamp_scroll_px(250, 400, 300), 0);
+
+        let sb = VScrollbar::compute(290, 0, 6, 400, 400, 1200, 500, 24, 14).unwrap();
+        let mut scroll = 950;
+        VScrollbar::clamp_to_optional(&mut scroll, Some(&sb));
+        assert_eq!(scroll, 800);
+
+        scroll = -25;
+        VScrollbar::clamp_to_optional(&mut scroll, Some(&sb));
+        assert_eq!(scroll, 0);
+
+        // Resize-grow so content fits -> scrollbar becomes None and stale scroll resets to 0.
+        scroll = 450;
+        let fitted = VScrollbar::compute(290, 0, 6, 1200, 1200, 1200, scroll, 24, 14);
+        assert!(fitted.is_none());
+        VScrollbar::clamp_to_optional(&mut scroll, fitted.as_ref());
+        assert_eq!(scroll, 0);
     }
 }

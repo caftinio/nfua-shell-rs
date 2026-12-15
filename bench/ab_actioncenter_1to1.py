@@ -25,7 +25,7 @@ from PIL import Image, ImageDraw, ImageFont
 
 ROOT = Path(__file__).resolve().parent.parent
 RUST_BIN = ROOT / "target/release/nfua-actioncenter-rs"
-PY_ENTRY = Path(os.environ.get("NFUA_AC_PY_ENTRY") or (Path.home() / "src/nfua-actioncenter/run.py"))
+PY_ENTRY = Path(os.environ.get("NFUA_AC_PY_ENTRY") or (Path.home() / "Claude/nfua-actioncenter/run.py"))
 OUT_DIR = ROOT / "bench/out/actioncenter_1to1"
 
 # ---------------------------------------------------------------------------

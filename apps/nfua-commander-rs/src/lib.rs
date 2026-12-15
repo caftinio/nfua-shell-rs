@@ -40,6 +40,7 @@ use nfua_common_rs::i18n;
 use nfua_common_rs::inotify::FileWatcher;
 use nfua_common_rs::ipc::{self, AskResult, LineServer};
 use nfua_common_rs::monitor_scale::WindowScale;
+use nfua_common_rs::scrollbar::VScrollbar;
 use nfua_common_rs::shm_surface::{
     self, PhysicalKeys, ShmSurface, XK_DOWN, XK_END, XK_ESCAPE, XK_HOME, XK_LEFT, XK_RETURN,
     XK_RIGHT, XK_SPACE, XK_TAB, XK_UP,
@@ -519,7 +520,7 @@ enum DragMode {
     None,
     Splitter,
     ColDivider { side: Side, col: usize, start_x: i32, orig_widths: [i32; 3] },
-    Scrollbar { side: Side },
+    Scrollbar { side: Side, grab_offset: i32 },
 }
 
 struct CommanderApp {
@@ -1336,6 +1337,21 @@ impl CommanderApp {
         );
     }
 
+    fn relayout_and_clamp(&mut self, text: &mut CommanderFontEngine) {
+        self.relayout(text);
+        let prev_l = self.left.scroll_row;
+        let prev_r = self.right.scroll_row;
+        let mut ls = self.left.scroll_row as i32;
+        let mut rs = self.right.scroll_row as i32;
+        VScrollbar::clamp_to_optional(&mut ls, self.layout.left.vscroll.as_ref());
+        VScrollbar::clamp_to_optional(&mut rs, self.layout.right.vscroll.as_ref());
+        self.left.scroll_row = ls.max(0) as usize;
+        self.right.scroll_row = rs.max(0) as usize;
+        if self.left.scroll_row != prev_l || self.right.scroll_row != prev_r {
+            self.relayout(text);
+        }
+    }
+
     fn apply_scale_change(
         &mut self,
         new_scale: f32,
@@ -1365,7 +1381,7 @@ impl CommanderApp {
         icons: &mut CommanderIcons,
     ) {
         surf.ensure_size(conn, self.width.max(1) as u32, self.height.max(1) as u32);
-        self.relayout(text);
+        self.relayout_and_clamp(text);
         let rs = RenderState {
             left: &self.left,
             right: &self.right,
@@ -5236,21 +5252,20 @@ fn __nfua_orig_main() {
                             app.dirty = true;
                         }
                         HitTarget::ScrollbarThumb(side) | HitTarget::ScrollbarTrack(side) => {
-                            app.drag = DragMode::Scrollbar { side };
-                            let pl = if side == Side::Left {
-                                &app.layout.left
+                            let sb = if side == Side::Left {
+                                app.layout.left.vscroll
                             } else {
-                                &app.layout.right
+                                app.layout.right.vscroll
                             };
-                            let frac = ((py - pl.scrollbar.y) as f32 / pl.scrollbar.h.max(1) as f32)
-                                .clamp(0.0, 1.0);
-                            let max_s = app
-                                .panel(side)
-                                .entries
-                                .len()
-                                .saturating_sub(pl.visible_rows);
-                            app.panel_mut(side).scroll_row = (max_s as f32 * frac).round() as usize;
-                            app.dirty = true;
+                            if let Some(sb) = sb {
+                                if let Some((grab_offset, jumped)) = sb.on_press(px, py) {
+                                    app.drag = DragMode::Scrollbar { side, grab_offset };
+                                    if let Some(new_scroll) = jumped {
+                                        app.panel_mut(side).scroll_row = new_scroll.max(0) as usize;
+                                    }
+                                    app.dirty = true;
+                                }
+                            }
                         }
                         HitTarget::CmdDropBtn => {
                             let r = app.layout.cmd_input;
@@ -5310,23 +5325,18 @@ fn __nfua_orig_main() {
                     app.panel_mut(side).col_widths = Some(w);
                     app.dirty = true;
                 }
-                DragMode::Scrollbar { side } => {
-                    let pl = if side == Side::Left {
-                        &app.layout.left
+                DragMode::Scrollbar { side, grab_offset } => {
+                    let sb = if side == Side::Left {
+                        app.layout.left.vscroll
                     } else {
-                        &app.layout.right
+                        app.layout.right.vscroll
                     };
-                    let frac = ((my - pl.scrollbar.y) as f32 / pl.scrollbar.h.max(1) as f32)
-                        .clamp(0.0, 1.0);
-                    let max_s = app
-                        .panel(side)
-                        .entries
-                        .len()
-                        .saturating_sub(pl.visible_rows);
-                    let new_scroll = (max_s as f32 * frac).round() as usize;
-                    if app.panel(side).scroll_row != new_scroll {
-                        app.panel_mut(side).scroll_row = new_scroll;
-                        app.dirty = true;
+                    if let Some(sb) = sb {
+                        let new_scroll = sb.drag_scroll(my, grab_offset).max(0) as usize;
+                        if app.panel(side).scroll_row != new_scroll {
+                            app.panel_mut(side).scroll_row = new_scroll;
+                            app.dirty = true;
+                        }
                     }
                 }
                 DragMode::None => {
@@ -6091,5 +6101,74 @@ mod tests {
         let code = src.split("\n#[cfg(test)]").next().unwrap();
         assert!(code.contains("WindowScale::attach(&conn, root, win.window, scale)"));
         assert!(code.contains("win_scale.on_event(&conn, &ev)"));
+    }
+
+    #[test]
+    fn w4_optical_baseline_centers_ink_box() {
+        use nfua_common_rs::text::FontRole;
+        let Some(mut font) = CommanderFontEngine::new(None, None, TextMode::HardPixel) else {
+            return;
+        };
+        for scale in [1.0f32, 1.25, 1.5, 1.75, 2.0] {
+            let box_top = 100;
+            let box_h = (28.0 * scale).round() as i32;
+            let by = font.optical_baseline_y(box_top, box_h, 11.5, scale, FontRole::UiRegular);
+            assert!(by > box_top && by < box_top + box_h, "baseline {by} out of box at {scale}");
+        }
+    }
+
+    #[test]
+    fn w4_vscrollbar_thumb_drag_and_resize_grow_clamp() {
+        let Some(mut font) = CommanderFontEngine::new(None, None, TextMode::HardPixel) else {
+            return;
+        };
+        let mut app = CommanderApp::new(CommanderSettings::default(), None, 1.0, 900, 320);
+        app.left.all_entries = (0..120)
+            .map(|i| {
+                Entry::new(
+                    format!("item{i:03}.txt"),
+                    PathBuf::from(format!("/tmp/item{i:03}.txt")),
+                    false, false, 10, 0, (false, false, false),
+                )
+            })
+            .collect();
+        app.left.rebuild();
+        app.relayout_and_clamp(&mut font);
+
+        let sb = app.layout.left.vscroll.expect("scrollbar expected at 320px height");
+        assert!(sb.hit_w >= 16, "hit width {} < 16", sb.hit_w);
+        assert!(sb.thumb_h >= VScrollbar::min_thumb_px(sb.track_w, sb.track_h));
+
+        let (grab, jumped) = sb.on_press(sb.hit_x + 1, sb.thumb_y + sb.thumb_h / 2).expect("thumb press");
+        assert!(jumped.is_none());
+        let s_end = sb.drag_scroll(sb.track_y + sb.track_h + 400, grab);
+        assert_eq!(s_end, sb.max_scroll);
+
+        app.left.scroll_row = sb.max_scroll as usize;
+        app.height = 3200;
+        app.relayout_and_clamp(&mut font);
+        assert!(app.layout.left.vscroll.is_none());
+        assert_eq!(app.left.scroll_row, 0);
+    }
+
+    #[test]
+    fn w4_narrow_pane_columns_do_not_overflow_or_overlap() {
+        let Some(mut font) = CommanderFontEngine::new(None, None, TextMode::HardPixel) else {
+            return;
+        };
+        let left = PanelState::new(Side::Left, false, true, true);
+        let right = PanelState::new(Side::Right, false, true, true);
+        for w in [240, 360, 480] {
+            let lay = compute_layout(w, 500, 1.0, 11.0, false, 0.5, &left, &right, &mut font);
+            for pl in [&lay.left, &lay.right] {
+                let vp_right = pl.list_viewport.x + pl.list_viewport.w;
+                let mut prev_right = pl.list_viewport.x;
+                for c in pl.col_rects {
+                    assert!(c.x >= prev_right, "column overlap at width {w}: {:?}", pl.col_rects);
+                    assert!(c.x + c.w <= vp_right, "column overflow at width {w}: {:?} > {vp_right}", c);
+                    prev_right = c.x + c.w;
+                }
+            }
+        }
     }
 }

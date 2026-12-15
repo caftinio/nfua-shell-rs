@@ -9,11 +9,10 @@ use std::collections::BTreeSet;
 use std::ffi::{c_char, c_int, c_long, c_uint, c_ulong, c_void, CString};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
-use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::OpenOptionsExt;
-use std::os::unix::io::{AsRawFd, RawFd};
+use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicI32, Ordering};
+use std::sync::atomic::{AtomicI32, AtomicU64, Ordering};
 
 pub const SIGHUP: c_int = 1;
 pub const SIGINT: c_int = 2;
@@ -80,9 +79,6 @@ extern "C" {
     fn sysconf(name: c_int) -> c_long;
     fn getuid() -> u32;
     fn getppid() -> c_int;
-    fn fsync(fd: c_int) -> c_int;
-    fn open(pathname: *const c_char, flags: c_int, ...) -> c_int;
-    fn close(fd: c_int) -> c_int;
     fn execvp(file: *const c_char, argv: *const *const c_char) -> c_int;
     fn poll(fds: *mut PollFd, nfds: c_ulong, timeout: c_int) -> c_int;
     fn sigaction(signum: c_int, act: *const SigAction, oldact: *mut SigAction) -> c_int;
@@ -379,42 +375,48 @@ impl Drop for FileLock {
     }
 }
 
-/// Write `bytes` atomically to `path` with file `fsync` + parent directory `fsync` (AUD-84).
+static ATOMIC_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Fsync the parent directory of `path` (or `"."` if `path` has no directory component).
+pub fn sync_parent_dir(path: &Path) -> io::Result<()> {
+    let dir = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let dfd = File::open(dir)?;
+    dfd.sync_all()
+}
+
+/// Write `bytes` atomically to `path` with file `sync_all` + parent directory `sync_all` (AUD-84).
 pub fn write_atomic_fsync(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
+    let parent = path.parent().filter(|p| !p.as_os_str().is_empty());
+    if let Some(p) = parent {
+        fs::create_dir_all(p)?;
     }
-    let tmp = PathBuf::from(format!("{}.tmp.{}", path.display(), std::process::id()));
-    {
-        let mut f = OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(&tmp)?;
+    let seq = ATOMIC_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = PathBuf::from(format!("{}.tmp.{}.{}", path.display(), std::process::id(), seq));
+    let mut f = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&tmp)?;
+    if let Err(e) = (|| -> io::Result<()> {
         f.write_all(bytes)?;
         f.flush()?;
-        // SAFETY: `f` fd is valid.
-        unsafe {
-            let _ = fsync(f.as_raw_fd());
-        }
+        f.sync_all()?;
+        Ok(())
+    })() {
+        drop(f);
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
     }
-    fs::rename(&tmp, path)?;
-    if let Some(parent) = path.parent() {
-        if let Ok(c_dir) = CString::new(parent.as_os_str().as_bytes()) {
-            const O_RDONLY: c_int = 0;
-            const O_CLOEXEC: c_int = 0o2000000;
-            // SAFETY: `c_dir` is NUL-terminated.
-            let dfd: RawFd = unsafe { open(c_dir.as_ptr(), O_RDONLY | O_CLOEXEC) };
-            if dfd >= 0 {
-                // SAFETY: `dfd` is a valid open directory fd.
-                unsafe {
-                    let _ = fsync(dfd);
-                    let _ = close(dfd);
-                }
-            }
-        }
+    drop(f);
+    if let Err(e) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
     }
+    sync_parent_dir(path)?;
     Ok(())
 }
 

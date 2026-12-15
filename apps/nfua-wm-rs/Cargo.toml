@@ -18,7 +18,11 @@ path = "src/main.rs"
 nfua-ui = { path = "../../crates/nfua-ui" }
 nfua-common-rs = { path = "../../crates/nfua-common-rs" }
 libc.workspace = true
+serde.workspace = true
 serde_json.workspace = true
 # Only needed here (frame counters, vblank-synced copies), so added on top of the shared feature list.
 # `dri3` only because x11rb's `present` module does not compile without it.
 x11rb = { workspace = true, features = ["dri3", "present", "sync"] }
+
+[dev-dependencies]
+png.workspace = true

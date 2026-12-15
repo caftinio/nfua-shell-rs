@@ -6,6 +6,7 @@
 mod bus;
 mod dialogs;
 mod memtools;
+pub mod proc_tree;
 mod trim;
 mod nvml;
 mod render;
@@ -55,7 +56,7 @@ use crate::render::{
     auto_fit_column, hit_search_char_index, render_frame_into, HitRect, HitTarget, MainTab,
     PerfItem, SortCol, UiState,
 };
-use crate::telemetry::{gpu_metric_label_for, read_process_details, ProcSection, Telemetry};
+use crate::telemetry::{gpu_metric_label_for, read_process_details, Telemetry};
 use crate::theme_tm::{
     normalize_span, ColumnWidths, TableKind, TaskMgrConfig, TmPalette, ALL_GPU_METRIC_IDS,
     COL_MAX_LOGICAL, COL_MIN_LOGICAL,
@@ -1509,10 +1510,13 @@ fn windows_for_pids(conn: &RustConnection, root: Window, atoms: &XAtoms, pids: &
 }
 
 fn confirm_and_end_selected(xui: &mut XUi, tel: &Telemetry, cfg: &TaskMgrConfig, ui: &UiState) {
-    if let Some(pid) = ui.selected_pid {
+    if !ui.has_visible_selected_task() {
+        return;
+    }
+    if let Some(pid) = ui.visible_selected_pid() {
         confirm_and_end_pid(xui, tel, cfg, pid, false, false);
-    } else if let Some(ref key) = ui.selected_proc_key {
-        if let Some(g) = tel.groups.iter().find(|g| &g.key == key) {
+    } else if let Some(key) = ui.visible_selected_proc_key().map(str::to_string) {
+        if let Some(g) = tel.groups.iter().find(|g| g.key == key) {
             if cfg.confirm_end_task {
                 let conn = &xui.conn;
                 let win = xui.win;
@@ -2418,6 +2422,7 @@ fn show_top_menu(
             ui.apps_expanded = true;
             ui.bg_expanded = true;
             ui.sys_expanded = true;
+            ui.collapsed_pids.clear();
             for g in &tel.groups {
                 if g.children.len() > 1 {
                     ui.expanded_groups.insert(g.key.clone());
@@ -2425,7 +2430,7 @@ fn show_top_menu(
             }
         }
         "collapse_all" => {
-            ui.expanded_groups.clear();
+            ui.collapse_all_groups();
         }
         _ => {}
     }
@@ -2554,9 +2559,7 @@ fn show_tab_context_menu(
                 match act.as_str() {
                     "toggle_expand" => {
                         if let Some(k) = group_key {
-                            if !ui.expanded_groups.remove(&k) {
-                                ui.expanded_groups.insert(k);
-                            }
+                            ui.toggle_group_collapse(&k);
                         }
                     }
                     "switch_to" => {
@@ -2588,17 +2591,25 @@ fn show_tab_context_menu(
                         }
                     }
                     "end_task" => {
-                        confirm_and_end_pid(xui, tel, cfg, pid, false, false);
+                        if ui.is_pid_visible_in_rendered_rows(pid) {
+                            confirm_and_end_pid(xui, tel, cfg, pid, false, false);
+                        }
                     }
                     "force_kill" => {
-                        confirm_and_end_pid(xui, tel, cfg, pid, true, false);
+                        if ui.is_pid_visible_in_rendered_rows(pid) {
+                            confirm_and_end_pid(xui, tel, cfg, pid, true, false);
+                        }
                     }
                     "suspend" => {
-                        send_signal_safe(pid, if is_stopped { libc::SIGCONT } else { libc::SIGSTOP });
+                        if ui.is_pid_visible_in_rendered_rows(pid) {
+                            send_signal_safe(pid, if is_stopped { libc::SIGCONT } else { libc::SIGSTOP });
+                        }
                     }
                     s if s.starts_with("prio_") => {
-                        if let Ok(n) = s.trim_start_matches("prio_").parse::<i32>() {
-                            set_priority_safe(pid, n);
+                        if ui.is_pid_visible_in_rendered_rows(pid) {
+                            if let Ok(n) = s.trim_start_matches("prio_").parse::<i32>() {
+                                set_priority_safe(pid, n);
+                            }
                         }
                     }
                     "go_details" => {
@@ -2677,20 +2688,56 @@ fn show_tab_context_menu(
             ];
             if let Some(act) = show_menu_on_xui(xui, &items, rx, ry, tel, cfg, ui, last_tick, tray_handle) {
                 match act.as_str() {
-                    "end_task" => { confirm_and_end_pid(xui, tel, cfg, pid, false, false); }
-                    "end_tree" => { confirm_and_end_pid(xui, tel, cfg, pid, false, true); }
-                    "suspend" => {
-                        send_signal_safe(pid, if is_stopped { libc::SIGCONT } else { libc::SIGSTOP });
+                    "end_task" => {
+                        if ui.is_pid_visible_in_rendered_rows(pid) {
+                            confirm_and_end_pid(xui, tel, cfg, pid, false, false);
+                        }
                     }
-                    "sig_TERM" => { confirm_and_end_pid(xui, tel, cfg, pid, false, false); }
-                    "sig_INT" => send_signal_safe(pid, libc::SIGINT),
-                    "sig_HUP" => send_signal_safe(pid, libc::SIGHUP),
-                    "sig_STOP" => send_signal_safe(pid, libc::SIGSTOP),
-                    "sig_CONT" => send_signal_safe(pid, libc::SIGCONT),
-                    "sig_KILL" => { confirm_and_end_pid(xui, tel, cfg, pid, true, false); }
+                    "end_tree" => {
+                        if ui.is_pid_visible_in_rendered_rows(pid) {
+                            confirm_and_end_pid(xui, tel, cfg, pid, false, true);
+                        }
+                    }
+                    "suspend" => {
+                        if ui.is_pid_visible_in_rendered_rows(pid) {
+                            send_signal_safe(pid, if is_stopped { libc::SIGCONT } else { libc::SIGSTOP });
+                        }
+                    }
+                    "sig_TERM" => {
+                        if ui.is_pid_visible_in_rendered_rows(pid) {
+                            confirm_and_end_pid(xui, tel, cfg, pid, false, false);
+                        }
+                    }
+                    "sig_INT" => {
+                        if ui.is_pid_visible_in_rendered_rows(pid) {
+                            send_signal_safe(pid, libc::SIGINT);
+                        }
+                    }
+                    "sig_HUP" => {
+                        if ui.is_pid_visible_in_rendered_rows(pid) {
+                            send_signal_safe(pid, libc::SIGHUP);
+                        }
+                    }
+                    "sig_STOP" => {
+                        if ui.is_pid_visible_in_rendered_rows(pid) {
+                            send_signal_safe(pid, libc::SIGSTOP);
+                        }
+                    }
+                    "sig_CONT" => {
+                        if ui.is_pid_visible_in_rendered_rows(pid) {
+                            send_signal_safe(pid, libc::SIGCONT);
+                        }
+                    }
+                    "sig_KILL" => {
+                        if ui.is_pid_visible_in_rendered_rows(pid) {
+                            confirm_and_end_pid(xui, tel, cfg, pid, true, false);
+                        }
+                    }
                     s if s.starts_with("prio_") => {
-                        if let Ok(n) = s.trim_start_matches("prio_").parse::<i32>() {
-                            set_priority_safe(pid, n);
+                        if ui.is_pid_visible_in_rendered_rows(pid) {
+                            if let Ok(n) = s.trim_start_matches("prio_").parse::<i32>() {
+                                set_priority_safe(pid, n);
+                            }
                         }
                     }
                     "set_affinity" => {
@@ -2960,9 +3007,7 @@ fn show_tab_context_menu(
             if let Some(act) = show_menu_on_xui(xui, &items, rx, ry, tel, cfg, ui, last_tick, tray_handle) {
                 match act.as_str() {
                     "toggle_user" => {
-                        if !ui.expanded_users.remove(&uid) {
-                            ui.expanded_users.insert(uid);
-                        }
+                        ui.toggle_user_collapse(uid);
                     }
                     "sign_out" => {
                         if uid == my_uid {
@@ -3018,14 +3063,14 @@ fn show_tab_context_menu(
                     }
                     "toggle_grp" => {
                         if let Some(gk) = group_key {
-                            if !ui.expanded_user_groups.remove(&gk) {
-                                ui.expanded_user_groups.insert(gk);
-                            }
+                            ui.toggle_user_group_collapse(&gk);
                         }
                     }
                     "end_task" => {
                         if let Some(p) = pid {
-                            confirm_and_end_pid(xui, tel, cfg, p, false, false);
+                            if ui.is_pid_visible_in_rendered_rows(p) {
+                                confirm_and_end_pid(xui, tel, cfg, p, false, false);
+                            }
                         }
                     }
                     "go_details" => {
@@ -3334,7 +3379,10 @@ fn hscroll_thumb(ui: &UiState) -> (i32, i32) {
 /// Press on the vertical scrollbar: grabbing the thumb keeps its offset;
 /// pressing the bare track centres the thumb on the pointer, then drags.
 fn begin_scroll_drag(ui: &mut UiState, py: i32) -> bool {
-    let (ty, th) = vscroll_thumb(ui);
+    let (ty, th) = ui
+        .last_vscroll
+        .map(|sb| (sb.thumb_y, sb.thumb_h))
+        .unwrap_or_else(|| vscroll_thumb(ui));
     ui.scroll_grab_off = if py >= ty && py < ty + th { py - ty } else { th / 2 };
     update_scroll_from_y(ui, py)
 }
@@ -3347,6 +3395,12 @@ fn begin_hscroll_drag(ui: &mut UiState, px: i32) -> bool {
 
 fn update_scroll_from_y(ui: &mut UiState, py: i32) -> bool {
     let old = ui.scroll_row;
+    if let Some(sb) = ui.last_vscroll {
+        let mut s = sb.drag_scroll(py, ui.scroll_grab_off);
+        nfua_common_rs::scrollbar::VScrollbar::clamp_to_optional(&mut s, Some(&sb));
+        ui.scroll_row = s.max(0) as usize;
+        return ui.scroll_row != old;
+    }
     let max_scroll = ui.last_total_rows.saturating_sub(ui.last_vis_rows);
     let (_, th) = vscroll_thumb(ui);
     ui.scroll_row = crate::render::scroll_offset_for_drag(
@@ -4806,6 +4860,7 @@ fn run_daemon(opts: LaunchOpts) -> i32 {
                                             deferred_ctx = Some(DeferredCtx::Proc { rx, ry, pid, group_key: Some(key) });
                                         }
                                         HitTarget::DetailRow { pid } => {
+                                            ui.selected_proc_key = None;
                                             ui.selected_pid = Some(pid);
                                             deferred_ctx = Some(DeferredCtx::Detail { rx, ry, pid });
                                         }
@@ -4966,22 +5021,20 @@ fn run_daemon(opts: LaunchOpts) -> i32 {
                                             ui.selected_app_hist = Some(key);
                                         }
                                         HitTarget::SectionToggle(sec) => {
-                                            match sec {
-                                                ProcSection::Apps => ui.apps_expanded = !ui.apps_expanded,
-                                                ProcSection::Background => ui.bg_expanded = !ui.bg_expanded,
-                                                ProcSection::System => ui.sys_expanded = !ui.sys_expanded,
-                                            }
+                                            ui.toggle_section_collapse(sec, &tel);
                                         }
                                         HitTarget::GroupChevron(k) => {
-                                            if !ui.expanded_groups.remove(&k) {
-                                                ui.expanded_groups.insert(k);
-                                            }
+                                            ui.toggle_group_collapse(&k);
+                                        }
+                                        HitTarget::ProcTreeChevron(pid) => {
+                                            ui.toggle_proc_tree_collapse(pid);
                                         }
                                         HitTarget::ProcRow { key, pid } => {
                                             ui.selected_proc_key = Some(key);
                                             ui.selected_pid = Some(pid);
                                         }
                                         HitTarget::DetailRow { pid } => {
+                                            ui.selected_proc_key = None;
                                             ui.selected_pid = Some(pid);
                                         }
                                         HitTarget::StartupRow(idx) => {
@@ -4991,14 +5044,10 @@ fn run_daemon(opts: LaunchOpts) -> i32 {
                                             ui.selected_service = Some(idx);
                                         }
                                         HitTarget::UserChevron(uid) => {
-                                            if !ui.expanded_users.remove(&uid) {
-                                                ui.expanded_users.insert(uid);
-                                            }
+                                            ui.toggle_user_collapse(uid);
                                         }
                                         HitTarget::UserGroupChevron(gk) => {
-                                            if !ui.expanded_user_groups.remove(&gk) {
-                                                ui.expanded_user_groups.insert(gk);
-                                            }
+                                            ui.toggle_user_group_collapse(&gk);
                                         }
                                         HitTarget::UserRow(uid) => {
                                             ui.selected_user_uid = Some(uid);
@@ -5248,7 +5297,7 @@ fn run_daemon(opts: LaunchOpts) -> i32 {
                                     }
                                 }
                             } else if ks == XK_DELETE {
-                                if delete_key_ends_task(&ui) {
+                                if delete_key_ends_task(&ui) && ui.has_visible_selected_task() {
                                     confirm_and_end_selected(x, &tel, &cfg, &ui);
                                 }
                                 dirty = true;
@@ -5264,16 +5313,24 @@ fn run_daemon(opts: LaunchOpts) -> i32 {
                                 }
                                 dirty = true;
                             } else if ks == XK_LEFT {
-                                let max_h = (ui.last_table_total_w_log - ui.last_table_view_w_log).max(0);
-                                if max_h > 0 {
-                                    ui.h_scroll = (ui.h_scroll - 48).max(0);
+                                if ui.handle_tree_key(false) {
                                     dirty = true;
+                                } else {
+                                    let max_h = (ui.last_table_total_w_log - ui.last_table_view_w_log).max(0);
+                                    if max_h > 0 {
+                                        ui.h_scroll = (ui.h_scroll - 48).max(0);
+                                        dirty = true;
+                                    }
                                 }
                             } else if ks == XK_RIGHT {
-                                let max_h = (ui.last_table_total_w_log - ui.last_table_view_w_log).max(0);
-                                if max_h > 0 {
-                                    ui.h_scroll = (ui.h_scroll + 48).min(max_h);
+                                if ui.handle_tree_key(true) {
                                     dirty = true;
+                                } else {
+                                    let max_h = (ui.last_table_total_w_log - ui.last_table_view_w_log).max(0);
+                                    if max_h > 0 {
+                                        ui.h_scroll = (ui.h_scroll + 48).min(max_h);
+                                        dirty = true;
+                                    }
                                 }
                             } else if ks == XK_PAGE_UP {
                                 ui.scroll_row = ui.scroll_row.saturating_sub(10);
@@ -6141,7 +6198,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::telemetry::is_whole_disk;
+    use crate::telemetry::{is_whole_disk, ProcSection};
     use crate::theme_tm::TmPalette;
     use std::sync::{Mutex, MutexGuard};
 
@@ -6182,6 +6239,7 @@ mod tests {
     fn test_telemetry_ring_and_protected_guard() {
         let mut tel = Telemetry::new();
         tel.sample_sys(true, None);
+        tel.groups.push(mk_group_with_pid(1));
         assert!(tel.mem_total_kb > 0);
         assert!(!tel.procs.is_empty());
         assert!(!kill_pid_safe(1, false));
@@ -6316,6 +6374,44 @@ mod tests {
         }
     }
 
+    fn mk_group_with_pid(pid: u32) -> crate::telemetry::ProcGroup {
+        let mut g = mk_group("Dummy", "app:Dummy", 1.0, 1024);
+        g.section = ProcSection::Apps;
+        g.children.push(crate::telemetry::ProcEntry {
+            pid,
+            ppid: 1,
+            name: "dummy".into(),
+            group_key: "Dummy".into(),
+            icon_key: String::new(),
+            cgroup_unit: String::new(),
+            cmdline: "/usr/bin/dummy".into(),
+            exe_path: "/usr/bin/dummy".into(),
+            uid: 1000,
+            user: "user".into(),
+            status: "Running".into(),
+            is_app: true,
+            is_kthread: false,
+            cpu_pct: 1.0,
+            mem_kb: 1024,
+            rss_kb: 1024,
+            rss_anon_kb: 1024,
+            rss_shmem_kb: 0,
+            vsize_kb: 2048,
+            disk_bps: 0.0,
+            net_bps: 0.0,
+            gpu_pct: 0.0,
+            gpu_engine: String::new(),
+            power_score: 0.0,
+            power_trend_score: 0.0,
+            threads: 1,
+            nice: 0,
+            start_ticks: 100,
+            cpu_ticks: 10,
+            priority: "Normal".into(),
+        });
+        g
+    }
+
     #[test]
     fn test_modern_end_task_is_accent_pill() {
         let _lg = LocaleTestGuard::set("en");
@@ -6329,9 +6425,11 @@ mod tests {
             theme_mode: "dark".into(),
             ..TaskMgrConfig::default()
         };
-        let tel = Telemetry::new();
+        let mut tel = Telemetry::new();
+        tel.groups.push(mk_group_with_pid(1));
         let modern = TmPalette::for_style(false, UiStyle::Modern, "#0078d7");
         let mut ui = UiState {
+            selected_proc_key: Some("app:Dummy".into()),
             selected_pid: Some(1),
             ..UiState::default()
         };
@@ -6491,6 +6589,7 @@ mod tests {
         let _lg = LocaleTestGuard::set("en");
         let mut tel = Telemetry::new();
         tel.sample_sys(true, None);
+        tel.groups.push(mk_group_with_pid(1));
         let has_sys = tel.groups.iter().any(|g| g.section == ProcSection::System);
         let has_bg = tel.groups.iter().any(|g| g.section == ProcSection::Background);
         assert!(has_sys, "expected System processes section");
@@ -6610,6 +6709,7 @@ Memory Device
 
         let mut tel = Telemetry::new();
         tel.sample_sys(true, None);
+        tel.groups.push(mk_group_with_pid(1));
         let details = read_process_details(my_pid, &tel.procs, tel.cpu_meta.logical as usize)
             .expect("read_process_details self");
         assert_eq!(details.pid, my_pid);
@@ -7025,6 +7125,7 @@ Memory Device
         let cfg = TaskMgrConfig::default();
         let mut tel = Telemetry::new();
         tel.sample_sys(true, None);
+        tel.groups.push(mk_group_with_pid(1));
         let mut ui = UiState {
             last_vis_rows: 20,
             last_table_view_w_log: 1043,
@@ -7874,6 +7975,7 @@ Memory Device
 
         let mut tel = Telemetry::new();
         tel.sample_sys(true, None);
+        tel.groups.push(mk_group_with_pid(1));
         let tip = tray_tooltip(&tel);
         assert!(tip.contains("Пам'ять") || tip.contains("CPU"), "unexpected tooltip: {tip}");
 
@@ -8434,8 +8536,9 @@ Memory Device
         );
     }
 
-    /// Worst-case GPU details table (`Not used by the Linux driver` is the longest value).
-    fn gpu_details_fixture() -> (Vec<(&'static str, String)>, [&'static str; 6]) {
+    /// Worst-case GPU details table (`Not used by the Linux driver` is the longest value,
+    /// `2610 / 10501 MHz` is the widest clock tile).
+    fn gpu_details_fixture() -> (Vec<(&'static str, String)>, [&'static str; 6], [String; 6]) {
         let pairs = vec![
             (i18n::tr("Driver version:"), "620.73.04".to_string()),
             (i18n::tr("Shared GPU memory:"), i18n::tr("Not used by the Linux driver").to_string()),
@@ -8450,33 +8553,66 @@ Memory Device
             i18n::tr("Power draw"),
             i18n::tr("Clock speeds"),
         ];
-        (pairs, labels)
+        let values = [
+            "98%".to_string(),
+            "58 °C".to_string(),
+            "0%".to_string(),
+            crate::telemetry::loc_units("1.7/12.0 GB".to_string()),
+            "152 W".to_string(),
+            crate::telemetry::loc_units("2610 / 10501 MHz".to_string()),
+        ];
+        (pairs, labels, values)
+    }
+
+    fn gpu_pair_line_count(text: &mut TextEngine, scale: f32, max_w: i32, val: &str) -> i32 {
+        use crate::render::{GPU_PAIR_PT, PT_TO_PX};
+        use nfua_common_rs::text::FontRole;
+        let px = scale * PT_TO_PX;
+        let mut lines = 0;
+        let mut cur = String::new();
+        for word in val.split_whitespace() {
+            let cand = if cur.is_empty() { word.to_string() } else { format!("{cur} {word}") };
+            if cur.is_empty() || text.measure_width(&cand, GPU_PAIR_PT, px, FontRole::UiRegular) <= max_w {
+                cur = cand;
+            } else {
+                lines += 1;
+                cur = word.to_string();
+            }
+        }
+        if !cur.is_empty() {
+            lines += 1;
+        }
+        lines.max(1)
     }
 
     #[test]
     fn test_gpu_shared_memory_value_never_ellipsized_100_to_200_en_uk() {
-        use crate::render::{gpu_stats_layout, GPU_PAIR_PT, PT_TO_PX};
+        use crate::render::{gpu_stats_layout, GPU_PAIR_PT, PT_BIG, PT_TO_PX};
         use nfua_common_rs::text::FontRole;
         let Some(mut text) = TextEngine::new(None) else {
             return;
         };
         for loc in ["en", "uk"] {
             let _lg = LocaleTestGuard::set(loc);
-            let (pairs, labels) = gpu_details_fixture();
+            let (pairs, labels, values_owned) = gpu_details_fixture();
+            let values: [&str; 6] = values_owned.each_ref().map(|s| s.as_str());
             for scale in [1.0f32, 1.25, 1.5, 1.75, 2.0] {
                 let s = |v: i32| (v as f32 * scale).round() as i32;
                 let px = scale * PT_TO_PX;
+                let clk_w = text.measure_width(values[5], PT_BIG, px, FontRole::UiRegular);
                 // Same pane geometry as `render_performance` with the default 250 px side list.
                 for pw_log in (560..=1600).step_by(7) {
                     let rx = s(250) + s(22);
                     let rw = (s(pw_log) - rx - s(14)).max(s(160));
-                    let l = gpu_stats_layout(&mut text, scale, rx, rw, labels, &pairs);
+                    let l = gpu_stats_layout(&mut text, scale, rx, rw, labels, values, &pairs);
                     let ctx = format!("{loc} {scale} pw={pw_log} {l:?}");
+                    // `2610 / 10501 MHz` always keeps >= 16 lpx breathing gap before col3.
+                    assert!(l.col2 + clk_w + s(16) <= l.col3, "{ctx}: clock value collides with col3");
                     // Windows from the user's saved 751 px width up always show the table.
                     if pw_log >= 700 {
                         assert!(l.show_pairs, "{ctx}: details table hidden");
                     }
-                    // From that width up it is the third column and costs the graphs nothing.
+                    // From 751 px up it stays in column 3 and costs the graphs nothing.
                     if pw_log >= 751 {
                         assert!(!l.stacked, "{ctx}: table below the tiles");
                         assert_eq!(l.block_h, s(148), "{ctx}");
@@ -8495,33 +8631,148 @@ Memory Device
                                 let ww = text.measure_width(word, GPU_PAIR_PT, px, FontRole::UiRegular);
                                 assert!(l.pairs_x + ww <= rx + rw, "{ctx}: word {word:?} clipped");
                             }
-                            // Label line plus at most two value lines at these widths.
-                            lines += 3;
+                            lines += 1 + gpu_pair_line_count(&mut text, scale, rx + rw - l.pairs_x, v);
+                        } else if l.right_align_pairs {
+                            assert!(l.pairs_x + kw + s(6) + vw <= rx + rw, "{ctx}: right-aligned row {k:?} overlaps/clips");
+                            lines += 1;
                         } else {
                             assert!(l.pairs_x + kw <= vx - s(4), "{ctx}: key {k:?} overlaps value");
                             assert!(vx + vw <= rx + rw, "{ctx}: value {v:?} clipped ({} > {})", vx + vw, rx + rw);
                             lines += 1;
                         }
                     }
-                    // Only the long shared-memory sentence may ever need splitting.
-                    if pw_log >= 751 {
+                    // Only the long shared-memory sentence splits once col3 clears `"Driver version:" + value`
+                    // (at ~760 px in EN and ~775 px in UK; below that it gracefully splits inside col3
+                    // without ever dropping below the tiles).
+                    let single_split_min_pw = if loc == "en" { 760 } else { 775 };
+                    if pw_log >= single_split_min_pw {
                         assert_eq!(l.split & !0b10, 0, "{ctx}");
-                        assert!(lines * s(19) <= s(120) + s(19), "{ctx}: taller than the tiles");
                     }
                     if l.stacked {
                         assert_eq!(l.pairs_x, rx, "{ctx}");
                         assert!(l.pairs_dy >= s(120), "{ctx}: table overlaps the third tile row");
-                        let rows = 4 + l.split.count_ones() as i32;
-                        assert!(l.block_h >= l.pairs_dy + rows * s(19), "{ctx}: no room reserved");
+                        assert!(l.block_h >= l.pairs_dy + lines * l.pair_row + s(12), "{ctx}: no bottom clearance");
                     } else {
-                        assert_eq!((l.pairs_x, l.pairs_dy, l.block_h), (l.col3, 0, s(148)), "{ctx}");
+                        assert_eq!((l.pairs_x, l.pairs_dy), (l.col3, 0), "{ctx}");
+                        assert!((lines - 1) * l.pair_row + s(14) <= l.block_h, "{ctx}: taller than block_h");
                     }
                 }
                 // Default 1060 px window keeps the classic side-by-side layout in English.
                 if loc == "en" {
                     let rx = s(272);
-                    let l = gpu_stats_layout(&mut text, scale, rx, s(1060) - rx - s(14), labels, &pairs);
-                    assert!(l.show_pairs && !l.stacked && l.split == 0, "{scale}: {l:?}");
+                    let l = gpu_stats_layout(&mut text, scale, rx, s(1060) - rx - s(14), labels, values, &pairs);
+                    assert!(l.show_pairs && !l.stacked && l.split == 0 && !l.right_align_pairs, "{scale}: {l:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_gpu_stats_layout_matrix_widths_and_bottom_clearance() {
+        use crate::nvml::{GpuSample, GPU_HAS_CLOCK_GFX, GPU_HAS_CLOCK_MEM, GPU_HAS_ENGINES, GPU_HAS_FAN, GPU_HAS_PCIE, GPU_HAS_POWER, GPU_HAS_POWER_LIMIT, GPU_HAS_TEMP, GPU_HAS_VRAM};
+        use crate::render::{gpu_stats_layout, render_frame_with, PT_BIG, PT_TO_PX};
+        use crate::telemetry::GpuState;
+        use nfua_common_rs::text::FontRole;
+        let Some(mut text) = TextEngine::new(None) else {
+            return;
+        };
+        let mut icons = IconLoader::new();
+        let cfg = TaskMgrConfig { theme_mode: "dark".into(), ..TaskMgrConfig::default() };
+        let mut tel = Telemetry::new();
+        tel.gpus = vec![GpuState::new(GpuSample {
+            available: true,
+            is_nvml: true,
+            name: "NVIDIA GeForce RTX 4070 Ti".into(),
+            driver: "620.73.04".into(),
+            has: GPU_HAS_VRAM
+                | GPU_HAS_PCIE
+                | GPU_HAS_POWER_LIMIT
+                | GPU_HAS_ENGINES
+                | GPU_HAS_TEMP
+                | GPU_HAS_POWER
+                | GPU_HAS_FAN
+                | GPU_HAS_CLOCK_GFX
+                | GPU_HAS_CLOCK_MEM,
+            util_3d: 98.0,
+            temp_c: 58,
+            power_w: 152.0,
+            power_limit_w: 240.0,
+            fan_pct: 0,
+            clock_gfx_mhz: 2610,
+            clock_mem_mhz: 10501,
+            vram_used_kb: 1_782_579,
+            vram_total_kb: 12 << 20,
+            pcie_gen: 4,
+            pcie_width: 16,
+            ..Default::default()
+        })];
+        let pal = TmPalette::for_mode(false);
+
+        for loc in ["en", "uk"] {
+            let _lg = LocaleTestGuard::set(loc);
+            let (pairs, labels, values_owned) = gpu_details_fixture();
+            let values: [&str; 6] = values_owned.each_ref().map(|s| s.as_str());
+            for scale in [1.0f32, 1.5, 2.0] {
+                let s = |v: i32| (v as f32 * scale).round() as i32;
+                let px = scale * PT_TO_PX;
+                let clk_w = text.measure_width(values[5], PT_BIG, px, FontRole::UiRegular);
+                let rx = s(250) + s(22);
+
+                for pw_log in [680, 760, 785, 800, 900, 1200] {
+                    let rw = s(pw_log) - rx - s(14);
+                    let l = gpu_stats_layout(&mut text, scale, rx, rw, labels, values, &pairs);
+                    let ctx = format!("{loc} {scale} pw={pw_log} {l:?}");
+                    assert!(l.col2 + clk_w + s(16) <= l.col3, "{ctx}: 2610 / 10501 MHz collides with col3");
+                    if pw_log >= 760 {
+                        assert!(!l.stacked, "{ctx}: must not stack at normal width");
+                        assert_eq!(l.block_h, s(148), "{ctx}");
+                    } else {
+                        // At 680 lpx with default 250 lpx sidebar, col3 has < 130 lpx so stacking is expected.
+                        assert!(rx + rw - l.col3 < s(130), "{ctx}");
+                        assert!(l.stacked, "{ctx}: expected stacked below 130 lpx col3");
+                    }
+                    let rows: i32 = pairs
+                        .iter()
+                        .enumerate()
+                        .map(|(i, (_, v))| {
+                            if l.split & (1 << i) != 0 {
+                                1 + gpu_pair_line_count(&mut text, scale, rx + rw - l.pairs_x, v)
+                            } else {
+                                1
+                            }
+                        })
+                        .sum();
+                    let used_h = l.pairs_dy + (rows - 1).max(0) * l.pair_row + s(14);
+                    assert!(l.block_h - used_h >= s(12), "{ctx}: insufficient bottom clearance");
+                }
+
+                // Full frame render at 680x785 and 785x785: verify graphs stay readable and footer divider stays clear.
+                for (pw_log, ph_log) in [(680, 785), (785, 785)] {
+                    let (w, h) = (s(pw_log), s(ph_log));
+                    let mut ui = UiState { tab: MainTab::Performance, perf_sel: PerfItem::Gpu(0), ..UiState::default() };
+                    let mut surf = ShmSurface::new_offscreen(w as u32, h as u32);
+                    let hits = render_frame_with(&mut surf, &mut text, &mut icons, &tel, &cfg, &mut ui, &pal, scale);
+                    let graphs: Vec<_> = hits.iter().filter(|r| matches!(r.target, HitTarget::GpuSlotGraph(_))).collect();
+                    assert_eq!(graphs.len(), 6, "{loc} {scale} {pw_log}");
+                    for g in &graphs {
+                        assert!(g.h >= s(28), "{loc} {scale} {pw_log}: graph squished ({})", g.h);
+                    }
+                    let bottom_graph_y = graphs.iter().map(|g| g.y + g.h).max().unwrap_or(0);
+                    let footer_y = h - s(38);
+                    let l = gpu_stats_layout(&mut text, scale, rx, w - rx - s(14), labels, values, &pairs);
+                    let rows: i32 = pairs
+                        .iter()
+                        .enumerate()
+                        .map(|(i, (_, v))| {
+                            if l.split & (1 << i) != 0 {
+                                1 + gpu_pair_line_count(&mut text, scale, w - s(14) - l.pairs_x, v)
+                            } else {
+                                1
+                            }
+                        })
+                        .sum();
+                    let last_pair_bottom = bottom_graph_y + s(4 + 18) + l.pairs_dy + (rows - 1).max(0) * l.pair_row + s(14);
+                    assert!(footer_y - last_pair_bottom >= s(12), "{loc} {scale} {pw_log}: bottom clearance < 12 lpx ({} vs {})", last_pair_bottom, footer_y);
                 }
             }
         }
@@ -8529,7 +8780,7 @@ Memory Device
 
     #[test]
     fn test_gpu_page_renders_details_without_ellipsis_at_saved_narrow_width() {
-        use crate::nvml::{GpuSample, GPU_HAS_PCIE, GPU_HAS_POWER_LIMIT, GPU_HAS_VRAM};
+        use crate::nvml::{GpuSample, GPU_HAS_CLOCK_GFX, GPU_HAS_CLOCK_MEM, GPU_HAS_PCIE, GPU_HAS_POWER_LIMIT, GPU_HAS_VRAM};
         use crate::render::{gpu_stats_layout, render_frame_with};
         use crate::telemetry::GpuState;
         let Some(mut text) = TextEngine::new(None) else {
@@ -8543,7 +8794,9 @@ Memory Device
             is_nvml: true,
             name: "Test GPU".into(),
             driver: "620.73.04".into(),
-            has: GPU_HAS_VRAM | GPU_HAS_PCIE | GPU_HAS_POWER_LIMIT,
+            has: GPU_HAS_VRAM | GPU_HAS_PCIE | GPU_HAS_POWER_LIMIT | GPU_HAS_CLOCK_GFX | GPU_HAS_CLOCK_MEM,
+            clock_gfx_mhz: 2610,
+            clock_mem_mhz: 10501,
             vram_used_kb: 1 << 20,
             vram_total_kb: 12 << 20,
             pcie_gen: 4,
@@ -8554,7 +8807,8 @@ Memory Device
         let pal = TmPalette::for_mode(false);
         for loc in ["en", "uk"] {
             let _lg = LocaleTestGuard::set(loc);
-            let (pairs, labels) = gpu_details_fixture();
+            let (pairs, labels, values_owned) = gpu_details_fixture();
+            let values: [&str; 6] = values_owned.each_ref().map(|s| s.as_str());
             for scale in [1.0f32, 1.5, 2.0] {
                 let s = |v: i32| (v as f32 * scale).round() as i32;
                 let (w, h) = (s(751), s(648));
@@ -8564,8 +8818,8 @@ Memory Device
                 // The frame used the default side list, so this is the layout it drew.
                 assert_eq!(ui.last_perf_side_w_px, s(250), "{loc} {scale}");
                 let rx = s(250) + s(22);
-                let l = gpu_stats_layout(&mut text, scale, rx, w - rx - s(14), labels, &pairs);
-                assert!(l.show_pairs, "{loc} {scale}: {l:?}");
+                let l = gpu_stats_layout(&mut text, scale, rx, w - rx - s(14), labels, values, &pairs);
+                assert!(l.show_pairs && !l.stacked, "{loc} {scale}: {l:?}");
             }
         }
     }

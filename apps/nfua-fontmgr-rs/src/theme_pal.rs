@@ -414,7 +414,7 @@ pub fn draw_pill_badge(
     let avail = (r.w - pad_x * 2).max(1);
     let el = text_eng.elide_right(label, avail, 10.5, scale, FontRole::UiBold);
     let tw = text_eng.measure_width(&el, 10.5, scale, FontRole::UiBold);
-    let (asc, desc, _) = text_eng.line_metrics(10.5, scale, FontRole::UiBold);
+    let baseline = text_eng.optical_baseline_y(r.y, r.h, 10.5, scale, FontRole::UiBold);
     let bw = surf.width();
     let bh = surf.height();
     text_eng.draw_line_bgra(
@@ -422,7 +422,7 @@ pub fn draw_pill_badge(
         bw,
         bh,
         (r.x + (r.w - tw) / 2).max(r.x + pad_x),
-        r.y + (r.h + asc - desc) / 2,
+        baseline,
         r.x + r.w - pad_x,
         &el,
         10.5,

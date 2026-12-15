@@ -221,7 +221,6 @@ pub fn draw_tab_widget(
     }
 
     let pill_rad = pill_h / 2;
-    let (asc, desc, _) = text.line_metrics(UI_FONT_LPX, scale, FontRole::UiBold);
     for (i, title) in titles.iter().enumerate() {
         let r = tab_rects[i];
         let is_act = i == active;
@@ -242,7 +241,7 @@ pub fn draw_tab_widget(
         let shown = ellipsize(text, title, (r.w - spx(8, scale)).max(12), UI_FONT_LPX, scale, role);
         let tw = text.measure_width(&shown, UI_FONT_LPX, scale, role);
         let tx = r.x + ((r.w - tw) / 2).max(spx(4, scale));
-        let baseline = r.y + (r.h - (asc + desc)) / 2 + asc;
+        let baseline = text.optical_baseline_y(r.y, r.h, UI_FONT_LPX, scale, role);
         surf.draw_text(
             text,
             tx,
@@ -296,7 +295,7 @@ pub fn draw_section_card(
 
     let bar_w = spx(3, scale).max(2);
     let bar_gap = spx(9, scale);
-    let (asc, desc, lh_t) = text.line_metrics(CARD_TITLE_LPX, scale, FontRole::UiBold);
+    let (_, _, lh_t) = text.line_metrics(CARD_TITLE_LPX, scale, FontRole::UiBold);
     let sub_h = if let Some(sub) = subtitle {
         measure_wrapped_height(text, sub, (r.w - pad_x * 2 - bar_w - bar_gap).max(40), SUB_FONT_LPX, scale, FontRole::UiRegular)
     } else {
@@ -311,7 +310,7 @@ pub fn draw_section_card(
     let tx = bar_x + bar_w + bar_gap;
     let max_r = r.x + r.w - pad_x;
     let tcol = if enabled { pal.text } else { pal.disabled_text };
-    let t_base = r.y + pad_top + (lh_t - (asc + desc)) / 2 + asc;
+    let t_base = text.optical_baseline_y(r.y + pad_top, lh_t, CARD_TITLE_LPX, scale, FontRole::UiBold);
     let shown = ellipsize(text, title, (max_r - tx).max(20), CARD_TITLE_LPX, scale, FontRole::UiBold);
     surf.draw_text(text, tx, t_base, max_r, &shown, CARD_TITLE_LPX, scale, FontRole::UiBold, tcol);
 
@@ -368,7 +367,7 @@ pub fn draw_sub_card(
     }
     let bar_w = spx(3, scale).max(2);
     let bar_gap = spx(7, scale);
-    let (asc, desc, lh) = text.line_metrics(UI_FONT_LPX, scale, FontRole::UiBold);
+    let (_, _, lh) = text.line_metrics(UI_FONT_LPX, scale, FontRole::UiBold);
     fill_rounded_rect(
         surf,
         r.x + pad_x,
@@ -381,10 +380,11 @@ pub fn draw_sub_card(
     let tx = r.x + pad_x + bar_w + bar_gap;
     let max_r = r.x + r.w - pad_x;
     let shown = ellipsize(text, title, (max_r - tx).max(20), UI_FONT_LPX, scale, FontRole::UiBold);
+    let baseline = text.optical_baseline_y(r.y + pad_top, lh, UI_FONT_LPX, scale, FontRole::UiBold);
     surf.draw_text(
         text,
         tx,
-        r.y + pad_top + (lh - (asc + desc)) / 2 + asc,
+        baseline,
         max_r,
         &shown,
         UI_FONT_LPX,
@@ -548,7 +548,6 @@ pub fn draw_button_styled(
         stroke_rounded_rect(surf, r.x, r.y, r.w, r.h, rad, b, bdr_col);
     }
 
-    let (asc, desc, _) = text.line_metrics(UI_FONT_LPX, scale, role);
     let sh_sz = if shield { spx(15, scale) } else { 0 };
     let sh_gap = if shield { spx(5, scale) } else { 0 };
     let max_tw = (r.w - spx(14, scale) - sh_sz - sh_gap).max(16);
@@ -561,7 +560,7 @@ pub fn draw_button_styled(
         let sy = r.y + (r.h - sh_sz) / 2;
         palette::draw_shield_icon(surf, icons, start_x, sy, sh_sz, !enabled);
     }
-    let baseline = r.y + (r.h - (asc + desc)) / 2 + asc;
+    let baseline = text.optical_baseline_y(r.y, r.h, UI_FONT_LPX, scale, role);
     surf.draw_text(
         text,
         start_x + sh_sz + sh_gap,
@@ -609,7 +608,7 @@ pub fn draw_link_button(
     hovered: bool,
     shield: bool,
 ) -> Rect {
-    let (asc, desc, lh) = text.line_metrics(UI_FONT_LPX, scale, FontRole::UiRegular);
+    let (_, _, lh) = text.line_metrics(UI_FONT_LPX, scale, FontRole::UiRegular);
     let sh_sz = if shield { spx(16, scale) } else { 0 };
     let sh_gap = if shield { spx(5, scale) } else { 0 };
     let tw = text
@@ -635,7 +634,7 @@ pub fn draw_link_button(
         palette::draw_shield_icon(surf, icons, x, sy, sh_sz, !enabled);
     }
     let tx = x + sh_sz + sh_gap;
-    let baseline = y + (h - (asc + desc)) / 2 + asc;
+    let baseline = text.optical_baseline_y(y, h, UI_FONT_LPX, scale, FontRole::UiRegular);
     surf.draw_text(
         text,
         tx,
@@ -675,7 +674,7 @@ pub fn draw_checkbox(
     let rad = spx(4, scale);
     let gap = spx(7, scale);
     let b = bdr_px(scale);
-    let (asc, desc, lh) = text.line_metrics(UI_FONT_LPX, scale, FontRole::UiRegular);
+    let (_, _, lh) = text.line_metrics(UI_FONT_LPX, scale, FontRole::UiRegular);
     let row_h = lh.max(sz) + spx(2, scale);
     let by = y + (row_h - sz) / 2;
 
@@ -706,7 +705,7 @@ pub fn draw_checkbox(
     }
 
     let tx = x + sz + gap;
-    let baseline = y + (row_h - (asc + desc)) / 2 + asc;
+    let baseline = text.optical_baseline_y(y, row_h, UI_FONT_LPX, scale, FontRole::UiRegular);
     let fg = if enabled { pal.text } else { pal.disabled_text };
     let drawn_w = surf.draw_text(
         text,
@@ -739,7 +738,7 @@ pub fn draw_radio(
     let sz = spx(15, scale);
     let gap = spx(7, scale);
     let b = bdr_px(scale);
-    let (asc, desc, lh) = text.line_metrics(UI_FONT_LPX, scale, FontRole::UiRegular);
+    let (_, _, lh) = text.line_metrics(UI_FONT_LPX, scale, FontRole::UiRegular);
     let row_h = lh.max(sz) + spx(2, scale);
     let by = y + (row_h - sz) / 2;
     let rad = sz / 2;
@@ -765,7 +764,7 @@ pub fn draw_radio(
     }
 
     let tx = x + sz + gap;
-    let baseline = y + (row_h - (asc + desc)) / 2 + asc;
+    let baseline = text.optical_baseline_y(y, row_h, UI_FONT_LPX, scale, FontRole::UiRegular);
     let fg = if enabled { pal.text } else { pal.disabled_text };
     let drawn_w = surf.draw_text(
         text,
@@ -831,8 +830,7 @@ pub fn draw_combo_box(
 
     let arrow_w = spx(22, scale);
     let pad = spx(9, scale);
-    let (asc, desc, _) = text.line_metrics(UI_FONT_LPX, scale, FontRole::UiRegular);
-    let baseline = r.y + (r.h - (asc + desc)) / 2 + asc;
+    let baseline = text.optical_baseline_y(r.y, r.h, UI_FONT_LPX, scale, FontRole::UiRegular);
     let shown = ellipsize(
         text,
         value,
@@ -917,8 +915,7 @@ pub fn draw_spinbox(
         surf.fill_rect(dcx - span, dcy - tri_h / 2 + row, span * 2 + 1, 1, arrow_col);
     }
 
-    let (asc, desc, _) = text.line_metrics(UI_FONT_LPX, scale, FontRole::UiRegular);
-    let baseline = r.y + (r.h - (asc + desc)) / 2 + asc;
+    let baseline = text.optical_baseline_y(r.y, r.h, UI_FONT_LPX, scale, FontRole::UiRegular);
     let s = value.to_string();
     surf.draw_text(
         text,
@@ -1325,8 +1322,7 @@ pub fn draw_text_input(
     let pad = spx(8, scale);
     let inner_x = r.x + pad;
     let inner_max = r.x + r.w - pad;
-    let (asc, desc, _) = text.line_metrics(UI_FONT_LPX, scale, FontRole::UiRegular);
-    let baseline = r.y + (r.h - (asc + desc)) / 2 + asc;
+    let baseline = text.optical_baseline_y(r.y, r.h, UI_FONT_LPX, scale, FontRole::UiRegular);
 
     let fg = if state.enabled {
         pal.field_text
@@ -1469,8 +1465,8 @@ impl TableState {
             visible as i32,
             total as i32,
             self.scroll as i32,
-            spx(20, scale),
-            sb_w,
+            VScrollbar::min_thumb_px(sb_w, sbh),
+            sb_w.max(spx(16, scale)).max(16),
         )
     }
 
@@ -1563,21 +1559,22 @@ pub fn draw_table(
     let sb_w = sb.map(|s| s.track_w + spx(4, scale)).unwrap_or(0);
     let content_w = (r.w - 2 * b - sb_w).max(20);
 
-    // Compute physical column widths (last column stretches)
+    // Compute physical column widths (last column stretches, bounded within content_w)
     let ncols = headers.len().max(col_widths_logical.len()).max(1);
     let mut col_w = Vec::with_capacity(ncols);
+    let min_col = spx(24, scale).min(content_w / ncols as i32).max(1);
     let mut used = 0;
     for i in 0..ncols {
         if i + 1 == ncols {
-            col_w.push((content_w - used).max(spx(40, scale)));
+            col_w.push((content_w - used).max(0));
         } else {
-            let w = spx(*col_widths_logical.get(i).unwrap_or(&120), scale).min(content_w - used);
+            let max_here = (content_w - used - min_col * (ncols - 1 - i) as i32).max(0);
+            let w = spx(*col_widths_logical.get(i).unwrap_or(&120), scale).min(max_here);
             col_w.push(w);
             used += w;
         }
     }
 
-    let (asc, desc, _) = text.line_metrics(UI_FONT_LPX, scale, FontRole::UiRegular);
     let pad = spx(8, scale);
 
     // Header bar
@@ -1587,8 +1584,7 @@ pub fn draw_table(
         // Flatten header bottom edge cleanly
         surf.fill_rect(r.x + b, hy + header_h / 2, (r.w - 2 * b).max(4), header_h - header_h / 2, pal.card2);
         let mut cx = r.x + b;
-        let (asc_h, desc_h, _) = text.line_metrics(SUB_FONT_LPX, scale, FontRole::UiBold);
-        let baseline = hy + (header_h - (asc_h + desc_h)) / 2 + asc_h;
+        let baseline = text.optical_baseline_y(hy, header_h, SUB_FONT_LPX, scale, FontRole::UiBold);
         for (i, hdr) in headers.iter().enumerate() {
             let cw = col_w[i];
             let shown = ellipsize(text, hdr, (cw - pad * 2).max(12), SUB_FONT_LPX, scale, FontRole::UiBold);
@@ -1615,12 +1611,13 @@ pub fn draw_table(
     let body_y = r.y + b + header_h;
     let body_bottom = r.y + r.h - b;
     let bar_w = spx(3, scale).max(2);
-    for (vis_idx, row) in rows.iter().skip(state.scroll).enumerate() {
+    let eff_scroll = state.scroll.min(rows.len().saturating_sub(_visible));
+    for (vis_idx, row) in rows.iter().skip(eff_scroll).enumerate() {
         let ry = body_y + (vis_idx as i32) * row_h;
         if ry + row_h > body_bottom {
             break;
         }
-        let abs_idx = state.scroll + vis_idx;
+        let abs_idx = eff_scroll + vis_idx;
         let is_sel = state.selected == Some(abs_idx);
         let is_hov = state.hovered == Some(abs_idx);
         if is_sel {
@@ -1638,7 +1635,7 @@ pub fn draw_table(
         };
 
         let mut cx = r.x + b;
-        let baseline = ry + (row_h - (asc + desc)) / 2 + asc;
+        let baseline = text.optical_baseline_y(ry, row_h, UI_FONT_LPX, scale, FontRole::UiRegular);
         for (ci, cell) in row.cells.iter().enumerate().take(ncols) {
             let cw = col_w[ci];
             let mut text_x = cx + pad + if ci == 0 { spx(2, scale) } else { 0 };
@@ -1710,5 +1707,44 @@ mod tests {
         off.enabled = false;
         assert!(!off.type_key(10, g2));
         assert_eq!(off.text, "x");
+    }
+
+    #[test]
+    fn table_scrollbar_and_narrow_columns_respect_bounds() {
+        let Some(mut text) = TextEngine::new(None) else {
+            return;
+        };
+        let pal = Palette::for_mode(nfua_common_rs::theme::ThemeMode::Dark, "#0078d7");
+        let tbl_rect = Rect::new(10, 10, 180, 160);
+        let mut st = TableState {
+            selected: Some(0),
+            scroll: 20,
+            hovered: None,
+            sb_drag: None,
+            sb_hover: false,
+            sb_geom: None,
+        };
+        let rows: Vec<TableRowData> = (0..30)
+            .map(|i| TableRowData {
+                cells: vec![format!("Drive {i}"), "On".into()],
+                disabled: false,
+                icon: None,
+            })
+            .collect();
+        let sb = st.compute_sb(tbl_rect, true, rows.len(), 1.0).expect("table sb");
+        assert!(sb.hit_w >= 16, "hit width {} < 16", sb.hit_w);
+        assert!(sb.thumb_h >= VScrollbar::min_thumb_px(sb.track_w, sb.track_h));
+
+        // Clamp scroll on resize-grow
+        let tall = Rect::new(10, 10, 180, 1200);
+        let vis_tall = st.visible_count(tall, true, 1.0);
+        st.ensure_visible(rows.len(), vis_tall);
+        assert_eq!(st.scroll, 0);
+
+        // Render narrow table at multiple widths: must not panic or bleed
+        let mut surf = ShmSurface::new_offscreen(200, 200);
+        draw_table(&mut surf, &mut text, tbl_rect, &["Name", "State"], &[295, 100], &rows, &st, 1.0, &pal);
+        let by = text.optical_baseline_y(10, 30, UI_FONT_LPX, 1.0, FontRole::UiRegular);
+        assert!(by > 10 && by < 40);
     }
 }

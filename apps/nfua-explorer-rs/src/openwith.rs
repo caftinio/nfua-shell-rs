@@ -725,16 +725,17 @@ pub fn show_choose_app_dialog(
         let max_scroll = (total_list_h - list_h).max(0);
         scroll_px = scroll_px.clamp(0, max_scroll);
         let sb_w_vis = sp(10, scale);
+        let sb_track_h = (list_h - t1 * 2).max(1);
         let list_sb = VScrollbar::compute(
             list_x + list_w - sb_w_vis - t1,
             list_y + t1,
             sb_w_vis,
-            (list_h - t1 * 2).max(1),
+            sb_track_h,
             list_h,
             total_list_h,
             scroll_px,
-            sp(20, scale),
-            (14.0 * scale).round() as i32,
+            VScrollbar::min_thumb_px(sb_w_vis, sb_track_h),
+            sp(16, scale).max(16),
         );
 
         let cur_app = selected_app(&rows, selected_row).cloned();

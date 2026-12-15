@@ -23,7 +23,7 @@ from PIL import Image, ImageDraw, ImageFont
 
 ROOT = Path(__file__).resolve().parent.parent
 RUST_BIN = ROOT / "target/release/nfua-phonelink-rs"
-PY_DIR = Path.home() / "src/nfua-phonelink"
+PY_DIR = Path.home() / "Claude/nfua-phonelink"
 PY_RUN = PY_DIR / "run.py"
 PY_SHOTS = PY_DIR / "shots"
 OUT_DIR = ROOT / "bench/out/phonelink_1to1"
@@ -333,8 +333,8 @@ def capture_and_bench_gui(display: str, wdir: Path, mode: str) -> dict:
             time.sleep(0.02)
         assert port > 0, "Rust daemon did not bind TCP + D-Bus"
 
-        # Seed deterministic PC name "nfua-host" for help page first
-        ipc_ask(d_sock, 'CMD {"op":"set_name","name":"nfua-host"}')
+        # Seed deterministic PC name "nfua-pc" for help page first
+        ipc_ask(d_sock, 'CMD {"op":"set_name","name":"nfua-pc"}')
 
         # 2. Launch Rust GUI and measure cold-start + paint latency
         t0 = time.perf_counter()

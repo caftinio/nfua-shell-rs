@@ -662,9 +662,8 @@ mod tests {
 
         let mut child_cmd = Command::new(&exe);
         te.apply_cmd(&mut child_cmd);
-        child_cmd
+        nfua_common_rs::test_env::command_with_scale(&mut child_cmd, "2")
             .env("DISPLAY", &xvfb.disp)
-            .env("NFUA_SCALE_FACTOR", "2")
             .env("NFUA_SHELL_THEME", "dark:dark")
             .env("NFUA_HIDDEN_DISPLAY", "1")
             .args(["--tab", "name"])
@@ -770,9 +769,8 @@ mod tests {
 
         let mut child_cmd = Command::new(&exe);
         te.apply_cmd(&mut child_cmd);
-        child_cmd
+        nfua_common_rs::test_env::command_with_scale(&mut child_cmd, "2")
             .env("DISPLAY", &xvfb.disp)
-            .env("NFUA_SCALE_FACTOR", "2")
             .env("NFUA_SHELL_THEME", "dark:dark")
             .env("NFUA_HIDDEN_DISPLAY", "1")
             .args(["--tab", "name"])

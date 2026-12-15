@@ -27,6 +27,7 @@ use nfua_common_rs::inotify::FileWatcher;
 use nfua_common_rs::ipc::{self, InstanceLock, LineServer};
 use nfua_common_rs::monitor_scale::WindowScale;
 use nfua_common_rs::scrollbar::VScrollbar;
+use nfua_common_rs::table_cols::col_visible;
 use nfua_common_rs::shm_surface::{
     self, PhysicalKeys, ShmSurface, XK_DELETE, XK_DOWN, XK_ESCAPE, XK_RETURN, XK_UP,
 };
@@ -784,6 +785,18 @@ fn compute_next_wake(snap: &Snapshot) -> Option<Instant> {
 // Modern Rendering Engine
 // ---------------------------------------------------------------------------
 
+fn render_and_clamp(surf: &mut ShmSurface, text: &mut TextEngine, app: &mut AppState) -> LayoutHits {
+    let mut hits = render_window(surf, text, app);
+    let prev_list = app.list_scroll_y;
+    let prev_insp = app.inspector_scroll_y;
+    VScrollbar::clamp_to_optional(&mut app.list_scroll_y, hits.list_vscroll.as_ref());
+    VScrollbar::clamp_to_optional(&mut app.inspector_scroll_y, hits.inspector_vscroll.as_ref());
+    if app.list_scroll_y != prev_list || app.inspector_scroll_y != prev_insp {
+        hits = render_window(surf, text, app);
+    }
+    hits
+}
+
 fn render_window(surf: &mut ShmSurface, text: &mut TextEngine, app: &AppState) -> LayoutHits {
     let mut hits = LayoutHits::default();
     let pal = app.palette();
@@ -948,16 +961,13 @@ fn render_window(surf: &mut ShmSurface, text: &mut TextEngine, app: &AppState) -
                 pal.text_dim,
                 &pal,
             );
-            let lh = theme_ts::text_line_h(text, FontRole::UiRegular, 11.5, s);
-            theme_ts::draw_text_top(
+            let by = text.optical_baseline_y(hits.refresh_btn.y, btn_h, 11.5, s, FontRole::UiRegular);
+            theme_ts::draw_text_baseline(
                 surf,
                 text,
                 ref_lbl,
-                ix + gsz + theme_ts::px(6, s),
-                hits.refresh_btn.y + (btn_h - lh) / 2,
-                FontRole::UiRegular,
-                11.5,
-                s,
+                (ix + gsz + theme_ts::px(6, s), by),
+                (FontRole::UiRegular, 11.5, s),
                 pal.text,
             );
         } else {
@@ -1004,16 +1014,13 @@ fn render_window(surf: &mut ShmSurface, text: &mut TextEngine, app: &AppState) -
             pal.on_accent,
             &pal,
         );
-        let lh = theme_ts::text_line_h(text, FontRole::UiBold, 12.0, s);
-        theme_ts::draw_text_top(
+        let by = text.optical_baseline_y(hits.new_task_btn.y, btn_h, 12.0, s, FontRole::UiBold);
+        theme_ts::draw_text_baseline(
             surf,
             text,
             new_lbl,
-            ix + gsz + theme_ts::px(6, s),
-            hits.new_task_btn.y + (btn_h - lh) / 2,
-            FontRole::UiBold,
-            12.0,
-            s,
+            (ix + gsz + theme_ts::px(6, s), by),
+            (FontRole::UiBold, 12.0, s),
             pal.on_accent,
         );
     }
@@ -1031,16 +1038,13 @@ fn render_window(surf: &mut ShmSurface, text: &mut TextEngine, app: &AppState) -
     );
     let title_x = pad_x + logo_sz + theme_ts::px(10, s);
     let title_lbl = crate::i18n::tr(TITLE);
-    let title_lh = theme_ts::text_line_h(text, FontRole::UiBold, 15.5, s);
-    theme_ts::draw_text_top(
+    let title_by = text.optical_baseline_y(0, row1_h, 15.5, s, FontRole::UiBold);
+    theme_ts::draw_text_baseline(
         surf,
         text,
         title_lbl,
-        title_x,
-        (row1_h - title_lh) / 2,
-        FontRole::UiBold,
-        15.5,
-        s,
+        (title_x, title_by),
+        (FontRole::UiBold, 15.5, s),
         pal.text,
     );
     let title_w = theme_ts::measure_text(text, title_lbl, FontRole::UiBold, 15.5, s);
@@ -1137,16 +1141,13 @@ fn render_window(surf: &mut ShmSurface, text: &mut TextEngine, app: &AppState) -
             FontRole::UiRegular
         };
         let ltw = theme_ts::measure_text(text, lbl, role, 11.5, s);
-        let lh = theme_ts::text_line_h(text, role, 11.5, s);
-        theme_ts::draw_text_top(
+        let chip_by = text.optical_baseline_y(cr.y, cr.h, 11.5, s, role);
+        theme_ts::draw_text_baseline(
             surf,
             text,
             lbl,
-            cr.x + (cr.w - ltw) / 2,
-            cr.y + (cr.h - lh) / 2,
-            role,
-            11.5,
-            s,
+            (cr.x + (cr.w - ltw) / 2, chip_by),
+            (role, 11.5, s),
             fg,
         );
         hits.filter_chips.push((flt, cr));
@@ -1213,33 +1214,26 @@ fn render_window(surf: &mut ShmSurface, text: &mut TextEngine, app: &AppState) -
         let tw_avail = (sr.x + sr.w - clear_space - tx).max(20);
         let lh = theme_ts::text_line_h(text, FontRole::UiRegular, 11.5, s);
         let ty = sr.y + (sr.h - lh) / 2;
+        let s_by = text.optical_baseline_y(sr.y, sr.h, 11.5, s, FontRole::UiRegular);
         if app.search.value.is_empty() {
-            dialogs::draw_clipped_text(
+            dialogs::draw_clipped_text_baseline(
                 surf,
                 text,
                 crate::i18n::tr("Search tasks, commands, timers..."),
-                tx,
-                ty,
-                tw_avail,
-                FontRole::UiRegular,
-                11.5,
-                s,
+                (tx, s_by, tw_avail),
+                (FontRole::UiRegular, 11.5, s),
                 pal.text_muted,
             );
             if app.search_focused {
                 surf.fill_rect(tx, ty, bdr, lh, pal.accent);
             }
         } else {
-            dialogs::draw_clipped_text(
+            dialogs::draw_clipped_text_baseline(
                 surf,
                 text,
                 &app.search.value,
-                tx,
-                ty,
-                tw_avail,
-                FontRole::UiRegular,
-                11.5,
-                s,
+                (tx, s_by, tw_avail),
+                (FontRole::UiRegular, 11.5, s),
                 pal.text,
             );
             if app.search_focused {
@@ -1311,8 +1305,7 @@ fn render_window(surf: &mut ShmSurface, text: &mut TextEngine, app: &AppState) -
     let fy = hi - footer_h;
     surf.fill_rect(0, fy, wi, footer_h, pal.sidebar);
     surf.fill_rect(0, fy, wi, bdr, pal.hairline);
-    let flh = theme_ts::text_line_h(text, FontRole::UiRegular, 10.5, s);
-    let fty = fy + (footer_h - flh) / 2;
+    let f_by = text.optical_baseline_y(fy, footer_h, 10.5, s, FontRole::UiRegular);
 
     let mut left_status = crate::i18n::format_tasks_count(visible.len(), app.snap.tasks.len());
     if let Some(sf) = app.status_filter {
@@ -1343,16 +1336,12 @@ fn render_window(surf: &mut ShmSurface, text: &mut TextEngine, app: &AppState) -
     );
     let rw = theme_ts::measure_text(text, &right_status, FontRole::UiRegular, 10.5, s);
     let left_avail = (wi - pad_x * 2 - rw - theme_ts::px(16, s)).max(theme_ts::px(140, s));
-    dialogs::draw_clipped_text(
+    dialogs::draw_clipped_text_baseline(
         surf,
         text,
         &left_status,
-        pad_x,
-        fty,
-        left_avail,
-        FontRole::UiRegular,
-        10.5,
-        s,
+        (pad_x, f_by, left_avail),
+        (FontRole::UiRegular, 10.5, s),
         if !app.snap.errors.is_empty() {
             pal.amber_fg
         } else {
@@ -1360,15 +1349,12 @@ fn render_window(surf: &mut ShmSurface, text: &mut TextEngine, app: &AppState) -
         },
     );
     if rw + pad_x * 2 + theme_ts::px(160, s) <= wi {
-        theme_ts::draw_text_top(
+        theme_ts::draw_text_baseline(
             surf,
             text,
             &right_status,
-            wi - pad_x - rw,
-            fty,
-            FontRole::UiRegular,
-            10.5,
-            s,
+            (wi - pad_x - rw, f_by),
+            (FontRole::UiRegular, 10.5, s),
             pal.text_muted,
         );
     }
@@ -1474,9 +1460,9 @@ fn render_task_cards(
 
     let sb_w = theme_ts::px(8, s);
     let hdr_h = theme_ts::px(28, s);
-    let table_w = (area.w - sb_w - theme_ts::px(4, s)).max(theme_ts::px(140, s));
+    let table_w = (area.w - sb_w - theme_ts::px(4, s)).max(0);
 
-    // Responsive column widths (measure translated pill/button labels so Ukrainian fits without clipping)
+    // Responsive column widths clamped strictly within `table_w`
     let run_bw_req = ["Run", "Stop"]
         .iter()
         .map(|&k| {
@@ -1486,9 +1472,13 @@ fn render_task_cards(
         .max()
         .unwrap_or(0)
         .max(theme_ts::px(64, s));
-    let actions_w = theme_ts::px(126, s)
-        .max(run_bw_req + theme_ts::px(62, s))
-        .min(table_w / 3);
+    let actions_w = if table_w >= theme_ts::px(180, s) {
+        theme_ts::px(126, s)
+            .max(run_bw_req + theme_ts::px(62, s))
+            .min(table_w / 3)
+    } else {
+        0
+    };
     let last_w = if table_w >= theme_ts::px(760, s) {
         theme_ts::px(110, s)
     } else {
@@ -1508,11 +1498,13 @@ fn render_task_cards(
             })
             .max()
             .unwrap_or(0);
-        theme_ts::px(102, s).max(max_st_pill)
+        theme_ts::px(102, s)
+            .max(max_st_pill)
+            .min((table_w - actions_w - theme_ts::px(120, s)).max(0))
     } else {
         0
     };
-    let rem_w = (table_w - actions_w - last_w - next_w - status_w).max(theme_ts::px(120, s));
+    let rem_w = (table_w - actions_w - last_w - next_w - status_w).max(0);
     let (task_w, trig_w) = if rem_w >= theme_ts::px(310, s) {
         let tw = (rem_w * 46 / 100).clamp(theme_ts::px(180, s), theme_ts::px(360, s));
         (tw, rem_w - tw)
@@ -1522,42 +1514,41 @@ fn render_task_cards(
 
     let mut cols: Vec<(ColKind, &str, i32, i32)> = Vec::with_capacity(6);
     let mut cx = area.x;
-    cols.push((ColKind::Task, crate::i18n::tr("Task"), cx, task_w));
-    cx += task_w;
-    if status_w > 0 {
+    if col_visible(task_w) {
+        cols.push((ColKind::Task, crate::i18n::tr("Task"), cx, task_w));
+        cx += task_w;
+    }
+    if col_visible(status_w) {
         cols.push((ColKind::Status, crate::i18n::tr("Status"), cx, status_w));
         cx += status_w;
     }
-    if trig_w > 0 {
+    if col_visible(trig_w) {
         cols.push((ColKind::Triggers, crate::i18n::tr("Triggers"), cx, trig_w));
         cx += trig_w;
     }
-    if next_w > 0 {
+    if col_visible(next_w) {
         cols.push((ColKind::NextRun, crate::i18n::tr("Next Run"), cx, next_w));
         cx += next_w;
     }
-    if last_w > 0 {
+    if col_visible(last_w) {
         cols.push((ColKind::LastRun, crate::i18n::tr("Last Run"), cx, last_w));
         cx += last_w;
     }
-    cols.push((ColKind::Actions, crate::i18n::tr("Actions"), cx, actions_w));
+    if col_visible(actions_w) {
+        cols.push((ColKind::Actions, crate::i18n::tr("Actions"), cx, actions_w));
+    }
 
     // Rounded/sharp Column Header Strip inside card
     let hdr_rad = pal.radius(8, area.w, hdr_h, s);
     theme_ts::fill_rounded_rect(surf, area.x, area.y, area.w, hdr_h, hdr_rad, pal.panel);
-    let lh_hdr = theme_ts::text_line_h(text, FontRole::UiBold, 10.5, s);
-    let hty = area.y + (hdr_h - lh_hdr) / 2;
+    let hdr_by = text.optical_baseline_y(area.y, hdr_h, 10.5, s, FontRole::UiBold);
     for (ci, &(_kind, label, col_x, col_w)) in cols.iter().enumerate() {
-        dialogs::draw_clipped_text(
+        dialogs::draw_clipped_text_baseline(
             surf,
             text,
             label,
-            col_x + theme_ts::px(10, s),
-            hty,
-            (col_w - theme_ts::px(14, s)).max(16),
-            FontRole::UiBold,
-            10.5,
-            s,
+            (col_x + theme_ts::px(10, s), hdr_by, (col_w - theme_ts::px(14, s)).max(0)),
+            (FontRole::UiBold, 10.5, s),
             pal.text_dim,
         );
         if ci + 1 < cols.len() {
@@ -1640,8 +1631,6 @@ fn render_task_cards(
     let total_h = tasks.len() as i32 * stride;
     let max_scroll = (total_h - r.h).max(0);
     let sy = app.list_scroll_y.clamp(0, max_scroll);
-    let lh_name = theme_ts::text_line_h(text, FontRole::UiBold, 12.5, s);
-    let lh_sub = theme_ts::text_line_h(text, FontRole::UiRegular, 11.0, s);
     let row_sep = theme_ts::mix_rgb(pal.card, pal.hairline, 0.38);
 
     // Preserve header strip & card bottom border when partially scrolled rows touch the body edges.
@@ -1651,7 +1640,7 @@ fn render_task_cards(
     let saved_below = save_band(surf, r.x, r.w, r.y + r.h, guard_bot);
     let inside = |rect: Rect| rect.y >= r.y && rect.y + rect.h <= r.y + r.h;
 
-    let task_x = cols[0].2;
+    let task_x = cols.first().map(|c| c.2).unwrap_or(area.x);
     let mut status_x = None;
     let mut trig_x = None;
     let mut next_x = None;
@@ -1746,19 +1735,15 @@ fn render_task_cards(
         let name_col = if t.enabled { pal.text } else { pal.text_dim };
         let task_cell_right = task_x + task_w - theme_ts::px(8, s);
         if trig_w > 0 {
-            let name_y = cy + (row_h - lh_name) / 2;
+            let name_by = text.optical_baseline_y(cy, row_h, 12.5, s, FontRole::UiBold);
             let name_budget = (task_cell_right - tx - src_w - theme_ts::px(8, s))
                 .max(theme_ts::px(50, s));
-            dialogs::draw_clipped_text(
+            dialogs::draw_clipped_text_baseline(
                 surf,
                 text,
                 &t.name,
-                tx,
-                name_y,
-                name_budget,
-                FontRole::UiBold,
-                12.5,
-                s,
+                (tx, name_by, name_budget),
+                (FontRole::UiBold, 12.5, s),
                 name_col,
             );
             let actual_nw = theme_ts::measure_text(text, &t.name, FontRole::UiBold, 12.5, s)
@@ -1847,16 +1832,13 @@ fn render_task_cards(
             if sched_line.is_empty() {
                 sched_line = crate::i18n::tr("No trigger configured").to_string();
             }
-            dialogs::draw_clipped_text(
+            let trig_by = text.optical_baseline_y(cy, row_h, 11.0, s, FontRole::UiRegular);
+            dialogs::draw_clipped_text_baseline(
                 surf,
                 text,
                 &sched_line,
-                tx_col + theme_ts::px(10, s),
-                cy + (row_h - lh_sub) / 2,
-                (trig_w - theme_ts::px(16, s)).max(24),
-                FontRole::UiRegular,
-                11.0,
-                s,
+                (tx_col + theme_ts::px(10, s), trig_by, (trig_w - theme_ts::px(16, s)).max(0)),
+                (FontRole::UiRegular, 11.0, s),
                 if selected { pal.text } else { pal.text_dim },
             );
         }
@@ -1871,16 +1853,13 @@ fn render_task_cards(
                 "—".to_string()
             };
             let next_col = if !t.enabled { pal.text_muted } else { pal.text_dim };
-            dialogs::draw_clipped_text(
+            let next_by = text.optical_baseline_y(cy, row_h, 10.5, s, FontRole::Mono);
+            dialogs::draw_clipped_text_baseline(
                 surf,
                 text,
                 &next_str,
-                nx_col + theme_ts::px(10, s),
-                cy + (row_h - lh_sub) / 2,
-                (next_w - theme_ts::px(16, s)).max(24),
-                FontRole::Mono,
-                10.5,
-                s,
+                (nx_col + theme_ts::px(10, s), next_by, (next_w - theme_ts::px(16, s)).max(0)),
+                (FontRole::Mono, 10.5, s),
                 next_col,
             );
         }
@@ -1919,118 +1898,117 @@ fn render_task_cards(
                     pal.rounded,
                 );
             } else {
-                dialogs::draw_clipped_text(
+                let dash_by = text.optical_baseline_y(cy, row_h, 11.0, s, FontRole::UiRegular);
+                dialogs::draw_clipped_text_baseline(
                     surf,
                     text,
                     "—",
-                    lx_col + theme_ts::px(10, s),
-                    cy + (row_h - lh_sub) / 2,
-                    (last_w - theme_ts::px(16, s)).max(16),
-                    FontRole::UiRegular,
-                    11.0,
-                    s,
+                    (lx_col + theme_ts::px(10, s), dash_by, (last_w - theme_ts::px(16, s)).max(0)),
+                    (FontRole::UiRegular, 11.0, s),
                     pal.text_muted,
                 );
             }
         }
 
         // 6. Actions column (Run/Stop pill + Enable/Disable toggle switch)
-        let mut right_edge = act_x + actions_w - theme_ts::px(10, s);
-        let can_toggle = t.has_op("enable") || t.has_op("disable");
-        if can_toggle {
-            let tw = theme_ts::px(36, s);
-            let th = theme_ts::px(19, s);
-            let tr = Rect::new(right_edge - tw, cy + (row_h - th) / 2, tw, th);
-            theme_ts::draw_toggle_switch(
-                surf,
-                tr.x,
-                tr.y,
-                tr.w,
-                tr.h,
-                t.enabled,
-                true,
-                hover(tr),
-                pal,
-            );
-            if inside(tr) {
-                hits.card_toggle_btns.push((t.id.clone(), t.enabled, tr));
+        if col_visible(actions_w) {
+            let mut right_edge = act_x + actions_w - theme_ts::px(10, s);
+            let can_toggle = t.has_op("enable") || t.has_op("disable");
+            if can_toggle {
+                let tw = theme_ts::px(36, s);
+                let th = theme_ts::px(19, s);
+                if right_edge - tw >= act_x + theme_ts::px(4, s) {
+                    let tr = Rect::new(right_edge - tw, cy + (row_h - th) / 2, tw, th);
+                    theme_ts::draw_toggle_switch(
+                        surf,
+                        tr.x,
+                        tr.y,
+                        tr.w,
+                        tr.h,
+                        t.enabled,
+                        true,
+                        hover(tr),
+                        pal,
+                    );
+                    if inside(tr) {
+                        hits.card_toggle_btns.push((t.id.clone(), t.enabled, tr));
+                    }
+                    right_edge = tr.x - theme_ts::px(8, s);
+                }
             }
-            right_edge = tr.x - theme_ts::px(8, s);
-        }
 
-        let can_run = t.has_op("run") && !t.running;
-        let can_end = t.has_op("end") && t.running;
-        if can_run || can_end {
-            let (bbg, bfg, bbc, glyph, lbl) = if can_end {
-                (
-                    pal.crimson_bg,
-                    pal.crimson_fg,
-                    pal.crimson,
-                    GlyphKind::Stop,
-                    crate::i18n::tr("Stop"),
-                )
-            } else {
-                (
-                    pal.btn_bg,
-                    pal.text,
-                    pal.hairline,
-                    GlyphKind::Play,
-                    crate::i18n::tr("Run"),
-                )
-            };
-            let bw_max = (right_edge - act_x - theme_ts::px(4, s)).max(theme_ts::px(40, s));
-            let bw_want = theme_ts::px(64, s).max(
-                theme_ts::measure_text(text, lbl, FontRole::UiBold, 10.5, s)
-                    + theme_ts::px(32, s),
-            );
-            let bw = bw_want.min(bw_max);
-            let bh = theme_ts::px(24, s);
-            let br = Rect::new(right_edge - bw, cy + (row_h - bh) / 2, bw, bh);
-            let bhov = hover(br);
-            let (bbg, bfg, bbc) = if can_end {
-                let bhov_fg = nfua_common_rs::theme::contrast_ink(pal.crimson);
-                (
-                    if bhov { pal.crimson } else { bbg },
-                    if bhov { bhov_fg } else { bfg },
-                    bbc,
-                )
-            } else {
-                (
-                    if bhov { pal.accent } else { bbg },
-                    if bhov { pal.on_accent } else { bfg },
-                    if bhov { pal.accent } else { bbc },
-                )
-            };
-            let b_rad = pal.radius(999, br.w, br.h, s);
-            theme_ts::fill_rounded_rect(surf, br.x, br.y, br.w, br.h, b_rad, bbg);
-            theme_ts::stroke_rounded_rect(surf, br.x, br.y, br.w, br.h, b_rad, bdr, bbc);
-            let gsz = theme_ts::px(10, s);
-            let gx = br.x + theme_ts::px(9, s);
-            theme_ts::draw_glyph(
-                surf,
-                glyph,
-                gx,
-                br.y + (bh - gsz) / 2,
-                gsz,
-                if can_end || bhov { bfg } else { pal.emerald },
-                pal,
-            );
-            let lbh = theme_ts::text_line_h(text, FontRole::UiBold, 10.5, s);
-            let tx_lbl = gx + gsz + theme_ts::px(4, s);
-            dialogs::draw_clipped_text(
-                surf,
-                text,
-                lbl,
-                tx_lbl,
-                br.y + (bh - lbh) / 2,
-                (br.x + br.w - theme_ts::px(6, s) - tx_lbl).max(8),
-                FontRole::UiBold,
-                10.5,
-                s,
-                bfg,
-            );
-            if inside(br) {
-                hits.card_run_btns.push((t.id.clone(), t.running, br));
+            let can_run = t.has_op("run") && !t.running;
+            let can_end = t.has_op("end") && t.running;
+            let avail_run = right_edge - act_x - theme_ts::px(4, s);
+            let min_run_w = theme_ts::px(40, s);
+            if (can_run || can_end) && avail_run >= min_run_w {
+                let (bbg, bfg, bbc, glyph, lbl) = if can_end {
+                    (
+                        pal.crimson_bg,
+                        pal.crimson_fg,
+                        pal.crimson,
+                        GlyphKind::Stop,
+                        crate::i18n::tr("Stop"),
+                    )
+                } else {
+                    (
+                        pal.btn_bg,
+                        pal.text,
+                        pal.hairline,
+                        GlyphKind::Play,
+                        crate::i18n::tr("Run"),
+                    )
+                };
+                let bw_max = avail_run;
+                let bw_want = theme_ts::px(64, s).max(
+                    theme_ts::measure_text(text, lbl, FontRole::UiBold, 10.5, s)
+                        + theme_ts::px(32, s),
+                );
+                let bw = bw_want.min(bw_max);
+                let bh = theme_ts::px(24, s);
+                let br = Rect::new(right_edge - bw, cy + (row_h - bh) / 2, bw, bh);
+                let bhov = hover(br);
+                let (bbg, bfg, bbc) = if can_end {
+                    let bhov_fg = nfua_common_rs::theme::contrast_ink(pal.crimson);
+                    (
+                        if bhov { pal.crimson } else { bbg },
+                        if bhov { bhov_fg } else { bfg },
+                        bbc,
+                    )
+                } else {
+                    (
+                        if bhov { pal.accent } else { bbg },
+                        if bhov { pal.on_accent } else { bfg },
+                        if bhov { pal.accent } else { bbc },
+                    )
+                };
+                let b_rad = pal.radius(999, br.w, br.h, s);
+                theme_ts::fill_rounded_rect(surf, br.x, br.y, br.w, br.h, b_rad, bbg);
+                theme_ts::stroke_rounded_rect(surf, br.x, br.y, br.w, br.h, b_rad, bdr, bbc);
+                let gsz = theme_ts::px(10, s);
+                let gx = br.x + theme_ts::px(9, s);
+                theme_ts::draw_glyph(
+                    surf,
+                    glyph,
+                    gx,
+                    br.y + (bh - gsz) / 2,
+                    gsz,
+                    if can_end || bhov { bfg } else { pal.emerald },
+                    pal,
+                );
+                let tx_lbl = gx + gsz + theme_ts::px(4, s);
+                let act_by = text.optical_baseline_y(br.y, bh, 10.5, s, FontRole::UiBold);
+                dialogs::draw_clipped_text_baseline(
+                    surf,
+                    text,
+                    lbl,
+                    (tx_lbl, act_by, (br.x + br.w - theme_ts::px(6, s) - tx_lbl).max(8)),
+                    (FontRole::UiBold, 10.5, s),
+                    bfg,
+                );
+                if inside(br) {
+                    hits.card_run_btns.push((t.id.clone(), t.running, br));
+                }
             }
         }
 
@@ -2046,7 +2024,7 @@ fn render_task_cards(
         let track_x = area.x + area.w - sb_w - theme_ts::px(2, s);
         let track_y = r.y + theme_ts::px(4, s);
         let track_h = (r.h - theme_ts::px(8, s)).max(24);
-        let min_hit_w = (14.0 * s).round() as i32;
+        let min_hit_w = theme_ts::px(16, s).max(sb_w);
         if let Some(sb) = VScrollbar::compute(
             track_x,
             track_y,
@@ -2055,7 +2033,7 @@ fn render_task_cards(
             r.h,
             total_h,
             sy,
-            theme_ts::px(28, s),
+            VScrollbar::min_thumb_px(sb_w, track_h),
             min_hit_w,
         ) {
             hits.list_vscroll = Some(sb);
@@ -2225,16 +2203,13 @@ fn render_inspector(
         }
         let role = if active { FontRole::UiBold } else { FontRole::UiRegular };
         let tw = theme_ts::measure_text(text, tlbl, role, 11.0, s);
-        let tlh = theme_ts::text_line_h(text, role, 11.0, s);
-        theme_ts::draw_text_top(
+        let tab_by = text.optical_baseline_y(tr.y, tr.h, 11.0, s, role);
+        theme_ts::draw_text_baseline(
             surf,
             text,
             tlbl,
-            tr.x + (tr.w - tw) / 2,
-            tr.y + (tr.h - tlh) / 2,
-            role,
-            11.0,
-            s,
+            (tr.x + (tr.w - tw) / 2, tab_by),
+            (role, 11.0, s),
             if active { pal.text } else { pal.text_dim },
         );
         hits.inspector_tabs.push((ti, tr));
@@ -2242,19 +2217,15 @@ fn render_inspector(
 
     let left_limit = seg_r.x - theme_ts::px(10, s);
     let mut hx = r.x + pad;
-    let lh_title = theme_ts::text_line_h(text, FontRole::UiBold, 13.5, s);
     let name_max = (left_limit - hx).max(theme_ts::px(90, s));
     let name_w = theme_ts::measure_text(text, &t.name, FontRole::UiBold, 13.5, s).min(name_max);
-    dialogs::draw_clipped_text(
+    let hdr_t_by = text.optical_baseline_y(hdr_y, hdr_h, 13.5, s, FontRole::UiBold);
+    dialogs::draw_clipped_text_baseline(
         surf,
         text,
         &t.name,
-        hx,
-        hdr_y + (hdr_h - lh_title) / 2,
-        name_max,
-        FontRole::UiBold,
-        13.5,
-        s,
+        (hx, hdr_t_by, name_max),
+        (FontRole::UiBold, 13.5, s),
         pal.text,
     );
     hx += name_w + theme_ts::px(10, s);
@@ -2675,7 +2646,7 @@ fn render_inspector(
         let track_x = r.x + r.w - sb_w - theme_ts::px(4, s);
         let track_y = content_top + theme_ts::px(2, s);
         let track_h = (insp_view_h - theme_ts::px(4, s)).max(16);
-        let min_hit_w = (14.0 * s).round() as i32;
+        let min_hit_w = theme_ts::px(16, s).max(sb_w);
         if let Some(sb) = VScrollbar::compute(
             track_x,
             track_y,
@@ -2684,7 +2655,7 @@ fn render_inspector(
             insp_view_h,
             insp_content_h,
             app.inspector_scroll_y,
-            theme_ts::px(24, s),
+            VScrollbar::min_thumb_px(sb_w, track_h),
             min_hit_w,
         ) {
             hits.inspector_vscroll = Some(sb);
@@ -3590,7 +3561,7 @@ pub fn run_gui(opts: RunOptions) -> i32 {
     }
 
     // Paint initial frame BEFORE map_window (zero flash)
-    let mut hits = render_window(&mut surf, &mut text, &app);
+    let mut hits = render_and_clamp(&mut surf, &mut text, &mut app);
     let _ = conn.change_window_attributes(
         win,
         &ChangeWindowAttributesAux::new().background_pixmap(BackPixmap::NONE),
@@ -3686,7 +3657,7 @@ pub fn run_gui(opts: RunOptions) -> i32 {
                     );
                 }
             }
-            hits = render_window(&mut surf, &mut text, &app);
+            hits = render_and_clamp(&mut surf, &mut text, &mut app);
             let _ = surf.present(&conn, win, gc, depth);
             let _ = conn.flush();
         }
@@ -3868,7 +3839,7 @@ pub fn run_gui(opts: RunOptions) -> i32 {
                                     app.selected_task_id = Some(tid.clone());
                                     app.history_for = None;
                                     app.ensure_history_if_needed();
-                                    hits = render_window(&mut surf, &mut text, &app);
+                                    hits = render_and_clamp(&mut surf, &mut text, &mut app);
                                     let _ = surf.present(&conn, win, gc, depth);
                                     let _ = conn.flush();
                                     break;
@@ -4094,7 +4065,7 @@ pub fn run_gui(opts: RunOptions) -> i32 {
                     }
                     if let Some((tid, act_key)) = card_action {
                         app.selected_task_id = Some(tid);
-                        hits = render_window(&mut surf, &mut text, &app);
+                        hits = render_and_clamp(&mut surf, &mut text, &mut app);
                         let _ = surf.present(&conn, win, gc, depth);
                         let _ = conn.flush();
                         let mut on_exp = || {
@@ -4139,7 +4110,7 @@ pub fn run_gui(opts: RunOptions) -> i32 {
                         }
                     }
                     if dbl_props {
-                        hits = render_window(&mut surf, &mut text, &app);
+                        hits = render_and_clamp(&mut surf, &mut text, &mut app);
                         let _ = surf.present(&conn, win, gc, depth);
                         let _ = conn.flush();
                         let mut on_exp = || {
@@ -4650,7 +4621,7 @@ pub fn run_gui(opts: RunOptions) -> i32 {
         }
 
         if dirty && !app.quit {
-            hits = render_window(&mut surf, &mut text, &app);
+            hits = render_and_clamp(&mut surf, &mut text, &mut app);
             let _ = surf.present(&conn, win, gc, depth);
             let _ = conn.flush();
         }
@@ -5159,5 +5130,134 @@ mod qa_tests {
         let code = src.split("#[cfg(test)]").next().unwrap();
         assert!(code.contains("WindowScale::attach(&conn, root, win, scale)"));
         assert!(code.contains("win_scale.on_event(&conn, &ev)"));
+    }
+
+    fn sample_task(id: &str, name: &str, desc: &str) -> crate::model::Task {
+        crate::model::Task {
+            id: id.into(),
+            name: name.into(),
+            folder: String::new(),
+            kind: "timer".into(),
+            scope: "user".into(),
+            status: "Ready".into(),
+            enabled: true,
+            running: false,
+            triggers: vec![("Daily".into(), "OnCalendar=daily".into())],
+            actions: vec![units::ActionSpec {
+                program: "/usr/bin/echo".into(),
+                arguments: "hi".into(),
+                start_in: String::new(),
+            }],
+            next_run: None,
+            last_run: None,
+            last_result: model::HRESULT_OK.into(),
+            last_code: Some(0),
+            author: "tester".into(),
+            created: None,
+            description: desc.into(),
+            unit: format!("{id}.timer"),
+            service: format!("{id}.service"),
+            fragment: String::new(),
+            paths: vec![],
+            ops: ["enable", "disable", "run"].into_iter().map(str::to_string).collect(),
+            owned: true,
+            spec: None,
+            admin: false,
+            note: String::new(),
+            raw: String::new(),
+            settings: units::TaskSettings::default(),
+            has_settings: true,
+            cron: None,
+            exec_count: 1,
+        }
+    }
+
+    #[test]
+    fn resize_grow_clamps_inspector_scroll_before_render() {
+        let Some(mut text) = TextEngine::new(None) else {
+            return;
+        };
+        let opts = RunOptions {
+            select: None,
+            create: None,
+            embed: None,
+            standalone: true,
+            theme_override: None,
+            shot_path: None,
+            shot_create_path: None,
+        };
+        let mut app = AppState::new(&opts, 1.0, 900, 420);
+        let task = sample_task(
+            "user:sample",
+            "Sample Task",
+            "Scheduled maintenance job.",
+        );
+        app.snap.tasks = vec![task];
+        app.selected_task_id = Some("user:sample".into());
+        app.inspector_h = 160;
+        app.inspector_scroll_y = 180;
+
+        // First render at compact inspector height where details overflow
+        let mut surf_small = ShmSurface::new_offscreen(900, 420);
+        let h_small = render_and_clamp(&mut surf_small, &mut text, &mut app);
+        assert!(h_small.inspector_vscroll.is_some());
+        assert!(app.inspector_scroll_y > 0);
+
+        // Grow inspector height so details no longer overflow:
+        // render_and_clamp must reset inspector_scroll_y to 0 AND re-render the non-stale frame!
+        app.width = 1200;
+        app.height = 1000;
+        app.inspector_h = 480;
+        let mut surf_tall = ShmSurface::new_offscreen(1200, 1000);
+        let h_tall = render_and_clamp(&mut surf_tall, &mut text, &mut app);
+        assert!(h_tall.inspector_vscroll.is_none());
+        assert_eq!(app.inspector_scroll_y, 0);
+
+        let mut surf_ref = ShmSurface::new_offscreen(1200, 1000);
+        let _ = render_window(&mut surf_ref, &mut text, &app);
+        assert_eq!(surf_tall.pixels(), surf_ref.pixels(), "frame presented after resize-grow must not be stale");
+    }
+
+    #[test]
+    fn narrow_table_omits_run_without_bleed_or_overlap() {
+        let Some(mut text) = TextEngine::new(None) else {
+            return;
+        };
+        let opts = RunOptions {
+            select: None,
+            create: None,
+            embed: None,
+            standalone: true,
+            theme_override: None,
+            shot_path: None,
+            shot_create_path: None,
+        };
+        let task = sample_task("user:narrow", "Narrow", "Demo");
+
+        // Narrow window where table_w ~ 248 -> actions_w ~ 82: Toggle fits, Run omits cleanly (<40px left)
+        let mut app = AppState::new(&opts, 1.0, 380, 620);
+        app.snap.tasks = vec![task];
+        app.selected_task_id = Some("user:narrow".into());
+        let mut surf_narrow = ShmSurface::new_offscreen(380, 620);
+        let hits_narrow = render_and_clamp(&mut surf_narrow, &mut text, &mut app);
+        assert_eq!(hits_narrow.card_toggle_btns.len(), 1);
+        let (_, _, tog_r) = hits_narrow.card_toggle_btns[0];
+        let act_col_left = hits_narrow.list_rect.x + hits_narrow.list_rect.w - theme_ts::px(8, 1.0) - theme_ts::px(4, 1.0) - ((hits_narrow.list_rect.w - theme_ts::px(12, 1.0)) / 3);
+        assert!(tog_r.x >= act_col_left, "toggle bled left of Actions col: {:?}", tog_r);
+        for (_, _, run_r) in &hits_narrow.card_run_btns {
+            assert!(run_r.x >= act_col_left + 4, "run btn bled left: {:?}", run_r);
+            assert!(run_r.x + run_r.w <= tog_r.x, "run btn overlapped toggle: {:?} vs {:?}", run_r, tog_r);
+        }
+
+        // Wide window has room for both Run and Toggle with zero overlap
+        app.width = 1100;
+        app.height = 700;
+        let mut surf_wide = ShmSurface::new_offscreen(1100, 700);
+        let hits_wide = render_and_clamp(&mut surf_wide, &mut text, &mut app);
+        assert_eq!(hits_wide.card_toggle_btns.len(), 1);
+        assert_eq!(hits_wide.card_run_btns.len(), 1);
+        let (_, _, tog_w) = hits_wide.card_toggle_btns[0];
+        let (_, _, run_w) = hits_wide.card_run_btns[0];
+        assert!(run_w.x + run_w.w <= tog_w.x, "run btn overlapped toggle at wide width");
     }
 }

@@ -379,8 +379,8 @@ mod tests {
         assert_ne!(c1.as_bytes(), c2.as_bytes());
         assert_eq!(c1.as_bytes().len(), COOKIE_LEN);
 
-        let e1 = XauthEntry::mit_magic_cookie("nfua-host", ":0", &c1);
-        let e2 = XauthEntry::mit_magic_cookie("nfua-host", "1", &c2);
+        let e1 = XauthEntry::mit_magic_cookie("nfua-pc", ":0", &c1);
+        let e2 = XauthEntry::mit_magic_cookie("nfua-pc", "1", &c2);
         let mut raw = e1.encode().unwrap();
         e2.encode_into(&mut raw).unwrap();
 
@@ -388,7 +388,7 @@ mod tests {
         assert_eq!(parsed.len(), 2);
         assert_eq!(parsed[0], e1);
         assert_eq!(parsed[0].family, FAMILY_LOCAL);
-        assert_eq!(parsed[0].address, b"nfua-host");
+        assert_eq!(parsed[0].address, b"nfua-pc");
         assert_eq!(parsed[0].number, b"0");
         assert_eq!(parsed[0].name, MIT_MAGIC_COOKIE_1);
         assert_eq!(parsed[0].data, c1.as_bytes());

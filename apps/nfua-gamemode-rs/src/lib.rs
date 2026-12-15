@@ -15,6 +15,7 @@ mod core;
 mod dbus_mini;
 mod feedback;
 mod focus;
+pub mod freezer;
 mod guard;
 mod gui;
 mod jobs;
@@ -254,6 +255,11 @@ fn main_inner(raw_args: &[String]) -> i32 {
                         "kind": "bool",
                         "default": true,
                         "help": i18n::tr(core::AUTO_PAUSE_WALLPAPER_HELP),
+                    },
+                    "cgroup_freeze": {
+                        "kind": "bool",
+                        "default": false,
+                        "help": i18n::tr(core::CGROUP_FREEZE_HELP),
                     }
                 });
                 say(&d);
@@ -267,6 +273,7 @@ fn main_inner(raw_args: &[String]) -> i32 {
                 );
                 println!("auto_focus_dnd        (true | false)       {}", i18n::tr(core::AUTO_FOCUS_DND_HELP));
                 println!("auto_pause_wallpaper  (true | false)       {}", i18n::tr(core::AUTO_PAUSE_WALLPAPER_HELP));
+                println!("cgroup_freeze         (true | false)       {}", i18n::tr(core::CGROUP_FREEZE_HELP));
                 return 0;
             }
             eprintln!("{}: usage: {} --keys [--json]", core::APP, core::APP);
@@ -301,7 +308,7 @@ fn main_inner(raw_args: &[String]) -> i32 {
                 };
                 let valid = match k {
                     "cpu_mode" => topo::MODES.contains(&v),
-                    "auto_focus_dnd" | "auto_pause_wallpaper" => matches!(
+                    "auto_focus_dnd" | "auto_pause_wallpaper" | "cgroup_freeze" => matches!(
                         v.trim().to_ascii_lowercase().as_str(),
                         "1" | "true" | "on" | "yes" | "0" | "false" | "off" | "no"
                     ),
@@ -2101,5 +2108,46 @@ mod tests {
                 assert!(r.x + r.w <= right, "uk {page:?} {act:?} hit rect overflows window");
             }
         }
+    }
+
+    #[test]
+    fn test_read_settings_preserves_freeze_allowlist_and_denylist_roundtrip() {
+        let _g = ENV_LOCK.lock().unwrap();
+        let _sb = Sandbox::new("freeze-lists-roundtrip");
+        let cfg_path = core::settings_path();
+        fs::create_dir_all(cfg_path.parent().unwrap()).unwrap();
+        let input = serde_json::json!({
+            "cgroup_freeze": true,
+            "custom_freeze_allowlist": ["custom-sync", "my-worker"],
+            "custom_freeze_denylist": ["keep-alive-tool"],
+            "cgroup_freeze_allowlist": ["extra-optin"],
+            "cgroup_freeze_denylist": ["firefox"],
+        });
+        fs::write(&cfg_path, serde_json::to_string_pretty(&input).unwrap()).unwrap();
+
+        let loaded = core::read_settings();
+        assert_eq!(loaded.get("cgroup_freeze").and_then(Value::as_bool), Some(true));
+        assert_eq!(
+            loaded.get("custom_freeze_allowlist"),
+            Some(&serde_json::json!(["custom-sync", "my-worker"]))
+        );
+        assert_eq!(
+            loaded.get("custom_freeze_denylist"),
+            Some(&serde_json::json!(["keep-alive-tool"]))
+        );
+        assert_eq!(
+            loaded.get("cgroup_freeze_allowlist"),
+            Some(&serde_json::json!(["extra-optin"]))
+        );
+        assert_eq!(
+            loaded.get("cgroup_freeze_denylist"),
+            Some(&serde_json::json!(["firefox"]))
+        );
+
+        let fcfg = freezer::CgroupFreezerConfig::from_env(&loaded);
+        assert!(fcfg.extra_allowlist.contains(&"custom-sync".to_string()));
+        assert!(fcfg.extra_allowlist.contains(&"extra-optin".to_string()));
+        assert!(fcfg.extra_denylist.contains(&"keep-alive-tool".to_string()));
+        assert!(fcfg.extra_denylist.contains(&"firefox".to_string()));
     }
 }

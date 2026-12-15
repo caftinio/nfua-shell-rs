@@ -132,9 +132,18 @@ fn read_ppid(pid: i32) -> Option<i32> {
     fields.next()?.parse::<i32>().ok()
 }
 
+#[cfg(test)]
+thread_local! {
+    static TEST_FORCE_READONLY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 /// Strict read-only change gate matching `nfua-firewall/model.py::gate()`.
 /// Returns `None` when a mutating D-Bus call may be sent, or `Some(reason)` when blocked.
 pub fn change_gate() -> Option<String> {
+    #[cfg(test)]
+    if TEST_FORCE_READONLY.with(|c| c.get()) {
+        return Some("read-only mode (test gate): nothing is changed".into());
+    }
     if stand_in_bus().is_some() {
         return None;
     }
@@ -3146,10 +3155,22 @@ tcp   LISTEN 0 128 0.0.0.0:27036 0.0.0.0:* users:((\"game-store\",pid=400,fd=7))
         );
         assert_eq!(summarize_proto_ports(&[]), ("any".into(), String::new()));
 
-        // Verify FwClient::update_app_profile respects automation gate / harness refusal safely.
-        let client = FwClient::new();
-        let res = client.update_app_profile("TestApp", "8080/tcp");
-        assert!(res.is_err());
+        // Verify FwClient::update_app_profile respects the read-only gate without ever
+        // connecting to the live system D-Bus or triggering polkit AllowInteractiveAuth.
+        struct ReadOnlyGuard(bool);
+        impl Drop for ReadOnlyGuard {
+            fn drop(&mut self) {
+                TEST_FORCE_READONLY.with(|c| c.set(self.0));
+            }
+        }
+        let prev = TEST_FORCE_READONLY.with(|c| c.replace(true));
+        let _guard = ReadOnlyGuard(prev);
+        assert!(change_gate().is_some(), "explicit test read-only gate must be active");
+        let client = FwClient { address: None };
+        let err = client
+            .update_app_profile("TestApp", "8080/tcp")
+            .expect_err("gated update_app_profile must refuse before D-Bus connect");
+        assert_eq!(err.kind, "AutomationSession");
     }
 
     #[test]

@@ -14,6 +14,7 @@ use nfua_common_rs::i18n;
 use nfua_common_rs::modern_ui::{
     draw_card, fill_rounded_rect, mix_rgb, stroke_rounded_rect, ModernTokens,
 };
+use nfua_common_rs::scrollbar::VScrollbar;
 use nfua_common_rs::shm_surface::ShmSurface;
 use nfua_common_rs::text::{FontRole, TextEngine};
 use nfua_common_rs::wheel::WheelCoalescer;
@@ -330,6 +331,8 @@ pub fn show_text_view_dialog(
     let mut close_rect = UiRect::default();
     let mut copied = false;
     let mut pressed_btn: Option<u8> = None;
+    let mut vscroll: Option<VScrollbar> = None;
+    let mut sb_drag: Option<i32> = None;
 
     let mut draw = |surf: &mut ShmSurface,
                     w: i32,
@@ -338,6 +341,8 @@ pub fn show_text_view_dialog(
                     hover: (i32, i32),
                     copy_r: &mut UiRect,
                     close_r: &mut UiRect,
+                    vscroll: &mut Option<VScrollbar>,
+                    sb_dragging: bool,
                     copied: bool| {
         surf.ensure_size(conn, w as u32, h as u32);
         surf.clear(pal.dialog);
@@ -389,8 +394,15 @@ pub fn show_text_view_dialog(
                 pal.field_text,
             );
         }
+        *vscroll = None;
         if max_s > 0 {
             let sb_r = UiRect::new(box_r.right() - sb_w - px(4, scale), inner_y, sb_w, inner_h);
+            let min_thumb = (sb_r.w * 2).max(24).min(sb_r.h);
+            let min_hit = (14.0 * scale).round() as i32;
+            *vscroll = VScrollbar::compute(
+                sb_r.x, sb_r.y, sb_r.w, sb_r.h, inner_h, total_h, *scroll_y, min_thumb, min_hit,
+            );
+            let hov = sb_dragging || vscroll.is_some_and(|s| s.hit_track(hover.0, hover.1));
             draw_vscrollbar_clipped(
                 surf,
                 sb_r,
@@ -398,7 +410,7 @@ pub fn show_text_view_dialog(
                 total_h,
                 inner_h,
                 *scroll_y,
-                sb_r.contains(hover.0, hover.1),
+                hov,
                 pal,
             );
         }
@@ -455,6 +467,8 @@ pub fn show_text_view_dialog(
         hover,
         &mut copy_rect,
         &mut close_rect,
+        &mut vscroll,
+        sb_drag.is_some(),
         copied,
     );
     let _ = conn.map_window(win.window);
@@ -481,6 +495,8 @@ pub fn show_text_view_dialog(
                     hover,
                     &mut copy_rect,
                     &mut close_rect,
+                    &mut vscroll,
+                    sb_drag.is_some(),
                     copied,
                 );
             }
@@ -495,12 +511,34 @@ pub fn show_text_view_dialog(
                     hover,
                     &mut copy_rect,
                     &mut close_rect,
+                    &mut vscroll,
+                    sb_drag.is_some(),
                     copied,
                 );
             }
             Event::MotionNotify(m) if m.event == win.window => {
                 hover = (m.event_x as i32, m.event_y as i32);
-                let ptr = copy_rect.contains(hover.0, hover.1) || close_rect.contains(hover.0, hover.1);
+                if let Some(grab) = sb_drag {
+                    if let Some(sb) = vscroll {
+                        scroll_y = sb.drag_scroll(hover.1, grab);
+                        draw(
+                            &mut surf,
+                            w,
+                            h,
+                            &mut scroll_y,
+                            hover,
+                            &mut copy_rect,
+                            &mut close_rect,
+                            &mut vscroll,
+                            true,
+                            copied,
+                        );
+                    }
+                    continue;
+                }
+                let ptr = copy_rect.contains(hover.0, hover.1)
+                    || close_rect.contains(hover.0, hover.1)
+                    || vscroll.is_some_and(|s| s.hit_track(hover.0, hover.1));
                 cursors.set(
                     conn,
                     win.window,
@@ -518,6 +556,8 @@ pub fn show_text_view_dialog(
                     hover,
                     &mut copy_rect,
                     &mut close_rect,
+                    &mut vscroll,
+                    false,
                     copied,
                 );
             }
@@ -532,10 +572,33 @@ pub fn show_text_view_dialog(
                         hover,
                         &mut copy_rect,
                         &mut close_rect,
+                        &mut vscroll,
+                        sb_drag.is_some(),
                         copied,
                     );
                 } else if b.detail == 1 {
                     let (mx, my) = (b.event_x as i32, b.event_y as i32);
+                    if let Some(sb) = vscroll {
+                        if let Some((grab, jump)) = sb.on_press(mx, my) {
+                            if let Some(ns) = jump {
+                                scroll_y = ns;
+                            }
+                            sb_drag = Some(grab);
+                            draw(
+                                &mut surf,
+                                w,
+                                h,
+                                &mut scroll_y,
+                                hover,
+                                &mut copy_rect,
+                                &mut close_rect,
+                                &mut vscroll,
+                                true,
+                                copied,
+                            );
+                            continue;
+                        }
+                    }
                     pressed_btn = if close_rect.contains(mx, my) {
                         Some(1)
                     } else if copy_rect.contains(mx, my) {
@@ -546,6 +609,21 @@ pub fn show_text_view_dialog(
                 }
             }
             Event::ButtonRelease(b) if b.event == win.window && b.detail == 1 => {
+                if sb_drag.take().is_some() {
+                    draw(
+                        &mut surf,
+                        w,
+                        h,
+                        &mut scroll_y,
+                        hover,
+                        &mut copy_rect,
+                        &mut close_rect,
+                        &mut vscroll,
+                        false,
+                        copied,
+                    );
+                    continue;
+                }
                 let was = pressed_btn.take();
                 let (mx, my) = (b.event_x as i32, b.event_y as i32);
                 let now = if close_rect.contains(mx, my) {
@@ -569,6 +647,8 @@ pub fn show_text_view_dialog(
                         hover,
                         &mut copy_rect,
                         &mut close_rect,
+                        &mut vscroll,
+                        false,
                         copied,
                     );
                 }
@@ -1046,6 +1126,8 @@ pub fn show_turn_on_dialog(
     let mut item_rects: Vec<(UiRect, String)> = Vec::new();
     let mut ok_r = UiRect::default();
     let mut cancel_r = UiRect::default();
+    let mut vscroll: Option<VScrollbar> = None;
+    let mut sb_drag: Option<i32> = None;
     let mut accepted = false;
     let can_edit = gate.is_none();
 
@@ -1057,7 +1139,9 @@ pub fn show_turn_on_dialog(
                     hover: (i32, i32),
                     item_rects: &mut Vec<(UiRect, String)>,
                     ok_r: &mut UiRect,
-                    cancel_r: &mut UiRect| {
+                    cancel_r: &mut UiRect,
+                    vscroll: &mut Option<VScrollbar>,
+                    sb_dragging: bool| {
         surf.ensure_size(conn, w as u32, h as u32);
         surf.clear(pal.dialog);
         item_rects.clear();
@@ -1188,8 +1272,15 @@ pub fn show_turn_on_dialog(
         let content_h = (cy - start_y) + pad * 2;
         let max_s = (content_h - body_h).max(0);
         *scroll_y = (*scroll_y).clamp(0, max_s);
+        *vscroll = None;
         if max_s > 0 {
             let sb_r = UiRect::new(w - sb_w, 0, sb_w, body_h);
+            let min_thumb = (sb_r.w * 2).max(24).min(sb_r.h);
+            let min_hit = (14.0 * scale).round() as i32;
+            *vscroll = VScrollbar::compute(
+                sb_r.x, sb_r.y, sb_r.w, sb_r.h, body_h, content_h, *scroll_y, min_thumb, min_hit,
+            );
+            let hov = sb_dragging || vscroll.is_some_and(|s| s.hit_track(hover.0, hover.1));
             draw_vscrollbar_clipped(
                 surf,
                 sb_r,
@@ -1197,7 +1288,7 @@ pub fn show_turn_on_dialog(
                 content_h,
                 body_h,
                 *scroll_y,
-                sb_r.contains(hover.0, hover.1),
+                hov,
                 pal,
             );
         }
@@ -1251,6 +1342,8 @@ pub fn show_turn_on_dialog(
         &mut item_rects,
         &mut ok_r,
         &mut cancel_r,
+        &mut vscroll,
+        sb_drag.is_some(),
     );
     let _ = conn.map_window(win.window);
     let _ = conn.flush();
@@ -1273,6 +1366,8 @@ pub fn show_turn_on_dialog(
                     &mut item_rects,
                     &mut ok_r,
                     &mut cancel_r,
+                    &mut vscroll,
+                    sb_drag.is_some(),
                 );
             }
             Event::ConfigureNotify(cn) if cn.window == win.window => {
@@ -1288,12 +1383,34 @@ pub fn show_turn_on_dialog(
                     &mut item_rects,
                     &mut ok_r,
                     &mut cancel_r,
+                    &mut vscroll,
+                    sb_drag.is_some(),
                 );
             }
             Event::MotionNotify(m) if m.event == win.window => {
                 hover = (m.event_x as i32, m.event_y as i32);
+                if let Some(grab) = sb_drag {
+                    if let Some(sb) = vscroll {
+                        scroll_y = sb.drag_scroll(hover.1, grab);
+                        draw(
+                            &mut surf,
+                            w,
+                            h,
+                            &mut scroll_y,
+                            &chosen,
+                            hover,
+                            &mut item_rects,
+                            &mut ok_r,
+                            &mut cancel_r,
+                            &mut vscroll,
+                            true,
+                        );
+                    }
+                    continue;
+                }
                 let ptr = cancel_r.contains(hover.0, hover.1)
                     || (can_edit && ok_r.contains(hover.0, hover.1))
+                    || vscroll.is_some_and(|s| s.hit_track(hover.0, hover.1))
                     || item_rects.iter().any(|(r, _)| r.contains(hover.0, hover.1));
                 cursors.set(
                     conn,
@@ -1314,6 +1431,8 @@ pub fn show_turn_on_dialog(
                     &mut item_rects,
                     &mut ok_r,
                     &mut cancel_r,
+                    &mut vscroll,
+                    false,
                 );
             }
             Event::ButtonPress(b) if b.event == win.window => {
@@ -1329,9 +1448,33 @@ pub fn show_turn_on_dialog(
                         &mut item_rects,
                         &mut ok_r,
                         &mut cancel_r,
+                        &mut vscroll,
+                        sb_drag.is_some(),
                     );
                 } else if b.detail == 1 {
                     let (mx, my) = (b.event_x as i32, b.event_y as i32);
+                    if let Some(sb) = vscroll {
+                        if let Some((grab, jump)) = sb.on_press(mx, my) {
+                            if let Some(ns) = jump {
+                                scroll_y = ns;
+                            }
+                            sb_drag = Some(grab);
+                            draw(
+                                &mut surf,
+                                w,
+                                h,
+                                &mut scroll_y,
+                                &chosen,
+                                hover,
+                                &mut item_rects,
+                                &mut ok_r,
+                                &mut cancel_r,
+                                &mut vscroll,
+                                true,
+                            );
+                            continue;
+                        }
+                    }
                     pressed_turnon = if cancel_r.contains(mx, my) {
                         Some("__cancel__".to_string())
                     } else if can_edit && ok_r.contains(mx, my) {
@@ -1345,6 +1488,22 @@ pub fn show_turn_on_dialog(
                 }
             }
             Event::ButtonRelease(b) if b.event == win.window && b.detail == 1 => {
+                if sb_drag.take().is_some() {
+                    draw(
+                        &mut surf,
+                        w,
+                        h,
+                        &mut scroll_y,
+                        &chosen,
+                        hover,
+                        &mut item_rects,
+                        &mut ok_r,
+                        &mut cancel_r,
+                        &mut vscroll,
+                        false,
+                    );
+                    continue;
+                }
                 let was = pressed_turnon.take();
                 let (mx, my) = (b.event_x as i32, b.event_y as i32);
                 let now = if cancel_r.contains(mx, my) {
@@ -1380,6 +1539,8 @@ pub fn show_turn_on_dialog(
                                 &mut item_rects,
                                 &mut ok_r,
                                 &mut cancel_r,
+                                &mut vscroll,
+                                false,
                             );
                         }
                         None => {}
@@ -2930,6 +3091,8 @@ pub fn show_add_app_dialog(
     let mut hover = (-1, -1);
     let mut rects: Vec<(UiRect, String)> = Vec::new();
     let mut list_box = UiRect::default();
+    let mut list_vscroll: Option<VScrollbar> = None;
+    let mut list_sb_drag: Option<i32> = None;
     let mut accepted = false;
 
     let mut draw = |surf: &mut ShmSurface,
@@ -2947,7 +3110,9 @@ pub fn show_add_app_dialog(
                     err_msg: &str,
                     hover: (i32, i32),
                     rects: &mut Vec<(UiRect, String)>,
-                    list_box: &mut UiRect| {
+                    list_box: &mut UiRect,
+                    list_vscroll: &mut Option<VScrollbar>,
+                    list_sb_dragging: bool| {
         rects.clear();
         surf.ensure_size(conn, w as u32, h as u32);
         surf.clear(pal.dialog);
@@ -3033,9 +3198,16 @@ pub fn show_add_app_dialog(
                 ry += row_h;
             }
             let total_h = apps.len() as i32 * row_h;
+            *list_vscroll = None;
             if total_h > lb.h {
                 let sb = UiRect::new(lb.right() - px(10, scale), lb.y + px(2, scale), px(8, scale), lb.h - px(4, scale));
-                draw_vscrollbar_clipped(surf, sb, clip_l, total_h, lb.h, list_scroll, sb.contains(hover.0, hover.1), pal);
+                let min_thumb = (sb.w * 2).max(24).min(sb.h);
+                let min_hit = (14.0 * scale).round() as i32;
+                *list_vscroll = VScrollbar::compute(
+                    sb.x, sb.y, sb.w, sb.h, lb.h, total_h, list_scroll, min_thumb, min_hit,
+                );
+                let hov = list_sb_dragging || list_vscroll.is_some_and(|s| s.hit_track(hover.0, hover.1));
+                draw_vscrollbar_clipped(surf, sb, clip_l, total_h, lb.h, list_scroll, hov, pal);
             }
         }
         cy += c1_h + px(10, scale);
@@ -3128,7 +3300,8 @@ pub fn show_add_app_dialog(
         let p_opts = [("any", i18n::tr("TCP and UDP")), ("tcp", "TCP"), ("udp", "UDP")];
         let mut px_cur = fld_x;
         for (pk, plbl) in p_opts {
-            let pw = text.measure_width(plbl, 11.5, scale, FontRole::UiBold) + px(22, scale);
+            let tw = text.measure_width(plbl, 11.5, scale, FontRole::UiBold);
+            let pw = tw + px(22, scale);
             let pr = UiRect::new(px_cur, py, pw, inp_h);
             let active = proto == pk;
             let hov = !is_locked && pr.contains(hover.0, hover.1);
@@ -3144,7 +3317,7 @@ pub fn show_add_app_dialog(
             fill_rounded_rect_clipped(surf, pr, rad, body_clip, bg);
             stroke_rounded_rect_clipped(surf, pr, rad, line_t, body_clip, brd);
             draw_text_centered_y_clipped(
-                surf, text, pr.x + px(11, scale), pr.y, pr.h, pr.intersect(body_clip),
+                surf, text, pr.x + (pr.w - tw) / 2, pr.y, pr.h, pr.intersect(body_clip),
                 plbl, 11.5, scale, FontRole::UiBold,
                 if active { pal.tok.accent } else { pal.tok.text },
             );
@@ -3244,7 +3417,7 @@ pub fn show_add_app_dialog(
     draw(
         &mut surf, w, h, &path_str, &name_str, &proto, &ports_str,
         prof_priv, prof_pub, selected_app, list_scroll, focus_field,
-        &err_msg, hover, &mut rects, &mut list_box,
+        &err_msg, hover, &mut rects, &mut list_box, &mut list_vscroll, list_sb_drag.is_some(),
     );
     let _ = conn.map_window(win.window);
     let _ = conn.flush();
@@ -3308,23 +3481,38 @@ pub fn show_add_app_dialog(
                     draw(
                         &mut surf, w, h, &path_str, &name_str, &proto, &ports_str,
                         prof_priv, prof_pub, selected_app, list_scroll, focus_field,
-                        &err_msg, hover, &mut rects, &mut list_box,
+                        &err_msg, hover, &mut rects, &mut list_box, &mut list_vscroll, list_sb_drag.is_some(),
                     );
                 }
             }
             Event::MotionNotify(mn) if mn.event == win.window => {
                 hover = (mn.event_x as i32, mn.event_y as i32);
+                if let Some(grab) = list_sb_drag {
+                    if let Some(sb) = list_vscroll {
+                        list_scroll = sb.drag_scroll(hover.1, grab);
+                        draw(
+                            &mut surf, w, h, &path_str, &name_str, &proto, &ports_str,
+                            prof_priv, prof_pub, selected_app, list_scroll, focus_field,
+                            &err_msg, hover, &mut rects, &mut list_box, &mut list_vscroll, true,
+                        );
+                    }
+                    continue;
+                }
                 let hit = rects.iter().find(|(r, _)| r.contains(hover.0, hover.1));
-                let kind = match hit.map(|(_, t)| t.as_str()) {
-                    Some(t) if t.starts_with("field:") => CursorKind::Text,
-                    Some(_) => CursorKind::Pointer,
-                    None => CursorKind::Arrow,
+                let kind = if list_vscroll.is_some_and(|s| s.hit_track(hover.0, hover.1)) {
+                    CursorKind::Pointer
+                } else {
+                    match hit.map(|(_, t)| t.as_str()) {
+                        Some(t) if t.starts_with("field:") => CursorKind::Text,
+                        Some(_) => CursorKind::Pointer,
+                        None => CursorKind::Arrow,
+                    }
                 };
                 cursors.set(conn, win.window, kind);
                 draw(
                     &mut surf, w, h, &path_str, &name_str, &proto, &ports_str,
                     prof_priv, prof_pub, selected_app, list_scroll, focus_field,
-                    &err_msg, hover, &mut rects, &mut list_box,
+                    &err_msg, hover, &mut rects, &mut list_box, &mut list_vscroll, false,
                 );
             }
             Event::ButtonPress(bp) if bp.event == win.window => {
@@ -3338,13 +3526,27 @@ pub fn show_add_app_dialog(
                         draw(
                             &mut surf, w, h, &path_str, &name_str, &proto, &ports_str,
                             prof_priv, prof_pub, selected_app, list_scroll, focus_field,
-                            &err_msg, hover, &mut rects, &mut list_box,
+                            &err_msg, hover, &mut rects, &mut list_box, &mut list_vscroll, list_sb_drag.is_some(),
                         );
                     }
                     continue;
                 }
                 if bp.detail != 1 {
                     continue;
+                }
+                if let Some(sb) = list_vscroll {
+                    if let Some((grab, jump)) = sb.on_press(bx, by) {
+                        if let Some(ns) = jump {
+                            list_scroll = ns;
+                        }
+                        list_sb_drag = Some(grab);
+                        draw(
+                            &mut surf, w, h, &path_str, &name_str, &proto, &ports_str,
+                            prof_priv, prof_pub, selected_app, list_scroll, focus_field,
+                            &err_msg, hover, &mut rects, &mut list_box, &mut list_vscroll, true,
+                        );
+                        continue;
+                    }
                 }
                 let hit = rects
                     .iter()
@@ -3402,7 +3604,16 @@ pub fn show_add_app_dialog(
                     draw(
                         &mut surf, w, h, &path_str, &name_str, &proto, &ports_str,
                         prof_priv, prof_pub, selected_app, list_scroll, focus_field,
-                        &err_msg, hover, &mut rects, &mut list_box,
+                        &err_msg, hover, &mut rects, &mut list_box, &mut list_vscroll, list_sb_drag.is_some(),
+                    );
+                }
+            }
+            Event::ButtonRelease(br) if br.event == win.window && br.detail == 1 => {
+                if list_sb_drag.take().is_some() {
+                    draw(
+                        &mut surf, w, h, &path_str, &name_str, &proto, &ports_str,
+                        prof_priv, prof_pub, selected_app, list_scroll, focus_field,
+                        &err_msg, hover, &mut rects, &mut list_box, &mut list_vscroll, false,
                     );
                 }
             }
@@ -3437,7 +3648,7 @@ pub fn show_add_app_dialog(
                 draw(
                     &mut surf, w, h, &path_str, &name_str, &proto, &ports_str,
                     prof_priv, prof_pub, selected_app, list_scroll, focus_field,
-                    &err_msg, hover, &mut rects, &mut list_box,
+                    &err_msg, hover, &mut rects, &mut list_box, &mut list_vscroll, list_sb_drag.is_some(),
                 );
             }
             _ => {}

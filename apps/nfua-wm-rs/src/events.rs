@@ -68,6 +68,8 @@ pub fn keeps_motion_burst(ev: &Event, root: Window) -> bool {
         | Event::LeaveNotify(_)
         | Event::PropertyNotify(_)
         | Event::DamageNotify(_)
+        | Event::ShapeNotify(_)
+        | Event::VisibilityNotify(_)
         | Event::SyncAlarmNotify(_)
         | Event::PresentCompleteNotify(_)
         | Event::PresentIdleNotify(_) => true,
@@ -119,6 +121,7 @@ impl Wm {
         self.paint_pending();
         self.flush_alpha_shapes(Instant::now());
         self.sync_shm_idle(Instant::now(), saw_event);
+        self.flush_dirty_halos(Instant::now());
         self.x.conn.flush().map_err(|e| format!("lost the X connection: {e}"))?;
         Ok(Flow::Continue)
     }
@@ -222,6 +225,7 @@ impl Wm {
                 self.alpha_shape_changed(e.affected_window, e.shape_kind, e.sequence);
                 if self.clients.contains_key(&e.affected_window) {
                     self.refresh_shape(e.affected_window);
+                    self.on_client_shape_changed(e.affected_window);
                 }
             }
             Event::PropertyNotify(e) => self.on_property(e),
@@ -254,6 +258,9 @@ impl Wm {
             }
             Event::DamageNotify(e) => {
                 if self.alpha_damaged(e.damage, e.drawable, e.area) {
+                    return Flow::Continue;
+                }
+                if self.halo_damaged(e.damage, e.drawable, e.area) {
                     return Flow::Continue;
                 }
                 if self.desktop_damaged(e.drawable, e.damage) || self.client_painted(e.drawable, e.damage) {
@@ -331,6 +338,7 @@ impl Wm {
                     ptr.focus_dirty = true;
                 }
             }
+            Event::VisibilityNotify(e) => self.on_visibility(e.window, e.state),
             Event::Error(e) => debug(&format!("X error: {e:?}")),
             _ => {}
         }
@@ -414,17 +422,20 @@ impl Wm {
 
     fn on_property(&mut self, e: PropertyNotifyEvent) {
         let win = e.window;
-        if win == self.x.root && e.atom == self.x.atoms._NFUA_FULLSCREEN_ACTIVE {
-            let expected = u32::from(self.fullscreen_active());
-            let current = self.x.get32(
-                self.x.root,
-                self.x.atoms._NFUA_FULLSCREEN_ACTIVE,
-                AtomEnum::CARDINAL,
-                1,
-            );
-            if current != [expected] {
-                self.x
-                    .set_cardinals(self.x.root, self.x.atoms._NFUA_FULLSCREEN_ACTIVE, &[expected]);
+        if win == self.x.root {
+            self.halo.on_root_property(&self.x.conn, e.atom);
+            if e.atom == self.x.atoms._NFUA_FULLSCREEN_ACTIVE {
+                let expected = u32::from(self.fullscreen_active());
+                let current = self.x.get32(
+                    self.x.root,
+                    self.x.atoms._NFUA_FULLSCREEN_ACTIVE,
+                    AtomEnum::CARDINAL,
+                    1,
+                );
+                if current != [expected] {
+                    self.x
+                        .set_cardinals(self.x.root, self.x.atoms._NFUA_FULLSCREEN_ACTIVE, &[expected]);
+                }
             }
             return;
         }
@@ -464,6 +475,7 @@ impl Wm {
         } else if prop == a._NET_WM_BYPASS_COMPOSITOR {
             store!(bypass = self.x.read_bypass(win));
             self.recheck.insert(win);
+            self.on_client_bypass_changed(win);
         } else if is(AtomEnum::WM_HINTS) {
             let (wm_input, urgent, _) = self.x.read_wm_hints(win);
             store!(input = wm_input);

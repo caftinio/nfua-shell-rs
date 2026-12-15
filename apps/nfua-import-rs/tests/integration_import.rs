@@ -196,7 +196,7 @@ impl Sandbox {
         c.env("NFUA_IMPORT_FENCE", &self.root);
         c.env("NFUA_IMPORT_GIO", &self.gio_cmd);
         c.env("FAKE_GVFS", &self.gvfs);
-        c.env("NFUA_SCALE_FACTOR", "2");
+        nfua_common_rs::test_env::command_with_scale(&mut c, "2");
         c.env("NFUA_SHELL_THEME", "dark");
         c.env("NFUA_SHELL_FONT_SMOOTHING", "off");
         c

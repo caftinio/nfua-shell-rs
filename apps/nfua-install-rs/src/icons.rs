@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 use nfua_common_rs::icon_loader::{self, IconLoader, IconPixmap};
 use nfua_common_rs::paths::{self, XdgKind};
 use nfua_common_rs::shm_surface::ShmSurface;
-use tiny_skia::{FillRule, LineCap, LineJoin, Paint, Path as SkiaPath, PathBuilder, Pixmap, Stroke, Transform};
+use tiny_skia::{FillRule, LineCap, LineJoin, Paint, PathBuilder, Pixmap, Stroke, Transform};
 
 pub struct AppIcons {
     loader: IconLoader,
@@ -461,15 +461,17 @@ pub fn draw_check_icon(surf: &mut ShmSurface, x: i32, y: i32, size: i32, rgb: (u
     );
 }
 
-/// Draw a crisp 2x2 cards grid icon (for the Cards view switcher).
+/// Draw a crisp 2x2 cards grid icon with strict 90-degree sharp corners (rx=0).
 pub fn draw_grid_icon(surf: &mut ShmSurface, x: i32, y: i32, size: i32, rgb: (u8, u8, u8)) {
     let gap = (size / 6).max(2);
     let cell = ((size - gap) / 2).max(2);
-    let r = (cell / 4).max(1);
-    fill_rounded_rect(surf, x, y, cell, cell, r, rgb);
-    fill_rounded_rect(surf, x + cell + gap, y, cell, cell, r, rgb);
-    fill_rounded_rect(surf, x, y + cell + gap, cell, cell, r, rgb);
-    fill_rounded_rect(surf, x + cell + gap, y + cell + gap, cell, cell, r, rgb);
+    let grid = cell * 2 + gap;
+    let ox = x + (size - grid) / 2;
+    let oy = y + (size - grid) / 2;
+    surf.fill_rect(ox, oy, cell, cell, rgb);
+    surf.fill_rect(ox + cell + gap, oy, cell, cell, rgb);
+    surf.fill_rect(ox, oy + cell + gap, cell, cell, rgb);
+    surf.fill_rect(ox + cell + gap, oy + cell + gap, cell, cell, rgb);
 }
 
 /// Draw a crisp 3-row compact list icon (for the List view switcher).
@@ -728,34 +730,6 @@ pub fn blit_premul_pixmap(surf: &mut ShmSurface, x: i32, y: i32, pm: &Pixmap) {
     }
 }
 
-fn skia_rounded_rect_path(x: f32, y: f32, w: f32, h: f32, r: f32) -> Option<SkiaPath> {
-    if w <= 0.0 || h <= 0.0 {
-        return None;
-    }
-    let r = r.min(w * 0.5).min(h * 0.5).max(0.0);
-    let k = r * 0.5522848;
-    let mut pb = PathBuilder::new();
-    pb.move_to(x + r, y);
-    pb.line_to(x + w - r, y);
-    if r > 0.0 {
-        pb.cubic_to(x + w - r + k, y, x + w, y + r - k, x + w, y + r);
-    }
-    pb.line_to(x + w, y + h - r);
-    if r > 0.0 {
-        pb.cubic_to(x + w, y + h - r + k, x + w - r + k, y + h, x + w - r, y + h);
-    }
-    pb.line_to(x + r, y + h);
-    if r > 0.0 {
-        pb.cubic_to(x + r - k, y + h, x, y + h - r + k, x, y + h - r);
-    }
-    pb.line_to(x, y + r);
-    if r > 0.0 {
-        pb.cubic_to(x, y + r - k, x + r - k, y, x + r, y);
-    }
-    pb.close();
-    pb.finish()
-}
-
 /// Append a smooth circular arc from `start_deg` to `end_deg` (clockwise in screen coords)
 /// decomposed into exact cubic Bezier segments (each <= 45 deg).
 fn append_arc(pb: &mut PathBuilder, cx: f32, cy: f32, r: f32, start_deg: f32, end_deg: f32) {
@@ -783,6 +757,8 @@ fn append_arc(pb: &mut PathBuilder, cx: f32, cy: f32, r: f32, start_deg: f32, en
 }
 
 /// Draw a crisp C6 Titanium Neon anti-aliased `tiny-skia` vector sidebar icon (`20x20` logical grid).
+/// Draw a crisp Lucide / SF-Symbols-grade anti-aliased `tiny-skia` vector sidebar icon
+/// (`16x16` logical optical box, uniform `1.5 lpx` stroke weight, round caps/joins).
 ///
 /// - `ink`: foreground stroke/fill color (e.g. bright `accent` when active, `text` on hover, `muted` inactive).
 /// - `accent`: visible accent color used to highlight active detail accents (e.g. top-right tile).
@@ -802,52 +778,14 @@ pub fn draw_sidebar_icon(
         return;
     }
 
-    // NFUA Extras uses a strict 90-degree sharp-corner 3x3 NFUA modular grid (zero rounding, rx=0).
-    if kind == SidebarIconKind::Extras {
-        let Some(mut pm) = Pixmap::new(size as u32, size as u32) else {
-            return;
-        };
-        let sq = ((size as f32) * 0.21).round().max(2.0) as i32;
-        let gap = ((size as f32) * 0.08).round().max(1.0) as i32;
-        let grid = sq * 3 + gap * 2;
-        let shift = (size / 20).max(1);
-        let ox = ((size - grid) / 2 - shift).max(1);
-        let oy = ((size - grid) / 2 + shift).min(size - grid - 1).max(1);
-        let pop = (size / 14).max(1);
-
-        let mut base_paint = Paint::default();
-        base_paint.set_color_rgba8(ink.0, ink.1, ink.2, if active { 195 } else { 235 });
-        base_paint.anti_alias = false;
-
-        let mut hi_paint = Paint::default();
-        let hi_col = if active { accent } else { ink };
-        hi_paint.set_color_rgba8(hi_col.0, hi_col.1, hi_col.2, 255);
-        hi_paint.anti_alias = false;
-
-        for row in 0..3 {
-            for col in 0..3 {
-                let is_tr = row == 0 && col == 2;
-                let mut rx = ox + col * (sq + gap);
-                let mut ry = oy + row * (sq + gap);
-                if is_tr {
-                    rx = (rx + pop).min(size - sq - 1);
-                    ry = (ry - pop).max(1);
-                }
-                if let Some(rect) = tiny_skia::Rect::from_xywh(rx as f32, ry as f32, sq as f32, sq as f32) {
-                    pm.fill_rect(rect, if is_tr { &hi_paint } else { &base_paint }, Transform::identity(), None);
-                }
-            }
-        }
-        blit_premul_pixmap(surf, x, y, &pm);
-        return;
-    }
-
     let Some(mut pm) = Pixmap::new(size as u32, size as u32) else {
         return;
     };
-    let unit = size as f32 / 20.0;
-    let sw = (1.9 * unit).max(1.6);
+    let unit = size as f32 / 16.0;
+    let sw = (1.5 * unit).max(1.25);
     let tf = Transform::identity();
+    let cx = 8.0 * unit;
+    let cy = 8.0 * unit;
 
     let mut stroke_paint = Paint::default();
     stroke_paint.set_color_rgba8(ink.0, ink.1, ink.2, 255);
@@ -862,17 +800,24 @@ pub fn draw_sidebar_icon(
 
     match kind {
         SidebarIconKind::Apps => {
-            // Crisp 2x2 rounded-tile grid; top-right tile accent-highlighted when active.
-            let tile_w = 6.0 * unit;
-            let r = 1.6 * unit;
+            // Razor-sharp 90-degree 2x2 square grid (rx=0, 1.5 lpx stroke, 2.5 lpx gap, miter joins).
+            let gap = 2.5 * unit;
+            let margin = 1.5 * unit;
+            let tile_w = (16.0 * unit - 2.0 * margin - gap) * 0.5;
             let tiles = [
-                (2.2 * unit, 2.2 * unit, false),
-                (11.8 * unit, 2.2 * unit, true),
-                (2.2 * unit, 11.8 * unit, false),
-                (11.8 * unit, 11.8 * unit, false),
+                (margin, margin, false),
+                (margin + tile_w + gap, margin, true),
+                (margin, margin + tile_w + gap, false),
+                (margin + tile_w + gap, margin + tile_w + gap, false),
             ];
+            let sharp_stroke = Stroke {
+                width: sw,
+                line_cap: LineCap::Square,
+                line_join: LineJoin::Miter,
+                ..Default::default()
+            };
             let mut tr_fill = Paint::default();
-            tr_fill.set_color_rgba8(accent.0, accent.1, accent.2, 92);
+            tr_fill.set_color_rgba8(accent.0, accent.1, accent.2, 72);
             tr_fill.anti_alias = true;
 
             let mut tr_stroke = Paint::default();
@@ -880,23 +825,23 @@ pub fn draw_sidebar_icon(
             tr_stroke.anti_alias = true;
 
             for (tx, ty, is_tr) in tiles {
-                if let Some(path) = skia_rounded_rect_path(tx, ty, tile_w, tile_w, r) {
+                if let Some(rect) = tiny_skia::Rect::from_xywh(tx, ty, tile_w, tile_w) {
+                    let path = PathBuilder::from_rect(rect);
                     if is_tr && active {
                         pm.fill_path(&path, &tr_fill, FillRule::Winding, tf, None);
-                        pm.stroke_path(&path, &tr_stroke, &stroke, tf, None);
+                        pm.stroke_path(&path, &tr_stroke, &sharp_stroke, tf, None);
                     } else {
-                        pm.stroke_path(&path, &stroke_paint, &stroke, tf, None);
+                        pm.stroke_path(&path, &stroke_paint, &sharp_stroke, tf, None);
                     }
                 }
             }
         }
         SidebarIconKind::Updates => {
-            // Crisp circular dual-arrow refresh / update ring.
-            let cx = 10.0 * unit;
-            let cy = 10.0 * unit;
-            let rad = 6.7 * unit;
-            let wing_len = 3.1 * unit;
-            let half_angle = 42.0_f32.to_radians();
+            // True mathematical circular arcs (r = 6.2 lpx, 1.5 lpx stroke, 35 deg gaps)
+            // with crisp, symmetric, tangent 45 deg open-V arrowheads (3.2 lpx arms).
+            let rad = 6.2 * unit;
+            let wing_len = 3.2 * unit;
+            let half_angle = 45.0_f32.to_radians();
 
             let mut draw_cw_arrow_arc = |start_deg: f32, end_deg: f32| {
                 let mut pb = PathBuilder::new();
@@ -925,16 +870,37 @@ pub fn draw_sidebar_icon(
                 }
             };
 
-            draw_cw_arrow_arc(-145.0, -22.0);
-            draw_cw_arrow_arc(35.0, 158.0);
+            draw_cw_arrow_arc(-145.0, 0.0);
+            draw_cw_arrow_arc(35.0, 180.0);
+        }
+        SidebarIconKind::Extras => {
+            // Sleek 4-point sparkle vector icon (1.5 lpx uniform stroke, centered at (cx, cy)).
+            let r_out = 6.5 * unit;
+            let r_in = 1.65 * unit;
+            let cp = 0.45 * unit;
+            let mut pb = PathBuilder::new();
+            pb.move_to(cx, cy - r_out);
+            pb.cubic_to(cx + cp, cy - r_in, cx + r_in, cy - cp, cx + r_out, cy);
+            pb.cubic_to(cx + r_in, cy + cp, cx + cp, cy + r_in, cx, cy + r_out);
+            pb.cubic_to(cx - cp, cy + r_in, cx - r_in, cy + cp, cx - r_out, cy);
+            pb.cubic_to(cx - r_in, cy - cp, cx - cp, cy - r_in, cx, cy - r_out);
+            pb.close();
+            if let Some(path) = pb.finish() {
+                if active {
+                    let mut fill = Paint::default();
+                    fill.set_color_rgba8(accent.0, accent.1, accent.2, 64);
+                    fill.anti_alias = true;
+                    pm.fill_path(&path, &fill, FillRule::Winding, tf, None);
+                }
+                pm.stroke_path(&path, &stroke_paint, &stroke, tf, None);
+            }
         }
         SidebarIconKind::SourcesHistory => {
-            // Crisp history clock with counterclockwise arrow at upper-left.
-            let cx = 10.4 * unit;
-            let cy = 10.0 * unit;
-            let rad = 6.7 * unit;
-            let start_deg = -148.0_f32;
-            let end_deg = 142.0_f32;
+            // True circular 290 deg counter-clockwise arc (r = 6.2 lpx, 1.5 lpx stroke)
+            // with crisp 45 deg open-V arrowhead at top-left + dead-centered clock hands (12:00 + 4:00).
+            let rad = 6.2 * unit;
+            let start_deg = -145.0_f32;
+            let end_deg = 145.0_f32;
 
             let mut pb = PathBuilder::new();
             append_arc(&mut pb, cx, cy, rad, start_deg, end_deg);
@@ -942,16 +908,15 @@ pub fn draw_sidebar_icon(
                 pm.stroke_path(&p, &stroke_paint, &stroke, tf, None);
             }
 
-            // Counterclockwise arrowhead at `start_deg` pointing along CCW tangent (sin, -cos).
+            // Counterclockwise arrowhead at `start_deg`.
             let th = start_deg.to_radians();
             let (st, ct) = th.sin_cos();
             let tip_x = cx + rad * ct;
             let tip_y = cy + rad * st;
-            // Backward from CCW tip is clockwise tangent (-sin, cos)
             let bx = -st;
             let by = ct;
             let wing_len = 3.2 * unit;
-            let (sa, ca) = 42.0_f32.to_radians().sin_cos();
+            let (sa, ca) = 45.0_f32.to_radians().sin_cos();
             let w1x = tip_x + wing_len * (bx * ca - by * sa);
             let w1y = tip_y + wing_len * (bx * sa + by * ca);
             let w2x = tip_x + wing_len * (bx * ca + by * sa);
@@ -965,16 +930,15 @@ pub fn draw_sidebar_icon(
                 pm.stroke_path(&p, &stroke_paint, &stroke, tf, None);
             }
 
-            // Clock hands: 12 o'clock -> center -> ~4 o'clock
+            // Dead-centered clock hands: 12:00 -> (cx, cy) -> 4:00.
             let mut hpb = PathBuilder::new();
-            hpb.move_to(cx, cy - 3.6 * unit);
+            hpb.move_to(cx, cy - 3.4 * unit);
             hpb.line_to(cx, cy);
-            hpb.line_to(cx + 2.8 * unit, cy + 1.8 * unit);
+            hpb.line_to(cx + 2.6 * unit, cy + 1.5 * unit);
             if let Some(p) = hpb.finish() {
                 pm.stroke_path(&p, &stroke_paint, &stroke, tf, None);
             }
         }
-        SidebarIconKind::Extras => unreachable!(),
     }
 
     blit_premul_pixmap(surf, x, y, &pm);
@@ -1031,4 +995,67 @@ pub fn draw_spinner_icon(
     }
 
     blit_premul_pixmap(surf, x, y, &pm);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sidebar_icons_render_bounded_and_centered_across_scales() {
+        let kinds = [
+            SidebarIconKind::Apps,
+            SidebarIconKind::Updates,
+            SidebarIconKind::Extras,
+            SidebarIconKind::SourcesHistory,
+        ];
+        // 16 lpx @ 100%, 125%, 150%, 200%
+        for &sz in &[16, 20, 24, 32] {
+            for &kind in &kinds {
+                for &active in &[false, true] {
+                    let mut surf = ShmSurface::new_offscreen(64, 64);
+                    surf.clear((0, 0, 0));
+                    let ox = 16;
+                    let oy = 16;
+                    draw_sidebar_icon(&mut surf, ox, oy, sz, kind, (240, 240, 240), (56, 189, 248), active);
+
+                    let mut min_x = 64i32;
+                    let mut max_x = -1i32;
+                    let mut min_y = 64i32;
+                    let mut max_y = -1i32;
+                    let mut lit = 0usize;
+                    let data = surf.pixels();
+                    for py in 0..64 {
+                        for px in 0..64 {
+                            let idx = (py * 64 + px) * 4;
+                            let (b, g, r) = (data[idx], data[idx + 1], data[idx + 2]);
+                            if r > 0 || g > 0 || b > 0 {
+                                lit += 1;
+                                min_x = min_x.min(px as i32);
+                                max_x = max_x.max(px as i32);
+                                min_y = min_y.min(py as i32);
+                                max_y = max_y.max(py as i32);
+                            }
+                        }
+                    }
+
+                    assert!(lit > 0, "{kind:?} at sz={sz} active={active} rendered no ink");
+                    assert!(
+                        min_x >= ox && max_x < ox + sz && min_y >= oy && max_y < oy + sz,
+                        "{kind:?} at sz={sz} clipped outside [{ox}..{})x[{oy}..{}): ({min_x}..={max_x})x({min_y}..={max_y})",
+                        ox + sz,
+                        oy + sz,
+                    );
+                    let cx_ink = (min_x + max_x) as f32 * 0.5;
+                    let cy_ink = (min_y + max_y) as f32 * 0.5;
+                    let cx_box = ox as f32 + (sz - 1) as f32 * 0.5;
+                    let cy_box = oy as f32 + (sz - 1) as f32 * 0.5;
+                    assert!(
+                        (cx_ink - cx_box).abs() <= 2.5 && (cy_ink - cy_box).abs() <= 2.5,
+                        "{kind:?} at sz={sz} off-center: ink=({cx_ink},{cy_ink}) box=({cx_box},{cy_box})"
+                    );
+                }
+            }
+        }
+    }
 }

@@ -18,6 +18,7 @@ use std::fs::{File, OpenOptions};
 use std::io::{self, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 /// Driver interface path.
 pub const GPU_PRIO_PATH: &str = "/proc/driver/nvidia/gpu-prio";
@@ -25,8 +26,18 @@ pub const GPU_PRIO_PATH: &str = "/proc/driver/nvidia/gpu-prio";
 /// GPU nice override for games: `HIGH` interleave, 5000 us timeslice, still preemptible.
 pub const GAME_GPU_NICE: i32 = -10;
 
-/// Default `perf_boost` duration (seconds) requested on Esports entry.
-pub const PERF_BOOST_DURATION_SECS: u32 = 3600;
+/// Self-expiring `perf_boost` lease (seconds) written to `/proc/driver/nvidia/gpu-prio`.
+/// Short 60 s lease ensures even an ungraceful `SIGKILL` cannot leave GSP-RM stuck boosted.
+pub const PERF_BOOST_LEASE_SECS: u32 = 60;
+
+/// Renewal period for an active `perf_boost` lease (must stay well below `PERF_BOOST_LEASE_SECS`).
+pub const PERF_BOOST_RENEW_INTERVAL: Duration = Duration::from_secs(20);
+
+/// Grace period after `games == 0` before releasing `perf_boost 0 0` (avoids launcher/reload flap).
+pub const PERF_BOOST_EXIT_GRACE: Duration = Duration::from_millis(1500);
+
+/// Backoff after an existing `gpu-prio` endpoint rejects `perf_boost` (older driver), avoiding 1 Hz write retries.
+const PERF_BOOST_UNSUPPORTED_BACKOFF: Duration = Duration::from_secs(30);
 
 const O_NOFOLLOW: i32 = 0x20000;
 const O_CLOEXEC: i32 = 0x80000;
@@ -57,8 +68,77 @@ pub struct GpuPrioBooster {
     noted_unusable: bool,
     /// Last requested GSP-RM `perf_boost` state (avoids repeated writes on unchanged ticks).
     perf_boost_wanted: bool,
-    /// Whether the driver accepted `perf_boost 1` (and we therefore owe `perf_boost 0`).
+    /// Whether the driver accepted `perf_boost 1` (and we therefore owe `perf_boost 0 0`).
     perf_boost_active: bool,
+    /// Monotonic timestamp of the last successful `perf_boost 1 <lease>` write.
+    perf_boost_last_sent: Option<Instant>,
+    /// Monotonic timestamp when active demand dropped to `false` (for 1500 ms exit grace).
+    perf_boost_exit_since: Option<Instant>,
+    /// Next time to retry `perf_boost` if an existing driver endpoint rejected it.
+    perf_boost_retry_after: Option<Instant>,
+}
+
+/// Read-only status parsed from `/proc/driver/nvidia/gpu-prio` header comments.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct GpuPrioDriverInfo {
+    pub auto: Option<bool>,
+    pub game_p0_active: Option<bool>,
+    pub external: Option<bool>,
+    pub thermal_throttled: Option<bool>,
+    pub temp_c: Option<u32>,
+    pub cap_mw: Option<u32>,
+    pub pstate: Option<u32>,
+    pub gpc_mhz: Option<u32>,
+    pub mem_mhz: Option<u32>,
+}
+
+/// Parse read-only telemetry/policy headers (`# policy:`, `# game_p0:`) from `/proc/driver/nvidia/gpu-prio`.
+pub fn read_driver_info(path: &Path) -> Option<GpuPrioDriverInfo> {
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(O_NOFOLLOW | O_CLOEXEC | 0x00800)
+        .open(path)
+        .ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.file_type().is_file() || meta.len() > 65_536 {
+        return None;
+    }
+    let mut text = String::new();
+    use std::io::Read;
+    if file.take(65_537).read_to_string(&mut text).is_err() || text.len() > 65_536 {
+        return None;
+    }
+    let mut info = GpuPrioDriverInfo::default();
+    for line in text.lines() {
+        let rest = line.trim_start();
+        if let Some(kv_str) = rest.strip_prefix("# policy:") {
+            for tok in kv_str.split_whitespace() {
+                if let Some((k, v)) = tok.split_once('=') {
+                    if k == "auto" {
+                        info.auto = Some(v == "1");
+                    }
+                }
+            }
+        } else if let Some(kv_str) = rest.strip_prefix("# game_p0:") {
+            for tok in kv_str.split_whitespace() {
+                let Some((k, v)) = tok.split_once('=') else {
+                    continue;
+                };
+                match k {
+                    "active" => info.game_p0_active = Some(v == "1"),
+                    "external" => info.external = Some(v == "1"),
+                    "thermal_throttled" => info.thermal_throttled = Some(v == "1"),
+                    "temp_c" => info.temp_c = v.parse().ok(),
+                    "cap_mw" => info.cap_mw = v.parse().ok(),
+                    "pstate" => info.pstate = v.parse().ok(),
+                    "gpc_mhz" => info.gpc_mhz = v.parse().ok(),
+                    "mem_mhz" => info.mem_mhz = v.parse().ok(),
+                    _ => {}
+                }
+            }
+        }
+    }
+    Some(info)
 }
 
 impl GpuPrioBooster {
@@ -76,6 +156,9 @@ impl GpuPrioBooster {
             noted_unusable: false,
             perf_boost_wanted: false,
             perf_boost_active: false,
+            perf_boost_last_sent: None,
+            perf_boost_exit_since: None,
+            perf_boost_retry_after: None,
         }
     }
 
@@ -85,45 +168,105 @@ impl GpuPrioBooster {
     }
 
     /// Whether GSP-RM `PERF_BOOST` is currently engaged via `gpu-prio`.
-    #[cfg(test)]
     pub fn perf_boost_active(&self) -> bool {
         self.perf_boost_active
     }
 
-    /// Engage or clear zero-fork GSP-RM `PERF_BOOST` via `/proc/driver/nvidia/gpu-prio`.
-    /// Silent no-op when disabled, absent (`ENOENT`), symlink, or unsupported by an older driver.
-    pub fn set_perf_boost(&mut self, active: bool) -> bool {
+    /// Next monotonic wakeup needed to either renew an active lease (`20 s`) or release after the
+    /// `1500 ms` exit grace. Returns `None` when idle so `nfua-sched` incurs zero idle wakeups.
+    pub fn next_perf_boost_deadline(&self) -> Option<Instant> {
+        if !self.perf_boost_active {
+            return None;
+        }
+        if let Some(since) = self.perf_boost_exit_since {
+            return Some(since + PERF_BOOST_EXIT_GRACE);
+        }
+        self.perf_boost_last_sent
+            .map(|t| t + PERF_BOOST_RENEW_INTERVAL)
+    }
+
+    /// Engage or renew zero-fork GSP-RM `PERF_BOOST` via `/proc/driver/nvidia/gpu-prio`.
+    /// - Engages immediately (`perf_boost 1 60`) when `active` transitions `false -> true`.
+    /// - Renews every `20 s` while `active` stays `true` (eliminates the 3600 s expiry cliff).
+    /// - Holds for `1500 ms` grace after `active` becomes `false`, then releases (`perf_boost 0 0`).
+    /// - Silent no-op when disabled, absent (`ENOENT`), symlink, or unsupported by an older driver.
+    pub fn sync_perf_boost_at(&mut self, active: bool, now: Instant) -> bool {
         let want = active && self.enabled;
-        if want == self.perf_boost_wanted && (!want || self.perf_boost_active) {
-            return false;
-        }
-        self.perf_boost_wanted = want;
-        if !want && !self.perf_boost_active {
-            return false;
-        }
-        let mut file = match self.open() {
-            Ok(f) => f,
-            Err(_) => {
-                self.perf_boost_active = false;
+        if want {
+            self.perf_boost_exit_since = None;
+            self.perf_boost_wanted = true;
+            let renew_due = !self.perf_boost_active
+                || self.perf_boost_last_sent.is_none_or(|last| {
+                    now.saturating_duration_since(last) >= PERF_BOOST_RENEW_INTERVAL
+                });
+            if !renew_due {
                 return false;
             }
-        };
-        let cmd = if want {
-            format!("perf_boost 1 {PERF_BOOST_DURATION_SECS}\n")
-        } else {
-            "perf_boost 0\n".to_string()
-        };
-        match write_cmd(&mut file, &cmd) {
-            Ok(()) => {
-                self.perf_boost_active = want;
-                true
+            if !self.perf_boost_active
+                && self.perf_boost_retry_after.is_some_and(|until| now < until)
+            {
+                return false;
             }
-            Err(_) => {
-                // Older driver without `perf_boost` support or refused: stay non-fatal.
-                self.perf_boost_active = false;
-                false
+            let mut file = match self.open() {
+                Ok(f) => f,
+                Err(_) => {
+                    self.perf_boost_active = false;
+                    self.perf_boost_last_sent = None;
+                    self.perf_boost_retry_after = None;
+                    return false;
+                }
+            };
+            let cmd = format!("perf_boost 1 {PERF_BOOST_LEASE_SECS}\n");
+            return match write_cmd(&mut file, &cmd) {
+                Ok(()) => {
+                    self.perf_boost_active = true;
+                    self.perf_boost_last_sent = Some(now);
+                    self.perf_boost_retry_after = None;
+                    true
+                }
+                Err(_) => {
+                    // Older driver without `perf_boost` support or refused: stay non-fatal and back off.
+                    self.perf_boost_active = false;
+                    self.perf_boost_last_sent = None;
+                    self.perf_boost_retry_after = Some(now + PERF_BOOST_UNSUPPORTED_BACKOFF);
+                    false
+                }
+            };
+        }
+
+        self.perf_boost_wanted = false;
+        self.perf_boost_retry_after = None;
+        if !self.perf_boost_active {
+            self.perf_boost_exit_since = None;
+            return false;
+        }
+        if self.enabled {
+            let since = *self.perf_boost_exit_since.get_or_insert(now);
+            if now.saturating_duration_since(since) < PERF_BOOST_EXIT_GRACE {
+                return false;
             }
         }
+        self.write_perf_boost_off()
+    }
+
+    /// Convenience wrapper over [`Self::sync_perf_boost_at`] using `Instant::now()`.
+    #[cfg(test)]
+    pub fn set_perf_boost(&mut self, active: bool) -> bool {
+        self.sync_perf_boost_at(active, Instant::now())
+    }
+
+    fn write_perf_boost_off(&mut self) -> bool {
+        self.perf_boost_wanted = false;
+        self.perf_boost_exit_since = None;
+        self.perf_boost_last_sent = None;
+        if !self.perf_boost_active {
+            return false;
+        }
+        self.perf_boost_active = false;
+        let Ok(mut file) = self.open() else {
+            return false;
+        };
+        write_cmd(&mut file, "perf_boost 0 0\n").is_ok()
     }
 
     /// Observable state for `STATUS` IPC: `disabled`, `active` (boosting games), `ready` (driver
@@ -132,7 +275,7 @@ impl GpuPrioBooster {
         if !self.enabled {
             return "disabled";
         }
-        if !self.boosted.is_empty() {
+        if !self.boosted.is_empty() || self.perf_boost_active {
             return "active";
         }
         if self.noted_unusable {
@@ -164,11 +307,11 @@ impl GpuPrioBooster {
         stats
     }
 
-    /// Reset every PID we boosted and clear `perf_boost` (daemon shutdown).
+    /// Reset every PID we boosted and immediately release `perf_boost` (daemon shutdown / `Drop`).
     pub fn clear_all(&mut self) -> SyncStats {
         let stats = self.apply(&BTreeSet::new());
         self.wanted.clear();
-        self.set_perf_boost(false);
+        let _ = self.write_perf_boost_off();
         stats
     }
 
@@ -230,6 +373,12 @@ impl GpuPrioBooster {
             .write(true)
             .custom_flags(O_NOFOLLOW | O_CLOEXEC)
             .open(&self.path)
+    }
+}
+
+impl Drop for GpuPrioBooster {
+    fn drop(&mut self) {
+        let _ = self.clear_all();
     }
 }
 
@@ -425,30 +574,82 @@ mod tests {
     }
 
     #[test]
-    fn perf_boost_writes_once_on_transition_and_clears_on_shutdown() {
+    fn perf_boost_engages_renews_past_60min_and_clears_after_grace_and_on_drop() {
         let (root, mut b) = setup("gpu-prio-perf-boost");
+        let t0 = Instant::now();
         assert!(!b.perf_boost_active());
-        assert!(b.set_perf_boost(true));
+        assert_eq!(b.next_perf_boost_deadline(), None);
+
+        // Instant engage on 0 -> 1 transition.
+        assert!(b.sync_perf_boost_at(true, t0));
         assert!(b.perf_boost_active());
-        assert_eq!(take_log(&root), "perf_boost 1 3600\n");
+        assert_eq!(take_log(&root), "perf_boost 1 60\n");
+        assert_eq!(
+            b.next_perf_boost_deadline(),
+            Some(t0 + PERF_BOOST_RENEW_INTERVAL)
+        );
 
-        // Repeat calls while already active write nothing.
-        assert!(!b.set_perf_boost(true));
+        // Repeat ticks before 20s write nothing.
+        assert!(!b.sync_perf_boost_at(true, t0 + Duration::from_secs(19)));
         assert_eq!(take_log(&root), "");
 
-        // Turning off clears once.
-        assert!(b.set_perf_boost(false));
+        // Simulate > 60 minutes (3700s) in 1s steps: must renew every 20s cleanly without lapsing.
+        let mut renewals = 0u32;
+        for sec in 20..=3700 {
+            if b.sync_perf_boost_at(true, t0 + Duration::from_secs(sec)) {
+                assert_eq!(take_log(&root), "perf_boost 1 60\n");
+                renewals += 1;
+            }
+        }
+        // 20, 40, ..., 3700 -> 185 renewals across >60min!
+        assert_eq!(renewals, 185);
+        assert!(b.perf_boost_active());
+
+        // Dropping games == 0 holds 1500ms grace before writing `perf_boost 0 0`.
+        let t_exit = t0 + Duration::from_secs(3701);
+        assert!(!b.sync_perf_boost_at(false, t_exit));
+        assert!(b.perf_boost_active());
+        assert_eq!(take_log(&root), "");
+        assert_eq!(
+            b.next_perf_boost_deadline(),
+            Some(t_exit + PERF_BOOST_EXIT_GRACE)
+        );
+
+        // Still inside 1500ms grace at +1499ms -> still active, zero writes.
+        assert!(!b.sync_perf_boost_at(false, t_exit + Duration::from_millis(1499)));
+        assert!(b.perf_boost_active());
+        assert_eq!(take_log(&root), "");
+
+        // Re-entering game at +1000ms cancels exit grace cleanly without flapping off/on.
+        assert!(!b.sync_perf_boost_at(false, t_exit + Duration::from_millis(1000)));
+        assert!(!b.sync_perf_boost_at(true, t_exit + Duration::from_millis(1100)));
+        assert!(b.perf_boost_active());
+        assert_eq!(take_log(&root), "");
+
+        // Exit again and pass full 1500ms grace -> releases cleanly with `perf_boost 0 0`.
+        let t_exit2 = t_exit + Duration::from_secs(2);
+        assert!(!b.sync_perf_boost_at(false, t_exit2));
+        assert!(b.sync_perf_boost_at(false, t_exit2 + Duration::from_millis(1500)));
         assert!(!b.perf_boost_active());
-        assert_eq!(take_log(&root), "perf_boost 0\n");
-        assert!(!b.set_perf_boost(false));
+        assert_eq!(b.next_perf_boost_deadline(), None);
+        assert_eq!(take_log(&root), "perf_boost 0 0\n");
+
+        // Subsequent idle calls emit zero syscalls.
+        assert!(!b.sync_perf_boost_at(false, t_exit2 + Duration::from_secs(10)));
         assert_eq!(take_log(&root), "");
 
-        // Shutdown clear_all also drops an active perf_boost.
-        assert!(b.set_perf_boost(true));
+        // Shutdown clear_all bypasses grace and drops an active perf_boost immediately.
+        assert!(b.sync_perf_boost_at(true, t_exit2 + Duration::from_secs(11)));
         take_log(&root);
         let _ = b.clear_all();
         assert!(!b.perf_boost_active());
-        assert_eq!(take_log(&root), "perf_boost 0\n");
+        assert_eq!(take_log(&root), "perf_boost 0 0\n");
+
+        // Drop also releases immediately even if dropped mid-session or mid-grace.
+        assert!(b.sync_perf_boost_at(true, t_exit2 + Duration::from_secs(12)));
+        take_log(&root);
+        drop(b);
+        assert_eq!(take_log(&root), "perf_boost 0 0\n");
     }
 
     #[test]
@@ -465,5 +666,25 @@ mod tests {
         let mut s = GpuPrioBooster::with_path(&root.path(REL), true);
         assert!(!s.set_perf_boost(true));
         assert_eq!(root.read("victim"), "stay\n");
+    }
+
+    #[test]
+    fn read_driver_info_parses_policy_and_game_p0_summary() {
+        let root = FakeRoot::new("gpu-prio-info");
+        root.write(
+            REL,
+            "# policy: auto=1 desktop_boost=1 preempt=1 tracked_pids=1 active_tsgs=2\n\
+             # game_p0: auto=1 active=1 fd_refs=0 game_pids=1 external=1 thermal_throttled=0 grace=0 temp_c=52 trip_c=76 resume_c=70 cap_mw=240000 pstate=0 gpc_mhz=2600 mem_mhz=10501\n",
+        );
+        let info = read_driver_info(&root.path(REL)).unwrap();
+        assert_eq!(info.auto, Some(true));
+        assert_eq!(info.game_p0_active, Some(true));
+        assert_eq!(info.external, Some(true));
+        assert_eq!(info.thermal_throttled, Some(false));
+        assert_eq!(info.temp_c, Some(52));
+        assert_eq!(info.cap_mw, Some(240_000));
+        assert_eq!(info.pstate, Some(0));
+        assert_eq!(info.gpc_mhz, Some(2600));
+        assert_eq!(info.mem_mhz, Some(10501));
     }
 }

@@ -6,6 +6,7 @@ use std::collections::HashSet;
 
 use nfua_common_rs::i18n;
 use nfua_common_rs::modern_ui::{fill_rounded_rect, mix_rgb as modern_mix, stroke_rounded_rect};
+use nfua_common_rs::scrollbar::VScrollbar;
 use nfua_common_rs::shm_surface::ShmSurface;
 use nfua_common_rs::text::{FontRole, TextEngine};
 
@@ -179,7 +180,7 @@ pub(crate) fn draw_status_pill(
     let dcy = y as f32 + h as f32 * 0.5;
     fill_circle(surf, dcx, dcy, dot_r, fg);
     let tx = x + pad_l + (dot_r * 2.0).round() as i32 + dot_gap;
-    let baseline = y + (h + px(7, scale)) / 2;
+    let baseline = text.optical_baseline_y(y, h, 10.5, scale, FontRole::UiBold);
     draw_ellipsized(
         surf,
         text,
@@ -214,10 +215,10 @@ fn draw_count_badge(
     let rad = pal.pill_rad(pw, h, scale);
     fill_round_rect(surf, x, y, pw, h, rad, bg);
     stroke_round_rect(surf, x, y, pw, h, rad, px(1, scale).max(1), bdr);
-    let baseline = y + (h + px(7, scale)) / 2;
+    let baseline = text.optical_baseline_y(y, h, 10.0, scale, FontRole::UiBold);
     surf.draw_text(
         text,
-        x + px(6, scale),
+        x + (pw - tw) / 2,
         baseline,
         x + pw - px(3, scale),
         label,
@@ -347,6 +348,7 @@ pub struct LayoutHits {
     pub indent: i32,
     pub scroll_track: Rect,
     pub scroll_thumb: Rect,
+    pub drivers_vscroll: Option<VScrollbar>,
     pub status_rect: Rect,
     pub visible_rows: usize,
     pub inspector_props_btn: Rect,
@@ -954,10 +956,11 @@ impl AppUi {
             } else if self.hover_menu == Some(i) {
                 fill_round_rect(surf, mx, mitem_y, item_w, mitem_h, mr, pal.hover);
             }
+            let m_base = text.optical_baseline_y(mitem_y, mitem_h, lpx, scale, FontRole::UiRegular);
             surf.draw_text(
                 text,
                 mx + px(8, scale),
-                mitem_y + (mitem_h + px(8, scale)) / 2,
+                m_base,
                 mx + item_w - px(4, scale),
                 lbl,
                 lpx,
@@ -1264,10 +1267,12 @@ impl AppUi {
                 let krad = pal.rad(5, kw, kh, scale);
                 fill_round_rect(surf, kx, ky, kw, kh, krad, pal.card2);
                 stroke_round_rect(surf, kx, ky, kw, kh, krad, b1, pal.border);
+                let k_tw = text.measure_width("Ctrl+F", 9.5, scale, FontRole::UiBold);
+                let k_base = text.optical_baseline_y(ky, kh, 9.5, scale, FontRole::UiBold);
                 surf.draw_text(
                     text,
-                    kx + px(6, scale),
-                    ky + (kh + px(7, scale)) / 2,
+                    kx + (kw - k_tw) / 2,
+                    k_base,
                     kx + kw - px(4, scale),
                     "Ctrl+F",
                     9.5,
@@ -1305,7 +1310,7 @@ impl AppUi {
             let text_x = fbox.x + px(24, scale);
             let right_reserve = clear_w + count_w + badge_w + px(6, scale);
             let text_max_w = (fbox.w - (text_x - fbox.x) - right_reserve).max(px(24, scale));
-            let f_base = fbox.y + (fbox.h + px(8, scale)) / 2;
+            let f_base = text.optical_baseline_y(fbox.y, fbox.h, 11.5, scale, FontRole::UiRegular);
 
             if self.filter_text.is_empty() {
                 let ph = if text_max_w >= px(160, scale) {
@@ -1463,10 +1468,12 @@ impl AppUi {
                         if hov { pal.border_strong } else { pal.border },
                     );
                 }
+                let p_tw = text.measure_width(lbl, 11.5, scale, role);
+                let p_base = text.optical_baseline_y(pr.y, pr.h, 11.5, scale, role);
                 surf.draw_text(
                     text,
-                    pr.x + px(9, scale),
-                    pr.y + (pr.h + px(8, scale)) / 2,
+                    pr.x + ((pr.w - p_tw) / 2).max(px(4, scale)),
+                    p_base,
                     pr.x + pr.w - px(4, scale),
                     lbl,
                     11.5,
@@ -1523,10 +1530,12 @@ impl AppUi {
                             pal.border
                         },
                     );
+                    let d_tw = text.measure_width(d_lbl, 11.5, scale, d_role);
+                    let d_base = text.optical_baseline_y(dr.y, dr.h, 11.5, scale, d_role);
                     surf.draw_text(
                         text,
-                        dr.x + px(9, scale),
-                        dr.y + (dr.h + px(8, scale)) / 2,
+                        dr.x + ((dr.w - d_tw) / 2).max(px(4, scale)),
+                        d_base,
                         dr.x + dr.w - px(4, scale),
                         d_lbl,
                         11.5,
@@ -1586,10 +1595,12 @@ impl AppUi {
                             pal.border
                         },
                     );
+                    let h_tw = text.measure_width(h_lbl, 11.5, scale, h_role);
+                    let h_base = text.optical_baseline_y(hr.y, hr.h, 11.5, scale, h_role);
                     surf.draw_text(
                         text,
-                        hr.x + px(9, scale),
-                        hr.y + (hr.h + px(8, scale)) / 2,
+                        hr.x + ((hr.w - h_tw) / 2).max(px(4, scale)),
+                        h_base,
                         hr.x + hr.w - px(4, scale),
                         h_lbl,
                         11.5,
@@ -1641,11 +1652,12 @@ impl AppUi {
             0
         };
         if !status_text.is_empty() {
+            let st_base = text.optical_baseline_y(sb_y, sb_h, 11.0, scale, FontRole::UiRegular);
             draw_ellipsized(
                 surf,
                 text,
                 pad,
-                sb_y + (sb_h + px(7, scale)) / 2,
+                st_base,
                 (w - pad * 2 - hint_w).max(px(40, scale)),
                 &status_text,
                 11.0,
@@ -1656,10 +1668,11 @@ impl AppUi {
         }
         if hint_w > 0 {
             let hw_txt = text.measure_width(hint_str, 10.5, scale, FontRole::UiRegular);
+            let h_base = text.optical_baseline_y(sb_y, sb_h, 10.5, scale, FontRole::UiRegular);
             surf.draw_text(
                 text,
                 w - pad - hw_txt,
-                sb_y + (sb_h + px(7, scale)) / 2,
+                h_base,
                 w - pad,
                 hint_str,
                 10.5,
@@ -1681,6 +1694,7 @@ impl AppUi {
             self.hits.tree_card = self.hits.tree_rect;
             self.hits.scroll_track = Rect::default();
             self.hits.scroll_thumb = Rect::default();
+            self.hits.drivers_vscroll = None;
             // Keep menubar, toolbar, pill strip, and status bar intact on any scroll offset.
             let saved = save_rows_outside(surf, content_y, sb_y);
             self.render_drivers_view(surf, text, pal, scale, scan, 0, content_y, w, area_h);
@@ -1762,11 +1776,12 @@ impl AppUi {
         };
         let cm_w = text.measure_width(&card_meta, 10.5, scale, FontRole::UiRegular);
         let hdr_title_max = (card.w - cm_w - px(42, scale)).max(px(80, scale));
+        let chdr_base = text.optical_baseline_y(card.y, card_hdr_h, 12.0, scale, FontRole::UiBold);
         draw_ellipsized(
             surf,
             text,
             card.x + px(14, scale),
-            card.y + (card_hdr_h + px(8, scale)) / 2,
+            chdr_base,
             hdr_title_max,
             self.view.title(),
             12.0,
@@ -1775,10 +1790,11 @@ impl AppUi {
             pal.text,
         );
         if card.w > cm_w + px(150, scale) {
+            let cm_base = text.optical_baseline_y(card.y, card_hdr_h, 10.5, scale, FontRole::UiRegular);
             surf.draw_text(
                 text,
                 card.x + card.w - px(14, scale) - cm_w,
-                card.y + (card_hdr_h + px(7, scale)) / 2,
+                cm_base,
                 card.x + card.w - px(12, scale),
                 &card_meta,
                 10.5,
@@ -1889,7 +1905,7 @@ impl AppUi {
 
             let tx_lbl = ix + ic_sz + px(7, scale);
             let row_right = vp_x + content_w - px(10, scale);
-            let baseline = ry + (row_h + px(9, scale)) / 2;
+            let baseline = text.optical_baseline_y(ry, row_h, lpx, scale, FontRole::UiRegular);
 
             // Compute right-hand status pill or category badges BEFORE drawing text so text ellipsizes cleanly!
             let mut right_used = 0i32;
@@ -2049,6 +2065,7 @@ impl AppUi {
         } else {
             self.hits.scroll_track = Rect::default();
             self.hits.scroll_thumb = Rect::default();
+            self.hits.drivers_vscroll = None;
         }
 
         // Crisp card border cleanup
@@ -2382,11 +2399,12 @@ impl AppUi {
                     pal.accent
                 };
                 fill_round_rect(surf, pr.x, pr.y, pr.w, pr.h, prad, p_bg);
+                let pr_base = text.optical_baseline_y(pr.y, pr.h, 11.5, scale, FontRole::UiBold);
                 draw_ellipsized(
                     surf,
                     text,
                     pr.x + ((pr.w - ptw) / 2).max(px(6, scale)),
-                    pr.y + (pr.h + px(8, scale)) / 2,
+                    pr_base,
                     (pr.w - px(12, scale)).max(8),
                     props_lbl,
                     11.5,
@@ -2432,11 +2450,12 @@ impl AppUi {
                 };
                 fill_round_rect(surf, tr.x, tr.y, tr.w, tr.h, trad, t_bg);
                 stroke_round_rect(surf, tr.x, tr.y, tr.w, tr.h, trad, b1, t_bdr);
+                let tr_base = text.optical_baseline_y(tr.y, tr.h, 11.5, scale, FontRole::UiBold);
                 draw_ellipsized(
                     surf,
                     text,
                     tr.x + ((tr.w - ttw) / 2).max(px(6, scale)),
-                    tr.y + (tr.h + px(8, scale)) / 2,
+                    tr_base,
                     (tr.w - px(12, scale)).max(8),
                     &dis_disp,
                     11.5,
@@ -2616,7 +2635,11 @@ impl AppUi {
         h: i32,
     ) {
         self.drivers_hits.clear();
+        self.hits.drivers_vscroll = None;
+        self.hits.scroll_track = Rect::default();
+        self.hits.scroll_thumb = Rect::default();
         let m = px(14, scale);
+        let sb_w = px(10, scale).max(8);
         let b1 = px(1, scale).max(1);
         let lpx = 12.0f32;
         let sm_px = 11.0f32;
@@ -2626,7 +2649,7 @@ impl AppUi {
         let view_bot = y + h;
         let mut cy = y + m - self.drivers_scroll;
         let bx = x + m;
-        let bw = (w - 2 * m).max(px(240, scale));
+        let bw = (w - 2 * m - sb_w - px(4, scale)).max(px(240, scale));
 
         let draw_btn = |surf: &mut ShmSurface,
                         text: &mut TextEngine,
@@ -2669,12 +2692,12 @@ impl AppUi {
                 FontRole::UiRegular
             };
             let tw = text.measure_width(label, sm_px, scale, role);
-            let tx = r.x + (r.w - tw) / 2;
-            let ty = r.y + (r.h + px(8, scale)) / 2;
+            let tx = r.x + ((r.w - tw) / 2).max(px(6, scale));
+            let ty = text.optical_baseline_y(r.y, r.h, sm_px, scale, role);
             draw_ellipsized(
                 surf,
                 text,
-                tx.max(r.x + 6),
+                tx,
                 ty,
                 (r.w - 12).max(8),
                 label,
@@ -3199,6 +3222,34 @@ impl AppUi {
         if self.drivers_scroll > self.drivers_max_scroll {
             self.drivers_scroll = self.drivers_max_scroll;
         }
+        if self.drivers_max_scroll > 0 && h > px(24, scale) {
+            let sx = x + w - sb_w - px(4, scale);
+            let sy = y + px(4, scale);
+            let sh = (h - px(8, scale)).max(1);
+            let min_thumb = px(24, scale).min(sh);
+            let min_hit = (14.0 * scale).round() as i32;
+            if let Some(sb) = VScrollbar::compute(
+                sx, sy, sb_w, sh, h, total_content_h, self.drivers_scroll, min_thumb, min_hit,
+            ) {
+                let tr_rad = pal.pill_rad(sb.track_w, sb.track_h, scale);
+                fill_round_rect(surf, sb.track_x, sb.track_y, sb.track_w, sb.track_h, tr_rad, pal.scroll_track);
+                let thumb = Rect::new(sb.track_x + b1, sb.thumb_y, (sb.track_w - b1 * 2).max(2), sb.thumb_h);
+                let hov = self.dragging_scroll || self.hover_scroll;
+                let th_rad = pal.pill_rad(thumb.w, thumb.h, scale);
+                fill_round_rect(
+                    surf,
+                    thumb.x,
+                    thumb.y,
+                    thumb.w,
+                    thumb.h,
+                    th_rad,
+                    if hov { pal.scroll_handle_hover } else { pal.scroll_handle },
+                );
+                self.hits.scroll_track = Rect::new(sb.hit_x, sb.track_y, sb.hit_w, sb.track_h);
+                self.hits.scroll_thumb = thumb;
+                self.hits.drivers_vscroll = Some(sb);
+            }
+        }
     }
 
     pub fn row_at(&self, x: i32, y: i32) -> Option<usize> {
@@ -3461,6 +3512,69 @@ mod tests {
                 assert_eq!(ui.rows[warn_cat_idx].issue_count, 1);
             }
         }
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn drivers_view_scrollbar_supports_thumb_drag_and_track_click() {
+        let Some(mut text) = TextEngine::new(None) else {
+            return;
+        };
+        let mut icons = IconCache::new();
+        let pal = Palette::for_mode(ThemeMode::Dark, "#2563eb");
+        let tmp = std::env::temp_dir().join(format!(
+            "nfua-devmgr-drivers-sb-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(tmp.join("sys/devices")).unwrap();
+        let scan = Scan::run(hw::Source::new(tmp.clone()));
+        let mut ui = AppUi::new(ViewMode::Drivers, false);
+        let dev_txt = "\
+== /sys/devices/pci0000:00/0000:01:00.0 ==
+modalias : pci:v000010DEd00002782sv000010DEsd00002782bc03sc00i00
+vendor   : NVIDIA Corporation
+model    : AD104 [GeForce RTX 4070 Ti]
+driver   : nvidia-driver-595-open - distro non-free
+driver   : nvidia-driver-580 - distro non-free
+";
+        let mut devs = drivers::parse_ubuntu_drivers_devices(dev_txt);
+        devs[0].display = true;
+        ui.drivers_state = Some(drivers::DriversState {
+            tools: std::collections::BTreeMap::new(),
+            devices: devs,
+            installed: Vec::new(),
+            errors: Vec::new(),
+            vrr: drivers::VrrState { off: true, file: None, note: "Off.".into() },
+            dkms: drivers::DkmsState { present: false, modules: Vec::new(), note: "None.".into() },
+            vaapi: drivers::VaapiState {
+                package: drivers::VAAPI_PKG.into(),
+                installed: false,
+                available: false,
+                candidate: None,
+            },
+            history: Vec::new(),
+        });
+        let mut surf = ShmSurface::new_offscreen(760, 320);
+        ui.render(&mut surf, &mut text, &mut icons, &pal, 1.0, &scan, Some(true), None);
+        let sb = ui
+            .hits
+            .drivers_vscroll
+            .expect("overflowing Drivers view must populate interactive VScrollbar");
+        let (grab, jump) = sb
+            .on_press(sb.track_x + sb.track_w / 2, sb.thumb_y + 2)
+            .expect("press on thumb");
+        assert!(jump.is_none());
+        let dragged = sb.drag_scroll(sb.track_y + sb.track_h + 200, grab);
+        assert_eq!(dragged, sb.max_scroll);
+        assert!(dragged > 0);
+        ui.drivers_scroll = dragged;
+        ui.render(&mut surf, &mut text, &mut icons, &pal, 1.0, &scan, Some(true), None);
+        let sb2 = ui.hits.drivers_vscroll.expect("vscroll at bottom");
+        let (_, jumped) = sb2
+            .on_press(sb2.track_x + sb2.track_w / 2, sb2.track_y + 2)
+            .expect("track click above thumb");
+        assert!(jumped.expect("page up") < sb2.max_scroll);
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

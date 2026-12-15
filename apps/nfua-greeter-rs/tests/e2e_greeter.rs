@@ -113,7 +113,8 @@ fn test_live_x11_xtest_interactive_preview_and_language_picker() {
 
     let bin = PathBuf::from(env!("CARGO_BIN_EXE_nfua-greeter-rs"));
 
-    let child = Command::new("prlimit")
+    let mut cmd = Command::new("prlimit");
+    nfua_common_rs::test_env::command_with_scale(&mut cmd, "1")
         .args([
             "--core=1:1",
             bin.to_str().unwrap(),
@@ -132,12 +133,10 @@ fn test_live_x11_xtest_interactive_preview_and_language_picker() {
         .env("XDG_RUNTIME_DIR", &tmp)
         .env("XDG_CONFIG_HOME", tmp.join("cfg"))
         .env("XDG_CACHE_HOME", tmp.join("cache"))
-        .env("NFUA_SCALE_FACTOR", "1")
         .env("QT_NO_XDG_DESKTOP_PORTAL", "1")
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .expect("spawn nfua-greeter-rs preview");
+        .stderr(Stdio::null());
+    let child = cmd.spawn().expect("spawn nfua-greeter-rs preview");
     let _proc_guard = ProcGuard { child };
 
     let read_state = || -> Option<serde_json::Value> {
@@ -285,7 +284,8 @@ fn test_live_x11_xtest_interactive_preview_and_language_picker() {
 
     // 13. Verify `--demo language` & Cozy Warm Cream `--demo signin` banded renders on hidden Xvfb
     let shot_lang = tmp.join("demo-language.png");
-    let demo_out = Command::new(&bin)
+    let mut demo_cmd = Command::new(&bin);
+    nfua_common_rs::test_env::command_with_scale(&mut demo_cmd, "1")
         .args([
             "--demo",
             "language",
@@ -297,10 +297,8 @@ fn test_live_x11_xtest_interactive_preview_and_language_picker() {
         .env("DISPLAY", &disp)
         .env("HOME", &tmp)
         .env("XDG_CONFIG_HOME", tmp.join("cfg"))
-        .env("XDG_CACHE_HOME", tmp.join("cache"))
-        .env("NFUA_SCALE_FACTOR", "1")
-        .output()
-        .expect("run --demo language");
+        .env("XDG_CACHE_HOME", tmp.join("cache"));
+    let demo_out = demo_cmd.output().expect("run --demo language");
     assert!(
         demo_out.status.success(),
         "--demo language failed: {}",

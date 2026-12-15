@@ -426,7 +426,11 @@ fn parse_cache_size_kb(text: &str) -> Option<u64> {
 }
 
 pub fn detect(override_kind: Option<&str>) -> SystemTopo {
-    let sys_cpu = Path::new("/sys/devices/system/cpu");
+    detect_at(Path::new("/sys"), override_kind)
+}
+
+pub fn detect_at(sys_root: &Path, override_kind: Option<&str>) -> SystemTopo {
+    let sys_cpu = sys_root.join("devices/system/cpu");
     let online = fs::read_to_string(sys_cpu.join("online"))
         .map(|s| parse_cpulist(&s))
         .unwrap_or_default();
@@ -490,11 +494,11 @@ pub fn detect(override_kind: Option<&str>) -> SystemTopo {
         llc_groups.push(no_l3_cpus);
     }
 
-    let core_cpus = fs::read_to_string("/sys/devices/cpu_core/cpus")
+    let core_cpus = fs::read_to_string(sys_root.join("devices/cpu_core/cpus"))
         .ok()
         .map(|s| parse_cpulist(&s))
         .unwrap_or_default();
-    let atom_cpus = fs::read_to_string("/sys/devices/cpu_atom/cpus")
+    let atom_cpus = fs::read_to_string(sys_root.join("devices/cpu_atom/cpus"))
         .ok()
         .map(|s| parse_cpulist(&s))
         .unwrap_or_default();

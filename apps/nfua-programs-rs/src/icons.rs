@@ -537,13 +537,11 @@ pub fn render_chrome_glyph(name: &str, size: u32, rgb: Rgb) -> IconPixmap {
 </svg>"##
         ),
         "refresh" => {
-            // Exact `icons.py` refresh glyph: 290-degree arc on QRectF(3, 3, 10, 10)
-            // from 40 deg (11.83, 4.79) CCW through top/left/bottom to 330 deg (12.33, 10.50),
-            // plus crisp filled triangular arrowhead at the upper-right tip.
+            // Crisp, symmetric, pixel-aligned refresh glyph centered in 16x16.
             format!(
                 r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16">
-  <path d="M 11.83 4.79 A 5 5 0 1 0 12.33 10.50" fill="none" stroke="{col}" stroke-width="1.2" stroke-linecap="butt"/>
-  <polygon points="10.2,2.2 14.0,4.2 10.4,6.6" fill="{col}"/>
+  <path d="M 10.5 4.5 A 4.5 4.5 0 1 0 11.5 10.8" fill="none" stroke="{col}" stroke-width="1.5" stroke-linecap="square"/>
+  <polygon points="12.2,6.2 12.2,2.8 8.8,6.2" fill="{col}"/>
 </svg>"##
             )
         }

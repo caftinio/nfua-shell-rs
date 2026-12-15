@@ -202,9 +202,8 @@ pub fn draw_value_icon(
     if !numeric {
         let log_px = (9.5 * size as f32 / (16.0 * scale)).max(6.0);
         let tw = text.measure_width("ab", log_px, scale, FontRole::UiBold);
-        let (asc, _desc, lh) = text.line_metrics(log_px, scale, FontRole::UiBold);
         let tx = rx + (rw - tw) / 2;
-        let ty = ry + (rh - lh) / 2 + asc;
+        let ty = text.optical_baseline_y(ry, rh, log_px, scale, FontRole::UiBold);
         surf.draw_text(text, tx, ty, rx + rw, "ab", log_px, scale, FontRole::UiBold, (0xc4, 0x16, 0x1c));
     } else {
         let log_px = (6.0 * size as f32 / (16.0 * scale)).max(5.0);

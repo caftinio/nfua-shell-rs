@@ -21,7 +21,7 @@ from PIL import Image, ImageDraw, ImageFont
 
 ROOT = Path(__file__).resolve().parent.parent
 RUST_BIN = ROOT / "target/release/nfua-presets-rs"
-PY_RUN = Path.home() / "src/nfua-presets/run.py"
+PY_RUN = Path.home() / "Claude/nfua-presets/run.py"
 OUT_DIR = ROOT / "bench/out/presets_1to1"
 
 

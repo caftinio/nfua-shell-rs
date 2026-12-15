@@ -1672,6 +1672,7 @@ dependencies = [
  "libc",
  "nfua-common-rs",
  "png 0.17.16",
+ "serde",
  "serde_json",
  "tiny-skia",
  "x11rb",
@@ -2027,6 +2028,8 @@ dependencies = [
  "libc",
  "nfua-common-rs",
  "nfua-ui",
+ "png 0.17.16",
+ "serde",
  "serde_json",
  "x11rb",
 ]

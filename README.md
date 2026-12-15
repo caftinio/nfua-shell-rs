@@ -5,12 +5,12 @@
 **The whole NFUA OS desktop, written from scratch in Rust: no compositor, no Qt, no GTK, no Electron.**
 Window manager, display manager, session supervisor, installer, CPU scheduler, capability sandbox, and 93 app crates — with the core desktop apps packed into one **~76 MB** multicall binary.
 
-[![NFUA OS](https://img.shields.io/badge/NFUA%20OS-26.04%20Beta%2010.0-0ea5e9?style=flat-square)](https://nfuaos.org)
+[![NFUA OS](https://img.shields.io/badge/NFUA%20OS-26.04%20Beta%2011.0-0ea5e9?style=flat-square)](https://nfuaos.org)
 [![Apps](https://img.shields.io/badge/app%20crates-93-f97316?style=flat-square)](https://nfuaos.org/inside)
-[![Tests](https://img.shields.io/badge/tests-7%2C207-22c55e?style=flat-square)](#build-test--benchmark)
+[![Tests](https://img.shields.io/badge/tests-7%2C385-22c55e?style=flat-square)](#build-test--benchmark)
 [![License](https://img.shields.io/badge/license-The%20Unlicense-64748b?style=flat-square)](LICENSE)
 
-**[Website &amp; Downloads](https://nfuaos.org)** · **[All Apps](https://nfuaos.org/inside)** · **[Beta 10.0 Patch Notes](https://nfuaos.org/patches#beta-10.0)** · **[Main Distro Repo](https://github.com/nfuaos/nfua-os)** · **[Discord](https://nfuaos.org/discord)**
+**[Website &amp; Downloads](https://nfuaos.org)** · **[All Apps](https://nfuaos.org/inside)** · **[Beta 11.0 Patch Notes](https://nfuaos.org/patches#beta-11.0)** · **[Main Distro Repo](https://github.com/nfuaos/nfua-os)** · **[Discord](https://nfuaos.org/discord)**
 
 </div>
 
@@ -18,32 +18,33 @@ Window manager, display manager, session supervisor, installer, CPU scheduler, c
 
 ## At a Glance
 
-| | Count (measured 2026-12-13) |
+| | Count (measured 2026-12-15) |
 | :--- | :--- |
 | Workspace crates | **103** (93 apps + 10 shared libraries) |
 | Apps inside `nfua-shell-bin` | **89** |
-| Rust code | **1,920,885** lines in **1,463** `.rs` files |
-| Tests | **7,207+** automated `#[test]` cases across the workspace |
+| Rust code | **1,954,119** lines in **1,477** `.rs` files |
+| Tests | **7,385+** automated `#[test]` cases across the workspace |
 
 ## Engineering Highlights
 
 | Component | Architecture | Verified Result |
 | :--- | :--- | :--- |
 | **`nfua-shell-bin` (~76 MB)** | Single LTO-stripped Rust multicall binary (`tiny-skia` + AVX2 SIMD + FreeType + MIT-SHM) | **79.5 MB True PSS** across all 23 shell daemons · **15–29 ms** cold app launches |
-| **`nfua-wm` (~1.9 MB)** | Uncomposited reparenting window manager with continuous `G²` Modern corners, magnetic snapping &amp; borderless fullscreen | **Real hardware fullscreen** (direct GPU scanout/page-flipping, zero compositor latency) |
+| **`nfua-wm` (~1.9 MB)** | Uncomposited reparenting window manager with live `G²` Modern corner roundness (`0–24 px`), GPU halo &amp; borderless fullscreen | **Real hardware fullscreen** (direct GPU scanout/page-flipping, zero compositor latency) |
 | **`nfua-sessiond` (~1.0 MB)** | Single `poll(2)` session supervisor, XSETTINGS manager &amp; raw XInput2 global hotkeys | **0.00 idle wakeups/s** · fullscreen-proof `Ctrl+Alt+Del` &amp; Laptop Fn keys |
-| **`nfua-helperd` (~2.6 MB)** | Per-service capability-split Polkit D-Bus root helpers + native `nftables` firewall | Multi-vendor fan curves, RAPL PL1 unlock, charge limits, Btrfs restore, hardened `SO_PEERPIDFD` |
+| **`nfua-helperd` (~2.6 MB)** | Per-service capability-split Polkit D-Bus root helpers + native `nftables` firewall | Multi-vendor fan curves, RAPL PL1 unlock, charge limits, Btrfs sandbox/restore, hardened `SO_PEERPIDFD` |
 | **`nfua-cap`** | Native Linux Landlock (ABI v1–v11) + seccomp-bpf + capability confinement crate | Fail-closed manifest sandboxing + offline `scripts/security-gate.sh` baseline |
 | **Live Wallpapers &amp; Glass** | Pipelined 144 Hz MIT-SHM renderer + shared `wallpaper-blur.shm` backdrop engine | **Zero-compositor Native Glass** across shell surfaces; auto-pauses to `0.00%` CPU in fullscreen games |
 
-## New in Beta 10.0
+## New in Beta 11.0
 
-- **Native Uncomposited Glass &amp; Continuous `G²` Corners:** Real-time blurred `wallpaper-blur.shm` glass across Start Menu, Taskbar, Action Center, Search, OSD, and context menus with `G²` Bezier+arc corner continuity, Fresnel single-rim highlights, compact zero-cutoff drop shadows, and automatic fullscreen suspend (`_NFUA_FULLSCREEN_PID` + `wm-fullscreen.json`).
-- **Live Per-Monitor Dual-DPI:** Automatic `WindowScale::attach` relayout across 30+ apps and shell surfaces — drag windows cleanly between a 4K `200%` display and a 1080p `100%` display with zero blur or clipped scrollbars.
-- **`crates/nfua-cap/` &amp; Security Hardening:** Landlock ABI v1–v11 + seccomp-bpf + ambient capability splitting across `nfua-helperd`, `SO_PEERPIDFD` verification, fail-closed certificate pinning in `nfua-phonelink`, and offline `scripts/security-gate.sh` + `nfua-syscheck --security-baseline --json`.
-- **Silicon Link v1 Scheduler (`nfua-sched` + `crates/nfua-bpf`):** Strict VIP game thread flags (`TID_FLAG_STRICT_VIP`), bounded `250 µs` lock immunity, `PERF_BOOST` telemetry, and GPU IRQ CCD0 pinning synced with `nfua-wm` fullscreen state.
-- **Creative &amp; Personalization Upgrades:** Interactive HSV/Hue/RGB/Hex color picker dialog in Personalization &amp; Settings, active-layer paste + native INCR clipboard + live layer thumbnails in `nfua-paint-rs`, and highlight &amp; sketch annotation toolbar with per-slide persistence and atomic save in `nfua-photoviewer-rs`.
-- **Previously added (Beta 4.0–9.0):** Native display manager (`nfua-dm` + `nfua-greeter`), OS installer (`nfua-setup`), boot manager (`nfua-bootctl`, `nfua-splash`, `nfua-btrfs-rs`), in-game HUD &amp; Vulkan GPU capture (`nfua-hud`, `nfua-capture-d`, `nfua-mux`), `nfua-latency-probe`, sandboxed `nfua-archive`, `nfua-potato`, `nfua-ui`, and 22 offline language packs (`data/locales/`).
+- **Redesigned First-Run Welcome ("Look &amp; Style"):** Balanced `16:10` theme &amp; appearance cards, live-rendered artwork across all 5 signature wallpapers (Crimson Chevron, Aurora Borealis, Twilight Comets, Midnight Rain, Sakura Night), and clean open-source font antialiasing enabled out of the box on fresh installs.
+- **1-Click Graphics Drivers Switcher:** Unified branch picker in **Settings → System → Graphics Drivers** for Open-Kernel NVIDIA, Pre-1600 Proprietary NVIDIA, Secure Boot 595 fallback, and Mesa/AMD/Intel — plus 1-click rollback.
+- **1-Click Disposable Btrfs Sandbox Boot:** Boot risky updates or tweaks inside a disposable Btrfs snapshot from **NFUA Restore** (`nfua-restore-rs`) — reboot back clean or promote changes in 1 click.
+- **Live Window Corner Roundness Slider &amp; GPU Halo Engine:** Smooth `G²` corner roundness slider (`0–24 px`) in Settings updating open windows live, backed by `nfua-wm`'s unified GPU halo engine.
+- **Game Mode Background Freezer &amp; Task Manager Process Tree:** Opt-in `cgroup v2` background freezer during games (`apps/nfua-gamemode-rs/src/freezer.rs`) plus collapsible parent/child process tree folding in Task Manager (`apps/nfua-taskmgr-rs/src/proc_tree.rs`).
+- **System-Wide Optical &amp; Scrollbar Polish (Waves 1–4):** Optical glyph centering, genuinely interactive draggable scrollbars across 30+ built-in apps, narrow-window overflow guards, and unified `100%–200%` HiDPI scale resolution (`crates/nfua-common-rs/src/test_env.rs` + `table_cols.rs`).
+- **Previously added (Beta 4.0–10.0):** Native Glass &amp; Dual-DPI, `nfua-cap` Landlock + seccomp confinement, Silicon Link v1 (`nfua-sched`), `nfua-dm` + `nfua-greeter`, `nfua-setup`, `nfua-bootctl`, `nfua-hud` &amp; Vulkan GPU capture, `nfua-latency-probe`, `nfua-archive`, `nfua-potato`, `nfua-ui`, and 22 offline language packs (`data/locales/`).
 
 ## Workspace Layout
 

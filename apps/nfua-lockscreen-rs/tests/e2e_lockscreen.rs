@@ -157,18 +157,17 @@ fn test_saver_auth_socket_protocol_e2e_on_xvfb() {
     conn.map_window(host_win).unwrap();
     conn.sync().unwrap();
 
-    let mut saver = fenced(&bin, &dir)
+    let mut saver_cmd = fenced(&bin, &dir);
+    nfua_common_rs::test_env::command_with_scale(&mut saver_cmd, "1")
         .arg("--saver")
         .env("DISPLAY", &xvfb.disp)
         .env("NFUA_LOCK_UI_SOCK", &sock)
         .env("XSCREENSAVER_WINDOW", host_win.to_string())
-        .env("NFUA_SCALE_FACTOR", "1")
         .env("QT_NO_XDG_DESKTOP_PORTAL", "1")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .expect("spawn saver");
+        .stderr(Stdio::null());
+    let mut saver = saver_cmd.spawn().expect("spawn saver");
 
     let res = (|| -> Result<(), String> {
         let dl = Instant::now() + Duration::from_secs(5);

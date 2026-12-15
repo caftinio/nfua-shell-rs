@@ -168,3 +168,8 @@ opt-level = 3
 
 [profile.release.package.nfua-greeter-rs]
 opt-level = 3
+
+[profile.release-fast]
+inherits = "release"
+lto = "thin"
+codegen-units = 16

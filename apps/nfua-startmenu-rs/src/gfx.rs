@@ -37,8 +37,7 @@ pub fn draw_text_centered_v(
     color: Rgb,
 ) {
     if let Some(ref mut e) = eng {
-        let (asc, _d, lh) = e.line_metrics(logical_px, scale, role);
-        let baseline = box_y + (box_h - lh) / 2 + asc;
+        let baseline = e.optical_baseline_y(box_y, box_h, logical_px, scale, role);
         let elided = e.elide_right(text, (max_x - x).max(16), logical_px, scale, role);
         surf.draw_text(e, x, baseline, max_x, &elided, logical_px, scale, role, color);
     }
@@ -61,9 +60,8 @@ pub fn draw_text_centered_hv(
     if let Some(ref mut e) = eng {
         let elided = e.elide_right(text, (bw - 4).max(12), logical_px, scale, role);
         let tw = e.measure_width(&elided, logical_px, scale, role);
-        let (asc, _d, lh) = e.line_metrics(logical_px, scale, role);
         let tx = bx + (bw - tw) / 2;
-        let baseline = by + (bh - lh) / 2 + asc;
+        let baseline = e.optical_baseline_y(by, bh, logical_px, scale, role);
         surf.draw_text(e, tx, baseline, bx + bw, &elided, logical_px, scale, role, color);
     }
 }
@@ -151,10 +149,16 @@ pub fn draw_search_input_text(
             placeholder_color,
         );
         if show_caret {
-            let cy0 = box_y + p(caret_inset_log);
-            let ch = (box_h - p(caret_inset_log * 2)).max(p(10));
             let cw = p(1).clamp(1, 2);
-            surf.fill_rect(x - cw, cy0, cw, ch, text_color);
+            let (cy0, ch) = if let Some(ref mut e) = eng {
+                let by = e.optical_baseline_y(box_y, box_h, logical_px, scale, FontRole::UiRegular);
+                let cap_h = e.cap_height_phys(logical_px, scale, FontRole::UiRegular);
+                nfua_common_rs::text::caret_rect(by, cap_h)
+            } else {
+                (box_y + p(caret_inset_log), (box_h - p(caret_inset_log * 2)).max(p(10)))
+            };
+            let gap = p(2).max(2);
+            surf.fill_rect(x - cw - gap, cy0, cw, ch, text_color);
         }
         return 0;
     }
@@ -176,8 +180,9 @@ pub fn draw_search_input_text(
         } else {
             0
         };
-        let (asc, _d, lh) = e.line_metrics(logical_px, scale, FontRole::UiRegular);
-        let baseline = box_y + (box_h - lh) / 2 + asc;
+        let baseline = e.optical_baseline_y(box_y, box_h, logical_px, scale, FontRole::UiRegular);
+        let cap_h = e.cap_height_phys(logical_px, scale, FontRole::UiRegular);
+        let (caret_y0, caret_ch) = nfua_common_rs::text::caret_rect(baseline, cap_h);
 
         if let Some((a, b)) = sel {
             let pre: String = chars[..a].iter().collect();
@@ -240,10 +245,8 @@ pub fn draw_search_input_text(
             if show_caret {
                 let cw = p(1).clamp(1, 2);
                 let cx = (x + cur_w - scroll_x).clamp(x, (max_x - cw).max(x));
-                let cy0 = box_y + p(caret_inset_log);
-                let ch = (box_h - p(caret_inset_log * 2)).max(p(10));
                 let caret_col = if cx >= sx0 && cx < sx1 { sel_ink } else { text_color };
-                surf.fill_rect(cx, cy0, cw, ch, caret_col);
+                surf.fill_rect(cx, caret_y0, cw, caret_ch, caret_col);
             }
         } else {
             surf.draw_text(
@@ -260,9 +263,7 @@ pub fn draw_search_input_text(
             if show_caret {
                 let cw = p(1).clamp(1, 2);
                 let cx = (x + cur_w - scroll_x).clamp(x, (max_x - cw).max(x));
-                let cy0 = box_y + p(caret_inset_log);
-                let ch = (box_h - p(caret_inset_log * 2)).max(p(10));
-                surf.fill_rect(cx, cy0, cw, ch, text_color);
+                surf.fill_rect(cx, caret_y0, cw, caret_ch, text_color);
             }
         }
         return scroll_x;

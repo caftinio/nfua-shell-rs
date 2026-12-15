@@ -8,6 +8,7 @@ use nfua_common_rs::modern_ui::{
     self, draw_card, draw_toggle_switch, fill_rounded_rect, mix_rgb, stroke_rounded_rect,
     ModernTokens,
 };
+use nfua_common_rs::scrollbar::VScrollbar;
 use nfua_common_rs::shm_surface::ShmSurface;
 use nfua_common_rs::text::{FontRole, TextEngine};
 
@@ -329,7 +330,7 @@ pub fn draw_status_pill(
         );
         cx += dot_sz + dot_gap;
     }
-    let baseline = rect.y + (rect.h + lay.ascent_phys - lay.descent_phys) / 2;
+    let baseline = text.optical_baseline_y(rect.y, rect.h, 11.2, scale, FontRole::UiBold);
     draw_text_clipped(
         surf,
         text,
@@ -708,7 +709,7 @@ pub fn draw_switch(
         pal.text_disabled
     };
     let lay = text.layout_line(label, 12.0, scale, FontRole::UiBold);
-    let baseline = y + (total_h + lay.ascent_phys - lay.descent_phys) / 2;
+    let baseline = text.optical_baseline_y(y, total_h, 12.0, scale, FontRole::UiBold);
     let lx = x + pill_w + sc(10.0, scale);
     draw_text_clipped(
         surf,
@@ -785,7 +786,7 @@ pub fn draw_button(
     if !label.is_empty() {
         let lay = text.layout_line(label, 12.0, scale, role);
         let tx = rect.x + (rect.w - lay.width_phys).max(sc(10.0, scale)) / 2;
-        let baseline = rect.y + (rect.h + lay.ascent_phys - lay.descent_phys) / 2;
+        let baseline = text.optical_baseline_y(rect.y, rect.h, 12.0, scale, role);
         draw_text_clipped(
             surf,
             text,
@@ -841,7 +842,7 @@ pub fn draw_danger_button(
     );
     let lay = text.layout_line(label, 12.0, scale, role);
     let tx = rect.x + (rect.w - lay.width_phys).max(sc(10.0, scale)) / 2;
-    let baseline = rect.y + (rect.h + lay.ascent_phys - lay.descent_phys) / 2;
+    let baseline = text.optical_baseline_y(rect.y, rect.h, 12.0, scale, role);
     draw_text_clipped(
         surf,
         text,
@@ -904,8 +905,7 @@ pub fn draw_dropdown(
     let chev_space = sc(26.0, scale);
     let avail = (rect.w - pad_x - chev_space).max(20);
     let elided = text.elide_right(label, avail, 12.0, scale, FontRole::UiRegular);
-    let lay = text.layout_line(&elided, 12.0, scale, FontRole::UiRegular);
-    let baseline = rect.y + (rect.h + lay.ascent_phys - lay.descent_phys) / 2;
+    let baseline = text.optical_baseline_y(rect.y, rect.h, 12.0, scale, FontRole::UiRegular);
     draw_text_clipped(
         surf,
         text,
@@ -984,7 +984,7 @@ pub fn draw_checkbox(
         stroke_rounded_rect_clipped(surf, x, by, sz, sz, r, bthick, clip_top, clip_bot, border);
     }
     let lay = text.layout_line(label, 12.0, scale, FontRole::UiRegular);
-    let baseline = y + (row_h + lay.ascent_phys - lay.descent_phys) / 2;
+    let baseline = text.optical_baseline_y(y, row_h, 12.0, scale, FontRole::UiRegular);
     let tcol = if enabled {
         pal.text
     } else {
@@ -1075,7 +1075,7 @@ pub fn draw_radio(
     }
 
     let lay = text.layout_line(label, 12.0, scale, FontRole::UiRegular);
-    let baseline = y + (row_h + lay.ascent_phys - lay.descent_phys) / 2;
+    let baseline = text.optical_baseline_y(y, row_h, 12.0, scale, FontRole::UiRegular);
     let tcol = if enabled {
         pal.text
     } else {
@@ -1150,8 +1150,7 @@ pub fn draw_text_field(
     } else {
         pal.text
     };
-    let lay = text.layout_line(&shown, 12.0, scale, FontRole::UiRegular);
-    let baseline = rect.y + (rect.h + lay.ascent_phys - lay.descent_phys) / 2;
+    let baseline = text.optical_baseline_y(rect.y, rect.h, 12.0, scale, FontRole::UiRegular);
     let drawn_w = if !shown.is_empty() {
         draw_text_clipped(
             surf,
@@ -1219,7 +1218,7 @@ pub fn draw_groupbox(
 }
 
 /// Draw a modern rounded pill vertical scrollbar when `content_h > viewport_h`.
-/// Returns `Some(thumb_rect)` when scrollable so the event loop can support smooth thumb dragging.
+/// Returns `Some(VScrollbar)` when scrollable so the event loop can support smooth thumb dragging.
 #[allow(clippy::too_many_arguments)]
 pub fn draw_scrollbar(
     surf: &mut ShmSurface,
@@ -1232,21 +1231,24 @@ pub fn draw_scrollbar(
     hovered: bool,
     scale: f32,
     pal: &NetPalette,
-) -> Option<Rect> {
+) -> Option<VScrollbar> {
     if content_h <= viewport_h || viewport_h <= 0 || w <= 0 {
         return None;
     }
-    surf.fill_rect(x, y, w, viewport_h, pal.page);
     let pad_y = sc(4.0, scale);
-    let avail_h = (viewport_h - 2 * pad_y).max(16);
-    let min_thumb = sc(28.0, scale).max(20);
-    let thumb_h = ((viewport_h as f32 / content_h as f32) * avail_h as f32)
-        .round()
-        .max(min_thumb as f32)
-        .min(avail_h as f32) as i32;
-    let max_scroll = (content_h - viewport_h).max(1);
-    let ratio = (scroll_y.clamp(0, max_scroll) as f32) / (max_scroll as f32);
-    let thumb_y = y + pad_y + ((avail_h - thumb_h) as f32 * ratio).round() as i32;
+    let avail_h = (viewport_h - 2 * pad_y).max(1);
+    let sb = VScrollbar::compute(
+        x,
+        y + pad_y,
+        w,
+        avail_h,
+        viewport_h,
+        content_h,
+        scroll_y,
+        VScrollbar::min_thumb_px(w, avail_h),
+        sc(16.0, scale).max(16),
+    )?;
+    surf.fill_rect(x, y, w, viewport_h, pal.page);
     let thumb_w = if hovered {
         sc(7.0, scale).min(w - 2).max(4)
     } else {
@@ -1258,8 +1260,8 @@ pub fn draw_scrollbar(
     } else {
         pal.scroll_thumb
     };
-    modern_ui::fill_rounded_rect(surf, thumb_x, thumb_y, thumb_w, thumb_h, thumb_w / 2, col);
-    Some(Rect::new(x, thumb_y, w, thumb_h))
+    modern_ui::fill_rounded_rect(surf, thumb_x, sb.thumb_y, thumb_w, sb.thumb_h, thumb_w / 2, col);
+    Some(sb)
 }
 
 #[allow(clippy::too_many_arguments)]

@@ -394,7 +394,6 @@ fn draw_button(
 ) {
     let bdr_px = ((1.0 * scale).round() as i32).max(1);
     let focus_px = ((2.0 * scale).round() as i32).max(1);
-    let (ui_asc, ui_desc, _) = text.line_metrics(UI_LOGICAL_PX, scale, FontRole::UiRegular);
 
     let bg = if primary {
         if hovered {
@@ -439,7 +438,7 @@ fn draw_button(
 
     let tw = text.measure_width(label, UI_LOGICAL_PX, scale, FontRole::UiRegular);
     let tx = r.x + ((r.w - tw) / 2).max(bdr_px * 3);
-    let ty = r.y + (r.h - (ui_asc + ui_desc)) / 2 + ui_asc;
+    let ty = text.optical_baseline_y(r.y, r.h, UI_LOGICAL_PX, scale, FontRole::UiRegular);
     surf.draw_text(
         text,
         tx,
@@ -868,7 +867,7 @@ pub fn show_font_dialog(
         let w = mw.w as i32;
         let h = mw.h as i32;
         let bdr_px = s(1).max(1);
-        let (ui_asc, ui_desc, _) = text.line_metrics(UI_LOGICAL_PX, ctx.scale, FontRole::UiRegular);
+        let (ui_asc, _ui_desc, _) = text.line_metrics(UI_LOGICAL_PX, ctx.scale, FontRole::UiRegular);
 
         let dlg_bg = pal.dlg_bg;
         let list_bg = pal.dlg_card_bg;
@@ -929,7 +928,7 @@ pub fn show_font_dialog(
                 bdr_px,
                 if is_focused { pal.accent } else { bdr_col },
             );
-            let ty = r.y + (r.h - (ui_asc + ui_desc)) / 2 + ui_asc;
+            let ty = text.optical_baseline_y(r.y, r.h, UI_LOGICAL_PX, ctx.scale, FontRole::UiRegular);
             let (disp, col) = if val.is_empty() && !placeholder.is_empty() {
                 (placeholder, pal.dim)
             } else {
@@ -985,7 +984,7 @@ pub fn show_font_dialog(
                 mw.surf
                     .fill_rect(fam_list.x + bdr_px, ry, fam_content_w, row_h, pal.sel_bg);
             }
-            let ty = ry + (row_h - (ui_asc + ui_desc)) / 2 + ui_asc;
+            let ty = text.optical_baseline_y(ry, row_h, UI_LOGICAL_PX, ctx.scale, FontRole::UiRegular);
             let elided = text.elide_right(
                 fam,
                 fam_content_w - s(12),
@@ -1052,12 +1051,12 @@ pub fn show_font_dialog(
                     pal.sel_bg,
                 );
             }
-            let ty = ry + (row_h - (ui_asc + ui_desc)) / 2 + ui_asc;
             let role = if st_name.contains("Bold") {
                 FontRole::UiBold
             } else {
                 FontRole::UiRegular
             };
+            let ty = text.optical_baseline_y(ry, row_h, UI_LOGICAL_PX, ctx.scale, role);
             mw.surf.draw_text(
                 text,
                 style_list.x + bdr_px + s(6),
@@ -1114,7 +1113,7 @@ pub fn show_font_dialog(
                 mw.surf
                     .fill_rect(size_list.x + bdr_px, ry, size_content_w, row_h, pal.sel_bg);
             }
-            let ty = ry + (row_h - (ui_asc + ui_desc)) / 2 + ui_asc;
+            let ty = text.optical_baseline_y(ry, row_h, UI_LOGICAL_PX, ctx.scale, FontRole::UiRegular);
             let sz_s = sz.to_string();
             mw.surf.draw_text(
                 text,
@@ -1760,10 +1759,11 @@ pub fn show_about_dialog(ctx: &mut DialogCtx<'_>, shot_only: Option<&Path>) {
         let pill_y = y + ((t_asc + t_desc) - pill_h) / 2;
         mw.surf.fill_rect(pill_x, pill_y, pill_w, pill_h, pill_bg);
         mw.surf.stroke_rect(pill_x, pill_y, pill_w, pill_h, bdr_px, pill_bdr);
+        let pill_ty = text.optical_baseline_y(pill_y, pill_h, ver_lpx, ctx.scale, FontRole::UiBold);
         mw.surf.draw_text(
             text,
-            pill_x + s(8),
-            pill_y + (pill_h - (v_asc + v_desc)) / 2 + v_asc,
+            pill_x + (pill_w - vw) / 2,
+            pill_ty,
             pill_x + pill_w - s(4),
             APP_VERSION,
             ver_lpx,
@@ -1910,10 +1910,11 @@ pub fn show_about_dialog(ctx: &mut DialogCtx<'_>, shot_only: Option<&Path>) {
                 let ky = cy + (rh - kh) / 2;
                 mw.surf.fill_rect(list_rect.x, ky, kw, kh, pill_bg);
                 mw.surf.stroke_rect(list_rect.x, ky, kw, kh, bdr_px, pill_bdr);
+                let key_ty = text.optical_baseline_y(ky, kh, key_lpx, ctx.scale, FontRole::Mono);
                 mw.surf.draw_text(
                     text,
                     list_rect.x + s(7),
-                    ky + (kh - (k_asc + k_desc)) / 2 + k_asc,
+                    key_ty,
                     list_rect.x + kw - s(4),
                     keys,
                     key_lpx,
@@ -2363,10 +2364,11 @@ pub fn show_help_dialog(
                         let ky = cy + (inner_h - kh) / 2;
                         mw.surf.fill_rect(content_x, ky, kw, kh, pill_bg);
                         mw.surf.stroke_rect(content_x, ky, kw, kh, bdr_px, pill_bdr);
+                        let key_ty = text.optical_baseline_y(ky, kh, key_lpx, ctx.scale, FontRole::Mono);
                         mw.surf.draw_text(
                             text,
                             content_x + s(7),
-                            ky + (kh - (k_asc + k_desc)) / 2 + k_asc,
+                            key_ty,
                             content_x + kw - s(4),
                             keys,
                             key_lpx,

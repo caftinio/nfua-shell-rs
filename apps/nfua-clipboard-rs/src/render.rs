@@ -41,6 +41,7 @@ use nfua_common_rs::icon_loader::IconLoader;
 use nfua_common_rs::modern_ui::{
     draw_card, fill_rounded_rect, mix_rgb, stroke_rounded_rect, ModernTokens,
 };
+use nfua_common_rs::scrollbar::VScrollbar;
 use nfua_common_rs::shm_surface::ShmSurface;
 use nfua_common_rs::text::{FontRole, TextEngine};
 
@@ -555,8 +556,8 @@ pub fn draw_filter_text_with_sel(
     let clip = IRect::new(tx, box_y, max_w, box_h);
     let sx = FilterEditState::scroll_x(text, cursor, max_w, eng, lpx, scale);
     let draw_x = tx - sx;
-    let (asc, _, lh) = eng.line_metrics(lpx, scale, FontRole::UiRegular);
-    let base_y = box_y + (box_h - lh) / 2 + asc;
+    let (_, _, lh) = eng.line_metrics(lpx, scale, FontRole::UiRegular);
+    let base_y = eng.optical_baseline_y(box_y, box_h, lpx, scale, FontRole::UiRegular);
 
     if let Some((sel_s, sel_e)) = sel {
         let len = text.chars().count();
@@ -1210,7 +1211,7 @@ impl PopupLayout {
         IRect::new(dr.x - gap - bw, dr.y, bw, dr.h)
     }
 
-    pub fn scrollbar_rects(&self, scroll: i32, active: bool) -> Option<(IRect, IRect)> {
+    pub fn scrollbar(&self, scroll: i32, active: bool) -> Option<VScrollbar> {
         let ms = self.max_scroll();
         if ms <= 0 {
             return None;
@@ -1219,19 +1220,34 @@ impl PopupLayout {
         let border = sc(1, self.scale).max(1);
         let margin = sc(SB_MARGIN, self.scale);
         let vp = self.viewport();
-        let track = IRect::new(
-            self.width - border - margin - w,
-            vp.y + sc(2, self.scale),
-            w,
-            (vp.h - sc(4, self.scale)).max(sc(16, self.scale)),
-        );
+        let track_x = self.width - border - margin - w;
+        let track_y = vp.y + sc(2, self.scale);
+        let track_h = (vp.h - sc(4, self.scale)).max(sc(16, self.scale));
         let view_span = (self.height - self.head_h).max(1);
         let total_span = (self.content_h - self.head_h).max(1);
-        let th = ((track.h as f64 * view_span as f64 / total_span as f64) as i32)
+        let min_thumb = VScrollbar::min_thumb_px(w, track_h)
             .max(sc(32, self.scale))
-            .min(track.h);
-        let ty = track.y + (((track.h - th) as f64 * scroll as f64 / ms as f64).round() as i32);
-        Some((track, IRect::new(track.x, ty, w, th)))
+            .min(track_h);
+        let min_hit = sc(SB_ZONE, self.scale).max(16);
+        VScrollbar::compute(
+            track_x,
+            track_y,
+            w,
+            track_h,
+            view_span,
+            total_span,
+            scroll,
+            min_thumb,
+            min_hit,
+        )
+    }
+
+    pub fn scrollbar_rects(&self, scroll: i32, active: bool) -> Option<(IRect, IRect)> {
+        let sb = self.scrollbar(scroll, active)?;
+        Some((
+            IRect::new(sb.track_x, sb.track_y, sb.track_w, sb.track_h),
+            IRect::new(sb.track_x, sb.thumb_y, sb.track_w, sb.thumb_h),
+        ))
     }
 
     pub fn visible_indices(&self, scroll: i32) -> Vec<usize> {
@@ -1869,9 +1885,14 @@ pub fn render_popup(
                 i18n::tr("No matches")
             };
             let mw = eng.measure_width(msg, 15.0, scale, FontRole::UiRegular);
-            let (asc, _, lh) = eng.line_metrics(15.0, scale, FontRole::UiRegular);
             let tx = pad + ((pw - 2 * pad - mw) / 2).max(0);
-            let ty = head_h + sc(22, scale) + (sc(26, scale) - lh) / 2 + asc;
+            let ty = eng.optical_baseline_y(
+                head_h + sc(22, scale),
+                sc(26, scale),
+                15.0,
+                scale,
+                FontRole::UiRegular,
+            );
             draw_text_clipped(
                 surface,
                 eng,
@@ -2044,12 +2065,13 @@ pub fn render_popup(
                         if let Some(eng) = text.as_mut() {
                             let elided =
                                 elide_middle(eng, base, text_w, 14.0, scale, FontRole::UiRegular);
-                            let (asc, _, lh) = eng.line_metrics(14.0, scale, FontRole::UiRegular);
+                            let base_y =
+                                eng.optical_baseline_y(ry, row_h, 14.0, scale, FontRole::UiRegular);
                             draw_text_clipped(
                                 surface,
                                 eng,
                                 text_x,
-                                ry + (row_h - lh) / 2 + asc,
+                                base_y,
                                 text_x + text_w,
                                 &elided,
                                 14.0,
@@ -2115,7 +2137,6 @@ pub fn render_popup(
                 if let Some(eng) = text.as_mut() {
                     let s_num = slot_label(slot_num);
                     let nw = eng.measure_width(&s_num, 12.0, scale, FontRole::UiRegular);
-                    let (asc, _, lh) = eng.line_metrics(12.0, scale, FontRole::UiRegular);
                     let nx_box = if it.pinned && rc.h < sc(64, scale) {
                         mr.x - sc(12, scale)
                     } else {
@@ -2124,12 +2145,14 @@ pub fn render_popup(
                     let ny_box = rc.bottom() - sc(18, scale);
                     let box_w = sc(12, scale);
                     let box_h = sc(16, scale);
+                    let base_y =
+                        eng.optical_baseline_y(ny_box, box_h, 12.0, scale, FontRole::UiRegular);
                     let hint_rgb = mix_rgb(card_bg, pal.dim, 170.0 / 255.0);
                     draw_text_clipped(
                         surface,
                         eng,
                         nx_box + (box_w - nw) / 2,
-                        ny_box + (box_h - lh) / 2 + asc,
+                        base_y,
                         rc.right(),
                         &s_num,
                         12.0,
@@ -2148,11 +2171,11 @@ pub fn render_popup(
     let cr = st.layout.clear_rect;
     if st.filter.is_empty() {
         if let Some(eng) = text.as_mut() {
-            let (asc, _, lh) = eng.line_metrics(15.0, scale, FontRole::UiRegular);
+            let base_y = eng.optical_baseline_y(0, head_h, 15.0, scale, FontRole::UiRegular);
             surface.draw_text(
                 eng,
                 pad + sc(2, scale),
-                (head_h - lh) / 2 + asc,
+                base_y,
                 cr.x - sc(4, scale),
                 i18n::tr("Clipboard"),
                 15.0,
@@ -2204,11 +2227,11 @@ pub fn render_popup(
     }
     if let Some(eng) = text.as_mut() {
         let lw = eng.measure_width(st.layout.header_label, 13.0, scale, FontRole::UiRegular);
-        let (asc, _, lh) = eng.line_metrics(13.0, scale, FontRole::UiRegular);
+        let base_y = eng.optical_baseline_y(cr.y, cr.h, 13.0, scale, FontRole::UiRegular);
         surface.draw_text(
             eng,
             cr.x + (cr.w - lw) / 2,
-            cr.y + (cr.h - lh) / 2 + asc,
+            base_y,
             cr.right(),
             st.layout.header_label,
             13.0,
@@ -2460,12 +2483,13 @@ fn render_popup_modern(
                     stroke_rounded_rect_clipped(surface, brc, br, bw as f32, b_bd, vp);
                     if let Some(eng) = text.as_mut() {
                         let nw = eng.measure_width(&badge_s, 10.0, scale, FontRole::UiBold);
-                        let (asc, _, lh) = eng.line_metrics(10.0, scale, FontRole::UiBold);
+                        let base_y =
+                            eng.optical_baseline_y(brc.y, brc.h, 10.0, scale, FontRole::UiBold);
                         draw_text_clipped(
                             surface,
                             eng,
                             brc.x + (brc.w - nw) / 2,
-                            brc.y + (brc.h - lh) / 2 + asc,
+                            base_y,
                             brc.right(),
                             &badge_s,
                             10.0,
@@ -2500,12 +2524,13 @@ fn render_popup_modern(
                 let prc = IRect::new(mx, meta_y + (meta_h - ph_pill) / 2, pw_pill, ph_pill);
                 if prc.right() <= meta_max_x {
                     fill_rounded_rect_clipped(surface, prc, ph_pill as f32 * 0.5, type_bg, vp);
-                    let (asc, _, lh) = eng.line_metrics(10.5, scale, FontRole::UiBold);
+                    let base_y =
+                        eng.optical_baseline_y(prc.y, prc.h, 10.5, scale, FontRole::UiBold);
                     draw_text_clipped(
                         surface,
                         eng,
                         prc.x + (prc.w - lw) / 2,
-                        prc.y + (prc.h - lh) / 2 + asc,
+                        base_y,
                         prc.right(),
                         type_lbl,
                         10.5,
@@ -2537,12 +2562,13 @@ fn render_popup_modern(
                             mix_rgb(tok.border, tok.accent, 0.5),
                             vp,
                         );
-                        let (asc, _, lh) = eng.line_metrics(10.5, scale, FontRole::UiBold);
+                        let base_y =
+                            eng.optical_baseline_y(prc.y, prc.h, 10.5, scale, FontRole::UiBold);
                         draw_text_clipped(
                             surface,
                             eng,
                             prc.x + (prc.w - lw) / 2,
-                            prc.y + (prc.h - lh) / 2 + asc,
+                            base_y,
                             prc.right(),
                             plbl,
                             10.5,
@@ -2583,12 +2609,18 @@ fn render_popup_modern(
                             scale,
                             FontRole::UiRegular,
                         );
-                        let (asc, _, lh) = eng.line_metrics(11.0, scale, FontRole::UiRegular);
+                        let base_y = eng.optical_baseline_y(
+                            meta_y,
+                            meta_h,
+                            11.0,
+                            scale,
+                            FontRole::UiRegular,
+                        );
                         draw_text_clipped(
                             surface,
                             eng,
                             mx,
-                            meta_y + (meta_h - lh) / 2 + asc,
+                            base_y,
                             meta_max_x,
                             &elided,
                             11.0,
@@ -2811,12 +2843,13 @@ fn render_popup_modern(
                         if let Some(eng) = text.as_mut() {
                             let elided =
                                 elide_middle(eng, base, text_w, 13.5, scale, FontRole::UiRegular);
-                            let (asc, _, lh) = eng.line_metrics(13.5, scale, FontRole::UiRegular);
+                            let base_y =
+                                eng.optical_baseline_y(ry, row_h, 13.5, scale, FontRole::UiRegular);
                             draw_text_clipped(
                                 surface,
                                 eng,
                                 text_x,
-                                ry + (row_h - lh) / 2 + asc,
+                                base_y,
                                 text_x + text_w,
                                 &elided,
                                 13.5,
@@ -2862,11 +2895,11 @@ fn render_popup_modern(
     let cr = st.layout.clear_rect;
     if let Some(eng) = text.as_mut() {
         let title_x = pad + sc(2, scale);
-        let (asc, _, lh) = eng.line_metrics(15.5, scale, FontRole::UiBold);
+        let title_base = eng.optical_baseline_y(0, title_h, 15.5, scale, FontRole::UiBold);
         let tw_title = surface.draw_text(
             eng,
             title_x,
-            (title_h - lh) / 2 + asc,
+            title_base,
             cr.x - sc(8, scale),
             i18n::tr("Clipboard"),
             15.5,
@@ -2888,11 +2921,12 @@ fn render_popup_modern(
             let br = ModernTokens::radius_px(tok.r_pill, badge_w, badge_h, scale);
             fill_rounded_rect(surface, badge_x, badge_y, badge_w, badge_h, br, tok.card2);
             stroke_rounded_rect(surface, badge_x, badge_y, badge_w, badge_h, br, bw, tok.border);
-            let (b_asc, _, b_lh) = eng.line_metrics(11.0, scale, FontRole::UiBold);
+            let badge_base =
+                eng.optical_baseline_y(badge_y, badge_h, 11.0, scale, FontRole::UiBold);
             surface.draw_text(
                 eng,
                 badge_x + (badge_w - cw_txt) / 2,
-                badge_y + (badge_h - b_lh) / 2 + b_asc,
+                badge_base,
                 badge_x + badge_w,
                 &count_s,
                 11.0,
@@ -2928,11 +2962,11 @@ fn render_popup_modern(
     stroke_rounded_rect(surface, cr.x, cr.y, cr.w, cr.h, cr_r, bw, cr_bd);
     if let Some(eng) = text.as_mut() {
         let lw = eng.measure_width(st.layout.header_label, 12.0, scale, FontRole::UiBold);
-        let (asc, _, lh) = eng.line_metrics(12.0, scale, FontRole::UiBold);
+        let base_y = eng.optical_baseline_y(cr.y, cr.h, 12.0, scale, FontRole::UiBold);
         surface.draw_text(
             eng,
             cr.x + (cr.w - lw) / 2,
-            cr.y + (cr.h - lh) / 2 + asc,
+            base_y,
             cr.right(),
             st.layout.header_label,
             12.0,
@@ -2972,9 +3006,8 @@ fn render_popup_modern(
         .map(|r| r.x - sc(6, scale))
         .unwrap_or_else(|| sr.right() - sc(10, scale));
     if let Some(eng) = text.as_mut() {
-        let (asc, _, lh) = eng.line_metrics(12.5, scale, FontRole::UiRegular);
-        let base_y = sr.y + (sr.h - lh) / 2 + asc;
         if st.filter.is_empty() {
+            let base_y = eng.optical_baseline_y(sr.y, sr.h, 12.5, scale, FontRole::UiRegular);
             surface.draw_text(
                 eng,
                 search_tx,
@@ -3041,11 +3074,11 @@ fn render_popup_modern(
         if let Some(eng) = text.as_mut() {
             let lbl = tab.label();
             let lw = eng.measure_width(lbl, 11.5, scale, FontRole::UiBold);
-            let (asc, _, lh) = eng.line_metrics(11.5, scale, FontRole::UiBold);
+            let base_y = eng.optical_baseline_y(tr.y, tr.h, 11.5, scale, FontRole::UiBold);
             surface.draw_text(
                 eng,
                 tr.x + (tr.w - lw) / 2,
-                tr.y + (tr.h - lh) / 2 + asc,
+                base_y,
                 tr.right(),
                 lbl,
                 11.5,

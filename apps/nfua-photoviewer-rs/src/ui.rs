@@ -7,6 +7,7 @@ use std::time::UNIX_EPOCH;
 
 use nfua_common_rs::context_menu::{MenuItem, MenuMark};
 use nfua_common_rs::i18n;
+use nfua_common_rs::scrollbar::VScrollbar;
 use nfua_common_rs::shm_surface::ShmSurface;
 use nfua_common_rs::text::{FontRole, TextEngine};
 
@@ -113,6 +114,8 @@ pub enum ModalState {
 pub struct LayoutInfo {
     pub canvas_rect: Rect,
     pub info_rect: Option<Rect>,
+    pub info_vscroll: Option<VScrollbar>,
+    pub props_vscroll: Option<VScrollbar>,
     pub strip_rect: Option<Rect>,
     pub zoom_popup_rect: Option<Rect>,
     pub zoom_track_rect: Option<Rect>,
@@ -367,6 +370,8 @@ pub fn render_frame(
 
     // 4. Non-fullscreen chrome: TopBar, optional MarkupBar, InfoPanel, Filmstrip, BottomBar
     let mut info_rect = None;
+    let mut info_vscroll = None;
+    let mut props_vscroll = None;
     let mut strip_rect = None;
     let mut zoom_btn_rect: Option<Rect> = None;
     let mut missing_thumbs: Vec<PathBuf> = Vec::new();
@@ -392,7 +397,7 @@ pub fn render_frame(
                 h: canvas_rect.h,
             };
             if ir.w > 20 && ir.h > 20 {
-                draw_info_panel(surf, text, ir, v, &mut hits);
+                info_vscroll = draw_info_panel(surf, text, ir, v, &mut hits);
                 info_rect = Some(ir);
             }
         }
@@ -429,7 +434,7 @@ pub fn render_frame(
         ModalState::None => {}
         ModalState::Properties { scroll_px } => {
             hits.clear();
-            draw_properties_modal(surf, text, w, h, scale, v, *scroll_px, &mut hits);
+            props_vscroll = draw_properties_modal(surf, text, w, h, scale, v, *scroll_px, &mut hits);
         }
         ModalState::DeleteConfirm { filename } => {
             hits.clear();
@@ -448,6 +453,8 @@ pub fn render_frame(
     LayoutInfo {
         canvas_rect,
         info_rect,
+        info_vscroll,
+        props_vscroll,
         strip_rect,
         zoom_popup_rect,
         zoom_track_rect,
@@ -481,7 +488,6 @@ fn draw_top_bar(
     surf.fill_rect(0, bar_h - line_h, w, line_h, pal.line);
 
     let font_px = 9.0 * PT_TO_PX;
-    let (asc, _, lh) = text.line_metrics(font_px, scale, FontRole::UiRegular);
     let btn_h = dp(26, scale);
     let btn_y = dp(3, scale);
     let mut bx = dp(6, scale);
@@ -507,7 +513,7 @@ fn draw_top_bar(
             surf.fill_rect(rect.x, rect.y, rect.w, rect.h, pal.hover);
         }
         let tx = rect.x + dp(9, scale);
-        let ty = rect.y + (rect.h - lh) / 2 + asc;
+        let ty = text.optical_baseline_y(rect.y, rect.h, font_px, scale, FontRole::UiRegular);
         surf.draw_text(
             text,
             tx,
@@ -551,8 +557,6 @@ fn draw_markup_bar(
     let bdr2 = dp(2, scale).max(1);
     let radius = if v.modern_ui { dpf(4.0, scale) } else { 0.0 };
     let font_px = 8.5 * PT_TO_PX;
-    let (asc, _, lh) = text.line_metrics(font_px, scale, FontRole::UiRegular);
-    let (basc, _, blh) = text.line_metrics(font_px, scale, FontRole::UiBold);
 
     let tool_w = dp(30, scale);
     let btn_h = dp(28, scale);
@@ -739,7 +743,6 @@ fn draw_markup_bar(
             let lbl = sz.label();
             let role = if active { FontRole::UiBold } else { FontRole::UiRegular };
             let tw = text.measure_width(lbl, font_px, scale, role);
-            let (ta, tlh) = if active { (basc, blh) } else { (asc, lh) };
             let fg = if !have_img {
                 pal.off
             } else if active {
@@ -747,10 +750,11 @@ fn draw_markup_bar(
             } else {
                 pal.text
             };
+            let ty = text.optical_baseline_y(r.y, r.h, font_px, scale, role);
             surf.draw_text(
                 text,
                 r.x + (r.w - tw) / 2,
-                r.y + (r.h - tlh) / 2 + ta,
+                ty,
                 r.x + r.w,
                 lbl,
                 font_px,
@@ -839,10 +843,11 @@ fn draw_markup_bar(
             v.press_action,
             pal,
         );
+        let clear_ty = text.optical_baseline_y(clear_r.y, clear_r.h, font_px, scale, FontRole::UiRegular);
         surf.draw_text(
             text,
             clear_r.x + (clear_r.w - clear_tw) / 2,
-            clear_r.y + (clear_r.h - lh) / 2 + asc,
+            clear_ty,
             clear_r.x + clear_r.w,
             clear_lbl,
             font_px,
@@ -899,10 +904,11 @@ fn draw_markup_bar(
             g14,
             fg,
         );
+        let save_ty = text.optical_baseline_y(save_r.y, save_r.h, font_px, scale, FontRole::UiBold);
         surf.draw_text(
             text,
             cx0 + g14 as i32 + icon_gap,
-            save_r.y + (save_r.h - blh) / 2 + basc,
+            save_ty,
             save_r.x + save_r.w,
             save_lbl,
             font_px,
@@ -978,8 +984,6 @@ fn draw_bottom_bar(
     let mut x = (w - group_w) / 2;
     let cy_bar = bar_y + bar_h / 2;
 
-    let (asc, _, lh) = text.line_metrics(font_px, scale, FontRole::UiRegular);
-
     // 0: PercentButton
     let pct_rect = Rect {
         x,
@@ -993,7 +997,7 @@ fn draw_bottom_bar(
         let tw = text.measure_width(&label, font_px, scale, FontRole::UiRegular);
         let area_w = pct_rect.w - dp(12, scale);
         let tx = pct_rect.x + (area_w - tw) / 2;
-        let ty = pct_rect.y + (pct_rect.h - lh) / 2 + asc;
+        let ty = text.optical_baseline_y(pct_rect.y, pct_rect.h, font_px, scale, FontRole::UiRegular);
         surf.draw_text(
             text,
             tx,
@@ -1246,7 +1250,7 @@ fn draw_bottom_bar(
                 draw_glyph_btn(surf, glyphs, prev_p, GlyphKind::ChevronLeft, g10, HitAction::PagePrev, img.cur_frame > 0, pal.text, v.hover_action, v.press_action, pal, hits);
                 draw_glyph_btn(surf, glyphs, next_p, GlyphKind::ChevronRight, g10, HitAction::PageNext, img.cur_frame + 1 < img.frames.len(), pal.text, v.hover_action, v.press_action, pal, hits);
                 let tx = bx + arrow_w + (box_w - arrow_w * 2 - tw) / 2;
-                let ty = by + (box_h - lh) / 2 + asc;
+                let ty = text.optical_baseline_y(by, box_h, font_px, scale, FontRole::UiRegular);
                 surf.draw_text(text, tx, ty, next_p.x, &ptxt, font_px, scale, FontRole::UiRegular, pal.text);
             }
         }
@@ -1262,7 +1266,7 @@ fn draw_bottom_bar(
         let tw = text.measure_width(&idx_txt, font_px, scale, FontRole::UiRegular);
         let right = w - dp(14, scale);
         if right - tw > group_right + dp(20, scale) {
-            let ty = bar_y + (bar_h - lh) / 2 + asc;
+            let ty = text.optical_baseline_y(bar_y, bar_h, font_px, scale, FontRole::UiRegular);
             surf.draw_text(
                 text,
                 right - tw,
@@ -1361,7 +1365,6 @@ fn draw_video_bar(
     let g14 = dp(14, scale).max(10) as u32;
     let cy = bar.y + bar.h / 2;
     let font_px = 8.5 * PT_TO_PX;
-    let (asc, _, lh) = text.line_metrics(font_px, scale, FontRole::UiRegular);
 
     // Play / Pause button
     let play_r = Rect {
@@ -1396,7 +1399,7 @@ fn draw_video_bar(
     let pos_w = text.measure_width(&pos_str, font_px, scale, FontRole::UiRegular);
     let dur_w = text.measure_width(&dur_str, font_px, scale, FontRole::UiRegular);
     let pos_x = play_r.x + play_r.w + dp(8, scale);
-    let ty = cy - lh / 2 + asc;
+    let ty = text.optical_baseline_y(bar.y, bar.h, font_px, scale, FontRole::UiRegular);
     surf.draw_text(
         text,
         pos_x,
@@ -1949,16 +1952,41 @@ fn draw_info_panel(
     ir: Rect,
     v: &ViewSnapshot<'_>,
     hits: &mut Vec<HitTarget>,
-) {
+) -> Option<VScrollbar> {
+    let hits_base = hits.len();
+    let mut scroll_px = v.info_scroll_px.max(0);
+    for pass in 0..2 {
+        hits.truncate(hits_base);
+        let (content_h, sb) = draw_info_panel_pass(surf, text, ir, v, scroll_px, hits);
+        let max_scroll = (content_h - ir.h).max(0);
+        if pass == 0 && scroll_px > max_scroll {
+            scroll_px = max_scroll;
+            continue;
+        }
+        return sb;
+    }
+    None
+}
+
+fn draw_info_panel_pass(
+    surf: &mut ShmSurface,
+    text: &mut TextEngine,
+    ir: Rect,
+    v: &ViewSnapshot<'_>,
+    scroll_px: i32,
+    hits: &mut Vec<HitTarget>,
+) -> (i32, Option<VScrollbar>) {
     let scale = v.scale;
     let pal = v.pal;
     surf.fill_rect(ir.x, ir.y, ir.w, ir.h, pal.panel);
 
     let pad_l = dp(16, scale);
-    let pad_r = dp(14, scale);
+    let sb_w = dp(8, scale).max(6);
+    let pad_r = dp(12, scale) + sb_w;
     let content_x = ir.x + pad_l;
     let content_w = (ir.w - pad_l - pad_r).max(40);
-    let mut y = ir.y + dp(12, scale) - v.info_scroll_px;
+    let start_y = ir.y + dp(12, scale) - scroll_px;
+    let mut y = start_y;
 
     let Some(path) = v.current_path else {
         let f9 = 9.0 * PT_TO_PX;
@@ -1974,7 +2002,7 @@ fn draw_info_panel(
             FontRole::UiRegular,
             pal.panel_head,
         );
-        return;
+        return (0, None);
     };
 
     let f_title = 10.5 * PT_TO_PX;
@@ -2151,7 +2179,26 @@ fn draw_info_panel(
         }
     }
     let file_head = i18n::tr("File").to_uppercase();
-    let _ = draw_info_section(surf, text, ir, content_x, y, content_w, &file_head, &file_rows, f_head, f_body, scale, pal);
+    let end_y = draw_info_section(surf, text, ir, content_x, y, content_w, &file_head, &file_rows, f_head, f_body, scale, pal);
+    let content_h = (end_y - start_y) + dp(20, scale);
+    let mut sb_out = None;
+    if content_h > ir.h && ir.h > dp(24, scale) {
+        let sx = ir.x + ir.w - sb_w - dp(3, scale);
+        let sy = ir.y + dp(4, scale);
+        let sh = (ir.h - dp(8, scale)).max(4);
+        let min_thumb = dp(24, scale).min(sh).max(1);
+        let min_hit = (14.0 * scale).round() as i32;
+        if let Some(sb) = VScrollbar::compute(
+            sx, sy, sb_w, sh, ir.h, content_h, scroll_px, min_thumb, min_hit,
+        ) {
+            let tw = (sb.track_w - dp(2, scale)).max(4);
+            let tx = sb.track_x + (sb.track_w - tw) / 2;
+            fill_aa_rounded_rect(surf, tx, sb.track_y, tw, sb.track_h, tw as f32 * 0.5, pal.sl_track, 0.55);
+            fill_aa_rounded_rect(surf, tx, sb.thumb_y, tw, sb.thumb_h, tw as f32 * 0.5, pal.dim, 0.85);
+            sb_out = Some(sb);
+        }
+    }
+    (content_h, sb_out)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2385,16 +2432,17 @@ fn draw_histogram(
 fn draw_toast(surf: &mut ShmSurface, text: &mut TextEngine, canvas: Rect, msg: &str, scale: f32) {
     let font_px = 9.0 * PT_TO_PX;
     let tw = text.measure_width(msg, font_px, scale, FontRole::UiRegular);
-    let (asc, _, lh) = text.line_metrics(font_px, scale, FontRole::UiRegular);
+    let (_asc, _, lh) = text.line_metrics(font_px, scale, FontRole::UiRegular);
     let w = tw + dp(28, scale);
     let h = lh + dp(14, scale);
     let x = canvas.x + (canvas.w - w) / 2;
     let y = canvas.y + canvas.h - h - dp(18, scale);
     fill_aa_rounded_rect(surf, x, y, w, h, dpf(4.0, scale), (20, 20, 20), 215.0 / 255.0);
+    let ty = text.optical_baseline_y(y, h, font_px, scale, FontRole::UiRegular);
     surf.draw_text(
         text,
         x + (w - tw) / 2,
-        y + (h - lh) / 2 + asc,
+        ty,
         x + w,
         msg,
         font_px,
@@ -2541,7 +2589,7 @@ fn draw_properties_modal(
     v: &ViewSnapshot<'_>,
     scroll_px: i32,
     hits: &mut Vec<HitTarget>,
-) {
+) -> Option<VScrollbar> {
     let pal = v.pal;
     fill_rect_alpha(surf, 0, 0, win_w, win_h, (0, 0, 0), 130);
 
@@ -2555,7 +2603,6 @@ fn draw_properties_modal(
 
     let f_title = 10.0 * PT_TO_PX;
     let f_body = 9.0 * PT_TO_PX;
-    let (tasc, _, tlh) = text.line_metrics(f_title, scale, FontRole::UiBold);
     let header_h = dp(38, scale);
     let fname = v
         .current_path
@@ -2563,10 +2610,11 @@ fn draw_properties_modal(
         .map(|s| s.to_string_lossy().to_string())
         .unwrap_or_else(|| i18n::tr("Picture").into());
     let title = format!("{fname} — {}", i18n::tr("Properties"));
+    let title_ty = text.optical_baseline_y(my, header_h, f_title, scale, FontRole::UiBold);
     surf.draw_text(
         text,
         mx + dp(16, scale),
-        my + (header_h - tlh) / 2 + tasc,
+        title_ty,
         mx + mw - dp(16, scale),
         &title,
         f_title,
@@ -2626,10 +2674,11 @@ fn draw_properties_modal(
     }
 
     let footer_h = dp(48, scale);
+    let sb_w = dp(8, scale).max(6);
     let clip = Rect {
         x: mx + dp(16, scale),
         y: my + header_h + dp(10, scale),
-        w: mw - dp(32, scale),
+        w: mw - dp(32, scale) - sb_w - dp(4, scale),
         h: (mh - header_h - footer_h - dp(16, scale)).max(40),
     };
     let mut key_w = dp(115, scale);
@@ -2639,14 +2688,44 @@ fn draw_properties_modal(
     }
     key_w = key_w.min((clip.w - dp(40, scale)) / 2);
     let (basc, _, blh) = text.line_metrics(f_body, scale, FontRole::UiRegular);
-    let mut y = clip.y - scroll_px;
-    for (k, val) in &rows {
-        let lbl = format!("{k}:");
-        if y >= clip.y && y + blh <= clip.y + clip.h {
-            surf.draw_text(text, clip.x, y + basc, clip.x + key_w, &lbl, f_body, scale, FontRole::UiRegular, pal.dim);
+    let mut eff_scroll = scroll_px.max(0);
+    let mut content_h = 0;
+    for pass in 0..2 {
+        if pass == 1 {
+            surf.fill_rect(clip.x, clip.y, clip.w, clip.h, pal.bar);
         }
-        let ny = draw_wrapped_clipped(surf, text, clip, clip.x + key_w + dp(12, scale), y, clip.w - key_w - dp(12, scale), val, f_body, scale, FontRole::UiRegular, pal.text);
-        y = ny.max(y + blh) + dp(5, scale);
+        let start_y = clip.y - eff_scroll;
+        let mut y = start_y;
+        for (k, val) in &rows {
+            let lbl = format!("{k}:");
+            if y >= clip.y && y + blh <= clip.y + clip.h {
+                surf.draw_text(text, clip.x, y + basc, clip.x + key_w, &lbl, f_body, scale, FontRole::UiRegular, pal.dim);
+            }
+            let ny = draw_wrapped_clipped(surf, text, clip, clip.x + key_w + dp(12, scale), y, clip.w - key_w - dp(12, scale), val, f_body, scale, FontRole::UiRegular, pal.text);
+            y = ny.max(y + blh) + dp(5, scale);
+        }
+        content_h = (y - start_y).max(0);
+        let max_scroll = (content_h - clip.h).max(0);
+        if pass == 0 && eff_scroll > max_scroll {
+            eff_scroll = max_scroll;
+            continue;
+        }
+        break;
+    }
+    let mut props_sb = None;
+    if content_h > clip.h && clip.h > dp(24, scale) {
+        let sx = mx + mw - dp(10, scale) - sb_w;
+        let min_thumb = dp(24, scale).min(clip.h).max(1);
+        let min_hit = (14.0 * scale).round() as i32;
+        if let Some(sb) = VScrollbar::compute(
+            sx, clip.y, sb_w, clip.h, clip.h, content_h, eff_scroll, min_thumb, min_hit,
+        ) {
+            let tw = (sb.track_w - dp(2, scale)).max(4);
+            let tx = sb.track_x + (sb.track_w - tw) / 2;
+            fill_aa_rounded_rect(surf, tx, sb.track_y, tw, sb.track_h, tw as f32 * 0.5, pal.sl_track, 0.55);
+            fill_aa_rounded_rect(surf, tx, sb.thumb_y, tw, sb.thumb_h, tw as f32 * 0.5, pal.dim, 0.85);
+            props_sb = Some(sb);
+        }
     }
 
     // OK button
@@ -2666,6 +2745,7 @@ fn draw_properties_modal(
         action: HitAction::ModalOk,
         enabled: true,
     });
+    props_sb
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3071,11 +3151,11 @@ fn draw_modal_button(
 
     let font_px = 9.0 * PT_TO_PX;
     let tw = text.measure_width(label, font_px, scale, FontRole::UiRegular);
-    let (asc, _, lh) = text.line_metrics(font_px, scale, FontRole::UiRegular);
+    let ty = text.optical_baseline_y(r.y, r.h, font_px, scale, FontRole::UiRegular);
     surf.draw_text(
         text,
         r.x + (r.w - tw) / 2,
-        r.y + (r.h - lh) / 2 + asc,
+        ty,
         r.x + r.w,
         label,
         font_px,

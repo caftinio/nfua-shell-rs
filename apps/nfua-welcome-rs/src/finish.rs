@@ -21,7 +21,10 @@ pub struct Choice {
     /// Step 1 "Display & Power".
     #[serde(default)]
     pub system: Option<SystemChoice>,
-    /// Step 3 "Apps & Updates": upgrade the NFUA OS packages on Finish.
+    /// Step 3 "Apps": open NFUA Store after Finish.
+    #[serde(default)]
+    pub open_store: bool,
+    /// Step 3 "Apps": upgrade the NFUA OS packages on Finish.
     #[serde(default)]
     pub os_update: Option<OsUpdateChoice>,
 }
@@ -60,6 +63,7 @@ pub fn normal(choice: &Choice) -> Result<Choice, String> {
         apps,
         browser,
         system,
+        open_store: choice.open_store,
         os_update,
     })
 }
@@ -70,7 +74,7 @@ pub fn plan(choice: &Choice) -> Result<Value, String> {
         Some(l) => studio::plan(l)?,
         None => json!({ "skipped": true }),
     };
-    let extras_part = if c.extras.is_some() || c.apps.is_some() || c.browser.is_some() {
+    let extras_part = if c.extras.is_some() || c.apps.is_some() || c.browser.is_some() || c.open_store {
         let mut ex = if let Some(ref ids) = c.extras {
             let mut v = extras::plan(ids)?;
             v["opens"] = json!(extras::launch_argv(ids));
@@ -115,6 +119,16 @@ pub fn plan(choice: &Choice) -> Result<Value, String> {
                 && ex.get("error").is_none()
             {
                 ex["error"] = json!("NFUA Store is not installed.");
+            }
+        }
+        if c.open_store {
+            ex["open_store"] = json!(true);
+            if ex.get("opens").map(|v| v.is_null()).unwrap_or(true) {
+                if let Some(cmd) = safety::app_command("nfua-install") {
+                    ex["opens"] = json!([cmd.to_string_lossy()]);
+                } else if ex.get("error").is_none() {
+                    ex["error"] = json!("NFUA Store is not installed.");
+                }
             }
         }
         ex
@@ -344,6 +358,7 @@ pub fn text(p: &Value) -> Vec<String> {
                 .map(|a| !a.is_empty())
                 .unwrap_or(false)
             || ex.get("browser").map(|v| !v.is_null()).unwrap_or(false);
+        let has_store = ex.get("open_store").and_then(|v| v.as_bool()).unwrap_or(false);
         if has_ids {
             lines.push(
                 "Components (NFUA Store opens; it asks before it installs anything):"
@@ -353,6 +368,8 @@ pub fn text(p: &Value) -> Vec<String> {
             lines.push(
                 "Apps & Browser (NFUA Store confirms before installing anything):".to_string(),
             );
+        } else if has_store {
+            lines.push("NFUA Store: open after Finish.".to_string());
         }
         if let Some(apt) = ex.get("apt").and_then(|v| v.as_array()) {
             let pkgs: Vec<&str> = apt.iter().filter_map(|x| x.as_str()).collect();
@@ -437,6 +454,9 @@ pub fn text(p: &Value) -> Vec<String> {
                 }
             }
         }
+        if has_store && (has_ids || has_apps) {
+            lines.push("  - open NFUA Store after Finish".to_string());
+        }
     }
 
     // NFUA OS update
@@ -491,7 +511,7 @@ where
         parts.insert("look".into(), r);
     }
 
-    let has_step3 = c.extras.is_some() || c.apps.is_some() || c.browser.is_some();
+    let has_step3 = c.extras.is_some() || c.apps.is_some() || c.browser.is_some() || c.open_store;
     if has_step3 {
         on_step("extras", "Opening NFUA Store...");
         let mut r = json!({
@@ -606,6 +626,26 @@ where
                             format!("{prev}; {}", errs.join("; "))
                         };
                         r["error"] = json!(merged);
+                    }
+                }
+            }
+        }
+        if c.open_store {
+            r["open_store"] = json!(true);
+            if !r.get("handed").and_then(|v| v.as_bool()).unwrap_or(false) {
+                let sres = extras::open_tool("nfua-install", None, &[], "NFUA Store");
+                let sok = sres.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
+                r["handed"] = json!(sok);
+                if let Some(argv) = sres.get("argv") {
+                    r["argv"] = argv.clone();
+                }
+                if !sok {
+                    r["ok"] = json!(false);
+                    if r.get("error").is_none() {
+                        r["error"] = json!(sres
+                            .get("error")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("NFUA Store did not open."));
                     }
                 }
             }

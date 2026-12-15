@@ -471,6 +471,10 @@ impl ReleaseSwitch {
         self.holds(first) && self.holds(KeyKind::Shift)
     }
 
+    pub fn has_other_held(&self) -> bool {
+        self.held.iter().any(|&(_, k, _)| !self.is_trigger(k))
+    }
+
     /// Worth asking the server which keys are down: any held key has been down longer than [`STALE_MS`].
     pub fn has_stale(&self, now: u32) -> bool {
         self.held.iter().any(|&(_, _, t)| now.wrapping_sub(t) > STALE_MS)
@@ -507,11 +511,7 @@ impl ReleaseSwitch {
         }
         self.held.push((code, kind, time));
         if self.is_trigger(kind) {
-            let others = self.held.iter().any(|&(_, k, _)| !self.is_trigger(k));
-            if others {
-                self.dirty = true;
-                self.armed = false;
-            } else if self.both_held() && !self.dirty {
+            if self.both_held() && !self.dirty && !self.has_other_held() {
                 self.armed = true;
             }
         } else if self.trigger_held() {
@@ -620,7 +620,7 @@ impl LayoutSwitcher {
     pub fn on_press(&mut self, conn: &RustConnection, code: u32, time: u32) {
         let kind = self.kind(code);
         let Some(m) = &mut self.machine else { return };
-        if kind != KeyKind::Other && m.has_stale(time) {
+        if kind != KeyKind::Other && (m.has_stale(time) || m.has_other_held()) {
             // A round trip only when another key or a long-held one is on the list: was its release missed?
             if let Some(keys) = conn.query_keymap().ok().and_then(|c| c.reply().ok()) {
                 m.forget_stale(time, |c| key_down(&keys.keys, c));
@@ -736,7 +736,7 @@ impl LayoutSwitcher {
             return Ok(false);
         }
         let state = conn.xkb_get_state(USE_CORE_KEYBOARD)?.reply()?;
-        let next = next_group(u8::from(state.group), groups);
+        let next = next_group(u8::from(state.locked_group), groups);
         let none = ModMask::default();
         conn.xkb_latch_lock_state(USE_CORE_KEYBOARD, none, none, true, xkb::Group::from(next), none, false, 0)?
             .check()?;
@@ -1193,5 +1193,82 @@ mod tests {
         }
         assert!(keybinder_remaps_file().ends_with("nfua/keybinder/remaps.json"));
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn fast_typing_rollover_still_switches() {
+        let mut m = ctrl_shift();
+        m.press(38, KeyKind::Other, 100); // 'a' down
+        m.press(CTRL_L, KeyKind::Ctrl, 110);
+        assert!(!m.dirty(), "pre-existing rollover key must not poison dirty");
+        assert!(!m.release(38)); // 'a' up 10ms later
+        m.press(SHIFT_L, KeyKind::Shift, 125);
+        assert!(m.armed());
+        assert!(m.release(CTRL_L));
+        assert!(!m.release(SHIFT_L));
+    }
+
+    #[test]
+    fn game_wasd_hold_never_switches_on_ctrl_shift() {
+        let mut m = ctrl_shift();
+        m.press(25, KeyKind::Other, 100); // 'w' down
+        m.press(CTRL_L, KeyKind::Ctrl, 200);
+        m.press(SHIFT_L, KeyKind::Shift, 220);
+        assert!(!m.armed(), "holding W blocks arming");
+        assert!(!m.release(CTRL_L));
+        assert!(!m.release(SHIFT_L));
+        assert!(!m.release(25));
+    }
+
+    #[test]
+    fn chord_shortcuts_block_switch_even_after_key_release() {
+        let mut m = ctrl_shift();
+        m.press(CTRL_L, KeyKind::Ctrl, 100);
+        m.press(54, KeyKind::Other, 110); // 'c' down while Ctrl held
+        assert!(!m.release(54)); // 'c' up
+        m.press(SHIFT_L, KeyKind::Shift, 120);
+        assert!(!m.armed(), "Ctrl+C then Shift must not switch");
+        assert!(!m.release(CTRL_L));
+        assert!(!m.release(SHIFT_L));
+
+        let mut m2 = ctrl_shift();
+        m2.press(CTRL_L, KeyKind::Ctrl, 100);
+        m2.press(SHIFT_L, KeyKind::Shift, 110);
+        m2.press(54, KeyKind::Other, 120); // 'c' down
+        assert!(!m2.release(54));
+        assert!(!m2.release(CTRL_L));
+        assert!(!m2.release(SHIFT_L));
+    }
+
+    #[test]
+    fn phantom_other_key_under_stale_ms_evicted_before_switch() {
+        let mut m = ctrl_shift();
+        m.press(38, KeyKind::Other, 100); // 'a' down, release missed
+        assert!(m.has_other_held());
+        assert!(!m.has_stale(150), "50 ms is well below STALE_MS");
+        // On Ctrl press at t=150, query_keymap reports 'a' is NOT physically down.
+        m.forget_stale(150, |_| false);
+        assert!(!m.has_other_held());
+        m.press(CTRL_L, KeyKind::Ctrl, 150);
+        m.press(SHIFT_L, KeyKind::Shift, 170);
+        assert!(m.armed());
+        assert!(m.release(SHIFT_L));
+        assert!(!m.release(CTRL_L));
+    }
+
+    #[test]
+    fn all_ctrl_shift_side_and_order_combinations_switch_once() {
+        for (first, k1, second, k2) in [
+            (CTRL_L, KeyKind::Ctrl, SHIFT_L, KeyKind::Shift),
+            (CTRL_R, KeyKind::Ctrl, SHIFT_R, KeyKind::Shift),
+            (SHIFT_L, KeyKind::Shift, CTRL_L, KeyKind::Ctrl),
+        ] {
+            let mut m = ctrl_shift();
+            m.press(first, k1, 0);
+            m.press(second, k2, 10);
+            assert!(m.armed());
+            assert!(m.release(first));
+            assert!(!m.release(second));
+        }
     }
 }

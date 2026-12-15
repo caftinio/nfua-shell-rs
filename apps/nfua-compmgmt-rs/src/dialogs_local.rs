@@ -265,7 +265,7 @@ pub fn show_customize_dialog(
             if vals[i] {
                 draw_check_glyph(surf, bx, by, box_sz, pal.ink_on(bg));
             }
-            let base_y = r.y + (r.h + px(10)) / 2;
+            let base_y = text.optical_baseline_y(r.y, r.h, 12.0, scale, FontRole::UiRegular);
             surf.draw_text(
                 text,
                 bx + box_sz + px(8),
@@ -301,10 +301,11 @@ pub fn show_customize_dialog(
             },
         );
         let tw = text.measure_width(ok_lbl, 12.0, scale, FontRole::UiBold);
+        let ok_by = text.optical_baseline_y(ok_rect.y, ok_rect.h, 12.0, scale, FontRole::UiBold);
         surf.draw_text(
             text,
             ok_rect.x + (ok_rect.w - tw) / 2,
-            ok_rect.y + (ok_rect.h + px(9)) / 2,
+            ok_by,
             ok_rect.x + ok_rect.w,
             ok_lbl,
             12.0,
@@ -593,10 +594,11 @@ pub fn show_account_properties_dialog(
             let role = if is_act { FontRole::UiBold } else { FontRole::UiRegular };
             let fg = if is_act { pal.text } else { pal.text_dim };
             let lw = text.measure_width(lbl, 12.0, scale, role);
+            let tab_by = text.optical_baseline_y(tr.y, tr.h, 12.0, scale, role);
             surf.draw_text(
                 text,
                 tr.x + (tr.w - lw) / 2,
-                tr.y + (tr.h + px(9)) / 2,
+                tab_by,
                 tr.x + tr.w,
                 lbl,
                 12.0,
@@ -658,10 +660,11 @@ pub fn show_account_properties_dialog(
                     (lbl_shell, a.shell.clone()),
                 ];
                 for (lbl, val) in &fields {
+                    let row_by = text.optical_baseline_y(y, row_h, 12.0, scale, FontRole::UiRegular);
                     surf.draw_text(
                         text,
                         inner_x,
-                        y + px(16),
+                        row_by,
                         field_x - px(4),
                         lbl,
                         12.0,
@@ -683,7 +686,7 @@ pub fn show_account_properties_dialog(
                     surf.draw_text(
                         text,
                         field_x + px(7),
-                        y + px(16),
+                        row_by,
                         field_x + field_w - px(6),
                         val,
                         12.0,
@@ -791,10 +794,11 @@ pub fn show_account_properties_dialog(
                     (lbl_desc, g.display_description()),
                     (lbl_gid, g.gid.to_string()),
                 ] {
+                    let row_by = text.optical_baseline_y(y, row_h, 12.0, scale, FontRole::UiRegular);
                     surf.draw_text(
                         text,
                         inner_x,
-                        y + px(16),
+                        row_by,
                         field_x - px(4),
                         lbl,
                         12.0,
@@ -816,7 +820,7 @@ pub fn show_account_properties_dialog(
                     surf.draw_text(
                         text,
                         field_x + px(7),
-                        y + px(16),
+                        row_by,
                         field_x + field_w - px(6),
                         &val,
                         12.0,
@@ -925,10 +929,11 @@ pub fn show_account_properties_dialog(
                 Some((pal.button_border, px(1).max(1))),
             );
             let tw = text.measure_width(settings_btn_lbl, 12.0, scale, FontRole::UiRegular);
+            let sr_by = text.optical_baseline_y(sr.y, sr.h, 12.0, scale, FontRole::UiRegular);
             surf.draw_text(
                 text,
                 sr.x + (sr.w - tw) / 2,
-                sr.y + (sr.h + px(9)) / 2,
+                sr_by,
                 sr.x + sr.w,
                 settings_btn_lbl,
                 12.0,
@@ -946,10 +951,11 @@ pub fn show_account_properties_dialog(
         let ok_rad = pal.pill_rad(ok_rect.w, ok_rect.h, scale);
         draw_modern::draw_pill(surf, ok_rect.x, ok_rect.y, ok_rect.w, ok_rect.h, ok_rad, ok_bg, None);
         let ok_tw = text.measure_width(ok_lbl, 12.0, scale, FontRole::UiBold);
+        let ok_by = text.optical_baseline_y(ok_rect.y, ok_rect.h, 12.0, scale, FontRole::UiBold);
         surf.draw_text(
             text,
             ok_rect.x + (ok_rect.w - ok_tw) / 2,
-            ok_rect.y + (ok_rect.h + px(9)) / 2,
+            ok_by,
             ok_rect.x + ok_rect.w,
             ok_lbl,
             12.0,
@@ -1202,16 +1208,17 @@ fn draw_member_list(
     let ic_sz = px(16).max(12) as u32;
     let vis = ((area.h - px(6)) / row_h).max(1) as usize;
     let bar_w = px(6).max(4);
+    let track_h = (area.h - px(6)).max(1);
     let sb = VScrollbar::from_counts(
         area.x + area.w - bar_w - px(3),
         area.y + px(3),
         bar_w,
-        (area.h - px(6)).max(1),
+        track_h,
         vis as i32,
         items.len() as i32,
         scroll as i32,
-        px(20),
-        (14.0 * scale).round() as i32,
+        VScrollbar::min_thumb_px(bar_w, track_h),
+        px(16).max(bar_w),
     );
     let text_right = if sb.is_some() {
         area.x + area.w - bar_w - px(8)
@@ -1241,15 +1248,17 @@ fn draw_member_list(
         }
         let pix = icons.get(icon_name, ic_sz, pal, false);
         surf.blit_icon(area.x + px(10), y + (row_h - ic_sz as i32) / 2, pix);
+        let role = if is_sel { FontRole::UiBold } else { FontRole::UiRegular };
+        let row_by = text.optical_baseline_y(y, row_h, 12.0, scale, role);
         surf.draw_text(
             text,
             area.x + px(10) + ic_sz as i32 + px(6),
-            y + (row_h + px(9)) / 2,
+            row_by,
             text_right,
             item,
             12.0,
             scale,
-            if is_sel { FontRole::UiBold } else { FontRole::UiRegular },
+            role,
             if is_sel { pal.text } else { pal.field_text },
         );
         y += row_h;

@@ -115,7 +115,8 @@ impl XvfbGuard {
 
     fn spawn_paint(&self, args: &[&str], ready_file: &Path) -> Child {
         let bin_path = PathBuf::from(env!("CARGO_BIN_EXE_nfua-paint-rs"));
-        Command::new(&bin_path)
+        let mut cmd = Command::new(&bin_path);
+        nfua_common_rs::test_env::command_with_scale(&mut cmd, "2")
             .args(args)
             .env("DISPLAY", &self.disp)
             .env("HOME", self.tmp_dir.join("home"))
@@ -124,12 +125,10 @@ impl XvfbGuard {
             .env("XDG_RUNTIME_DIR", self.tmp_dir.join("rt"))
             .env("QT_NO_XDG_DESKTOP_PORTAL", "1")
             .env("QT_SCREEN_SCALE_FACTORS", "2")
-            .env("NFUA_SCALE_FACTOR", "2")
             .env("NFUA_PAINT_READY_FILE", ready_file)
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .expect("spawn nfua-paint-rs")
+            .stderr(Stdio::null());
+        cmd.spawn().expect("spawn nfua-paint-rs")
     }
 }
 

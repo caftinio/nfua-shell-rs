@@ -246,14 +246,14 @@ pub fn render_menu_into_themed(
                     }
                 }
 
-                let (a, _, lh) = text.line_metrics(12.0, scale, FontRole::UiRegular);
                 let avail = available_label_width(it, pw, text, scale);
                 let max_x = label_x + avail;
                 let el = text.elide_right(label, avail, 12.0, scale, FontRole::UiRegular);
+                let base = text.optical_baseline_y(ry, rh, 12.0, scale, FontRole::UiRegular);
                 surf.draw_text(
                     text,
                     label_x,
-                    ry + (rh - lh) / 2 + a,
+                    base,
                     max_x,
                     &el,
                     12.0,
@@ -264,11 +264,11 @@ pub fn render_menu_into_themed(
 
                 if let Some(sc) = shortcut.as_deref() {
                     let sw = text.measure_width(sc, 11.0, scale, FontRole::UiRegular);
-                    let (sa, _, slh) = text.line_metrics(11.0, scale, FontRole::UiRegular);
+                    let sbase = text.optical_baseline_y(ry, rh, 11.0, scale, FontRole::UiRegular);
                     surf.draw_text(
                         text,
                         pw - right_pad - sw,
-                        ry + (rh - slh) / 2 + sa,
+                        sbase,
                         pw - spx(6, scale),
                         sc,
                         11.0,
@@ -300,13 +300,13 @@ pub fn render_menu_into_themed(
                         );
                     }
                 }
-                let (a, _, lh) = text.line_metrics(12.0, scale, FontRole::UiRegular);
                 let avail = available_label_width(it, pw, text, scale);
                 let el = text.elide_right(label, avail, 12.0, scale, FontRole::UiRegular);
+                let base = text.optical_baseline_y(ry, rh, 12.0, scale, FontRole::UiRegular);
                 surf.draw_text(
                     text,
                     label_x,
-                    ry + (rh - lh) / 2 + a,
+                    base,
                     label_x + avail,
                     &el,
                     12.0,

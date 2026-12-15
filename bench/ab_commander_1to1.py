@@ -23,7 +23,7 @@ from PIL import Image, ImageDraw, ImageFont
 
 ROOT = Path(__file__).resolve().parent.parent
 RUST_BIN = ROOT / "target/release/nfua-commander-rs"
-PY_DIR = Path.home() / "src/nfua-commander"
+PY_DIR = Path.home() / "Claude/nfua-commander"
 PY_SCRIPT = PY_DIR / "twincmd.py"
 OUT_DIR = ROOT / "bench/out/commander_1to1"
 REAL_SHARE = str(Path.home() / ".local/share")

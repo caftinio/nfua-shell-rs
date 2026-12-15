@@ -982,6 +982,16 @@ fn run_gui(cli: CliArgs, sock_path: PathBuf, keys: KeyTable) -> Result<(), Strin
                     let x = m.event_x as i32;
                     let y = m.event_y as i32;
                     if ui.dragging_scroll {
+                        if ui.view == ViewMode::Drivers {
+                            if let Some(sb) = ui.hits.drivers_vscroll {
+                                let ns = sb.drag_scroll(y, ui.drag_scroll_offset);
+                                if ns != ui.drivers_scroll {
+                                    ui.drivers_scroll = ns;
+                                    dirty = true;
+                                }
+                            }
+                            continue;
+                        }
                         let tr = ui.hits.scroll_track;
                         let th = ui.hits.scroll_thumb.h;
                         let span = (tr.h - th).max(1);
@@ -1274,7 +1284,19 @@ fn run_gui(cli: CliArgs, sock_path: PathBuf, keys: KeyTable) -> Result<(), Strin
                             continue;
                         }
                         // Scrollbar thumb / track click
-                        if ui.hits.scroll_track.w > 0 && ui.hits.scroll_track.contains(x, y) {
+                        if ui.view == ViewMode::Drivers {
+                            if let Some(sb) = ui.hits.drivers_vscroll {
+                                if let Some((grab, jump)) = sb.on_press(x, y) {
+                                    if let Some(ns) = jump {
+                                        ui.drivers_scroll = ns;
+                                    }
+                                    ui.dragging_scroll = true;
+                                    ui.drag_scroll_offset = grab;
+                                    dirty = true;
+                                    continue;
+                                }
+                            }
+                        } else if ui.hits.scroll_track.w > 0 && ui.hits.scroll_track.contains(x, y) {
                             if ui.hits.scroll_thumb.contains(x, y) {
                                 ui.dragging_scroll = true;
                                 ui.drag_scroll_offset = y - ui.hits.scroll_thumb.y;

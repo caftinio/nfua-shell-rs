@@ -2565,6 +2565,9 @@ impl StartMenuDaemon {
                 self.glass_cache.composite_card_into(card_surf, &mut self.surface);
             }
         }
+        let mut s_i32 = self.scroll_offset as i32;
+        VScrollbar::clamp_to_optional(&mut s_i32, self.scrollbar.as_ref());
+        self.scroll_offset = s_i32.max(0) as usize;
     }
 
     /// Re-anchor hover / keyboard selection after the hit boxes were rebuilt for a new layout.

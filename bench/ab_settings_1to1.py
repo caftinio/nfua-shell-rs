@@ -23,7 +23,7 @@ from PIL import Image, ImageDraw, ImageFont
 
 ROOT = Path(__file__).resolve().parent.parent
 RUST_BIN = ROOT / "target/release/nfua-settings-rs"
-PY_DIR = Path.home() / "src/nfua-settings"
+PY_DIR = Path.home() / "Claude/nfua-settings"
 PY_RUN = PY_DIR / "run.py"
 OUT_DIR = ROOT / "bench/out/settings_1to1"
 

@@ -4,16 +4,18 @@
 //! Corners are 90° everywhere.
 
 use nfua_common_rs::modern_ui::mix_rgb;
+use nfua_common_rs::scrollbar::{HScrollbar, VScrollbar};
 use nfua_common_rs::text::{FontRole, TextEngine};
 
 use crate::icons::FirewallIcons;
 use crate::live::{bytes_text, LiveFilter, LiveLine, LiveState};
 use crate::theme::{px, Palette, Rgb};
-use crate::ui_adv::{AdvCursor, AdvHit, AdvView};
+use crate::ui_adv::{AdvCursor, AdvDrag, AdvHit, AdvView};
 use crate::{tr_tpl, tr_tpl_in};
 use crate::ui_draw::{
-    draw_search_box_clipped, draw_sort_triangle_clipped, draw_text_elided_cy_clipped, draw_triangle_clipped,
-    draw_vscrollbar_clipped, fill_rect_clipped, snap_rect, PixelTarget, UiRect,
+    draw_hscrollbar, draw_search_box_clipped, draw_sort_triangle_clipped,
+    draw_text_elided_cy_clipped, draw_triangle_clipped, draw_vscrollbar_clipped,
+    fill_rect_clipped, snap_rect, PixelTarget, UiRect,
 };
 
 /// Which App Guard view a hit belongs to.
@@ -432,14 +434,37 @@ impl AdvView {
         // A column is never narrower than its header or the fixed words of its cells.
         let edges = fit_edges(cols, scale, col_title, |t| text.measure_width(t, 11.0, scale, FontRole::UiBold), cell_needs);
         let content_w = *edges.last().unwrap_or(&0);
-        let body = UiRect::new(rect.x, rect.y + hdr_h, (rect.w - sb_w).max(0), (rect.h - hdr_h).max(0));
         let content_h = rows.len() as i32 * row_h;
+        let body_w_no_v = rect.w.max(0);
+        let body_h_no_h = (rect.h - hdr_h).max(0);
+        let mut need_v = content_h > body_h_no_h;
+        let mut need_h = content_w > if need_v { (body_w_no_v - sb_w).max(0) } else { body_w_no_v };
+        if need_h && !need_v && content_h > (body_h_no_h - sb_w).max(0) {
+            need_v = true;
+        }
+        if need_v && !need_h && content_w > (body_w_no_v - sb_w).max(0) {
+            need_h = true;
+        }
+        let vsw = if need_v { sb_w } else { 0 };
+        let hsh = if need_h { sb_w } else { 0 };
+        let body = UiRect::new(
+            rect.x,
+            rect.y + hdr_h,
+            (rect.w - vsw).max(0),
+            (rect.h - hdr_h - hsh).max(0),
+        );
         self.max_scroll_y = (content_h - body.h).max(0);
         self.max_scroll_x = (content_w - body.w).max(0);
         self.scroll_y = self.scroll_y.clamp(0, self.max_scroll_y);
         self.scroll_x = self.scroll_x.clamp(0, self.max_scroll_x);
         self.view_h = body.h;
         self.content_h = content_h;
+        self.vscroll = None;
+        self.vscroll_track = UiRect::default();
+        self.vscroll_thumb = None;
+        self.hscroll = None;
+        self.hscroll_track = UiRect::default();
+        self.hscroll_thumb = None;
         let ox = rect.x - self.scroll_x;
 
         // Header.
@@ -536,8 +561,39 @@ impl AdvView {
             let msg = tr_tpl("Nothing to show", "Немає чого показати");
             draw_text_elided_cy_clipped(surf, text, body.x + px(14, scale), body.y, px(40, scale), body.w, body, msg, 11.5, scale, FontRole::UiRegular, pal.tok.muted);
         }
-        let track = UiRect::new(rect.right() - sb_w, body.y, sb_w, body.h);
-        self.vscroll_thumb = draw_vscrollbar_clipped(surf, track, rect, content_h, body.h, self.scroll_y, false, pal);
+        let min_hit = (14.0 * scale).round() as i32;
+        if need_v {
+            let track = UiRect::new(rect.right() - sb_w, body.y, sb_w, body.h);
+            self.vscroll_track = track;
+            let min_thumb = (track.w * 2).max(24).min(track.h);
+            self.vscroll = VScrollbar::compute(
+                track.x, track.y, track.w, track.h,
+                body.h, content_h, self.scroll_y, min_thumb, min_hit,
+            );
+            let hov = self.vscroll.is_some_and(|s| s.hit_track(self.hover_x, self.hover_y))
+                || matches!(self.drag, Some(AdvDrag::VScroll { .. }));
+            self.vscroll_thumb = draw_vscrollbar_clipped(
+                surf, track, rect, content_h, body.h, self.scroll_y, hov, pal,
+            );
+        }
+        if need_h {
+            let htrack = UiRect::new(body.x, body.bottom(), body.w, sb_w);
+            self.hscroll_track = htrack;
+            let min_thumb = (htrack.h * 2).max(24).min(htrack.w);
+            self.hscroll = HScrollbar::compute(
+                htrack.x, htrack.y, htrack.w, htrack.h,
+                body.w, content_w, self.scroll_x, min_thumb, min_hit,
+            );
+            let hov = self.hscroll.is_some_and(|s| s.hit_track(self.hover_x, self.hover_y))
+                || matches!(self.drag, Some(AdvDrag::HScroll { .. }));
+            self.hscroll_thumb = draw_hscrollbar(
+                surf, htrack, content_w, body.w, self.scroll_x, hov, pal,
+            );
+        }
+        if need_v && need_h {
+            let corner = UiRect::new(rect.right() - sb_w, body.bottom(), sb_w, sb_w);
+            fill_rect_clipped(surf, corner, rect, pal.tok.card2);
+        }
     }
 
     /// Allow | Block segmented switch with sharp segments.
@@ -571,7 +627,9 @@ impl AdvView {
             ] {
                 fill_rect_clipped(surf, e, clip, if on { col } else { pal.tok.border });
             }
-            draw_text_elided_cy_clipped(surf, text, r.x + px(7, scale), r.y, r.h, r.w, clip, lbl, 10.5, scale, FontRole::UiBold, if on { (255, 255, 255) } else { pal.tok.muted });
+            let tw = text.measure_width(lbl, 10.5, scale, FontRole::UiBold);
+            let tx = r.x + ((r.w - tw) / 2).max(px(4, scale));
+            draw_text_elided_cy_clipped(surf, text, tx, r.y, r.h, (r.w - px(4, scale)).max(0), clip, lbl, 10.5, scale, FontRole::UiBold, if on { (255, 255, 255) } else { pal.tok.muted });
             // A second click on the active segment goes back to Default.
             let target = if on { "default" } else { v };
             self.push_hit(r, clip, AdvHit::Guard(GuardHit::Verdict(program.to_string(), target.to_string())), AdvCursor::Pointer);
@@ -1280,5 +1338,41 @@ mod render_tests {
         assert!(targets.contains(&("/usr/lib/browser/browser".into(), "default".into())));
         assert!(targets.contains(&("/usr/lib/browser/browser".into(), "block".into())));
         assert!(targets.contains(&("/usr/bin/ssh".into(), "allow".into())));
+    }
+
+    #[test]
+    fn guard_table_scrollbars_wire_thumb_drag_and_track_click() {
+        if TextEngine::new(None).is_none() {
+            return;
+        }
+        let mut l = live();
+        let base = l.conns.values().next().expect("demo conn").clone();
+        for i in 0..40 {
+            let mut c = base.clone();
+            c.key = format!("extra-{i}");
+            c.path = format!("/usr/bin/extra-app-{i}");
+            c.comm = format!("extra-app-{i}");
+            l.conns.insert(c.key.clone(), c);
+        }
+        let (mut v, _) = render(AdvNode::Live, &l, None, 1.0, false);
+        let vsb = v.vscroll.expect("guard table must populate interactive VScrollbar");
+        assert!(v.begin_drag(vsb.track_x + vsb.track_w / 2, vsb.thumb_y + 2));
+        // Dragging smoothly even far off-track horizontally must update scroll_y and clamp cleanly.
+        assert!(v.update_drag(-200, vsb.track_y + vsb.track_h, 1.0));
+        assert_eq!(v.scroll_y, v.max_scroll_y);
+        assert!(v.scroll_y > 0);
+        v.end_drag();
+        // Re-render at bottom scroll so thumb moves to bottom, then track-click above thumb jumps up.
+        let mut text = TextEngine::new(None).expect("fonts");
+        let mut icons = FirewallIcons::new();
+        let st = demo_mock_state(true);
+        let pal = Palette::from_mode(false, "#0078d7");
+        let mut surf = MemSurface::new(1220, 680);
+        v.render(&mut surf, &mut text, &mut icons, &st, &l, &Settings::default(), None, None, 1.0, &pal);
+        let vsb2 = v.vscroll.expect("vscroll at bottom");
+        assert!(vsb2.thumb_y > vsb2.track_y + 4);
+        assert!(v.begin_drag(vsb2.track_x + vsb2.track_w / 2, vsb2.track_y + 2));
+        assert!(v.scroll_y < v.max_scroll_y);
+        v.end_drag();
     }
 }

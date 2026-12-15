@@ -293,14 +293,14 @@ fn test_settings_pages_shots_and_live_xtest_interaction() {
         if !val.is_empty() {
             cmd.arg(val);
         }
-        cmd.args(["--shot", &out.display().to_string()])
+        nfua_common_rs::test_env::command_with_scale(&mut cmd, "2")
+            .args(["--shot", &out.display().to_string()])
             .env("DISPLAY", &disp)
             .env("HOME", &tmp)
             .env("XDG_CONFIG_HOME", &cfg)
             .env("XDG_DATA_HOME", &data)
             .env("XDG_RUNTIME_DIR", &rt)
             .env("QT_SCREEN_SCALE_FACTORS", "2")
-            .env("NFUA_SCALE_FACTOR", "2")
             .env("NFUA_SETTINGS_DRY_RUN", "1");
         let o = cmd.output().expect("run settings shot");
         assert!(
@@ -315,26 +315,23 @@ fn test_settings_pages_shots_and_live_xtest_interaction() {
     }
 
     // 2. Live interactive X11 xtest + IPC verification!
+    let mut live_cmd = Command::new("prlimit");
+    nfua_common_rs::test_env::command_with_scale(&mut live_cmd, "2")
+        .args(["--core=1:1", bin, "--page", "home"])
+        .env("DISPLAY", &disp)
+        .env("HOME", &tmp)
+        .env("XDG_CONFIG_HOME", &cfg)
+        .env("XDG_DATA_HOME", &data)
+        .env("XDG_RUNTIME_DIR", &rt)
+        .env("NFUA_SETTINGS_SERVER", &sock)
+        .env("QT_SCREEN_SCALE_FACTORS", "2")
+        .env("NFUA_SETTINGS_DRY_RUN", "1")
+        .env_remove("NFUA_SHELL_UI_STYLE")
+        .env_remove("NFUA_SHELL_THEME_FILE")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
     let mut app_guard = ProcGuard {
-        child: Some(
-            Command::new("prlimit")
-                .args(["--core=1:1", bin, "--page", "home"])
-                .env("DISPLAY", &disp)
-                .env("HOME", &tmp)
-                .env("XDG_CONFIG_HOME", &cfg)
-                .env("XDG_DATA_HOME", &data)
-                .env("XDG_RUNTIME_DIR", &rt)
-                .env("NFUA_SETTINGS_SERVER", &sock)
-                .env("QT_SCREEN_SCALE_FACTORS", "2")
-                .env("NFUA_SCALE_FACTOR", "2")
-                .env("NFUA_SETTINGS_DRY_RUN", "1")
-                .env_remove("NFUA_SHELL_UI_STYLE")
-                .env_remove("NFUA_SHELL_THEME_FILE")
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn()
-                .expect("spawn live nfua-settings-rs"),
-        ),
+        child: Some(live_cmd.spawn().expect("spawn live nfua-settings-rs")),
         disp_n: None,
     };
 
@@ -532,7 +529,8 @@ fn test_mouse_properties_independent_instance_and_tabs() {
 
     // 1. Capture a --mouse --tab pointers screenshot on hidden Xvfb
     let shot_png = tmp.join("mouseprops-pointers.png");
-    let shot_out = Command::new(bin)
+    let mut shot_cmd = Command::new(bin);
+    nfua_common_rs::test_env::command_with_scale(&mut shot_cmd, "2")
         .args(["--mouse", "--tab", "pointers", "--shot"])
         .arg(&shot_png)
         .env("DISPLAY", &disp)
@@ -540,12 +538,9 @@ fn test_mouse_properties_independent_instance_and_tabs() {
         .env("XDG_CONFIG_HOME", &cfg)
         .env("XDG_DATA_HOME", &data)
         .env("XDG_RUNTIME_DIR", &rt)
-        .env("NFUA_SCALE_FACTOR", "2")
         .env("NFUA_SETTINGS_DRY_RUN", "1")
-        .env_remove("SESSION_MANAGER")
-        .env_remove("QT_SCREEN_SCALE_FACTORS")
-        .output()
-        .expect("run --mouse --shot");
+        .env_remove("SESSION_MANAGER");
+    let shot_out = shot_cmd.output().expect("run --mouse --shot");
     assert!(
         shot_out.status.success(),
         "mouseprops --shot failed: {}",
@@ -557,21 +552,19 @@ fn test_mouse_properties_independent_instance_and_tabs() {
     assert_eq!(shot_j["tab"], "pointers");
 
     // 2. Launch modern Settings on the Mouse page
-    let settings_child = Command::new(bin)
+    let mut settings_cmd = Command::new(bin);
+    nfua_common_rs::test_env::command_with_scale(&mut settings_cmd, "2")
         .args(["--page", "mouse"])
         .env("DISPLAY", &disp)
         .env("HOME", &tmp)
         .env("XDG_CONFIG_HOME", &cfg)
         .env("XDG_DATA_HOME", &data)
         .env("XDG_RUNTIME_DIR", &rt)
-        .env("NFUA_SCALE_FACTOR", "2")
         .env("NFUA_SETTINGS_DRY_RUN", "1")
         .env_remove("SESSION_MANAGER")
-        .env_remove("QT_SCREEN_SCALE_FACTORS")
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .expect("spawn modern nfua-settings");
+        .stderr(Stdio::null());
+    let settings_child = settings_cmd.spawn().expect("spawn modern nfua-settings");
     let mut settings_guard = ProcGuard {
         child: Some(settings_child),
         disp_n: None,
@@ -586,21 +579,19 @@ fn test_mouse_properties_independent_instance_and_tabs() {
     assert_eq!(st_mod["page"], "mouse");
 
     // 3. Launch classic Mouse Properties (`--mouse --tab pointers`) WHILE modern Settings is open!
-    let mp_child = Command::new(bin)
+    let mut mp_cmd = Command::new(bin);
+    nfua_common_rs::test_env::command_with_scale(&mut mp_cmd, "2")
         .args(["--mouse", "--tab", "pointers"])
         .env("DISPLAY", &disp)
         .env("HOME", &tmp)
         .env("XDG_CONFIG_HOME", &cfg)
         .env("XDG_DATA_HOME", &data)
         .env("XDG_RUNTIME_DIR", &rt)
-        .env("NFUA_SCALE_FACTOR", "2")
         .env("NFUA_SETTINGS_DRY_RUN", "1")
         .env_remove("SESSION_MANAGER")
-        .env_remove("QT_SCREEN_SCALE_FACTORS")
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .expect("spawn classic nfua-mouseprops");
+        .stderr(Stdio::null());
+    let mp_child = mp_cmd.spawn().expect("spawn classic nfua-mouseprops");
     let mut mp_guard = ProcGuard {
         child: Some(mp_child),
         disp_n: None,
@@ -620,17 +611,16 @@ fn test_mouse_properties_independent_instance_and_tabs() {
     assert_eq!(st_mp["tab"], "pointers");
 
     // 4. Second `--mouse --tab wheel` hands over to the running Mouse Properties window
-    let handover = Command::new(bin)
+    let mut handover_cmd = Command::new(bin);
+    nfua_common_rs::test_env::command_with_scale(&mut handover_cmd, "2")
         .args(["--mouse", "--tab", "wheel"])
         .env("DISPLAY", &disp)
         .env("HOME", &tmp)
         .env("XDG_CONFIG_HOME", &cfg)
         .env("XDG_DATA_HOME", &data)
         .env("XDG_RUNTIME_DIR", &rt)
-        .env("NFUA_SCALE_FACTOR", "2")
-        .env("NFUA_SETTINGS_DRY_RUN", "1")
-        .output()
-        .expect("handover --mouse --tab wheel");
+        .env("NFUA_SETTINGS_DRY_RUN", "1");
+    let handover = handover_cmd.output().expect("handover --mouse --tab wheel");
     assert!(handover.status.success());
     let st_mp2: Value = serde_json::from_str(&ask_sock(&mp_sock, "STATUS")).unwrap();
     assert_eq!(st_mp2["tab"], "wheel");

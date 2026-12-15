@@ -8,6 +8,7 @@ use nfua_common_rs::i18n;
 use nfua_common_rs::modern_ui::{
     draw_card, fill_rounded_rect, mix_rgb, stroke_rounded_rect, ModernTokens,
 };
+use nfua_common_rs::scrollbar::VScrollbar;
 use nfua_common_rs::shm_surface::ShmSurface;
 use nfua_common_rs::text::{FontRole, TextEngine};
 use nfua_common_rs::theme::{self, UiStyle};
@@ -268,8 +269,10 @@ pub enum HitTarget {
     PreviewClose,
     PreviewTab(DetailsTab),
     PreviewMsgBox,
+    PreviewMsgScrollbar,
     DetailsRadio(DetailsView),
     DetailsScrollArea,
+    DetailsScrollbar,
     DetailsSectionToggle(bool), // true = EventData, false = System
     ActionSection(String),
     ActionItem(String),
@@ -281,6 +284,8 @@ pub enum DragKind {
     SplitRight,
     SplitPreview,
     TableScroll { grab_off_y: i32 },
+    PreviewMsgScroll { grab_off_y: i32 },
+    DetailsScroll { grab_off_y: i32 },
     ColResize { col: usize, start_x: i32, orig_w: i32 },
 }
 
@@ -385,7 +390,9 @@ pub struct AppState {
     pub table_thumb_rect: Rect,
     pub tree_rect: Rect,
     pub preview_msg_rect: Rect,
+    pub msg_vscroll: Option<VScrollbar>,
     pub details_area_rect: Rect,
+    pub details_vscroll: Option<VScrollbar>,
     pub time_btn_rect: Rect,
     pub action_item_rects: HashMap<String, Rect>,
 }
@@ -464,7 +471,9 @@ impl AppState {
             table_thumb_rect: Rect::default(),
             tree_rect: Rect::default(),
             preview_msg_rect: Rect::default(),
+            msg_vscroll: None,
             details_area_rect: Rect::default(),
+            details_vscroll: None,
             time_btn_rect: Rect::default(),
             action_item_rects: HashMap::new(),
         };
@@ -1060,8 +1069,7 @@ fn draw_text_vcenter(
     if max_x <= x || s.is_empty() {
         return 0;
     }
-    let (asc, desc, _) = text.line_metrics(lpx, scale, role);
-    let baseline = rect_y + (rect_h + asc - desc) / 2;
+    let baseline = text.optical_baseline_y(rect_y, rect_h, lpx, scale, role);
     let elided = text.elide_right(s, max_x - x, lpx, scale, role);
     let bw = surf.width();
     let bh = surf.height();
@@ -1194,7 +1202,7 @@ fn draw_severity_badge(
     let px1 = spx(1, scale).max(1);
     let (dot_col, bg_col, bdr_col, fg_col) = pal.severity_colors(level);
     let lpx = UI_LPX * 0.80;
-    let pad_l = spx(7, scale);
+    let pad_l = spx(8, scale);
     let dot_r = 2.6 * scale;
     let dot_d = (dot_r * 2.0).round() as i32;
     let gap = spx(5, scale);
@@ -1250,6 +1258,8 @@ pub fn render_app(state: &mut AppState, surf: &mut ShmSurface, text: &mut TextEn
     state.hits.clear();
     state.menubar_rects.clear();
     state.action_item_rects.clear();
+    state.msg_vscroll = None;
+    state.details_vscroll = None;
 
     surf.clear(pal.chrome);
 
@@ -3106,24 +3116,45 @@ fn render_preview_general(
         }
         ly += line_h;
     }
-    // Subtle scroll indicator inside payload block when overflowing
+    // Interactive vertical scrollbar inside payload block when overflowing
     if max_scroll > 0 && msg_r.h > spx(28, sc) {
-        let sb_w = spx(4, sc).max(2);
-        let track_y = msg_r.y + spx(6, sc);
-        let track_h = (msg_r.h - spx(12, sc)).max(12);
-        let thumb_h = ((track_h as i64 * view_h as i64) / content_h.max(1) as i64)
-            .clamp(spx(14, sc) as i64, track_h as i64) as i32;
-        let thumb_y = track_y
-            + ((state.msg_scroll as i64 * (track_h - thumb_h) as i64) / max_scroll.max(1) as i64) as i32;
-        fill_rounded_rect(
-            surf,
-            msg_r.x + msg_r.w - sb_w - spx(4, sc),
-            thumb_y,
-            sb_w,
-            thumb_h,
-            pal.radius(999, sb_w, thumb_h, sc),
-            pal.handle,
-        );
+        let sb_w = spx(8, sc).max(6);
+        let track_x = msg_r.x + msg_r.w - sb_w - spx(4, sc);
+        let track_y = msg_r.y + spx(5, sc);
+        let track_h = (msg_r.h - spx(10, sc)).max(4);
+        let min_thumb = spx(18, sc).min(track_h).max(1);
+        let min_hit = (14.0 * sc).round() as i32;
+        if let Some(sb) = VScrollbar::compute(
+            track_x, track_y, sb_w, track_h, view_h, content_h, state.msg_scroll, min_thumb, min_hit,
+        ) {
+            let tw = (sb.track_w - spx(2, sc)).max(4);
+            let tx = sb.track_x + (sb.track_w - tw) / 2;
+            fill_rounded_rect(
+                surf,
+                tx,
+                sb.track_y,
+                tw,
+                sb.track_h,
+                pal.radius(999, tw, sb.track_h, sc),
+                pal.track,
+            );
+            let hov = state.hover == Some(HitTarget::PreviewMsgScrollbar)
+                || matches!(state.drag, Some(DragKind::PreviewMsgScroll { .. }));
+            fill_rounded_rect(
+                surf,
+                tx,
+                sb.thumb_y,
+                tw,
+                sb.thumb_h,
+                pal.radius(999, tw, sb.thumb_h, sc),
+                if hov { pal.handle_hover } else { pal.handle },
+            );
+            state.msg_vscroll = Some(sb);
+            state.hits.push((
+                Rect::new(sb.hit_x, sb.track_y, sb.hit_w, sb.track_h),
+                HitTarget::PreviewMsgScrollbar,
+            ));
+        }
     }
 
     // 2-Column Metadata Grid with clean center divider
@@ -3334,12 +3365,16 @@ fn render_preview_details(
 
     let pad = spx(8, sc);
     let line_h = spx(18, sc);
+    let view_h = (box_r.h - pad * 2).max(line_h);
+    let details_content_h: i32;
 
     match state.details_view {
         DetailsView::Text => {
             let raw = state.store.format_raw_fields(idx);
             let lines: Vec<&str> = raw.lines().collect();
-            let max_scroll = ((lines.len() as i32 * line_h) - (box_r.h - pad * 2)).max(0);
+            details_content_h = lines.len() as i32 * line_h;
+            let max_scroll = (details_content_h - view_h).max(0);
+            let sb_reserve = if max_scroll > 0 { spx(14, sc) } else { 0 };
             state.details_scroll = state.details_scroll.clamp(0, max_scroll);
             let mut ly = box_r.y + pad - state.details_scroll;
             for ln in lines {
@@ -3351,7 +3386,7 @@ fn render_preview_details(
                         box_r.x + pad,
                         ly,
                         line_h,
-                        box_r.x + box_r.w - pad,
+                        box_r.x + box_r.w - pad - sb_reserve,
                         MONO_LPX * 0.94,
                         sc,
                         FontRole::Mono,
@@ -3375,7 +3410,9 @@ fn render_preview_details(
             let total_rows = 2
                 + if state.details_expand_data { data_fields.len() } else { 0 }
                 + if state.details_expand_sys { sys_fields.len() } else { 0 };
-            let max_scroll = ((total_rows as i32 * line_h) - (box_r.h - pad * 2)).max(0);
+            details_content_h = total_rows as i32 * line_h;
+            let max_scroll = (details_content_h - view_h).max(0);
+            let sb_reserve = if max_scroll > 0 { spx(14, sc) } else { 0 };
             state.details_scroll = state.details_scroll.clamp(0, max_scroll);
             let mut ly = box_r.y + pad - state.details_scroll;
             let key_col_w = spx(232, sc);
@@ -3386,7 +3423,12 @@ fn render_preview_details(
             ];
             for (sec_name, is_data, is_exp, items) in sections {
                 if ly >= box_r.y + spx(3, sc) && ly + line_h <= box_r.y + box_r.h - spx(3, sc) {
-                    let sr = Rect::new(box_r.x + spx(4, sc), ly, box_r.w - spx(8, sc), line_h);
+                    let sr = Rect::new(
+                        box_r.x + spx(4, sc),
+                        ly,
+                        (box_r.w - spx(8, sc) - sb_reserve).max(0),
+                        line_h,
+                    );
                     let cx = (box_r.x + spx(14, sc)) as f32;
                     let cy = (ly + line_h / 2) as f32;
                     if is_exp {
@@ -3401,7 +3443,7 @@ fn render_preview_details(
                         box_r.x + spx(24, sc),
                         ly,
                         line_h,
-                        box_r.x + box_r.w - pad,
+                        box_r.x + box_r.w - pad - sb_reserve,
                         UI_LPX,
                         sc,
                         FontRole::UiBold,
@@ -3433,7 +3475,7 @@ fn render_preview_details(
                                 box_r.x + spx(34, sc) + key_col_w,
                                 ly,
                                 line_h,
-                                box_r.x + box_r.w - pad,
+                                box_r.x + box_r.w - pad - sb_reserve,
                                 MONO_LPX * 0.92,
                                 sc,
                                 FontRole::Mono,
@@ -3444,6 +3486,45 @@ fn render_preview_details(
                     }
                 }
             }
+        }
+    }
+    if details_content_h > view_h && box_r.h > spx(28, sc) {
+        let sb_w = spx(8, sc).max(6);
+        let track_x = box_r.x + box_r.w - sb_w - spx(4, sc);
+        let track_y = box_r.y + spx(5, sc);
+        let track_h = (box_r.h - spx(10, sc)).max(4);
+        let min_thumb = spx(18, sc).min(track_h).max(1);
+        let min_hit = (14.0 * sc).round() as i32;
+        if let Some(sb) = VScrollbar::compute(
+            track_x, track_y, sb_w, track_h, view_h, details_content_h, state.details_scroll, min_thumb, min_hit,
+        ) {
+            let tw = (sb.track_w - spx(2, sc)).max(4);
+            let tx = sb.track_x + (sb.track_w - tw) / 2;
+            fill_rounded_rect(
+                surf,
+                tx,
+                sb.track_y,
+                tw,
+                sb.track_h,
+                pal.radius(999, tw, sb.track_h, sc),
+                pal.track,
+            );
+            let hov = state.hover == Some(HitTarget::DetailsScrollbar)
+                || matches!(state.drag, Some(DragKind::DetailsScroll { .. }));
+            fill_rounded_rect(
+                surf,
+                tx,
+                sb.thumb_y,
+                tw,
+                sb.thumb_h,
+                pal.radius(999, tw, sb.thumb_h, sc),
+                if hov { pal.handle_hover } else { pal.handle },
+            );
+            state.details_vscroll = Some(sb);
+            state.hits.push((
+                Rect::new(sb.hit_x, sb.track_y, sb.hit_w, sb.track_h),
+                HitTarget::DetailsScrollbar,
+            ));
         }
     }
 }

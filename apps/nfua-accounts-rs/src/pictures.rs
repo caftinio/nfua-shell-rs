@@ -672,9 +672,8 @@ pub fn draw_circular_avatar(
         }
         let font_lpx = ((inner_sz as f32 / scale) * 0.36).clamp(9.5, 24.0);
         let tw = text.measure_width(&init, font_lpx, scale, FontRole::UiBold);
-        let (asc, desc, _) = text.line_metrics(font_lpx, scale, FontRole::UiBold);
         let tx = ix + (inner_sz - tw) / 2;
-        let baseline = iy + (inner_sz - (asc + desc)) / 2 + asc;
+        let baseline = text.optical_baseline_y(iy, inner_sz, font_lpx, scale, FontRole::UiBold);
         let bw = surf.width();
         let bh = surf.height();
         text.draw_line_bgra(

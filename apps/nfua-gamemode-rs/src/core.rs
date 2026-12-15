@@ -31,7 +31,7 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::x11_probe::WindowMap;
-use crate::{feedback, focus, jobs, mangolog, sys, tiers, topo, x11_probe};
+use crate::{feedback, focus, freezer, jobs, mangolog, sys, tiers, topo, x11_probe};
 
 pub const APP: &str = "nfua-gamemode";
 pub const ID: &str = "gamemode";
@@ -367,6 +367,7 @@ pub fn default_settings() -> Value {
         "focus_assist": true,
         "auto_focus_dnd": true,
         "auto_pause_wallpaper": true,
+        "cgroup_freeze": freezer::DEFAULT_ENABLED,
         "disable_compositor": true,
         "cpu_performance_governor": true,
         "process_nice": -10,
@@ -381,6 +382,8 @@ pub const AUTO_FOCUS_DND_HELP: &str =
     "Automatically toggle Action Center Focus Mode for active games and fullscreen creator apps";
 pub const AUTO_PAUSE_WALLPAPER_HELP: &str =
     "Pause animated desktop live wallpaper while Focus Mode is active";
+pub const CGROUP_FREEZE_HELP: &str =
+    "Freeze non-essential background user cgroups (cgroup v2) while a game is active";
 
 pub fn read_settings() -> Value {
     let raw_val: Value = fs::read_to_string(settings_path())
@@ -399,8 +402,15 @@ pub fn read_settings() -> Value {
                 out_obj.insert(k.clone(), v.clone());
             }
         }
-        // Optional user allowlist/blocklist preserved when configured
-        for extra in ["game_allowlist", "game_blocklist"] {
+        // Optional user allowlist/blocklist and custom cgroup freeze lists preserved when configured
+        for extra in [
+            "game_allowlist",
+            "game_blocklist",
+            "cgroup_freeze_allowlist",
+            "cgroup_freeze_denylist",
+            "custom_freeze_allowlist",
+            "custom_freeze_denylist",
+        ] {
             if let Some(v) = dm.get(extra) {
                 if v.is_array() {
                     out_obj.insert(extra.to_string(), v.clone());
@@ -473,6 +483,9 @@ pub fn get_setting(key: &str) -> Result<Value, String> {
         "auto_focus_dnd" | "auto_pause_wallpaper" => {
             Ok(s.get(key).cloned().unwrap_or(Value::Bool(true)))
         }
+        "cgroup_freeze" => {
+            Ok(s.get(key).cloned().unwrap_or(Value::Bool(freezer::DEFAULT_ENABLED)))
+        }
         _ => Err(format!("unknown setting {key}")),
     }
 }
@@ -501,6 +514,20 @@ pub fn set_setting(key: &str, value: &str) -> Result<String, String> {
                 obj.insert(key.to_string(), json!(b));
             }
             write_settings(&d);
+            Ok(i18n::tr("saved").into())
+        }
+        "cgroup_freeze" => {
+            let b = parse_bool_word(value)
+                .ok_or_else(|| format!("{key}: expected true or false"))?;
+            let _lk = sys::FileLock::lock_blocking(&lock_file_path());
+            let mut d = read_settings();
+            if let Some(obj) = d.as_object_mut() {
+                obj.insert(key.to_string(), json!(b));
+            }
+            write_settings(&d);
+            if !b {
+                let _ = freezer::thaw_default_ledger();
+            }
             Ok(i18n::tr("saved").into())
         }
         _ => Err(format!("unknown setting {key}")),
@@ -3294,6 +3321,9 @@ pub fn on(settings_opt: Option<&Value>, freeze_keys_opt: Option<&[String]>, forc
         }
         write_state(&st);
         write_sched_state(true, &sched_games);
+        if !cur_games.is_empty() && freezer::is_enabled_in(settings) {
+            let _ = freezer::freeze_for_active_games(&cur_games, settings);
+        }
 
         let win_details = x11_probe::window_details();
         let focus_target = focus::detect_focus_target(&procs, &win_details, settings, true, now)
@@ -3376,6 +3406,8 @@ fn off_locked(reason: &str) -> (Value, Option<Map<String, Value>>) {
 
     let mut n = restore_units(&mut st) + thaw(&mut st);
     n += thaw_stopped_apps(None, None, &tracked, &tracked_units, &extra_keys);
+    let cg_thaw = freezer::thaw_default_ledger();
+    n += cg_thaw.thawed_cgroups.len();
     let back = unsplit(&mut st);
     let nices_back = restore_nices(&mut st);
     clear_heavy();
@@ -3511,6 +3543,19 @@ pub fn tick(full_override: Option<bool>) -> Value {
             let cur = read_state();
             remind(&cur, &settings, Some(now), true);
         }
+        {
+            let _lk = sys::FileLock::lock_blocking(&lock_file_path());
+            let st_chk = read_state();
+            let settings_chk = read_settings();
+            if st_chk.get("on").and_then(Value::as_bool).unwrap_or(false)
+                && freezer::is_enabled_in(&settings_chk)
+            {
+                let _ = freezer::freeze_for_active_games_checked(&games, &settings_chk, || {
+                    read_state().get("on").and_then(Value::as_bool).unwrap_or(false)
+                        && freezer::is_enabled_in(&read_settings())
+                });
+            }
+        }
     } else if st.get("game_seen").and_then(Value::as_bool).unwrap_or(false)
         && settings
             .get("stop_with_game")
@@ -3523,6 +3568,10 @@ pub fn tick(full_override: Option<bool>) -> Value {
     } else {
         if !json_u32_vec(st.get("game_pids")).is_empty() {
             write_sched_state(true, &[]);
+        }
+        {
+            let _lk = sys::FileLock::lock_blocking(&lock_file_path());
+            let _ = freezer::thaw_default_ledger();
         }
         remind(&st, &settings, Some(now), false);
     }
@@ -3780,10 +3829,13 @@ pub fn status() -> Value {
         "auto_focus_app": if fstate.active && !fstate.app.is_empty() { Value::String(fstate.app) } else { Value::Null },
         "auto_focus_dnd": policy.auto_focus_dnd,
         "auto_pause_wallpaper": policy.auto_pause_wallpaper,
+        "cgroup_freeze": freezer::is_enabled_in(&settings),
+        "cgroup_freezer": freezer::status_json(&settings),
         "settings": {
             "cpu_mode": cpu_mode,
             "auto_focus_dnd": policy.auto_focus_dnd,
             "auto_pause_wallpaper": policy.auto_pause_wallpaper,
+            "cgroup_freeze": freezer::is_enabled_in(&settings),
         },
         "saved_masks": saved_masks,
         "may_act": may_act(),

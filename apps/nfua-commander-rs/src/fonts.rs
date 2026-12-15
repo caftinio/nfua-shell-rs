@@ -763,6 +763,31 @@ impl CommanderFontEngine {
         self.face_metrics(primary, phys_px)
     }
 
+    /// Compute the baseline Y in physical pixels that optically centers the rendered lowercase `'x'`
+    /// glyph ink box inside `[top, top + height)`.
+    pub fn optical_baseline_y(
+        &mut self,
+        top: i32,
+        height: i32,
+        logical_px: f32,
+        scale: f32,
+        role: FontRole,
+    ) -> i32 {
+        let phys_px = (logical_px * scale.max(0.5)).round().max(1.0) as u32;
+        for ch in ['x', 'e', 'H'] {
+            let (face_idx, gid) = self.resolve_glyph(role, ch);
+            if gid != 0 {
+                let rg = self.rasterize_cached(face_idx, gid, phys_px);
+                if rg.height > 0 {
+                    return top + (height - rg.height as i32) / 2 + rg.top;
+                }
+            }
+        }
+        let primary = self.role_face_idx(role);
+        let (asc, _, lh) = self.face_metrics(primary, phys_px);
+        top + (height - lh) / 2 + asc
+    }
+
     /// Return hinted physical pixel width of `text`.
     pub fn measure_width(&mut self, text: &str, logical_px: f32, scale: f32, role: FontRole) -> i32 {
         self.layout_line(text, logical_px, scale, role).width_phys

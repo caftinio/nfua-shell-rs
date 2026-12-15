@@ -382,11 +382,12 @@ pub fn show_properties_dialog(
             let fg = if sel { pal.accent_text } else { pal.text_dim };
             let lbl = tab.label();
             let lbl_w = text.measure_width(lbl, 11.5, scale, role);
+            let tab_base = text.optical_baseline_y(r.y, r.h, 11.5, scale, role);
             draw_ellipsized(
                 surf,
                 text,
                 r.x + ((r.w - lbl_w) / 2).max(px(4, scale)),
-                r.y + (r.h + px(8, scale)) / 2,
+                tab_base,
                 (r.w - px(8, scale)).max(8),
                 lbl,
                 11.5,
@@ -446,11 +447,12 @@ pub fn show_properties_dialog(
         );
         let title_x = ix + tile_sz + px(12, scale);
         let title_w = (pill_x - px(8, scale) - title_x).max(px(40, scale));
+        let dev_base = text.optical_baseline_y(iy, tile_sz, 13.0, scale, FontRole::UiBold);
         draw_ellipsized(
             surf,
             text,
             title_x,
-            iy + (tile_sz + px(8, scale)) / 2,
+            dev_base,
             title_w,
             &dev.name,
             13.0,
@@ -1691,7 +1693,7 @@ fn draw_btn(
     let lpx = 11.5f32;
     let tw = text.measure_width(label, lpx, scale, role);
     let tx = r.x + ((r.w - tw) / 2).max(px(6, scale));
-    let ty = r.y + (r.h + px(8, scale)) / 2;
+    let ty = text.optical_baseline_y(r.y, r.h, lpx, scale, role);
     draw_ellipsized(surf, text, tx, ty, (r.w - px(10, scale)).max(8), label, lpx, scale, role, fg);
 }
 

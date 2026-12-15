@@ -1,5 +1,5 @@
 //! Step 3: optional components through NFUA Store (`nfua-install`), photo import (`nfua-import`),
-//! flagship Pure-Rust app launchers, and speech/dictation hotkey binding.
+//! built-in app launchers, and speech/dictation hotkey binding.
 //!
 //! Mirrors `nfua_welcome/extras.py`.
 
@@ -11,7 +11,6 @@ use std::path::Path;
 
 pub const SELECT_FLAG: &str = "--select";
 pub const SPEECH_CHANNEL: &str = "xfce4-keyboard-shortcuts";
-pub const IMPORT_APP: &str = "nfua-import";
 
 const SPEECH_SCAN_PREFIXES: &[&str] = &[
     "/commands/custom/",
@@ -219,25 +218,7 @@ pub fn launch(ids: &[String]) -> Result<Value, Refused> {
     }
 }
 
-pub fn import_available() -> bool {
-    safety::app_command(IMPORT_APP).is_some()
-}
-
-pub fn open_import() -> Value {
-    if let Err(e) = safety::require() {
-        return json!({ "ok": false, "argv": Value::Null, "error": e.0 });
-    }
-    let Some(cmd) = safety::app_command(IMPORT_APP) else {
-        return json!({ "ok": false, "argv": Value::Null, "error": "Import photos and videos is not installed." });
-    };
-    let argv = vec![cmd.to_string_lossy().into_owned()];
-    match safety::spawn_detached(&argv) {
-        Ok(()) => json!({ "ok": true, "argv": argv }),
-        Err(e) => json!({ "ok": false, "argv": argv, "error": e }),
-    }
-}
-
-/// Safely launch a flagship Pure-Rust NFUA OS binary (gated & stand-in checked).
+/// Safely launch a built-in NFUA OS binary (gated & stand-in checked).
 pub fn open_tool(bin: &str, fallback_bin: Option<&str>, args: &[&str], label: &str) -> Value {
     if let Err(e) = safety::require() {
         return json!({ "ok": false, "argv": Value::Null, "error": e.0 });

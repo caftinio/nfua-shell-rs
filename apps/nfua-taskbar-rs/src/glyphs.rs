@@ -328,8 +328,7 @@ pub fn draw_text_centered_v(
 ) {
     if let Some(ref mut e) = eng {
         let elided = e.elide_right(text, (max_x - x).max(12), logical_px, scale, role);
-        let (asc, _d, lh) = e.line_metrics(logical_px, scale, role);
-        let baseline = by + (bh - lh) / 2 + asc;
+        let baseline = e.optical_baseline_y(by, bh, logical_px, scale, role);
         surf.draw_text(e, x, baseline, max_x, &elided, logical_px, scale, role, color);
     }
 }
@@ -351,9 +350,8 @@ pub fn draw_text_centered_hv(
     if let Some(ref mut e) = eng {
         let elided = e.elide_right(text, (bw - 2).max(10), logical_px, scale, role);
         let tw = e.measure_width(&elided, logical_px, scale, role);
-        let (asc, _d, lh) = e.line_metrics(logical_px, scale, role);
         let tx = bx + (bw - tw) / 2;
-        let baseline = by + (bh - lh) / 2 + asc;
+        let baseline = e.optical_baseline_y(by, bh, logical_px, scale, role);
         surf.draw_text(
             e,
             tx,

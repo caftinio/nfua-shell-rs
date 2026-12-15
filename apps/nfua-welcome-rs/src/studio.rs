@@ -123,11 +123,21 @@ pub const LIVE_WALLPAPERS: &[LiveWallpaperSpec] = &[
 ];
 
 /// Flagship preset IDs highlighted in Welcome's 1-click quick setup.
+#[cfg(test)]
 pub const FLAGSHIP_THEME_IDS: [&str; 6] = [
     "nfua-obsidian",
     "midnight-neon",
     "warm-cream",
     "sakura-pastel",
+    "esports-stealth",
+    "classic-sharp",
+];
+
+/// Five signature themes shown as a single calm row on Step 2 (Look & Style).
+pub const SIGNATURE_THEME_IDS: [&str; 5] = [
+    "nfua-obsidian",
+    "midnight-neon",
+    "warm-cream",
     "esports-stealth",
     "classic-sharp",
 ];
@@ -410,8 +420,17 @@ pub fn curated_themes() -> &'static [ThemePreset] {
 }
 
 /// Curated flagship presets highlighted on Welcome's first step.
+#[cfg(test)]
 pub fn flagship_themes() -> Vec<&'static ThemePreset> {
     FLAGSHIP_THEME_IDS
+        .iter()
+        .filter_map(|id| themes_gallery::find_theme(id))
+        .collect()
+}
+
+/// Five signature theme presets shown on Step 2 (Look & Style).
+pub fn signature_themes() -> Vec<&'static ThemePreset> {
+    SIGNATURE_THEME_IDS
         .iter()
         .filter_map(|id| themes_gallery::find_theme(id))
         .collect()
@@ -749,11 +768,9 @@ pub fn wallpaper_dirs() -> Vec<PathBuf> {
             }
         }
     }
-    if let Ok(xdg_data) = std::env::var("XDG_DATA_HOME") {
-        let cand = PathBuf::from(xdg_data).join("backgrounds/nfua");
-        if cand.is_dir() {
-            dirs.push(cand);
-        }
+    let xdg_data_dir = paths::xdg_base(XdgKind::Data).join("backgrounds/nfua");
+    if xdg_data_dir.is_dir() {
+        dirs.push(xdg_data_dir);
     }
     dirs.into_iter().filter(|d| d.is_dir()).collect()
 }

@@ -6,8 +6,9 @@ use crate::icons;
 use crate::registry::{self, KeyPath, Registry};
 use nfua_common_rs::config;
 use nfua_common_rs::modern_ui::{self, mix_rgb, ModernPaletteId, ModernTokens};
-use nfua_common_rs::scrollbar::clamp_len;
+use nfua_common_rs::scrollbar::VScrollbar;
 use nfua_common_rs::shm_surface::ShmSurface;
+use nfua_common_rs::table_cols::col_visible;
 use nfua_common_rs::text::{FontRole, TextEngine};
 use nfua_common_rs::theme::{self, ThemeMode, ThemeSnapshot, UiStyle};
 use serde_json::Value;
@@ -595,8 +596,7 @@ pub fn draw_text_input_with_radius(
 
     let fg = if readonly { pal.text_dim } else { pal.field_text };
     let font_px = 12.0;
-    let (asc, _desc, lh) = text_eng.line_metrics(font_px, scale, FontRole::UiRegular);
-    let baseline = y + (h - lh) / 2 + asc;
+    let baseline = text_eng.optical_baseline_y(y, h, font_px, scale, FontRole::UiRegular);
     let inner_w = (w - pad_x * 2).max(1);
     let clip_r = x + w - pad_x;
 
@@ -1027,7 +1027,29 @@ pub struct MainLayout {
     pub status_rect: Option<(i32, i32, i32, i32)>,
 }
 
-pub type ScrollbarRects = ((i32, i32, i32, i32), (i32, i32, i32, i32));
+impl MainLayout {
+    /// Clamped column widths `[Name, Type, Data]` fitting strictly inside the value table
+    /// width (excluding any active vertical scrollbar) so cells/pills never bleed on narrow panes.
+    pub fn table_col_widths(&self, has_vscroll: bool) -> (i32, i32, i32) {
+        let s = |v: i32| ((v as f32) * self.scale).round() as i32;
+        let px1 = self.scale.round().max(1.0) as i32;
+        let avail = (self.vals_rect.2 - px1 * 2 - if has_vscroll { self.scroll_w } else { 0 }).max(0);
+        let c0_min = s(60);
+        let c1_min = s(50);
+        let c2_min = s(60);
+        if avail < c0_min + c2_min {
+            return (avail, 0, 0);
+        }
+        if avail < c0_min + c1_min + c2_min {
+            let c0 = self.col0_w.clamp(c0_min, avail - c2_min);
+            return (c0, 0, avail - c0);
+        }
+        let c0 = self.col0_w.clamp(c0_min, avail - c1_min - c2_min);
+        let c1 = self.col1_w.clamp(c1_min, avail - c0 - c2_min);
+        let c2 = (avail - c0 - c1).max(0);
+        (c0, c1, c2)
+    }
+}
 
 impl MainLayout {
     pub fn compute(
@@ -1155,14 +1177,14 @@ impl MainLayout {
         (self.vals_rect.3 - self.vals_header_h - px1 * 2).max(1)
     }
 
-    /// Return `(track_rect, thumb_rect)` for a vertical scrollbar if needed.
+    /// Return interactive [`VScrollbar`] geometry for a vertical scrollbar if needed.
     pub fn scrollbar_rects(
         &self,
         pane_rect: (i32, i32, i32, i32),
         top_offset: i32,
         content_h: i32,
         scroll_y: i32,
-    ) -> Option<ScrollbarRects> {
+    ) -> Option<VScrollbar> {
         let px1 = self.scale.round().max(1.0) as i32;
         let vh = pane_rect.3 - top_offset - px1 * 2;
         if content_h <= vh || vh <= 8 {
@@ -1170,14 +1192,18 @@ impl MainLayout {
         }
         let tx = pane_rect.0 + pane_rect.2 - px1 - self.scroll_w;
         let ty = pane_rect.1 + px1 + top_offset;
-        let track = (tx, ty, self.scroll_w, vh);
-        let min_thumb = ((24.0 * self.scale).round() as i32).min(vh);
-        let thumb_h = clamp_len((vh as f64 * vh as f64 / content_h as f64).round() as i32, min_thumb, vh);
-        let max_scroll = (content_h - vh).max(1);
-        let ratio = (scroll_y.clamp(0, max_scroll) as f64) / (max_scroll as f64);
-        let thumb_y = ty + ((vh - thumb_h) as f64 * ratio).round() as i32;
-        let thumb = (tx, thumb_y, self.scroll_w, thumb_h);
-        Some((track, thumb))
+        let min_hit_w = ((16.0 * self.scale).round() as i32).max(self.scroll_w);
+        VScrollbar::compute(
+            tx,
+            ty,
+            self.scroll_w,
+            vh,
+            vh,
+            content_h,
+            scroll_y,
+            VScrollbar::min_thumb_px(self.scroll_w, vh),
+            min_hit_w,
+        )
     }
 }
 
@@ -1277,9 +1303,8 @@ fn draw_badge_pill(
     let avail = (w - pad_x * 2).max(1);
     let el = text.elide_right(label, avail, 10.5, scale, FontRole::UiBold);
     let tw = text.measure_width(&el, 10.5, scale, FontRole::UiBold);
-    let (asc, desc, _) = text.line_metrics(10.5, scale, FontRole::UiBold);
     let tx = x + (w - tw) / 2;
-    let ty = y + (h + asc - desc) / 2;
+    let ty = text.optical_baseline_y(y, h, 10.5, scale, FontRole::UiBold);
     surf.draw_text(
         text,
         tx.max(x + pad_x),
@@ -1304,7 +1329,6 @@ pub fn render_main_window(
     let scale = layout.scale;
     let px1 = scale.round().max(1.0) as i32;
     let s = |v: i32| ((v as f32) * scale).round() as i32;
-    let (asc, _desc, lh) = text.line_metrics(12.0, scale, FontRole::UiRegular);
 
     // 1. Canvas Background
     surf.clear(pal.window);
@@ -1328,7 +1352,7 @@ pub fn render_main_window(
         let label = crate::i18n::tr(label);
         let tw = text.measure_width(label, 12.0, scale, FontRole::UiRegular);
         let tx = rect.0 + (rect.2 - tw) / 2;
-        let ty = rect.1 + (rect.3 - lh) / 2 + asc;
+        let ty = text.optical_baseline_y(rect.1, rect.3, 12.0, scale, FontRole::UiRegular);
         let fg = if state.active_menu == Some(idx) {
             pal.accent
         } else {
@@ -1393,7 +1417,7 @@ pub fn render_main_window(
             let avail = (text_right - (ax + pad_l)).max(1);
             let addr_disp = crate::i18n::address_display_text(&state.address_input.text);
             let elided = text.elide_right(&addr_disp, avail, 12.0, scale, FontRole::UiRegular);
-            let ty = ay + (ah - lh) / 2 + asc;
+            let ty = text.optical_baseline_y(ay, ah, 12.0, scale, FontRole::UiRegular);
             if let Some((prefix, tail)) = elided.rsplit_once('\\') {
                 let prefix_with_sep = format!("{prefix}\\");
                 let pw = text.measure_width(&prefix_with_sep, 12.0, scale, FontRole::UiRegular);
@@ -1549,27 +1573,29 @@ pub fn render_main_window(
                 } else {
                     row.label.as_str()
                 };
-                let elided = text.elide_right(row_lbl, avail_w, 12.0, scale, FontRole::UiRegular);
-                let text_y = ry + (layout.row_h - lh) / 2 + asc;
                 let role = if is_sel && state.focus == PaneFocus::Tree {
                     FontRole::UiBold
                 } else {
                     FontRole::UiRegular
                 };
+                let elided = text.elide_right(row_lbl, avail_w, 12.0, scale, role);
+                let text_y = text.optical_baseline_y(ry, layout.row_h, 12.0, scale, role);
                 surf.draw_text(text, label_x, text_y, tx + px1 + usable_w - s(4), &elided, 12.0, scale, role, fg);
             }
         }
 
-        if let Some((track, thumb)) = tree_sb {
-            let tx_sb = track.0 - s(2);
-            let sb_r = pal.rad(4, thumb.2 - s(4), thumb.3, scale);
-            surf.fill_rect(tx_sb, track.1, track.2, track.3, pal.scroll_bg);
+        if let Some(sb) = tree_sb {
+            let tx_sb = sb.track_x - s(2);
+            let vis_w = (sb.track_w - s(4)).max(3);
+            let vis_h = (sb.thumb_h - s(4)).max(6);
+            let sb_r = pal.rad(4, vis_w, sb.thumb_h, scale);
+            surf.fill_rect(tx_sb, sb.track_y, sb.track_w, sb.track_h, pal.scroll_bg);
             modern_ui::fill_rounded_rect(
                 surf,
                 tx_sb + s(2),
-                thumb.1 + s(2),
-                (thumb.2 - s(4)).max(3),
-                (thumb.3 - s(4)).max(6),
+                sb.thumb_y + s(2),
+                vis_w,
+                vis_h,
                 sb_r,
                 pal.scroll_thumb,
             );
@@ -1585,33 +1611,40 @@ pub fn render_main_window(
         // Header row (`card2` band)
         let hy = vy + px1;
         let hh = layout.vals_header_h;
-        let c0_x = vx + px1;
-        let c1_x = c0_x + layout.col0_w;
-        let c2_x = c1_x + layout.col1_w;
-        let right_edge = vx + vw - px1;
-
-        surf.fill_rect(c0_x, hy, (vw - px1 * 2).max(1), hh, pal.table_header);
-        let hdr_text_y = hy + (hh - lh) / 2 + asc;
-        let h_name = text.elide_right(crate::i18n::tr("Name"), (c1_x - c0_x - s(14)).max(1), 11.5, scale, FontRole::UiBold);
-        let h_type = text.elide_right(crate::i18n::tr("Type"), (c2_x - c1_x - s(12)).max(1), 11.5, scale, FontRole::UiBold);
-        let h_data = text.elide_right(crate::i18n::tr("Data"), (right_edge - c2_x - s(12)).max(1), 11.5, scale, FontRole::UiBold);
-        surf.draw_text(text, c0_x + s(10), hdr_text_y, c1_x - s(4), &h_name, 11.5, scale, FontRole::UiBold, pal.text_dim);
-        surf.draw_text(text, c1_x + s(8), hdr_text_y, c2_x - s(4), &h_type, 11.5, scale, FontRole::UiBold, pal.text_dim);
-        surf.draw_text(text, c2_x + s(8), hdr_text_y, right_edge - s(4), &h_data, 11.5, scale, FontRole::UiBold, pal.text_dim);
-
-        // Subtle column dividers and bottom header hairline
-        surf.fill_rect(c1_x - px1, hy + s(5), px1, (hh - s(10)).max(2), pal.header_line);
-        surf.fill_rect(c2_x - px1, hy + s(5), px1, (hh - s(10)).max(2), pal.header_line);
-        surf.fill_rect(c0_x, hy + hh - px1, (vw - px1 * 2).max(1), px1, pal.line);
-
-        // Value rows
         let vals_sb = layout.scrollbar_rects(
             layout.vals_rect,
             hh,
             layout.vals_content_h(state.value_rows.len()),
             state.vals_scroll_y,
         );
+        let right_edge = vx + vw - px1;
         let row_right = right_edge - if vals_sb.is_some() { layout.scroll_w } else { 0 };
+        let (c0_w, c1_w, c2_w) = layout.table_col_widths(vals_sb.is_some());
+        let c0_x = vx + px1;
+        let c1_x = c0_x + c0_w;
+        let c2_x = c1_x + c1_w;
+
+        surf.fill_rect(c0_x, hy, (vw - px1 * 2).max(1), hh, pal.table_header);
+        let hdr_text_y = text.optical_baseline_y(hy, hh, 11.5, scale, FontRole::UiBold);
+        if c0_w > s(14) {
+            let h_name = text.elide_right(crate::i18n::tr("Name"), (c1_x - c0_x - s(14)).max(1), 11.5, scale, FontRole::UiBold);
+            surf.draw_text(text, c0_x + s(10), hdr_text_y, c1_x - s(4), &h_name, 11.5, scale, FontRole::UiBold, pal.text_dim);
+        }
+        if col_visible(c1_w) && c1_w > s(12) {
+            let h_type = text.elide_right(crate::i18n::tr("Type"), (c2_x - c1_x - s(12)).max(1), 11.5, scale, FontRole::UiBold);
+            surf.draw_text(text, c1_x + s(8), hdr_text_y, c2_x - s(4), &h_type, 11.5, scale, FontRole::UiBold, pal.text_dim);
+            surf.fill_rect(c1_x - px1, hy + s(5), px1, (hh - s(10)).max(2), pal.header_line);
+        }
+        if col_visible(c2_w) && c2_w > s(12) {
+            let h_data = text.elide_right(crate::i18n::tr("Data"), (row_right - c2_x - s(12)).max(1), 11.5, scale, FontRole::UiBold);
+            surf.draw_text(text, c2_x + s(8), hdr_text_y, row_right - s(4), &h_data, 11.5, scale, FontRole::UiBold, pal.text_dim);
+            surf.fill_rect(c2_x - px1, hy + s(5), px1, (hh - s(10)).max(2), pal.header_line);
+        } else if col_visible(c1_w) {
+            surf.fill_rect(c1_x - px1, hy + s(5), px1, (hh - s(10)).max(2), pal.header_line);
+        }
+        surf.fill_rect(c0_x, hy + hh - px1, (vw - px1 * 2).max(1), px1, pal.line);
+
+        // Value rows
         let clip_top = hy + hh;
         let clip_bot = vy + vh - px1;
 
@@ -1683,9 +1716,9 @@ pub fn render_main_window(
                     row.is_numeric,
                 );
 
-                let text_y = ry + (layout.row_h - lh) / 2 + asc;
+                let text_y = text.optical_baseline_y(ry, layout.row_h, 12.0, scale, FontRole::UiRegular);
                 let name_x = icon_x + layout.icon_sz + s(6);
-                let name_w = (c1_x - name_x - s(6)).max(1);
+                let name_w = (c1_x - name_x - s(6)).max(0);
 
                 let mut drew_inline = false;
                 if let Some(InlineRename::Value {
@@ -1694,7 +1727,7 @@ pub fn render_main_window(
                     ..
                 }) = state.inline_rename
                 {
-                    if row_idx == idx {
+                    if row_idx == idx && name_w > s(12) {
                         draw_text_input(
                             surf,
                             text,
@@ -1709,7 +1742,7 @@ pub fn render_main_window(
                         drew_inline = true;
                     }
                 }
-                if !drew_inline {
+                if !drew_inline && name_w > 0 {
                     let disp_name = if row.name.is_none() {
                         crate::i18n::tr("(Default)")
                     } else {
@@ -1722,68 +1755,74 @@ pub fn render_main_window(
                     } else {
                         fg
                     };
-                    surf.draw_text(text, name_x, text_y, c1_x - s(4), &el_name, 12.0, scale, FontRole::UiRegular, name_fg);
+                    surf.draw_text(text, name_x, text_y, (c1_x - s(4)).max(name_x), &el_name, 12.0, scale, FontRole::UiRegular, name_fg);
                 }
 
                 // Type badge pill (`REG_SZ`, `REG_DWORD`, `BOOL`, etc.)
-                let col1_avail = (c2_x - c1_x - s(10)).max(1);
-                let badge_tw = text.measure_width(&row.reg_type, 10.5, scale, FontRole::UiBold);
-                let badge_w = (badge_tw + s(14)).min(col1_avail).max(s(22));
-                let badge_h = (layout.row_h - s(6)).max(s(14));
-                let badge_x = c1_x + s(6);
-                let badge_y = ry + (layout.row_h - badge_h) / 2;
-                let (b_bg, b_fg, b_bdr) = pal.type_badge_colors(&row.reg_type);
-                draw_badge_pill(
-                    surf,
-                    text,
-                    badge_x,
-                    badge_y,
-                    badge_w,
-                    badge_h,
-                    &row.reg_type,
-                    b_bg,
-                    b_fg,
-                    b_bdr,
-                    scale,
-                    pal,
-                );
+                if col_visible(c1_w) && c1_w > s(16) {
+                    let col1_avail = (c2_x - c1_x - s(10)).max(1);
+                    let badge_tw = text.measure_width(&row.reg_type, 10.5, scale, FontRole::UiBold);
+                    let badge_w = (badge_tw + s(14)).min(col1_avail);
+                    let badge_h = (layout.row_h - s(6)).max(s(14));
+                    let badge_x = c1_x + s(6);
+                    let badge_y = ry + (layout.row_h - badge_h) / 2;
+                    let (b_bg, b_fg, b_bdr) = pal.type_badge_colors(&row.reg_type);
+                    draw_badge_pill(
+                        surf,
+                        text,
+                        badge_x,
+                        badge_y,
+                        badge_w,
+                        badge_h,
+                        &row.reg_type,
+                        b_bg,
+                        b_fg,
+                        b_bdr,
+                        scale,
+                        pal,
+                    );
+                }
 
-                let data_w = (row_right - c2_x - s(14)).max(1);
-                let disp_data = if row.name.is_none() && row.data_text == "(value not set)" {
-                    crate::i18n::tr("(value not set)")
-                } else {
-                    row.data_text.as_str()
-                };
-                let el_data = text.elide_right(disp_data, data_w, 12.0, scale, FontRole::UiRegular);
-                let data_fg = if row.name.is_none() && !is_sel {
-                    pal.text_dim
-                } else {
-                    fg
-                };
-                surf.draw_text(
-                    text,
-                    c2_x + s(8),
-                    text_y,
-                    row_right - s(6),
-                    &el_data,
-                    12.0,
-                    scale,
-                    FontRole::UiRegular,
-                    data_fg,
-                );
+                if col_visible(c2_w) && c2_w > s(16) {
+                    let data_w = (row_right - c2_x - s(14)).max(1);
+                    let disp_data = if row.name.is_none() && row.data_text == "(value not set)" {
+                        crate::i18n::tr("(value not set)")
+                    } else {
+                        row.data_text.as_str()
+                    };
+                    let el_data = text.elide_right(disp_data, data_w, 12.0, scale, FontRole::UiRegular);
+                    let data_fg = if row.name.is_none() && !is_sel {
+                        pal.text_dim
+                    } else {
+                        fg
+                    };
+                    surf.draw_text(
+                        text,
+                        c2_x + s(8),
+                        text_y,
+                        (row_right - s(6)).max(c2_x + s(8)),
+                        &el_data,
+                        12.0,
+                        scale,
+                        FontRole::UiRegular,
+                        data_fg,
+                    );
+                }
             }
         }
 
-        if let Some((track, thumb)) = vals_sb {
-            let tx_sb = track.0 - s(2);
-            let sb_r = pal.rad(4, thumb.2 - s(4), thumb.3, scale);
-            surf.fill_rect(tx_sb, track.1, track.2, track.3, pal.scroll_bg);
+        if let Some(sb) = vals_sb {
+            let tx_sb = sb.track_x - s(2);
+            let vis_w = (sb.track_w - s(4)).max(3);
+            let vis_h = (sb.thumb_h - s(4)).max(6);
+            let sb_r = pal.rad(4, vis_w, sb.thumb_h, scale);
+            surf.fill_rect(tx_sb, sb.track_y, sb.track_w, sb.track_h, pal.scroll_bg);
             modern_ui::fill_rounded_rect(
                 surf,
                 tx_sb + s(2),
-                thumb.1 + s(2),
-                (thumb.2 - s(4)).max(3),
-                (thumb.3 - s(4)).max(6),
+                sb.thumb_y + s(2),
+                vis_w,
+                vis_h,
                 sb_r,
                 pal.scroll_thumb,
             );
@@ -1798,8 +1837,7 @@ pub fn render_main_window(
         let pad = s(10);
         let status_disp = crate::i18n::status_display(&state.status_text);
         let elided = text.elide_right(&status_disp, (sw - pad * 2).max(1), 11.5, scale, FontRole::UiRegular);
-        let (asc_s, _, lh_s) = text.line_metrics(11.5, scale, FontRole::UiRegular);
-        let ty = sy + (sh - lh_s) / 2 + asc_s;
+        let ty = text.optical_baseline_y(sy, sh, 11.5, scale, FontRole::UiRegular);
         surf.draw_text(text, sx + pad, ty, sx + sw - pad, &elided, 11.5, scale, FontRole::UiRegular, pal.text_dim);
     }
 }
@@ -2011,5 +2049,48 @@ mod qa_tests {
         assert_eq!(menubar_mnemonic('F' as u32), Some(0));
         assert_eq!(MENUBAR_ITEMS[3], "Favorites");
         assert_eq!(menubar_mnemonic(0xffc0), None); // F3 is not a letter
+    }
+
+    #[test]
+    fn vscrollbar_drag_track_clamp_and_narrow_cols() {
+        let Some(mut text) = TextEngine::new(None) else { return };
+        let (mut reg, _sb) = long_registry();
+        let mut ui = UiState::new();
+        ui.select_key(&mut reg, parse_path("HKCU\\Software\\NFUA\\chan59\\deep"), None);
+
+        let lay = MainLayout::compute(900, 420, 1.0, &ui, &mut text);
+        let sb = lay
+            .scrollbar_rects(
+                lay.vals_rect,
+                lay.vals_header_h,
+                lay.vals_content_h(ui.value_rows.len()),
+                ui.vals_scroll_y,
+            )
+            .expect("vals scrollbar");
+        assert!(sb.thumb_h >= VScrollbar::min_thumb_px(sb.track_w, sb.track_h));
+        assert!(sb.hit_w >= 16);
+
+        let (grab, jumped) = sb.on_press(sb.track_x + 1, sb.thumb_y + 2).expect("thumb press");
+        assert!(jumped.is_none());
+        let scrolled = sb.drag_scroll(sb.thumb_y + 80, grab);
+        assert!(scrolled > 0 && scrolled <= sb.max_scroll);
+
+        // Resize grow to fit all rows clears scroll offset via clamp_to_optional
+        ui.vals_scroll_y = scrolled;
+        let tall = MainLayout::compute(900, 4000, 1.0, &ui, &mut text);
+        let no_sb = tall.scrollbar_rects(
+            tall.vals_rect,
+            tall.vals_header_h,
+            tall.vals_content_h(ui.value_rows.len()),
+            ui.vals_scroll_y,
+        );
+        assert!(no_sb.is_none());
+        VScrollbar::clamp_to_optional(&mut ui.vals_scroll_y, no_sb.as_ref());
+        assert_eq!(ui.vals_scroll_y, 0);
+
+        // Narrow pane clamping never overflows vals_rect
+        let narrow = MainLayout::compute(260, 420, 1.0, &ui, &mut text);
+        let (c0, c1, c2) = narrow.table_col_widths(true);
+        assert!(c0 + c1 + c2 <= narrow.vals_rect.2);
     }
 }

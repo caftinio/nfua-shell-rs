@@ -181,7 +181,14 @@ struct AppState {
 }
 
 impl AppState {
+    fn should_isolate_probes() -> bool {
+        cfg!(test)
+            || nfua_common_rs::paths::in_test()
+            || std::env::var_os("NFUA_SYSPROP_ISOLATED").is_some()
+    }
+
     fn load(initial_tab: usize) -> Self {
+        let isolated = Self::should_isolate_probes();
         let cfg = config::read(&settings_path());
         let theme_setting = cfg
             .get("theme")
@@ -192,26 +199,36 @@ impl AppState {
             .get("import_all")
             .and_then(Value::as_bool)
             .unwrap_or(true);
-        let gate = sysbus::gate();
-        let helper_installed = HelperClient.installed();
-        let info = sysinfo::computer();
-        let (pretty0, pretty_err) = sysinfo::pretty();
+        let gate = if isolated { Some("isolated".to_string()) } else { sysbus::gate() };
+        let helper_installed = if isolated { false } else { HelperClient.installed() };
+        let info = if isolated {
+            ComputerInfo::default()
+        } else {
+            sysinfo::computer()
+        };
+        let (pretty0, pretty_err) = if isolated {
+            (String::new(), None)
+        } else {
+            sysinfo::pretty()
+        };
         let mut desc_in = TextInputState::new(&pretty0, 64);
         desc_in.enabled = gate.is_none() && pretty_err.is_none();
 
-        let restore_st = sysinfo::restore_status();
+        let restore_st = if isolated { None } else { sysinfo::restore_status() };
         let mut prot_rows = Vec::new();
         if let Some(ref rst) = restore_st {
             prot_rows.push(ProtRow::Restore(rst.clone()));
         }
-        for b in sysinfo::backup_rows() {
-            prot_rows.push(ProtRow::Backup(Box::new(b)));
+        if !isolated {
+            for b in sysinfo::backup_rows() {
+                prot_rows.push(ProtRow::Backup(Box::new(b)));
+            }
         }
         let prot_tbl = TableState {
             selected: if prot_rows.is_empty() { None } else { Some(0) },
             ..TableState::default()
         };
-        let remote_st = sysinfo::remote();
+        let remote_st = if isolated { RemoteState::default() } else { sysinfo::remote() };
         let ssh_connect = ssh_connect_line(&remote_st);
 
         Self {
@@ -586,14 +603,15 @@ fn paint_main(
                 .min((inner.x + inner.w - lbl_x - spx(110, scale)).max(spx(80, scale)));
             let val_x = lbl_x + lbl_w;
             let val_w = (inner.x + inner.w - val_x).max(spx(110, scale));
-            let (asc, desc, lh) = text.line_metrics(UI_FONT_LPX, scale, FontRole::UiRegular);
+            let (_, _, lh) = text.line_metrics(UI_FONT_LPX, scale, FontRole::UiRegular);
             let fld_h = spx(28, scale);
             let mut iy = inner.y;
 
+            let desc_base = text.optical_baseline_y(iy, fld_h, UI_FONT_LPX, scale, FontRole::UiRegular);
             surf.draw_text(
                 text,
                 lbl_x,
-                iy + (fld_h - (asc + desc)) / 2 + asc,
+                desc_base,
                 val_x - spx(6, scale),
                 desc_lbl,
                 UI_FONT_LPX,
@@ -642,10 +660,13 @@ fn paint_main(
                 + spx(10, scale);
             let meta_val_x = meta_x + meta_lbl_w.max(spx(146, scale)).min((inner.w - spx(90, scale)).max(spx(146, scale)));
             let meta_val_w = (inner.x + inner.w - meta_val_x).max(spx(80, scale));
+            let meta_row_h = lh + spx(4, scale);
+            let meta_base1 = text.optical_baseline_y(iy, meta_row_h, UI_FONT_LPX, scale, FontRole::UiRegular);
+            let meta_base1_b = text.optical_baseline_y(iy, meta_row_h, UI_FONT_LPX, scale, FontRole::UiBold);
             surf.draw_text(
                 text,
                 meta_x,
-                iy + asc,
+                meta_base1,
                 meta_val_x - spx(6, scale),
                 full_lbl,
                 UI_FONT_LPX,
@@ -657,7 +678,7 @@ fn paint_main(
             surf.draw_text(
                 text,
                 meta_val_x,
-                iy + asc,
+                meta_base1_b,
                 inner.x + inner.w,
                 &full_el,
                 UI_FONT_LPX,
@@ -665,7 +686,7 @@ fn paint_main(
                 FontRole::UiBold,
                 pal.text,
             );
-            hits.full_name = Rect::new(meta_val_x, iy, meta_val_w, lh + spx(4, scale));
+            hits.full_name = Rect::new(meta_val_x, iy, meta_val_w, meta_row_h);
             iy += lh + spx(8, scale);
 
             let wg_str = state
@@ -673,10 +694,11 @@ fn paint_main(
                 .workgroup
                 .as_deref()
                 .unwrap_or_else(|| i18n::tr("WORKGROUP (Samba is not set up)"));
+            let meta_base2 = text.optical_baseline_y(iy, meta_row_h, UI_FONT_LPX, scale, FontRole::UiRegular);
             surf.draw_text(
                 text,
                 meta_x,
-                iy + asc,
+                meta_base2,
                 meta_val_x - spx(6, scale),
                 wg_lbl,
                 UI_FONT_LPX,
@@ -688,7 +710,7 @@ fn paint_main(
             surf.draw_text(
                 text,
                 meta_val_x,
-                iy + asc,
+                meta_base2,
                 inner.x + inner.w,
                 &wg_el,
                 UI_FONT_LPX,
@@ -696,7 +718,7 @@ fn paint_main(
                 FontRole::UiRegular,
                 pal.text,
             );
-            hits.workgroup = Rect::new(meta_val_x, iy, meta_val_w, lh + spx(4, scale));
+            hits.workgroup = Rect::new(meta_val_x, iy, meta_val_w, meta_row_h);
 
             cy += id_h + gap_c;
 
@@ -1426,18 +1448,19 @@ fn paint_main(
                 _ => i18n::tr("Not installed"),
             };
             let line1 = i18n::tr("OpenSSH server: {0}  ·  xrdp: {1}").replace("{0}", ssh_w).replace("{1}", xrdp_w);
-            let (asc, desc, _) = text.line_metrics(UI_FONT_LPX, scale, FontRole::UiRegular);
-            let base_off = (line_h - (asc + desc)) / 2 + asc;
             let line2_col = if ssh_stage.is_some() { pal.accent } else { pal.text_dim };
             let rows = std::iter::once((line1.as_str(), pal.text)).chain(ssh_line2.iter().map(|l| (l.as_str(), line2_col)));
             for (i, (line, col)) in rows.enumerate() {
                 let shown = crate::widgets::ellipsize(text, line, lay.text_w, UI_FONT_LPX, scale, FontRole::UiRegular);
-                surf.draw_text(text, lay.text_x, lay.text_y + line_h * i as i32 + base_off, lay.text_x + lay.text_w, &shown, UI_FONT_LPX, scale, FontRole::UiRegular, col);
+                let row_y = lay.text_y + line_h * i as i32;
+                let base_y = text.optical_baseline_y(row_y, line_h, UI_FONT_LPX, scale, FontRole::UiRegular);
+                surf.draw_text(text, lay.text_x, base_y, lay.text_x + lay.text_w, &shown, UI_FONT_LPX, scale, FontRole::UiRegular, col);
             }
 
             // Connect row (while SSH access is on).
             if busy.is_none() && remote_ssh::access_on(&state.remote_st.ssh) {
-                let row_base = lay.cmd.y + (lay.cmd.h - (asc + desc)) / 2 + asc;
+                let row_base = text.optical_baseline_y(lay.cmd.y, lay.cmd.h, UI_FONT_LPX, scale, FontRole::UiRegular);
+                let row_base_b = text.optical_baseline_y(lay.cmd.y, lay.cmd.h, UI_FONT_LPX, scale, FontRole::UiBold);
                 match state.ssh_connect.as_deref() {
                     Some(cmd) => {
                         let lbl = i18n::tr("Connect:");
@@ -1446,7 +1469,7 @@ fn paint_main(
                         let cx = lay.cmd.x + lw + spx(6, scale);
                         let cw = (lay.cmd.x + lay.cmd.w - cx).max(1);
                         let shown = crate::widgets::ellipsize(text, cmd, cw, UI_FONT_LPX, scale, FontRole::UiBold);
-                        surf.draw_text(text, cx, row_base, cx + cw, &shown, UI_FONT_LPX, scale, FontRole::UiBold, pal.text);
+                        surf.draw_text(text, cx, row_base_b, cx + cw, &shown, UI_FONT_LPX, scale, FontRole::UiBold, pal.text);
                         hits.btn_ssh_copy = lay.btn_copy;
                         let copy_lbl = if state.ssh_copied { i18n::tr("Copied") } else { i18n::tr("Copy") };
                         draw_button(surf, text, icons, hits.btn_ssh_copy, copy_lbl, scale, pal, true, false, state.hovered_id == Some("ssh_copy"), false, false);

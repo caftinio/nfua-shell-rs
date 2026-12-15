@@ -317,9 +317,7 @@ fn draw_text_vcenter_clipped(
     role: FontRole,
     color: (u8, u8, u8),
 ) -> i32 {
-    let (asc, desc, _) = text_engine.line_metrics(logical_px, scale, role);
-    let text_h = asc + desc;
-    let baseline = y + (h - text_h) / 2 + asc;
+    let baseline = text_engine.optical_baseline_y(y, h, logical_px, scale, role);
     let bw = surf.width();
     let bh = surf.height();
     text_engine.draw_line_bgra(

@@ -25,6 +25,7 @@ pub const SCREEN_OFF_TIMES: &[u32] = &[0, 5, 10, 15, 30, 60];
 /// "Put PC to sleep" choices in minutes (0 = Never).
 pub const SLEEP_TIMES: &[u32] = &[0, 15, 30, 60, 120];
 /// Lock choices: (id, label).
+#[cfg(test)]
 pub const LOCK_MODES: &[(&str, &str)] = &[
     ("never", "Never"),
     ("sleep", "On sleep"),
@@ -367,6 +368,7 @@ pub fn minutes_label(m: u32) -> String {
     }
 }
 
+#[cfg(test)]
 pub fn lock_label(id: &str) -> &'static str {
     LOCK_MODES.iter().find(|(k, _)| *k == id).map(|(_, l)| *l).unwrap_or("Never")
 }
@@ -453,6 +455,7 @@ pub fn cursor_pixels(logical: u32, scale_percent: u32) -> u32 {
 }
 
 /// The logical size (24/32/48) a saved `cursor_size` stands for at this scale, if any.
+#[cfg(test)]
 pub fn cursor_logical_from(px: u32, scale_percent: u32) -> Option<u32> {
     CURSOR_SIZES
         .iter()

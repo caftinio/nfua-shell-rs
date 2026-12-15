@@ -22,7 +22,7 @@ from PIL import Image, ImageDraw, ImageFont
 
 ROOT = Path(__file__).resolve().parent.parent
 RUST_BIN = ROOT / "target/release/nfua-sticky-rs"
-PY_DIR = Path.home() / "src/nfua-sticky"
+PY_DIR = Path.home() / "Claude/nfua-sticky"
 PY_RUN = PY_DIR / "run.py"
 OUT_DIR = ROOT / "bench/out/sticky_1to1"
 

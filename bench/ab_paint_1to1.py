@@ -20,7 +20,7 @@ from PIL import Image, ImageDraw, ImageFont
 
 ROOT = Path(__file__).resolve().parent.parent
 RUST_BIN = ROOT / "target/release/nfua-paint-rs"
-PY_PAINT = Path.home() / "src/nfua-paint/paint.py"
+PY_PAINT = Path.home() / "Claude/nfua-paint/paint.py"
 OUT_DIR = ROOT / "bench/out/paint_1to1"
 
 

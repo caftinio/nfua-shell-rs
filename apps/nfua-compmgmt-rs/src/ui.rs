@@ -25,6 +25,7 @@ use nfua_common_rs::ipc::LineServer;
 use nfua_common_rs::monitor_scale::WindowScale;
 use nfua_common_rs::paths;
 use nfua_common_rs::scrollbar::VScrollbar;
+use nfua_common_rs::table_cols::{allocate_table_cols_into, col_visible};
 use nfua_common_rs::shm_surface::{
     self, PhysicalKeys, ShmSurface, XK_DOWN, XK_END, XK_ESCAPE, XK_HOME, XK_LEFT, XK_RETURN,
     XK_RIGHT, XK_TAB, XK_UP,
@@ -641,14 +642,40 @@ pub struct CompMgmtApp {
     last_click_time: Instant,
     last_click_tag: String,
     active_dialog: Option<String>,
+    isolated_mode: bool,
     pub quit_requested: bool,
 }
 
 impl CompMgmtApp {
+    fn should_isolate_probes() -> bool {
+        cfg!(test)
+            || nfua_common_rs::paths::in_test()
+            || std::env::var_os("NFUA_COMPMGMT_ISOLATED").is_some()
+            || std::env::var_os("NFUA_COMPMGMT_BIN").is_some()
+            || std::env::var_os("NFUA_COMPMGMT_USERS_FIXTURE").is_some()
+    }
+
     pub fn new(
         settings_path: PathBuf,
         keys: KeyTable,
         scale: f32,
+    ) -> Self {
+        Self::init_internal(settings_path, keys, scale, Self::should_isolate_probes())
+    }
+
+    pub fn new_isolated(
+        settings_path: PathBuf,
+        keys: KeyTable,
+        scale: f32,
+    ) -> Self {
+        Self::init_internal(settings_path, keys, scale, true)
+    }
+
+    fn init_internal(
+        settings_path: PathBuf,
+        keys: KeyTable,
+        scale: f32,
+        isolated_mode: bool,
     ) -> Self {
         let settings = AppSettings::load(&settings_path);
         let theme_cache = ThemeCache::new();
@@ -724,9 +751,12 @@ impl CompMgmtApp {
             last_click_time: Instant::now() - Duration::from_secs(5),
             last_click_tag: String::new(),
             active_dialog: None,
+            isolated_mode,
             quit_requested: false,
         };
-        app.kick_overview_summary();
+        if !isolated_mode {
+            app.kick_overview_summary();
+        }
         app
     }
 
@@ -1115,6 +1145,9 @@ impl CompMgmtApp {
     }
 
     fn kick_overview_summary(&mut self) {
+        if self.isolated_mode || cfg!(test) || nfua_common_rs::paths::in_test() {
+            return;
+        }
         let tx = self.bg_tx.clone();
         let has_sharing = snapins::sharing_installed();
         thread::spawn(move || {
@@ -2630,10 +2663,11 @@ impl CompMgmtApp {
                 pal.green,
                 sharp,
             );
+            let host_by = text.optical_baseline_y(pill_y, pill_h, 10.5, scale, FontRole::Mono);
             surf.draw_text(
                 text,
                 pill_x + self.px(16),
-                pill_y + (pill_h + self.px(8)) / 2,
+                host_by,
                 pill_x + pill_w - self.px(6),
                 &self.hostname,
                 10.5,
@@ -2790,10 +2824,11 @@ impl CompMgmtApp {
                     FontRole::UiRegular
                 };
                 let entry_lbl = i18n::tr_dyn(entry.label);
+                let item_by = text.optical_baseline_y(ir.y, ir.h, 12.0, scale, role);
                 surf.draw_text(
                     text,
                     ix + ic_sz as i32 + self.px(8),
-                    ir.y + (ir.h + self.px(9)) / 2,
+                    item_by,
                     ir.x + ir.w - self.px(8),
                     entry_lbl.as_ref(),
                     12.0,
@@ -2821,18 +2856,21 @@ impl CompMgmtApp {
 
         if max_s > 0 && view_h >= self.px(40) {
             let bar_w = self.px(6).max(4);
-            let min_hit_w = (14.0 * self.scale).round() as i32;
-            if let Some(sb) = VScrollbar::compute(
+            let track_h = (view_h - self.px(4)).max(1);
+            let min_hit_w = self.px(16).max(bar_w);
+            let sb = VScrollbar::compute(
                 nav_card.x + nav_card.w - bar_w - self.px(3),
                 list_top + self.px(2),
                 bar_w,
-                (view_h - self.px(4)).max(1),
+                track_h,
                 view_h,
                 total_h,
                 self.sidebar_scroll,
-                self.px(24),
+                VScrollbar::min_thumb_px(bar_w, track_h),
                 min_hit_w,
-            ) {
+            );
+            VScrollbar::clamp_to_optional(&mut self.sidebar_scroll, sb.as_ref());
+            if let Some(sb) = sb {
                 self.sidebar_vscroll = Some(sb);
                 let active = matches!(self.drag_scroll, Some((ScrollKind::Sidebar, _)))
                     || self.hover_scroll == Some(ScrollKind::Sidebar);
@@ -2846,6 +2884,8 @@ impl CompMgmtApp {
                     self.scroll_thumb_color(active),
                 );
             }
+        } else {
+            VScrollbar::clamp_to_optional(&mut self.sidebar_scroll, None);
         }
 
         // Elevated Console Tree card header strip + count badge (painted cleanly over top edge)
@@ -2883,10 +2923,11 @@ impl CompMgmtApp {
         let cnt_h = self.px(16);
         let cnt_x = nav_card.x + nav_card.w - self.px(10) - cnt_w;
         let cnt_y = nav_card.y + (card_hdr_h - cnt_h) / 2;
+        let hdr_by = text.optical_baseline_y(nav_card.y, card_hdr_h, 9.5, scale, FontRole::UiBold);
         surf.draw_text(
             text,
             nav_card.x + self.px(12),
-            nav_card.y + (card_hdr_h + self.px(8)) / 2,
+            hdr_by,
             cnt_x - self.px(6),
             hdr_lbl,
             9.5,
@@ -2905,10 +2946,11 @@ impl CompMgmtApp {
             Some((pal.hairline, line_px)),
         );
         let ctw = text.measure_width(&cnt_lbl, 9.5, scale, FontRole::UiBold);
+        let cnt_by = text.optical_baseline_y(cnt_y, cnt_h, 9.5, scale, FontRole::UiBold);
         surf.draw_text(
             text,
             cnt_x + (cnt_w - ctw) / 2,
-            cnt_y + (cnt_h + self.px(7)) / 2,
+            cnt_by,
             cnt_x + cnt_w,
             &cnt_lbl,
             9.5,
@@ -2965,10 +3007,11 @@ impl CompMgmtApp {
             pal.hairline,
         );
         let tw = text.measure_width(theme_lbl, 11.5, scale, FontRole::UiRegular);
+        let th_by = text.optical_baseline_y(theme_r.y, theme_r.h, 11.5, scale, FontRole::UiRegular);
         surf.draw_text(
             text,
             theme_r.x + (theme_r.w - tw) / 2,
-            theme_r.y + (theme_r.h + self.px(8)) / 2,
+            th_by,
             theme_r.x + theme_r.w - self.px(4),
             theme_lbl,
             11.5,
@@ -2995,10 +3038,11 @@ impl CompMgmtApp {
             pal.hairline,
         );
         let qw = text.measure_width("?", 12.0, scale, FontRole::UiBold);
+        let ab_by = text.optical_baseline_y(about_r.y, about_r.h, 12.0, scale, FontRole::UiBold);
         surf.draw_text(
             text,
             about_r.x + (about_r.w - qw) / 2,
-            about_r.y + (about_r.h + self.px(9)) / 2,
+            ab_by,
             about_r.x + about_r.w,
             "?",
             12.0,
@@ -3193,10 +3237,11 @@ impl CompMgmtApp {
                 pal.badge_ok_bg,
                 None,
             );
+            let b_by = text.optical_baseline_y(by, bh, 10.5, scale, FontRole::UiBold);
             surf.draw_text(
                 text,
                 bx + self.px(8),
-                by + (bh + self.px(8)) / 2,
+                b_by,
                 bx + bw - self.px(6),
                 &badge_txt,
                 10.5,
@@ -3249,10 +3294,11 @@ impl CompMgmtApp {
                 surf.blit_icon(lx, br.y + (br.h - dyn_ic as i32) / 2, pix);
                 lx += dyn_ic as i32 + self.px(5);
             }
+            let d_by = text.optical_baseline_y(br.y, br.h, 11.5, scale, FontRole::UiRegular);
             surf.draw_text(
                 text,
                 lx,
-                br.y + (br.h + self.px(8)) / 2,
+                d_by,
                 br.x + br.w - self.px(4),
                 &label,
                 11.5,
@@ -3268,6 +3314,7 @@ impl CompMgmtApp {
 
         self.embed_rect = Rect::new(r.x, r.y + hdr_h, r.w, (r.h - hdr_h).max(1));
         self.content_max_scroll = 0;
+        self.content_scroll = 0;
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3317,10 +3364,11 @@ impl CompMgmtApp {
                 pal.pill_bg,
                 Some((pal.hairline, line_px)),
             );
+            let cnt_by = text.optical_baseline_y(cy, ch, 10.0, scale, FontRole::UiBold);
             surf.draw_text(
                 text,
                 cx + (cw - btw) / 2,
-                cy + (ch + self.px(7)) / 2,
+                cnt_by,
                 cx + cw,
                 &cnt_lbl,
                 10.0,
@@ -3788,10 +3836,11 @@ impl CompMgmtApp {
                 None,
             );
             let otw = text.measure_width(open_lbl, 11.5, scale, FontRole::UiBold);
+            let ob_by = text.optical_baseline_y(btn_r.y, btn_r.h, 11.5, scale, FontRole::UiBold);
             surf.draw_text(
                 text,
                 btn_r.x + (btn_r.w - otw) / 2,
-                btn_r.y + (btn_r.h + self.px(8)) / 2,
+                ob_by,
                 btn_r.x + btn_r.w - self.px(4),
                 open_lbl,
                 11.5,
@@ -3860,6 +3909,7 @@ impl CompMgmtApp {
         let mut cy = r.y + pad_y;
 
         self.content_max_scroll = 0;
+        self.content_scroll = 0;
 
         // Header row: Title + Status pill + Manage Sharing button
         let title = i18n::tr("Shared Folders");
@@ -3897,20 +3947,22 @@ impl CompMgmtApp {
             FontRole::UiBold,
             pal.text,
         );
+        let st_pill_y = cy + self.px(3);
         draw_modern::draw_pill(
             surf,
             x0 + title_w + self.px(12),
-            cy + self.px(3),
+            st_pill_y,
             sw,
             sh_h,
             pal.pill_rad(sw, sh_h, scale),
             st_bg,
             None,
         );
+        let st_by = text.optical_baseline_y(st_pill_y, sh_h, 10.5, scale, FontRole::UiBold);
         surf.draw_text(
             text,
             x0 + title_w + self.px(20),
-            cy + self.px(16),
+            st_by,
             x0 + inner_w,
             st_lbl,
             10.5,
@@ -3940,10 +3992,11 @@ impl CompMgmtApp {
             None,
         );
         let blw = text.measure_width(btn_lbl, 12.0, scale, FontRole::UiBold);
+        let btn_by = text.optical_baseline_y(btn_r.y, btn_r.h, 12.0, scale, FontRole::UiBold);
         surf.draw_text(
             text,
             btn_r.x + (btn_r.w - blw) / 2,
-            btn_r.y + (btn_r.h + self.px(9)) / 2,
+            btn_by,
             btn_r.x + btn_r.w,
             btn_lbl,
             12.0,
@@ -4035,6 +4088,7 @@ impl CompMgmtApp {
         let mut cy = r.y + pad_y;
 
         self.content_max_scroll = 0;
+        self.content_scroll = 0;
 
         // Header row
         let title = i18n::tr("Local Users & Groups");
@@ -4067,20 +4121,22 @@ impl CompMgmtApp {
             FontRole::UiBold,
             pal.text,
         );
+        let ro_pill_y = cy + self.px(3);
         draw_modern::draw_pill(
             surf,
             x0 + title_w + self.px(12),
-            cy + self.px(3),
+            ro_pill_y,
             row_w,
             ro_h,
             pal.pill_rad(row_w, ro_h, scale),
             pal.badge_muted_bg,
             None,
         );
+        let ro_by = text.optical_baseline_y(ro_pill_y, ro_h, 10.5, scale, FontRole::UiBold);
         surf.draw_text(
             text,
             x0 + title_w + self.px(20),
-            cy + self.px(16),
+            ro_by,
             x0 + inner_w,
             ro_lbl,
             10.5,
@@ -4108,10 +4164,11 @@ impl CompMgmtApp {
             None,
         );
         let mlw = text.measure_width(mg_lbl, 12.0, scale, FontRole::UiBold);
+        let mg_by = text.optical_baseline_y(mg_r.y, mg_r.h, 12.0, scale, FontRole::UiBold);
         surf.draw_text(
             text,
             mg_r.x + (mg_r.w - mlw) / 2,
-            mg_r.y + (mg_r.h + self.px(9)) / 2,
+            mg_by,
             mg_r.x + mg_r.w,
             mg_lbl,
             12.0,
@@ -4136,10 +4193,11 @@ impl CompMgmtApp {
                 Some((pal.hairline, line_px)),
             );
             let plw = text.measure_width(pr_lbl, 12.0, scale, FontRole::UiRegular);
+            let pr_by = text.optical_baseline_y(pr_r.y, pr_r.h, 12.0, scale, FontRole::UiRegular);
             surf.draw_text(
                 text,
                 pr_r.x + (pr_r.w - plw) / 2,
-                pr_r.y + (pr_r.h + self.px(9)) / 2,
+                pr_by,
                 pr_r.x + pr_r.w,
                 pr_lbl,
                 12.0,
@@ -4254,20 +4312,22 @@ impl CompMgmtApp {
         );
         if let Some(ref up_lbl) = up_pill {
             let uh = self.px(20);
+            let up_y = cy + self.px(3);
             draw_modern::draw_pill(
                 surf,
                 x0 + tw + self.px(12),
-                cy + self.px(3),
+                up_y,
                 uw,
                 uh,
                 pal.pill_rad(uw, uh, scale),
                 pal.badge_info_bg,
                 None,
             );
+            let up_by = text.optical_baseline_y(up_y, uh, 10.5, scale, FontRole::UiBold);
             surf.draw_text(
                 text,
                 x0 + tw + self.px(20),
-                cy + self.px(16),
+                up_by,
                 x0 + inner_w,
                 up_lbl,
                 10.5,
@@ -4293,10 +4353,11 @@ impl CompMgmtApp {
             None,
         );
         let blw = text.measure_width(btn_lbl, 12.0, scale, FontRole::UiBold);
+        let btn_by = text.optical_baseline_y(btn_r.y, btn_r.h, 12.0, scale, FontRole::UiBold);
         surf.draw_text(
             text,
             btn_r.x + (btn_r.w - blw) / 2,
-            btn_r.y + (btn_r.h + self.px(9)) / 2,
+            btn_by,
             btn_r.x + btn_r.w,
             btn_lbl,
             12.0,
@@ -4802,6 +4863,7 @@ impl CompMgmtApp {
         let pad_x = self.px(28);
         let pad_y = self.px(24);
         self.content_max_scroll = 0;
+        self.content_scroll = 0;
 
         let en = i18n::current_locale() == "en";
         let node = snapins::node_by_id(snap);
@@ -5005,10 +5067,11 @@ impl CompMgmtApp {
             st_bg,
             None,
         );
+        let st_by = text.optical_baseline_y(pill_y, sh, 10.5, scale, FontRole::UiBold);
         surf.draw_text(
             text,
             tx + self.px(8),
-            pill_y + (sh + self.px(7)) / 2,
+            st_by,
             tx + tw_avail,
             status_lbl,
             10.5,
@@ -5030,10 +5093,11 @@ impl CompMgmtApp {
                 pal.card,
                 Some((pal.hairline, line_px)),
             );
+            let md_by = text.optical_baseline_y(pill_y, sh, 10.5, scale, FontRole::UiRegular);
             surf.draw_text(
                 text,
                 mx + self.px(7),
-                pill_y + (sh + self.px(7)) / 2,
+                md_by,
                 ix + iw,
                 mode_lbl,
                 10.5,
@@ -5193,10 +5257,11 @@ impl CompMgmtApp {
                 None,
             );
             let lw = text.measure_width(&lbl, 12.5, scale, FontRole::UiBold);
+            let br_by = text.optical_baseline_y(br.y, br.h, 12.5, scale, FontRole::UiBold);
             surf.draw_text(
                 text,
                 br.x + (br.w - lw) / 2,
-                br.y + (br.h + self.px(9)) / 2,
+                br_by,
                 br.x + br.w - self.px(8),
                 &lbl,
                 12.5,
@@ -5225,10 +5290,11 @@ impl CompMgmtApp {
                 Some((if rhov { pal.border_strong } else { pal.hairline }, line_px)),
             );
             let lw = text.measure_width(rlbl, 12.0, scale, FontRole::UiRegular);
+            let rr_by = text.optical_baseline_y(rr.y, rr.h, 12.0, scale, FontRole::UiRegular);
             surf.draw_text(
                 text,
                 rr.x + (rr.w - lw) / 2,
-                rr.y + (rr.h + self.px(9)) / 2,
+                rr_by,
                 rr.x + rr.w - self.px(6),
                 rlbl,
                 12.0,
@@ -5314,10 +5380,11 @@ impl CompMgmtApp {
                 FontRole::UiRegular
             };
             let lw = text.measure_width(lbl, 12.0, scale, role);
+            let tab_by = text.optical_baseline_y(tr.y, tr.h, 12.0, scale, role);
             surf.draw_text(
                 text,
                 tr.x + (tr.w - lw) / 2,
-                tr.y + (tr.h + self.px(9)) / 2,
+                tab_by,
                 tr.x + tr.w - self.px(4),
                 lbl,
                 12.0,
@@ -5403,24 +5470,21 @@ impl CompMgmtApp {
             pal.hairline,
         );
 
-        // Compute proportional column pixel widths
+        // Compute clamped column pixel widths so columns/pills never bleed over scrollbars/borders
+        let usable_w = (inner_w - self.px(24)).max(self.px(48));
+        let col_ws = Self::compute_table_col_widths(usable_w, lp.columns.len(), col_weights, scale);
         let mut col_xs = Vec::with_capacity(lp.columns.len());
-        let mut col_ws = Vec::with_capacity(lp.columns.len());
         let mut cx = r.x + self.px(12);
-        let usable_w = (inner_w - self.px(24)).max(self.px(60));
-        for (i, _) in lp.columns.iter().enumerate() {
-            let wt = col_weights.get(i).copied().unwrap_or(1.0 / lp.columns.len().max(1) as f32);
-            let cw = if i + 1 == lp.columns.len() {
-                (r.x + self.px(12) + usable_w - cx).max(self.px(40))
-            } else {
-                ((usable_w as f32) * wt).round() as i32
-            };
+        for &cw in &col_ws {
             col_xs.push(cx);
-            col_ws.push(cw);
             cx += cw;
         }
 
+        let hdr_by = text.optical_baseline_y(r.y, head_h, 11.0, scale, FontRole::UiBold);
         for (i, col_name) in lp.columns.iter().enumerate() {
+            if !col_visible(col_ws[i]) {
+                continue;
+            }
             let hr = Rect::new(col_xs[i], r.y, col_ws[i], head_h);
             let act = HitAction::TableHeader(i);
             let label = if lp.sortable && lp.sort_col == i {
@@ -5432,12 +5496,14 @@ impl CompMgmtApp {
             } else {
                 col_name.clone()
             };
+            let clip_max = (hr.x + hr.w - self.px(6)).max(hr.x + self.px(4));
+            let el_lbl = text.elide_right(&label, (clip_max - hr.x - self.px(4)).max(0), 11.0, scale, FontRole::UiBold);
             surf.draw_text(
                 text,
                 hr.x + self.px(4),
-                hr.y + (head_h + self.px(8)) / 2,
-                hr.x + hr.w - self.px(6),
-                &label,
+                hdr_by,
+                clip_max,
+                &el_lbl,
                 11.0,
                 scale,
                 FontRole::UiBold,
@@ -5450,6 +5516,9 @@ impl CompMgmtApp {
 
         self.table_body_rect = Rect::new(r.x + line_px, r.y + head_h, inner_w, body_h);
         let scroll_y = lp.scroll_y.min(lp.rows.len().saturating_sub(vis_rows));
+        if let Some(lp_mut) = self.list_pages.get_mut(snap) {
+            lp_mut.scroll_y = scroll_y;
+        }
 
         let users_ref = self.users_snap.clone();
         let sharp = pal.ui_style == UiStyle::Classic;
@@ -5533,7 +5602,10 @@ impl CompMgmtApp {
                     break;
                 };
                 let cell_w = col_ws[ci];
-                let clip_r = cell_x + cell_w - self.px(8);
+                if !col_visible(cell_w) {
+                    continue;
+                }
+                let clip_r = (cell_x + cell_w - self.px(8)).max(cell_x + self.px(4));
 
                 // Special badge rendering for Users Role column (ci == 2)
                 if is_users_table && ci == 2 {
@@ -5582,10 +5654,11 @@ impl CompMgmtApp {
                             bg,
                             None,
                         );
+                        let b_by = text.optical_baseline_y(py, bh, 10.5, scale, FontRole::UiBold);
                         surf.draw_text(
                             text,
                             bx + self.px(7),
-                            py + (bh + self.px(8)) / 2,
+                            b_by,
                             clip_r,
                             badge_txt.as_ref(),
                             10.5,
@@ -5612,10 +5685,11 @@ impl CompMgmtApp {
                                     pal.badge_warn_bg,
                                     None,
                                 );
+                                let nl_by = text.optical_baseline_y(py, bh, 10.0, scale, FontRole::UiRegular);
                                 surf.draw_text(
                                     text,
                                     nx + self.px(6),
-                                    py + (bh + self.px(8)) / 2,
+                                    nl_by,
                                     clip_r,
                                     nl,
                                     10.0,
@@ -5639,10 +5713,11 @@ impl CompMgmtApp {
                     FontRole::UiRegular
                 };
                 let fg = if ci == 0 { pal.text } else { pal.text_dim };
+                let row_by = text.optical_baseline_y(ry, row_h, 12.0, scale, role);
                 surf.draw_text(
                     text,
                     cell_x + self.px(4),
-                    by,
+                    row_by,
                     clip_r,
                     cell,
                     12.0,
@@ -5662,7 +5737,7 @@ impl CompMgmtApp {
             let track_y = r.y + head_h + self.px(4);
             let track_w = (sb_w - self.px(4)).max(4);
             let track_h = (body_h - self.px(8)).max(16);
-            let min_hit_w = (14.0 * self.scale).round() as i32;
+            let min_hit_w = self.px(16).max(track_w);
             if let Some(sb) = VScrollbar::from_counts(
                 track_x,
                 track_y,
@@ -5671,7 +5746,7 @@ impl CompMgmtApp {
                 vis_rows as i32,
                 lp.rows.len() as i32,
                 scroll_y as i32,
-                self.px(24),
+                VScrollbar::min_thumb_px(track_w, track_h),
                 min_hit_w,
             ) {
                 self.table_vscroll = Some(sb);
@@ -5688,6 +5763,30 @@ impl CompMgmtApp {
                 );
             }
         }
+    }
+
+    fn compute_table_col_widths(
+        usable_w: i32,
+        ncols: usize,
+        col_weights: &[f32],
+        scale: f32,
+    ) -> Vec<i32> {
+        if ncols == 0 {
+            return Vec::new();
+        }
+        let s = |v: i32| ((v as f32) * scale).round() as i32;
+        let primary_min = s(64);
+        let trail_min = s(44);
+        let trailing: Vec<(i32, i32)> = (1..ncols)
+            .map(|i| {
+                let wt = col_weights.get(i).copied().unwrap_or(1.0 / ncols as f32);
+                let pref = ((usable_w as f32) * wt).round() as i32;
+                (trail_min, pref.max(trail_min))
+            })
+            .collect();
+        let mut cols = vec![0i32; ncols];
+        allocate_table_cols_into(usable_w, primary_min, &trailing, &mut cols);
+        cols
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -5756,20 +5855,22 @@ impl CompMgmtApp {
         );
         let bw = text.measure_width(badge, 10.5, scale, FontRole::UiBold) + self.px(14);
         let bh = self.px(18);
+        let by = iy + self.px(26);
         draw_modern::draw_pill(
             surf,
             tx,
-            iy + self.px(26),
+            by,
             bw,
             bh,
             pal.pill_rad(bw, bh, scale),
             badge_bg,
             None,
         );
+        let b_by = text.optical_baseline_y(by, bh, 10.5, scale, FontRole::UiBold);
         surf.draw_text(
             text,
             tx + self.px(7),
-            iy + self.px(38),
+            b_by,
             tx + tw,
             badge,
             10.5,
@@ -5802,14 +5903,15 @@ impl CompMgmtApp {
 
     fn render_content_scrollbar(&mut self, surf: &mut ShmSurface, r: Rect, total_h: i32) {
         if self.content_max_scroll <= 0 || r.h < self.px(40) {
+            VScrollbar::clamp_to_optional(&mut self.content_scroll, None);
             return;
         }
         let bar_w = self.px(6).max(4);
         let track_x = r.x + r.w - bar_w - self.px(4);
         let track_y = r.y + self.px(8);
         let track_h = r.h - self.px(16);
-        let min_hit_w = (14.0 * self.scale).round() as i32;
-        if let Some(sb) = VScrollbar::compute(
+        let min_hit_w = self.px(16).max(bar_w);
+        let sb = VScrollbar::compute(
             track_x,
             track_y,
             bar_w,
@@ -5817,9 +5919,11 @@ impl CompMgmtApp {
             r.h,
             total_h,
             self.content_scroll,
-            self.px(28),
+            VScrollbar::min_thumb_px(bar_w, track_h).max(self.px(28).min(track_h)),
             min_hit_w,
-        ) {
+        );
+        VScrollbar::clamp_to_optional(&mut self.content_scroll, sb.as_ref());
+        if let Some(sb) = sb {
             self.content_vscroll = Some(sb);
             let active = matches!(self.drag_scroll, Some((ScrollKind::Content, _)))
                 || self.hover_scroll == Some(ScrollKind::Content);
@@ -6137,7 +6241,11 @@ pub fn run_window(
     };
     let pkeys = PhysicalKeys::from_connection(&conn);
 
-    let mut app = CompMgmtApp::new(settings_path, keys, scale);
+    let mut app = if CompMgmtApp::should_isolate_probes() {
+        CompMgmtApp::new_isolated(settings_path, keys, scale)
+    } else {
+        CompMgmtApp::new(settings_path, keys, scale)
+    };
     let start_node = opts
         .initial_node
         .as_deref()
@@ -7750,7 +7858,7 @@ mod tests {
     #[test]
     fn test_idle_main_loop_sleeps_without_timeout() {
         let dir = std::env::temp_dir().join(format!("nfua-compmgmt-idle-{}", std::process::id()));
-        let mut app = CompMgmtApp::new(dir.join("settings.json"), crate::build_keys(), 2.0);
+        let mut app = CompMgmtApp::new_isolated(dir.join("settings.json"), crate::build_keys(), 2.0);
         // A page without live counters, no snap-ins, wake pipe + inotify present: infinite sleep.
         app.current_key = "fsmgmt/shares".to_string();
         assert_eq!(idle_poll_timeout(&app, true, true, false), -1);
@@ -7781,7 +7889,7 @@ mod tests {
             "nfua-compmgmt-scale-test-{}.json",
             std::process::id()
         ));
-        let mut app = CompMgmtApp::new(tmp.clone(), crate::build_keys(), 2.0);
+        let mut app = CompMgmtApp::new_isolated(tmp.clone(), crate::build_keys(), 2.0);
         app.current_key = "perfmon".to_string();
         let mut icons = MmcIcons::new();
         let mut ws = WindowScale::detached(1, 2.0);
@@ -7804,5 +7912,50 @@ mod tests {
         assert!(code.contains("WindowScale::attach(&conn, win.root, win.window, scale)"));
         assert!(code.contains("win_scale.on_event(&conn, &ev)"));
         let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn table_col_clamping_and_scrollbar_clamp_on_resize() {
+        let cols = CompMgmtApp::compute_table_col_widths(120, 5, &[0.2, 0.2, 0.3, 0.09, 0.21], 1.0);
+        assert_eq!(cols.len(), 5);
+        assert!(cols.iter().sum::<i32>() <= 120);
+        assert_eq!(cols[4], 0);
+
+        let dir = std::env::temp_dir().join(format!("nfua-compmgmt-sb-{}", std::process::id()));
+        let mut app = CompMgmtApp::new_isolated(dir.join("s.json"), crate::build_keys(), 1.0);
+        let Some(mut text) = TextEngine::new(None) else {
+            return;
+        };
+        let mut icons = MmcIcons::new();
+        app.current_key = "compmgmt".to_string();
+        app.content_scroll = 250;
+        let mut surf = ShmSurface::new_offscreen(1000, 320);
+        app.render(&mut surf, &mut text, &mut icons);
+        assert!(app.content_vscroll.is_some());
+        if let Some(sb) = app.content_vscroll {
+            assert!(sb.thumb_h >= VScrollbar::min_thumb_px(sb.track_w, sb.track_h));
+            assert!(sb.hit_w >= 16);
+        }
+        // Resize grow to eliminate overflow resets content_scroll cleanly
+        let mut surf_tall = ShmSurface::new_offscreen(1400, 2400);
+        app.render(&mut surf_tall, &mut text, &mut icons);
+        assert!(app.content_vscroll.is_none());
+        assert_eq!(app.content_scroll, 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn isolated_constructor_spawns_zero_host_probes() {
+        let dir = std::env::temp_dir().join(format!("nfua-compmgmt-iso-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let mut app = CompMgmtApp::new_isolated(dir.join("s.json"), crate::build_keys(), 1.0);
+        assert!(app.isolated_mode);
+        app.refresh_current();
+        std::thread::sleep(Duration::from_millis(30));
+        assert!(app.bg_rx.try_recv().is_err(), "isolated mode must never enqueue background host probes");
+        assert!(app.active_services_count.is_none());
+        assert!(app.users_snap.is_none());
+        assert!(app.shares_snap.is_none());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

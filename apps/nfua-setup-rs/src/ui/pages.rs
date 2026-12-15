@@ -2,7 +2,7 @@
 //! clickable or scrollable place is recorded in the [`Frame`] the input handler works with.
 
 use super::display;
-use super::paint::{hex, mix, Painter, Rect, Rgb, PART_ESP, PART_LINUX, PART_OTHER, SPLIT_EXISTING};
+use super::paint::{hex, mix, Painter, Rect, Rgb};
 use super::state::*;
 use crate::plan::{PassphraseStrength, RootFs, KB_SWITCHES};
 use crate::runner::STAGES;
@@ -11,21 +11,51 @@ use crate::system;
 use nfua_common_rs::i18n::MsgKey;
 use nfua_common_rs::text::{FontRole, TextEngine};
 
-/// Logical window size.
-pub const WIN_W: i32 = 920;
-pub const WIN_H: i32 = 640;
-pub const SIDEBAR_W: i32 = 210;
+/// Logical window size (airy default) + compact fallback for 1366×768 / 1280×720.
+pub const WIN_W: i32 = 960;
+pub const WIN_H: i32 = 708;
+pub const WIN_H_COMPACT: i32 = 640;
+pub const SIDEBAR_W: i32 = 232;
 pub const NFUA_RELEASE_LABEL: &str = "26.04 Beta 6.0";
-const CX: i32 = 242;
-const CW: i32 = 646;
+const CX: i32 = 264;
+const CW: i32 = 664;
 const CR: i32 = CX + CW;
-const FOOT_Y: i32 = 584;
 /// The disk page's header buttons (top right, beside the title).
-pub const DISK_HDR_Y: i32 = 29;
-pub const DISK_HDR_H: i32 = 30;
-/// Centre line of the Manual mode hint, between the partition rows and the footer.
-pub const MANUAL_HINT_CY: i32 = 568;
+pub const DISK_HDR_Y: i32 = 28;
+pub const DISK_HDR_H: i32 = 32;
+/// Centre line of the Manual mode hint at default height (`WIN_H = 708`).
+pub const MANUAL_HINT_CY: i32 = 612;
+pub const MANUAL_HINT_CY_COMPACT: i32 = 564;
 pub const MANUAL_HINT: &str = "Need to create, delete, or resize partitions? Click Edit partitions… then Refresh.";
+
+#[inline]
+fn active_win_h(p: &Painter) -> i32 {
+    if p.surf.height() <= 16 {
+        WIN_H
+    } else if (p.surf.height() as f32 / p.s).round() <= 656.0 {
+        WIN_H_COMPACT
+    } else {
+        WIN_H
+    }
+}
+
+#[inline]
+fn foot_y_for(win_h: i32) -> i32 {
+    if win_h <= 656 {
+        584
+    } else {
+        win_h - 60
+    }
+}
+
+#[inline]
+fn manual_hint_cy_for(win_h: i32) -> i32 {
+    if win_h <= 656 {
+        MANUAL_HINT_CY_COMPACT
+    } else {
+        MANUAL_HINT_CY
+    }
+}
 
 /// What a click does.
 #[derive(Debug, Clone, PartialEq)]
@@ -340,22 +370,24 @@ pub fn pick_dropdown(w: &mut Wizard, d: Dropdown, i: usize) {
 pub fn render(w: &Wizard, p: &mut Painter) -> Frame {
     let mut f = Frame::default();
     let pal = p.pal;
-    p.fill(0, 0, WIN_W, WIN_H, pal.bg);
-    sidebar(w, p, &mut f);
+    let win_h = active_win_h(p);
+    let fy = foot_y_for(win_h);
+    p.fill(0, 0, WIN_W, win_h, pal.bg);
+    sidebar(w, p, &mut f, win_h);
     let mut anchor = None;
     match w.step {
-        STEP_WELCOME => page_welcome(w, p, &mut f, &mut anchor),
-        STEP_REGION => page_region(w, p, &mut f, &mut anchor),
-        STEP_DISK => page_disk(w, p, &mut f, &mut anchor),
-        STEP_ACCOUNT => page_account(w, p, &mut f),
-        STEP_REVIEW => page_review(w, p, &mut f),
-        _ => page_install(w, p, &mut f),
+        STEP_WELCOME => page_welcome(w, p, &mut f, &mut anchor, fy),
+        STEP_REGION => page_region(w, p, &mut f, &mut anchor, fy),
+        STEP_DISK => page_disk(w, p, &mut f, &mut anchor, win_h, fy),
+        STEP_ACCOUNT => page_account(w, p, &mut f, fy),
+        STEP_REVIEW => page_review(w, p, &mut f, fy),
+        _ => page_install(w, p, &mut f, fy),
     }
     if w.step < STEP_INSTALL {
-        footer(w, p, &mut f);
+        footer(w, p, &mut f, fy);
     }
     if let (Some(d), Some(a)) = (w.dropdown, anchor) {
-        dropdown_overlay(w, p, &mut f, d, a);
+        dropdown_overlay(w, p, &mut f, d, a, win_h);
     }
     f
 }
@@ -364,8 +396,15 @@ pub fn render(w: &Wizard, p: &mut Painter) -> Frame {
 
 fn title(p: &mut Painter, t: &str, sub: &str) {
     let pal = p.pal;
-    p.text(CX as f32, 44.0, t, 24.0, true, pal.text, CW as f32);
-    p.text(CX as f32, 72.0, sub, 13.0, false, pal.dim, CW as f32);
+    p.text(CX as f32, 42.0, t, 24.0, true, pal.text, CW as f32);
+    let sub_sz = if p.text_w(sub, 13.0, false) <= CW as f32 {
+        13.0
+    } else if p.text_w(sub, 12.0, false) <= CW as f32 {
+        12.0
+    } else {
+        11.2
+    };
+    p.text(CX as f32, 68.0, sub, sub_sz, false, pal.dim, CW as f32);
 }
 
 fn label(p: &mut Painter, x: i32, cy: i32, t: &str) -> f32 {
@@ -397,74 +436,97 @@ fn button(p: &mut Painter, f: &mut Frame, r: Rect, t: &str, kind: Btn, enabled: 
     let pal = p.pal;
     let hov = enabled && p.hovered(r);
     let down = enabled && p.is_pressed(r);
-    let rad = p.r(8);
+    let rad = p.r(10);
     let (fill, fg, border) = match (kind, enabled) {
-        (_, false) => (mix(pal.card, pal.bg, 0.4), pal.faint, pal.border),
+        (_, false) => (mix(pal.card, pal.bg, 0.45), pal.faint, pal.border),
         (Btn::Primary, true) => {
             let f = if down {
-                mix(pal.accent, hex(0x000000), 0.18)
+                mix(pal.accent, hex(0x000000), 0.16)
             } else if hov {
-                mix(pal.accent, hex(0xffffff), 0.12)
+                mix(pal.accent, hex(0xffffff), 0.10)
             } else {
                 pal.accent
             };
-            (f, pal.on_accent, pal.accent)
+            (f, pal.on_accent, f)
         }
         (Btn::Secondary, true) => {
             let f = if down {
-                mix(pal.card, pal.accent, 0.18)
+                mix(pal.sec_btn, pal.accent, 0.16)
             } else if hov {
-                pal.card_hover
+                pal.sec_btn_hover
             } else {
-                pal.card
+                pal.sec_btn
             };
-            (f, pal.text, if down { pal.accent_fg } else { pal.border_strong })
+            (f, pal.text, if down { pal.accent_ring } else if hov { pal.border_strong } else { pal.sec_btn_border })
         }
         (Btn::Danger, true) => {
             let f = if down {
                 mix(pal.danger, hex(0x000000), 0.16)
             } else if hov {
-                mix(pal.danger_bg, pal.danger, 0.25)
+                mix(pal.danger_bg, pal.danger, 0.22)
             } else {
                 pal.danger_bg
             };
-            let text_c = if down { hex(0xffffff) } else { pal.danger };
-            (f, text_c, pal.danger)
+            let text_c = if down { hex(0xffffff) } else { pal.danger_fg };
+            (f, text_c, pal.danger_border)
         }
     };
-    p.rfill(r, rad, border);
-    p.rfill(Rect::new(r.x + 1, r.y + 1, r.w - 2, r.h - 2), (rad - 1).max(0), fill);
+    p.outlined_rrect(r, rad, 1.0, fill, border);
     p.text_center(r, t, 13.5, true, fg);
     f.hit(r, if enabled { a } else { Action::None });
 }
 
-/// A selectable pill / segment.
+/// Sleek soft-tinted badge (`13–16%` alpha fill, pastel readable ink, full stadium or `6 lpx` rounding).
+fn soft_badge(p: &mut Painter, r: Rect, radius: i32, tint: Rgb, fg: Rgb, label: &str, size: f32) {
+    p.rfill_alpha(r, radius, tint, if p.pal.light { 0.13 } else { 0.16 });
+    p.text_center_ink(r, label, size, true, fg, 4.0);
+}
+
+/// A selectable stadium pill / segment.
 fn pill(p: &mut Painter, f: &mut Frame, r: Rect, t: &str, on: bool, enabled: bool, a: Action) {
+    pill_sized(p, f, r, t, 13.0, on, if enabled { a } else { Action::None });
+}
+
+fn pill_sized(p: &mut Painter, f: &mut Frame, r: Rect, t: &str, size: f32, on: bool, a: Action) {
     let pal = p.pal;
+    let enabled = !matches!(a, Action::None);
     let hov = enabled && p.hovered(r);
     let down = enabled && p.is_pressed(r);
-    let rad = if p.modern { r.h / 2 } else { 4 };
+    let rad = r.h / 2;
     if on {
-        let fill = if down { mix(pal.accent, hex(0x000000), 0.16) } else { pal.accent };
+        let fill = if down { mix(pal.accent, hex(0x000000), 0.16) } else if hov { mix(pal.accent, hex(0xffffff), 0.08) } else { pal.accent };
         p.rfill(r, rad, fill);
-        p.text_center(r, t, 13.0, true, pal.on_accent);
+        p.text_center(r, t, size, true, pal.on_accent);
     } else {
-        let border = if down { pal.accent_fg } else if hov { pal.border_strong } else { pal.border };
-        let fill = if down { mix(pal.card, pal.accent, 0.16) } else if hov { pal.card_hover } else { pal.card };
-        p.rfill(r, rad, border);
-        p.rfill(Rect::new(r.x + 1, r.y + 1, r.w - 2, r.h - 2), (rad - 1).max(0), fill);
-        p.text_center(r, t, 13.0, false, if enabled { pal.text } else { pal.faint });
+        let border = if down { pal.accent_ring } else if hov { pal.border_strong } else { pal.border };
+        let fill = if down { mix(pal.card, pal.accent, 0.14) } else if hov { pal.card_hover } else { pal.card };
+        p.outlined_rrect(r, rad, 1.0, fill, border);
+        p.text_center(r, t, size, false, if enabled { pal.text } else { pal.faint });
     }
-    f.hit(r, if enabled { a } else { Action::None });
+    f.hit(r, a);
+}
+
+/// Card with refined `1 phys px` hairline idle or `1.5 lpx` calm `#3B82F6` selection ring.
+fn selectable_card(p: &mut Painter, r: Rect, radius: i32, selected: bool, hovered: bool) -> Rgb {
+    let pal = p.pal;
+    if selected {
+        p.outlined_rrect(r, radius, 1.5 * p.s, pal.card_selected, pal.accent_ring);
+        pal.card_selected
+    } else {
+        let fill = if hovered { pal.card_hover } else { pal.card };
+        let border = if hovered { pal.border_strong } else { pal.border };
+        p.outlined_rrect(r, radius, 1.0, fill, border);
+        fill
+    }
 }
 
 fn radio(p: &mut Painter, cx: f32, cy: f32, on: bool, enabled: bool) {
     let pal = p.pal;
     if on {
         p.circle(cx, cy, 8.0, pal.accent);
-        p.circle(cx, cy, 3.5, pal.on_accent);
+        p.circle(cx, cy, 3.2, pal.on_accent);
     } else {
-        p.ring(cx, cy, 8.0, 1.5, if enabled { pal.border_strong } else { pal.border });
+        p.ring(cx, cy, 8.0, 1.25, if enabled { pal.border_strong } else { pal.border });
     }
 }
 
@@ -472,11 +534,11 @@ fn checkbox(p: &mut Painter, x: i32, cy: i32, on: bool, enabled: bool) {
     let pal = p.pal;
     let r = Rect::new(x, cy - 9, 18, 18);
     if on {
-        p.rfill(r, 4, pal.accent);
-        p.check(x as f32, (cy - 9) as f32, 18.0, 2.2, pal.on_accent);
+        p.rfill(r, 5, pal.accent);
+        p.check(x as f32, (cy - 9) as f32, 18.0, 2.0, pal.on_accent);
     } else {
-        p.rfill(r, 4, if enabled { pal.border_strong } else { pal.border });
-        p.rfill(Rect::new(x + 1, cy - 8, 16, 16), 3, pal.input);
+        let border = if enabled { pal.border_strong } else { pal.border };
+        p.outlined_rrect(r, 5, 1.0, pal.input, border);
     }
 }
 
@@ -486,20 +548,18 @@ fn input(p: &mut Painter, f: &mut Frame, w: &Wizard, r: Rect, field: Field, plac
     let pal = p.pal;
     let focused = w.focus == Some(field);
     let tf = w.field(field);
-    let rad = p.r(8);
+    let rad = p.r(10);
     let bad = matches!(&status, Some(Err(m)) if !m.is_empty());
-    let border = if bad {
-        pal.danger
+    let (border, bw) = if bad {
+        (pal.danger, 1.5 * p.s)
     } else if focused {
-        pal.accent_fg
+        (pal.accent_ring, 1.5 * p.s)
     } else if p.hovered(r) {
-        pal.border_strong
+        (pal.border_strong, 1.0)
     } else {
-        pal.border
+        (pal.border, 1.0)
     };
-    p.rfill(r, rad, border);
-    let b = if focused { 2 } else { 1 };
-    p.rfill(Rect::new(r.x + b, r.y + b, r.w - 2 * b, r.h - 2 * b), (rad - b).max(0), pal.input);
+    p.outlined_rrect(r, rad, bw, pal.input, border);
     let tx = (r.x + 12) as f32;
     let cy = (r.y + r.h / 2) as f32;
     let right_pad = match (masked, matches!(status, Some(Ok(())))) {
@@ -586,7 +646,7 @@ fn input(p: &mut Painter, f: &mut Frame, w: &Wizard, r: Rect, field: Field, plac
     }
     if let Some(Ok(())) = status {
         let x = if masked { r.x + r.w - 62 } else { r.x + r.w - 28 };
-        p.check(x as f32, cy - 9.0, 18.0, 2.2, pal.success);
+        p.check(x as f32, cy - 9.0, 18.0, 2.0, pal.success);
     }
 }
 
@@ -595,37 +655,43 @@ fn input(p: &mut Painter, f: &mut Frame, w: &Wizard, r: Rect, field: Field, plac
 fn dropdown_button(p: &mut Painter, f: &mut Frame, w: &Wizard, r: Rect, d: Dropdown, main: &str, detail: &str, anchor: &mut Option<Rect>, enabled: bool) {
     let pal = p.pal;
     let open = w.dropdown == Some(d);
-    let rad = p.r(8);
-    let border = if open { pal.accent_fg } else if enabled && p.hovered(r) { pal.border_strong } else { pal.border };
-    p.rfill(r, rad, border);
-    p.rfill(Rect::new(r.x + 1, r.y + 1, r.w - 2, r.h - 2), (rad - 1).max(0), if enabled { pal.input } else { mix(pal.input, pal.bg, 0.5) });
+    let rad = p.r(if r.h <= 30 { 8 } else { 10 });
+    let (border, bw) = if open {
+        (pal.accent_ring, 1.5 * p.s)
+    } else if enabled && p.hovered(r) {
+        (pal.border_strong, 1.0)
+    } else {
+        (pal.border, 1.0)
+    };
+    let fill = if enabled { pal.input } else { mix(pal.input, pal.bg, 0.45) };
+    p.outlined_rrect(r, rad, bw, fill, border);
     let cy = (r.y + r.h / 2) as f32;
-    let mw = p.text((r.x + 12) as f32, cy, main, 14.0, false, if enabled { pal.text } else { pal.faint }, (r.w - 44) as f32);
+    let mw = p.text((r.x + 12) as f32, cy, main, 13.5, false, if enabled { pal.text } else { pal.faint }, (r.w - 44) as f32);
     if !detail.is_empty() && mw + 24.0 < (r.w - 60) as f32 {
         p.text((r.x + 12) as f32 + mw + 8.0, cy, detail, 12.0, false, pal.faint, (r.w - 52) as f32 - mw - 8.0);
     }
-    p.chevron_down((r.x + r.w - 18) as f32, cy, 4.5, pal.dim);
+    p.chevron_down((r.x + r.w - 18) as f32, cy, 4.2, pal.dim);
     f.hit(r, if !enabled { Action::None } else if open { Action::CloseDropdown } else { Action::OpenDropdown(d) });
     if open {
         *anchor = Some(r);
     }
 }
 
-fn dropdown_overlay(w: &Wizard, p: &mut Painter, f: &mut Frame, d: Dropdown, a: Rect) {
+fn dropdown_overlay(w: &Wizard, p: &mut Painter, f: &mut Frame, d: Dropdown, a: Rect, win_h: i32) {
     let pal = p.pal;
     // clicks outside close the list
-    f.hit(Rect::new(0, 0, WIN_W, WIN_H), Action::CloseDropdown);
+    f.hit(Rect::new(0, 0, WIN_W, win_h), Action::CloseDropdown);
     let items = dropdown_items(w, d);
     let row = 32;
     let rows = items.len().clamp(1, 9);
     let h = rows as i32 * row + 8;
     let width = a.w.max(260);
     let below = a.y + a.h + 4;
-    let y = if below + h <= WIN_H - 8 { below } else { (a.y - 4 - h).max(8) };
+    let y = if below + h <= win_h - 8 { below } else { (a.y - 4 - h).max(8) };
     let x = a.x.min(WIN_W - width - 8);
     let r = Rect::new(x, y, width, h);
     // shadow
-    p.rfill_alpha(Rect::new(x - 2, y + 2, width + 4, h + 6), p.r(10), hex(0x000000), if pal.light { 0.10 } else { 0.35 });
+    p.rfill_alpha(Rect::new(x - 2, y + 3, width + 4, h + 6), p.r(12), hex(0x000000), if pal.light { 0.09 } else { 0.35 });
     p.card(r, pal.card, pal.border_strong);
     f.hit(r, Action::None);
     let max = items.len().saturating_sub(rows);
@@ -636,9 +702,9 @@ fn dropdown_overlay(w: &Wizard, p: &mut Painter, f: &mut Frame, d: Dropdown, a: 
         let ry = y + 4 + (i - off) as i32 * row;
         let rr = Rect::new(x + 4, ry, width - 8, row);
         if *sel {
-            p.rfill(rr, p.r(6), mix(pal.card, pal.accent, 0.22));
+            p.rfill(rr, p.r(8), pal.card_selected);
         } else if p.hovered(rr) {
-            p.rfill(rr, p.r(6), pal.card_hover);
+            p.rfill(rr, p.r(8), pal.card_hover);
         }
         let cy = (ry + row / 2) as f32;
         let mw = p.text((x + 14) as f32, cy, main, 13.5, *sel, pal.text, (width - 40) as f32);
@@ -658,98 +724,99 @@ fn dropdown_overlay(w: &Wizard, p: &mut Painter, f: &mut Frame, d: Dropdown, a: 
 
 // ---------------------------------------------------------------------------------- frame
 
-fn sidebar(w: &Wizard, p: &mut Painter, f: &mut Frame) {
+fn sidebar(w: &Wizard, p: &mut Painter, f: &mut Frame, win_h: i32) {
     let pal = p.pal;
-    p.fill(0, 0, SIDEBAR_W, WIN_H, pal.sidebar);
-    p.fill(SIDEBAR_W - 1, 0, 1, WIN_H, pal.border);
+    p.fill(0, 0, SIDEBAR_W, win_h, pal.sidebar);
+    p.vline_hair(SIDEBAR_W - 1, 0, win_h, pal.sidebar_sep);
+    // Strict 90-degree 3x3 NFUA logo (rx=0)
     p.emblem(22, 24, 36);
     let hdr = w.tr(MsgKey::InstallNfua);
-    let hdr_sz = if p.text_w(hdr, 15.5, true) > 134.0 { 12.5 } else { 15.5 };
-    p.text(70.0, 35.0, hdr, hdr_sz, true, pal.text, 136.0);
-    p.text(70.0, 54.0, NFUA_RELEASE_LABEL, 12.0, false, pal.dim, 136.0);
+    let hdr_avail = (SIDEBAR_W - 76) as f32;
+    let hdr_sz = if p.text_w(hdr, 15.5, true) > hdr_avail { 13.0 } else { 15.5 };
+    p.text(70.0, 35.0, hdr, hdr_sz, true, pal.text, hdr_avail);
+    p.text(70.0, 54.0, NFUA_RELEASE_LABEL, 12.0, false, pal.dim, hdr_avail);
     for i in 0..STEPS.len() {
         let name = step_title(w, i);
-        let y = 100 + i as i32 * 48;
-        let row = Rect::new(10, y, SIDEBAR_W - 20, 40);
+        let y = 104 + i as i32 * 50;
+        let row = Rect::new(12, y, SIDEBAR_W - 24, 42);
         let active = w.step == i;
         let done = i < w.step || (i == STEP_INSTALL && w.install.phase == Phase::Done);
         let clickable = !active && w.can_go(i) && i < STEP_INSTALL;
         if active {
-            p.rfill(row, p.r(8), mix(pal.sidebar, pal.accent, if pal.light { 0.14 } else { 0.22 }));
-            p.fill(10, y + 8, 3, 24, pal.accent_fg);
+            p.rfill(row, p.r(10), pal.card_selected);
+            p.rfill(Rect::new(16, y + 10, 3, 22), 2, pal.accent_ring);
         } else if clickable && p.hovered(row) {
-            p.rfill(row, p.r(8), mix(pal.sidebar, pal.text, 0.06));
+            p.rfill(row, p.r(10), mix(pal.sidebar, pal.text, 0.05));
         }
-        let (cx, cy) = (38.0, (y + 20) as f32);
+        let (cx, cy) = (40.0, (y + 21) as f32);
         let failed = i == STEP_INSTALL && matches!(w.install.phase, Phase::Failed { .. });
         let finished = i == STEP_INSTALL && w.install.phase == Phase::Done;
         if failed {
             p.circle(cx, cy, 12.0, pal.danger);
-            p.cross(cx - 8.0, cy - 8.0, 16.0, 2.2, hex(0xffffff));
+            p.cross(cx - 8.0, cy - 8.0, 16.0, 2.0, hex(0xffffff));
         } else if (done && !active) || finished {
             p.circle(cx, cy, 12.0, pal.success);
-            p.check(cx - 8.0, cy - 8.0, 16.0, 2.2, hex(0xffffff));
+            p.check(cx - 8.0, cy - 8.0, 16.0, 2.0, hex(0xffffff));
         } else if active {
             p.circle(cx, cy, 12.0, pal.accent);
-            p.text_center(Rect::new(26, y + 8, 24, 24), &(i + 1).to_string(), 12.5, true, pal.on_accent);
+            p.text_center_ink(Rect::new(28, y + 9, 24, 24), &(i + 1).to_string(), 12.5, true, pal.on_accent, 2.0);
         } else {
-            p.ring(cx, cy, 12.0, 1.5, pal.border_strong);
-            p.text_center(Rect::new(26, y + 8, 24, 24), &(i + 1).to_string(), 12.5, true, pal.faint);
+            p.ring(cx, cy, 12.0, 1.25, pal.border_strong);
+            p.text_center_ink(Rect::new(28, y + 9, 24, 24), &(i + 1).to_string(), 12.5, true, pal.faint, 2.0);
         }
         let c = if active { pal.text } else if done || clickable { pal.dim } else { pal.faint };
-        let step_sz = if p.text_w(&name, 13.5, active) > 138.0 { 11.5 } else { 13.5 };
-        p.text(60.0, cy, &name, step_sz, active, c, 140.0);
+        let step_avail = (SIDEBAR_W - 68) as f32;
+        let step_sz = if p.text_w(&name, 13.0, active) <= step_avail { 13.0 } else { 11.4 };
+        p.text(62.0, cy, &name, step_sz, active, c, step_avail);
         if clickable {
             f.hit(row, Action::GoStep(i));
         }
     }
     // firmware and mode at the bottom
-    let mut y = WIN_H - 40;
+    let y = win_h - 42;
     if w.dry_run {
-        let r = Rect::new(16, y - 34, SIDEBAR_W - 32, 26);
-        p.rfill(r, p.r(6), pal.warn_bg);
-        p.text_center(r, "Dry run · nothing is written", 12.0, true, pal.warn);
+        let r = Rect::new(16, y - 34, SIDEBAR_W - 32, 24);
+        soft_badge(p, r, r.h / 2, pal.warn, pal.warn_fg, "Dry run · nothing is written", 11.5);
     }
     let fw = if w.probe.uefi { "UEFI firmware" } else { "BIOS firmware" };
     p.circle(22.0, (y + 13) as f32, 3.5, pal.success);
-    p.text(32.0, (y + 13) as f32, fw, 12.0, false, pal.dim, 160.0);
-    y += 0;
-    let _ = y;
+    p.text(33.0, (y + 13) as f32, fw, 12.0, false, pal.dim, (SIDEBAR_W - 44) as f32);
 }
 
-fn footer(w: &Wizard, p: &mut Painter, f: &mut Frame) {
+fn footer(w: &Wizard, p: &mut Painter, f: &mut Frame, fy: i32) {
     let pal = p.pal;
-    p.fill(SIDEBAR_W, FOOT_Y, WIN_W - SIDEBAR_W, 1, pal.border);
-    let by = FOOT_Y + 12;
+    p.hline_hair(SIDEBAR_W, fy, WIN_W - SIDEBAR_W, pal.sidebar_sep);
+    let by = fy + if fy <= 590 { 11 } else { 12 };
+    let bh = 36;
     let cancel_lbl = if w.confirm_cancel {
         w.tr_s("Exit installer?")
     } else {
         w.tr(MsgKey::Cancel)
     };
-    let cw = (p.text_w(cancel_lbl, 13.5, true).ceil() as i32 + 26).clamp(88, 170);
+    let cw = (p.text_w(cancel_lbl, 13.5, true).ceil() as i32 + 28).clamp(92, 175);
     let left_end = if w.step > 0 {
         let back_lbl = w.tr(MsgKey::Back);
-        let bw = (p.text_w(back_lbl, 13.5, true).ceil() as i32 + 28).clamp(96, 150);
-        button(p, f, Rect::new(CX, by, bw, 36), back_lbl, Btn::Secondary, true, Action::Back);
+        let bw = (p.text_w(back_lbl, 13.5, true).ceil() as i32 + 30).clamp(96, 154);
+        button(p, f, Rect::new(CX, by, bw, bh), back_lbl, Btn::Secondary, true, Action::Back);
         let gap = 24;
         let cancel_kind = if w.confirm_cancel { Btn::Danger } else { Btn::Secondary };
-        button(p, f, Rect::new(CX + bw + gap, by, cw, 36), cancel_lbl, cancel_kind, true, Action::Cancel);
+        button(p, f, Rect::new(CX + bw + gap, by, cw, bh), cancel_lbl, cancel_kind, true, Action::Cancel);
         CX + bw + gap + cw
     } else {
         let try_lbl = w.tr(MsgKey::TryLive);
-        let tw = (p.text_w(try_lbl, 13.5, true).ceil() as i32 + 28).clamp(130, 260);
-        button(p, f, Rect::new(CX, by, tw, 36), try_lbl, Btn::Secondary, true, Action::KeepLive);
+        let tw = (p.text_w(try_lbl, 13.5, true).ceil() as i32 + 32).clamp(132, 268);
+        button(p, f, Rect::new(CX, by, tw, bh), try_lbl, Btn::Secondary, true, Action::KeepLive);
         CX + tw
     };
     let block = w.blocker(w.step);
     let review = w.step == STEP_REVIEW;
     let next_lbl = if review { w.tr(MsgKey::InstallNfua) } else { w.tr(MsgKey::Next) };
     let nw = if review {
-        (p.text_w(next_lbl, 13.5, true).ceil() as i32 + 32).clamp(176, 240)
+        (p.text_w(next_lbl, 13.5, true).ceil() as i32 + 34).clamp(176, 246)
     } else {
-        (p.text_w(next_lbl, 13.5, true).ceil() as i32 + 32).clamp(128, 180)
+        (p.text_w(next_lbl, 13.5, true).ceil() as i32 + 34).clamp(128, 184)
     };
-    let nr = Rect::new(CR - nw, by, nw, 36);
+    let nr = Rect::new(CR - nw, by, nw, bh);
     if review {
         button(p, f, nr, next_lbl, Btn::Primary, block.is_none(), Action::Install);
     } else {
@@ -758,19 +825,23 @@ fn footer(w: &Wizard, p: &mut Painter, f: &mut Frame) {
     if let Some(msg) = block.filter(|m| !m.is_empty()) {
         let avail = nr.x - 14 - (left_end + 10);
         if avail >= 40 {
-            p.text_right_max((nr.x - 14) as f32, (by + 18) as f32, &msg, 12.5, false, pal.dim, avail as f32);
+            p.text_right_max((nr.x - 14) as f32, (by + bh / 2) as f32, &msg, 12.5, false, pal.dim, avail as f32);
         }
     }
 }
 
 // ---------------------------------------------------------------------------------- page 1
 
-fn page_welcome(w: &Wizard, p: &mut Painter, f: &mut Frame, _anchor: &mut Option<Rect>) {
+fn page_welcome(w: &Wizard, p: &mut Painter, f: &mut Frame, _anchor: &mut Option<Rect>, fy: i32) {
     let pal = p.pal;
+    let compact_win = fy <= 590;
     title(p, w.tr(MsgKey::WelcomeToNfua), w.tr_s("Pick your language and how NFUA OS looks. Everything can be changed later in Settings."));
     // hardware strip
-    let strip = Rect::new(CX, 88, CW, 30);
-    p.card(strip, pal.card, pal.border);
+    let strip_y = if compact_win { 84 } else { 88 };
+    let strip_h = if compact_win { 30 } else { 34 };
+    let strip = Rect::new(CX, strip_y, CW, strip_h);
+    p.outlined_rrect(strip, p.r(10), 1.0, pal.card, pal.border);
+    let strip_cy = (strip.y + strip.h / 2) as f32;
     let mut x = (CX + 14) as f32;
     let mut chips = w.hardware_chips();
     chips.sort_by_key(|(_, ok)| *ok);
@@ -779,13 +850,14 @@ fn page_welcome(w: &Wizard, p: &mut Painter, f: &mut Frame, _anchor: &mut Option
         if x + tw + 18.0 > CR as f32 - 8.0 {
             break;
         }
-        p.circle(x + 4.0, 103.0, 4.0, if ok { pal.success } else { pal.danger });
-        p.text(x + 14.0, 103.0, &t, 12.5, !ok, if ok { pal.text } else { pal.danger }, 220.0);
-        x += tw + 34.0;
+        p.circle(x + 4.0, strip_cy, 3.8, if ok { pal.success } else { pal.danger });
+        p.text(x + 14.0, strip_cy, &t, 12.5, !ok, if ok { pal.text } else { pal.danger }, 220.0);
+        x += tw + 32.0;
     }
-    // language: flagship pills + search input + 50-language scrollable list
+    // language: flagship pills + search input + scrollable list
+    let lang_lbl_y = if compact_win { 128 } else { 140 };
     let lang_lbl = w.tr(MsgKey::Language);
-    let lw_lang = label(p, CX, 132, lang_lbl);
+    let lw_lang = label(p, CX, lang_lbl_y, lang_lbl);
     let langs = w.languages_filtered();
     let active = w.active_locale_meta();
     let rtl_tag = if active.rtl { " · RTL" } else { "" };
@@ -797,31 +869,40 @@ fn page_welcome(w: &Wizard, p: &mut Painter, f: &mut Frame, _anchor: &mut Option
         langs.len(),
         Wizard::i18n_languages().len()
     );
-    p.text_right_max(CR as f32, 132.0, &status_lbl, 12.0, false, pal.accent_fg, (CW as f32 - lw_lang - 16.0).max(120.0));
+    p.text_right_max(CR as f32, lang_lbl_y as f32, &status_lbl, 12.0, false, pal.accent_fg, (CW as f32 - lw_lang - 16.0).max(120.0));
 
+    let pills_y = if compact_win { 141 } else { 155 };
+    let pills_h = if compact_win { 27 } else { 30 };
     let mut qx = CX;
     for &code in LANG_FLAGSHIP_CODES {
         let Some(meta) = nfua_common_rs::i18n::find_locale(code) else { continue };
         let on = w.locale_code == meta.code;
-        let tw = (p.text_w(meta.native_name, 13.0, on).ceil() as i32 + 22).max(52);
+        let tw = (p.text_w(meta.native_name, 13.0, on).ceil() as i32 + 24).max(54);
         if qx + tw > CR {
             break;
         }
-        pill(p, f, Rect::new(qx, 144, tw, 28), meta.native_name, on, true, Action::SetLocale(meta.code));
-        qx += tw + 6;
+        pill(p, f, Rect::new(qx, pills_y, tw, pills_h), meta.native_name, on, true, Action::SetLocale(meta.code));
+        qx += tw + 8;
     }
 
     let extra_pack = crate::system::language_extra_pack(&w.locale_code);
-    let compact = extra_pack.is_some();
+    let has_pack = extra_pack.is_some();
 
     let search_ph = format!("{} (English, native, BCP-47, rtl)…", w.tr(MsgKey::Search));
-    let search_y = if compact { 176 } else { 178 };
-    let search_h = if compact { 26 } else { 28 };
+    let search_y = if compact_win { 175 } else { 195 };
+    let search_h = if compact_win { 26 } else { 34 };
     input(p, f, w, Rect::new(CX, search_y, CW, search_h), Field::LangFilter, &search_ph, false, None);
 
-    let list = if compact { Rect::new(CX, 206, CW, 112) } else { Rect::new(CX, 212, CW, 124) };
+    let list_y = if compact_win { 206 } else { 237 };
+    let list_h = match (compact_win, has_pack) {
+        (true, true) => 108,
+        (true, false) => 124,
+        (false, true) => 116,
+        (false, false) => 136,
+    };
+    let list = Rect::new(CX, list_y, CW, list_h);
     p.card(list, pal.card, pal.border);
-    let row = if compact { 26 } else { 29 };
+    let row = if compact_win || has_pack { 26 } else { 31 };
     let vis = ((list.h - 8) / row).max(1) as usize;
     let max = langs.len().saturating_sub(vis);
     let off = w.lang_scroll.min(max);
@@ -831,39 +912,45 @@ fn page_welcome(w: &Wizard, p: &mut Painter, f: &mut Frame, _anchor: &mut Option
     }
     for (i, m) in langs.iter().enumerate().skip(off).take(vis) {
         let ry = list.y + 4 + (i - off) as i32 * row;
-        let rr = Rect::new(list.x + 4, ry, list.w - 14, row);
+        let rr = Rect::new(list.x + 5, ry, list.w - 16, row);
         let sel = m.code == w.locale_code;
         if sel {
-            p.rfill(rr, p.r(6), pal.accent);
+            p.rfill(rr, p.r(8), pal.accent);
         } else if p.hovered(rr) {
-            p.rfill(rr, p.r(6), pal.card_hover);
+            p.rfill(rr, p.r(8), pal.card_hover);
         }
         let cy = (ry + row / 2) as f32;
         let fg = if sel { pal.on_accent } else { pal.text };
         let dim_fg = if sel { mix(pal.on_accent, pal.accent, 0.22) } else { pal.dim };
         if sel {
-            p.check((rr.x + 8) as f32, cy - 8.0, 16.0, 2.0, pal.on_accent);
+            p.check((rr.x + 9) as f32, cy - 8.0, 16.0, 2.0, pal.on_accent);
         } else {
-            p.circle((rr.x + 16) as f32, cy, 3.0, pal.border_strong);
+            p.circle((rr.x + 17) as f32, cy, 2.8, pal.border_strong);
         }
-        let badge_y = ry + (row - 19) / 2;
-        let tag_w = (p.text_w(m.code, 11.0, sel).ceil() as i32 + 12).max(32);
-        let tag_r = Rect::new(rr.x + rr.w - 8 - tag_w, badge_y, tag_w, 19);
-        let tag_bg = if sel { mix(pal.accent, hex(0xffffff), 0.22) } else { mix(pal.card, pal.text, 0.08) };
-        p.rfill(tag_r, p.r(4), tag_bg);
-        p.text_center_pad(tag_r, m.code, 11.0, sel, fg, 4.0);
+        let badge_h = 19;
+        let badge_y = ry + (row - badge_h) / 2;
+        let tag_w = (p.text_w(m.code, 11.0, true).ceil() as i32 + 14).max(34);
+        let tag_r = Rect::new(rr.x + rr.w - 8 - tag_w, badge_y, tag_w, badge_h);
+        if sel {
+            p.rfill(tag_r, badge_h / 2, mix(pal.accent, hex(0xffffff), 0.22));
+            p.text_center_ink(tag_r, m.code, 11.0, true, pal.on_accent, 4.0);
+        } else {
+            soft_badge(p, tag_r, badge_h / 2, pal.accent_fg, pal.dim, m.code, 11.0);
+        }
         let mut badge_left = tag_r.x;
         if m.rtl {
-            let rtl_w = 34;
-            let rtl_r = Rect::new(badge_left - 6 - rtl_w, badge_y, rtl_w, 19);
-            let rtl_bg = if sel { mix(pal.accent, hex(0xffffff), 0.28) } else { pal.warn_bg };
-            let rtl_fg = if sel { pal.on_accent } else { pal.warn };
-            p.rfill(rtl_r, p.r(4), rtl_bg);
-            p.text_center_pad(rtl_r, "RTL", 10.5, true, rtl_fg, 4.0);
+            let rtl_w = 36;
+            let rtl_r = Rect::new(badge_left - 6 - rtl_w, badge_y, rtl_w, badge_h);
+            if sel {
+                p.rfill(rtl_r, badge_h / 2, mix(pal.accent, hex(0xffffff), 0.28));
+                p.text_center_ink(rtl_r, "RTL", 10.5, true, pal.on_accent, 4.0);
+            } else {
+                soft_badge(p, rtl_r, badge_h / 2, pal.warn, pal.warn_fg, "RTL", 10.5);
+            }
             badge_left = rtl_r.x;
         }
         let max_text_right = (badge_left - 10) as f32;
-        let nx = (rr.x + 30) as f32;
+        let nx = (rr.x + 31) as f32;
         let max_native = (max_text_right - nx).max(40.0);
         let nw = p.text(nx, cy, m.native_name, 13.0, sel, fg, max_native);
         if m.english_name != m.native_name {
@@ -879,11 +966,11 @@ fn page_welcome(w: &Wizard, p: &mut Painter, f: &mut Frame, _anchor: &mut Option
     }
 
     if let Some(pack) = extra_pack {
-        let ey = 335;
+        let ey = if compact_win { 332 } else { 368 };
         let er = Rect::new(CX, ey - 12, CW, 24);
         let online = w.probe.online;
         if online && p.hovered(er) {
-            p.rfill(er, p.r(6), mix(pal.bg, pal.text, 0.04));
+            p.rfill(er, p.r(8), mix(pal.bg, pal.text, 0.04));
         }
         checkbox(p, CX, ey, w.install_lang_extras && online, online);
         let lbl = if online {
@@ -896,9 +983,9 @@ fn page_welcome(w: &Wizard, p: &mut Painter, f: &mut Frame, _anchor: &mut Option
     }
 
     // display scale
-    let scale_lbl_y = if compact { 360 } else { 350 };
-    let scale_pill_y = if compact { 373 } else { 364 };
-    let scale_pill_h = if compact { 36 } else { 40 };
+    let scale_lbl_y = if compact_win { if has_pack { 357 } else { 350 } } else { 392 };
+    let scale_pill_y = if compact_win { if has_pack { 370 } else { 364 } } else { 407 };
+    let scale_pill_h = if compact_win { 38 } else { 46 };
     let scale_lbl = w.tr(MsgKey::Display);
     let lw = label(p, CX, scale_lbl_y, scale_lbl);
     let det = match w.primary_monitor() {
@@ -913,31 +1000,36 @@ fn page_welcome(w: &Wizard, p: &mut Painter, f: &mut Frame, _anchor: &mut Option
     let gap = 10;
     let pw = (CW - gap * (n - 1)) / n;
     for (i, s) in SCALE_PILLS.iter().enumerate() {
-        let r = Rect::new(CX + i as i32 * (pw + gap), scale_pill_y, pw, scale_pill_h);
+        let w_pill = if i == SCALE_PILLS.len() - 1 { CR - (CX + i as i32 * (pw + gap)) } else { pw };
+        let r = Rect::new(CX + i as i32 * (pw + gap), scale_pill_y, w_pill, scale_pill_h);
         let on = (w.scale - s).abs() < 0.01;
         let hov = p.hovered(r);
         let rad = p.r(10);
         if on {
             p.rfill(r, rad, pal.accent);
         } else {
-            p.rfill(r, rad, if hov { pal.border_strong } else { pal.border });
-            p.rfill(Rect::new(r.x + 1, r.y + 1, r.w - 2, r.h - 2), rad - 1, if hov { pal.card_hover } else { pal.card });
+            let fill = if hov { pal.card_hover } else { pal.card };
+            let border = if hov { pal.border_strong } else { pal.border };
+            p.outlined_rrect(r, rad, 1.0, fill, border);
         }
         let fg = if on { pal.on_accent } else { pal.text };
         let rec = (w.recommended_scale - s).abs() < 0.01;
         if rec {
-            p.text_center(Rect::new(r.x, r.y + 2, r.w, 18), &pct(*s), 14.5, true, fg);
-            p.text_center(Rect::new(r.x, r.y + 19, r.w, 15), w.tr_s("Recommended"), 10.5, false, if on { pal.on_accent } else { pal.accent_fg });
+            let top_h = if compact_win { 20 } else { 24 };
+            p.text_center(Rect::new(r.x, r.y + 3, r.w, top_h), &pct(*s), 14.5, true, fg);
+            p.text_center(Rect::new(r.x, r.y + top_h + 1, r.w, (r.h - top_h - 4).max(12)), w.tr_s("Recommended"), 10.5, false, if on { pal.on_accent } else { pal.accent_fg });
         } else {
             p.text_center(r, &pct(*s), 14.5, true, fg);
         }
         f.hit(r, Action::SetScale(*s));
     }
     // appearance
-    let app_lbl_y = if compact { 423 } else { 420 };
-    let app_card_y = if compact { 435 } else { 434 };
-    let app_card_h = if compact { 92 } else { 100 };
-    let style_x = CX + 2 * 164;
+    let app_lbl_y = if compact_win { 420 } else { 473 };
+    let app_card_y = if compact_win { 434 } else { 489 };
+    let app_card_h = if compact_win { 96 } else { 104 };
+    let card_gap = 12;
+    let card_w = (CW - 3 * card_gap) / 4;
+    let style_x = CX + 2 * (card_w + card_gap);
     p.text(CX as f32, app_lbl_y as f32, w.tr(MsgKey::Themes), 13.5, true, pal.text, (style_x - CX - 12) as f32);
     p.text(style_x as f32, app_lbl_y as f32, w.tr(MsgKey::LayoutAndStyle), 13.5, true, pal.text, (CR - style_x) as f32);
     let cards: [(&str, &str, bool, Action); 4] = [
@@ -947,15 +1039,15 @@ fn page_welcome(w: &Wizard, p: &mut Painter, f: &mut Frame, _anchor: &mut Option
         (w.tr_s("Modern"), w.tr_s("Rounded, airy"), w.modern, Action::SetModern(true)),
     ];
     for (i, (name, sub, on, a)) in cards.into_iter().enumerate() {
-        let cx_card = CX + i as i32 * 164;
-        let w_card = if i == 3 { CR - cx_card } else { 152 };
+        let cx_card = CX + i as i32 * (card_w + card_gap);
+        let w_card = if i == 3 { CR - cx_card } else { card_w };
         let r = Rect::new(cx_card, app_card_y, w_card, app_card_h);
         look_card(p, f, r, i, name, sub, on, a);
     }
     // live display
-    let ly = 550;
+    let ly = if compact_win { 550 } else { 613 };
     let has = !w.monitors.is_empty();
-    let row = Rect::new(CX, ly - 12, CW, 42);
+    let row = Rect::new(CX, ly - 12, CW, 40);
     checkbox(p, CX, ly, w.apply_live_display && has, has);
     p.text((CX + 28) as f32, ly as f32, w.tr_s("Keep this display mode on the new system"), 13.5, true, if has { pal.text } else { pal.faint }, 520.0);
     let cap = match w.primary_monitor() {
@@ -972,13 +1064,10 @@ fn page_welcome(w: &Wizard, p: &mut Painter, f: &mut Frame, _anchor: &mut Option
 fn look_card(p: &mut Painter, f: &mut Frame, r: Rect, i: usize, name: &str, sub: &str, on: bool, a: Action) {
     let pal = p.pal;
     let hov = p.hovered(r);
-    let rad = p.r(10);
-    p.rfill(r, rad, if on { pal.accent_fg } else if hov { pal.border_strong } else { pal.border });
-    let b = if on { 2 } else { 1 };
-    p.rfill(Rect::new(r.x + b, r.y + b, r.w - 2 * b, r.h - 2 * b), rad - b, if hov && !on { pal.card_hover } else { pal.card });
+    selectable_card(p, r, p.r(10), on, hov);
     // preview
-    let compact_card = r.h < 96;
-    let pv = Rect::new(r.x + 10, r.y + 8, r.w - 20, if compact_card { 40 } else { 48 });
+    let compact_card = r.h < 100;
+    let pv = Rect::new(r.x + 10, r.y + 9, r.w - 20, if compact_card { 42 } else { 48 });
     let (light, modern) = match i {
         0 => (false, p.modern),
         1 => (true, p.modern),
@@ -986,12 +1075,11 @@ fn look_card(p: &mut Painter, f: &mut Frame, r: Rect, i: usize, name: &str, sub:
         _ => (pal.light, true),
     };
     let t = super::paint::Palette::new(light);
-    let pr = if modern { 7 } else { 2 };
+    let pr = if modern { 7 } else { 3 };
     p.rfill(pv, pr, t.bg);
     // a window
     let win = Rect::new(pv.x + 10, pv.y + 6, pv.w - 34, pv.h - 19);
-    p.rfill(win, if modern { 6 } else { 1 }, t.border);
-    p.rfill(Rect::new(win.x + 1, win.y + 1, win.w - 2, win.h - 2), if modern { 5 } else { 0 }, t.card);
+    p.outlined_rrect(win, if modern { 5 } else { 1 }, 1.0, t.card, t.border);
     p.fill(win.x + 1, win.y + 1, win.w - 2, 6, if modern { t.card } else { t.sidebar });
     p.fill(win.x + 8, win.y + 11, win.w / 2, 3, t.text);
     p.fill(win.x + 8, win.y + 17, win.w / 3, 3, t.faint);
@@ -1006,46 +1094,50 @@ fn look_card(p: &mut Painter, f: &mut Frame, r: Rect, i: usize, name: &str, sub:
         p.fill(pv.x, pv.y + pv.h - 9, pv.w, 9, t.sidebar);
         p.fill(pv.x + 4, pv.y + pv.h - 7, 5, 5, hex(0x38bdf8));
     }
-    let ty1 = if compact_card { r.y + 62 } else { r.y + 70 };
-    let ty2 = if compact_card { r.y + 79 } else { r.y + 87 };
+    let ty1 = if compact_card { r.y + 64 } else { r.y + 72 };
+    let ty2 = if compact_card { r.y + 81 } else { r.y + 89 };
     p.text((r.x + 12) as f32, ty1 as f32, name, 13.5, true, pal.text, (r.w - 40) as f32);
     p.text((r.x + 12) as f32, ty2 as f32, sub, 11.5, false, pal.dim, (r.w - 20) as f32);
     if on {
-        p.circle((r.x + r.w - 20) as f32, (ty1 + 2) as f32, 9.0, pal.accent);
-        p.check((r.x + r.w - 27) as f32, (ty1 - 5) as f32, 14.0, 2.0, pal.on_accent);
+        p.circle((r.x + r.w - 20) as f32, (ty1 + 2) as f32, 8.5, pal.accent);
+        p.check((r.x + r.w) as f32 - 26.5, ty1 as f32 - 4.5, 13.0, 1.8, pal.on_accent);
     }
     f.hit(r, a);
 }
 
 // ---------------------------------------------------------------------------------- page 2
 
-fn page_region(w: &Wizard, p: &mut Painter, f: &mut Frame, anchor: &mut Option<Rect>) {
+fn page_region(w: &Wizard, p: &mut Painter, f: &mut Frame, anchor: &mut Option<Rect>, fy: i32) {
     let pal = p.pal;
+    let compact_win = fy <= 590;
     let reg_title = format!("{} & {}", w.tr(MsgKey::Region), w.tr(MsgKey::Keyboard));
     title(p, &reg_title, w.tr_s("Your time zone and how you type."));
     // ---- time zone (left)
-    let lw = 320;
-    let tz_lbl_w = label(p, CX, 104, w.tr_s("Time zone"));
+    let lw = 324;
+    let top_y = if compact_win { 102 } else { 108 };
+    let tz_lbl_w = label(p, CX, top_y, w.tr_s("Time zone"));
     let (city, _) = tz_parts(&w.timezone);
-    p.text_right_max((CX + lw) as f32, 104.0, &city, 13.0, true, pal.accent_fg, (lw as f32 - tz_lbl_w - 10.0).max(80.0));
+    p.text_right_max((CX + lw) as f32, top_y as f32, &city, 13.0, true, pal.accent_fg, (lw as f32 - tz_lbl_w - 10.0).max(80.0));
     let tz_ph = format!("{}…", w.tr(MsgKey::Search));
-    input(p, f, w, Rect::new(CX, 118, lw, 36), Field::TzFilter, &tz_ph, false, None);
+    let tz_in_y = top_y + 16;
+    let tz_in_h = if compact_win { 34 } else { 38 };
+    input(p, f, w, Rect::new(CX, tz_in_y, lw, tz_in_h), Field::TzFilter, &tz_ph, false, None);
     let mut x = CX;
-    let mut y = 164;
+    let mut y = tz_in_y + tz_in_h + if compact_win { 10 } else { 12 };
     for (tz, name) in TZ_QUICK {
-        let cw = p.text_w(name, 12.5, false) as i32 + 24;
+        let cw = p.text_w(name, 12.5, true).ceil() as i32 + 24;
         if x + cw > CX + lw {
             x = CX;
-            y += 34;
+            y += if compact_win { 33 } else { 36 };
         }
-        pill(p, f, Rect::new(x, y, cw, 28), name, w.timezone == *tz, true, Action::SetTz(tz.to_string()));
-        x += cw + 6;
+        pill_sized(p, f, Rect::new(x, y, cw, 28), name, 12.5, w.timezone == *tz, Action::SetTz(tz.to_string()));
+        x += cw + 8;
     }
-    let ly = y + 38;
-    let list = Rect::new(CX, ly, lw, FOOT_Y - 16 - ly);
+    let ly = y + if compact_win { 38 } else { 42 };
+    let list = Rect::new(CX, ly, lw, fy - 18 - ly);
     p.card(list, pal.card, pal.border);
     let zones = w.zones_filtered();
-    let row = 30;
+    let row = 31;
     let vis = ((list.h - 8) / row).max(1) as usize;
     f.tz_rows = vis;
     let max = zones.len().saturating_sub(vis);
@@ -1056,12 +1148,12 @@ fn page_region(w: &Wizard, p: &mut Painter, f: &mut Frame, anchor: &mut Option<R
     }
     for (i, z) in zones.iter().enumerate().skip(off).take(vis) {
         let ry = list.y + 4 + (i - off) as i32 * row;
-        let rr = Rect::new(list.x + 4, ry, list.w - 14, row);
+        let rr = Rect::new(list.x + 5, ry, list.w - 16, row);
         let sel = *z == w.timezone;
         if sel {
-            p.rfill(rr, p.r(6), pal.accent);
+            p.rfill(rr, p.r(8), pal.accent);
         } else if p.hovered(rr) {
-            p.rfill(rr, p.r(6), pal.card_hover);
+            p.rfill(rr, p.r(8), pal.card_hover);
         }
         let (c, region) = tz_parts(z);
         let cy = (ry + row / 2) as f32;
@@ -1085,21 +1177,33 @@ fn page_region(w: &Wizard, p: &mut Painter, f: &mut Frame, anchor: &mut Option<R
     // ---- keyboard (right)
     let rx = CX + lw + 26;
     let rw = CR - rx;
-    label(p, rx, 104, w.tr(MsgKey::Keyboard));
+    label(p, rx, top_y, w.tr(MsgKey::Keyboard));
     let half = (rw - 10) / 2;
-    let dy = 120;
-    p.text(rx as f32, (dy + 6) as f32, w.tr_s("Main layout"), 12.0, false, pal.dim, half as f32);
-    p.text((rx + half + 10) as f32, (dy + 6) as f32, w.tr_s("Second layout (optional)"), 12.0, false, pal.dim, half as f32);
-    dropdown_button(p, f, w, Rect::new(rx, dy + 18, half, 36), Dropdown::KbMain, &kb_name(&w.kb_main), "", anchor, true);
+    let dy = top_y + 18;
+    let main_lbl = w.tr_s("Main layout");
+    let extra_lbl = w.tr_s("Second layout (optional)");
+    let main_sz = if p.text_w(main_lbl, 12.0, false) <= half as f32 { 12.0 } else { 10.2 };
+    let extra_sz = if p.text_w(extra_lbl, 12.0, false) <= half as f32 {
+        12.0
+    } else if p.text_w(extra_lbl, 10.2, false) <= half as f32 {
+        10.2
+    } else {
+        9.4
+    };
+    p.text(rx as f32, (dy + 6) as f32, main_lbl, main_sz, false, pal.dim, half as f32);
+    p.text((rx + half + 10) as f32, (dy + 6) as f32, extra_lbl, extra_sz, false, pal.dim, half as f32);
+    let dd_h = if compact_win { 34 } else { 38 };
+    dropdown_button(p, f, w, Rect::new(rx, dy + 18, half, dd_h), Dropdown::KbMain, &kb_name(&w.kb_main), "", anchor, true);
     let extra = w.kb_extra.as_deref().map(kb_name).unwrap_or_else(|| w.tr_s("None").into());
-    dropdown_button(p, f, w, Rect::new(rx + half + 10, dy + 18, half, 36), Dropdown::KbExtra, &extra, "", anchor, true);
+    dropdown_button(p, f, w, Rect::new(rx + half + 10, dy + 18, half, dd_h), Dropdown::KbExtra, &extra, "", anchor, true);
     let active = w.kb_preset_active();
-    let py = dy + 62;
+    let py = dy + 18 + dd_h + if compact_win { 10 } else { 14 };
+    let preset_stride = if compact_win { 34 } else { 38 };
     for (i, (name, _, _)) in KB_PRESETS.iter().enumerate() {
-        let r = Rect::new(rx, py + i as i32 * 34, rw, 28);
+        let r = Rect::new(rx, py + i as i32 * preset_stride, rw, 30);
         pill(p, f, r, name, active == Some(i), true, Action::KbPreset(i));
     }
-    let sub_y = py + KB_PRESETS.len() as i32 * 34 + 6;
+    let sub_y = py + KB_PRESETS.len() as i32 * preset_stride + 8;
     let sub_lines = p.wrap(
         w.tr_s("Pick any main & second layout above; add more anytime in Settings."),
         11.5,
@@ -1108,20 +1212,22 @@ fn page_region(w: &Wizard, p: &mut Painter, f: &mut Frame, anchor: &mut Option<R
     );
     let sub_shown = sub_lines.len().clamp(1, 2);
     for (i, l) in sub_lines.iter().take(sub_shown).enumerate() {
-        p.text(rx as f32, (sub_y + i as i32 * 15) as f32, l, 11.5, false, pal.faint, rw as f32);
+        p.text(rx as f32, (sub_y + i as i32 * 16) as f32, l, 11.5, false, pal.faint, rw as f32);
     }
-    let sy = sub_y + sub_shown as i32 * 15 + 16;
+    let sy = sub_y + sub_shown as i32 * 16 + if compact_win { 16 } else { 22 };
     let two = w.kb_extra.is_some();
     label(p, rx, sy, w.tr_s("Switch layouts with"));
     let sw: Vec<&(&str, &str)> = KB_SWITCHES.iter().filter(|s| s.0 != "grp:caps_toggle").collect();
+    let sw_stride = if compact_win { 38 } else { 42 };
     for (i, (v, name)) in sw.iter().enumerate() {
-        let r = Rect::new(rx + (i as i32 % 2) * (half + 10), sy + 14 + (i as i32 / 2) * 38, half, 32);
+        let r = Rect::new(rx + (i as i32 % 2) * (half + 10), sy + 16 + (i as i32 / 2) * sw_stride, half, 32);
         let short = name.trim_end_matches(" (on release)");
         pill(p, f, r, short, two && w.kb_switch == *v, two, Action::SetSwitch(v));
     }
-    let ty = sy + 14 + 2 * 38 + 18;
+    let ty = sy + 16 + 2 * sw_stride + if compact_win { 16 } else { 24 };
     label(p, rx, ty, w.tr_s("Try your keyboard"));
-    input(p, f, w, Rect::new(rx, ty + 14, rw, 38), Field::TestTyping, w.tr_s("Type here to test…"), false, None);
+    let test_h = if compact_win { 36 } else { 40 };
+    input(p, f, w, Rect::new(rx, ty + 16, rw, test_h), Field::TestTyping, w.tr_s("Type here to test…"), false, None);
     let hint = if !two {
         w.tr_s("One layout: nothing to switch.").to_string()
     } else if w.kb_switch.is_empty() {
@@ -1134,7 +1240,7 @@ fn page_region(w: &Wizard, p: &mut Painter, f: &mut Frame, anchor: &mut Option<R
     };
     let lines = p.wrap(&hint, 12.0, false, rw as f32);
     for (i, l) in lines.iter().take(3).enumerate() {
-        p.text(rx as f32, (ty + 66 + i as i32 * 16) as f32, l, 12.0, false, pal.dim, rw as f32);
+        p.text(rx as f32, (ty + test_h + 30 + i as i32 * 16) as f32, l, 12.0, false, pal.dim, rw as f32);
     }
 }
 
@@ -1149,16 +1255,16 @@ fn disk_header(w: &Wizard, p: &mut Painter, f: &mut Frame, pager: Option<&str>) 
     let title_txt = w.tr_s("Disk & Partitions");
     let rr = Rect::new(CR - bw(p, refresh), DISK_HDR_Y, bw(p, refresh), DISK_HDR_H);
     let er = Rect::new(rr.x - 8 - bw(p, edit), DISK_HDR_Y, bw(p, edit), DISK_HDR_H);
-    p.text(CX as f32, 44.0, title_txt, 24.0, true, pal.text, (er.x - CX - 16) as f32);
+    p.text(CX as f32, 42.0, title_txt, 24.0, true, pal.text, (er.x - CX - 16) as f32);
     let sub_max_w = if let Some(pg) = pager {
-        let pw = p.text_right_max(CR as f32, 72.0, pg, 12.0, true, pal.accent_fg, 100.0);
+        let pw = p.text_right_max(CR as f32, 68.0, pg, 12.0, true, pal.accent_fg, 100.0);
         (CW as f32 - pw - 14.0).max(160.0)
     } else {
         CW as f32
     };
     match &w.disk_status {
-        Some(note) => p.text(CX as f32, 72.0, note, 13.0, true, pal.accent_fg, sub_max_w),
-        None => p.text(CX as f32, 72.0, w.tr_s("Where NFUA OS goes. Disks you start from or run on are locked."), 13.0, false, pal.dim, sub_max_w),
+        Some(note) => p.text(CX as f32, 68.0, note, 13.0, true, pal.accent_fg, sub_max_w),
+        None => p.text(CX as f32, 68.0, w.tr_s("Where NFUA OS goes. Disks you start from or run on are locked."), 13.0, false, pal.dim, sub_max_w),
     };
     small_button(p, f, er, edit, Action::OpenDiskMgmt);
     small_button(p, f, rr, refresh, Action::RefreshDisks);
@@ -1170,10 +1276,9 @@ fn small_button(p: &mut Painter, f: &mut Frame, r: Rect, t: &str, a: Action) {
     let hov = p.hovered(r);
     let down = p.is_pressed(r);
     let rad = p.r(8);
-    let border = if down { pal.accent_fg } else { pal.border_strong };
-    let fill = if down { mix(pal.card, pal.accent, 0.18) } else if hov { pal.card_hover } else { pal.card };
-    p.rfill(r, rad, border);
-    p.rfill(Rect::new(r.x + 1, r.y + 1, r.w - 2, r.h - 2), (rad - 1).max(0), fill);
+    let border = if down { pal.accent_ring } else if hov { pal.border_strong } else { pal.sec_btn_border };
+    let fill = if down { mix(pal.sec_btn, pal.accent, 0.16) } else if hov { pal.sec_btn_hover } else { pal.sec_btn };
+    p.outlined_rrect(r, rad, 1.0, fill, border);
     p.text_center(r, t, 13.0, true, pal.text);
     f.hit(r, a);
 }
@@ -1184,24 +1289,20 @@ fn draw_disk_card(w: &Wizard, p: &mut Painter, f: &mut Frame, d: &crate::probe::
     let sel = w.disk.as_deref() == Some(d.path.as_str());
     let hov = locked.is_none() && p.hovered(r);
     let rad = p.r(10);
-    p.rfill(r, rad, if sel { pal.accent_fg } else if hov { pal.border_strong } else { pal.border });
-    let b = if sel { 2 } else { 1 };
-    let bg = if sel { mix(pal.card, pal.accent, 0.12) } else if hov { pal.card_hover } else { pal.card };
-    p.rfill(Rect::new(r.x + b, r.y + b, r.w - 2 * b, r.h - 2 * b), rad - b, bg);
+    let bg = selectable_card(p, r, rad, sel, hov);
     let size_txt = human_size(d.size_bytes);
     let size_max_w = ((r.w / 2 - 10).max(40)) as f32;
-    let size_w = p.text_right_max((r.x + r.w - 12) as f32, (r.y + 17) as f32, &size_txt, 14.0, true, pal.text, size_max_w);
+    let size_w = p.text_right_max((r.x + r.w - 12) as f32, (r.y + 18) as f32, &size_txt, 14.0, true, pal.text, size_max_w);
     let tl = transport_label(d);
-    let natural_tw = p.text_w(tl, 11.0, true).ceil() as i32 + 12;
+    let natural_tw = p.text_w(tl, 11.0, true).ceil() as i32 + 14;
     let max_tw = (r.w - 24 - size_w.ceil() as i32 - 8).max(32);
     let tw = natural_tw.min(max_tw);
-    let tr = Rect::new(r.x + 12, r.y + 8, tw, 18);
-    p.rfill(tr, p.r(5), mix(bg, pal.accent_fg, 0.2));
-    p.text_center_pad(tr, tl, 11.0, true, pal.accent_fg, 4.0);
+    let tr = Rect::new(r.x + 12, r.y + 9, tw, 18);
+    soft_badge(p, tr, tr.h / 2, pal.accent_fg, pal.accent_fg, tl, 11.0);
     let model = if d.model.is_empty() { "Disk".to_string() } else { d.model.clone() };
     p.text((r.x + 12) as f32, (r.y + 39) as f32, &model, 13.0, true, pal.text, (r.w - 24) as f32);
     let mut bx = (r.x + 12) as f32;
-    let path_w = p.text(bx, (r.y + 57) as f32, &d.path, 11.5, false, pal.dim, (r.w - 24) as f32);
+    let path_w = p.text(bx, (r.y + 58) as f32, &d.path, 11.5, false, pal.dim, (r.w - 24) as f32);
     bx += path_w + 8.0;
     for bdg in disk_badges(d).iter().take(3) {
         let avail = (r.x + r.w - 8) as f32 - bx;
@@ -1216,33 +1317,34 @@ fn draw_disk_card(w: &Wizard, p: &mut Painter, f: &mut Frame, d: &crate::probe::
         } else {
             break;
         };
-        let br = Rect::new(bx as i32, r.y + 49, bw as i32, 16);
+        let br = Rect::new(bx as i32, r.y + 50, bw as i32, 16);
         let c = match bdg.as_str() {
-            "NTFS" => PART_OTHER,
-            "Linux" => PART_LINUX,
-            "EFI" => PART_ESP,
+            "NTFS" => pal.part_other,
+            "Linux" => pal.part_linux,
+            "EFI" => pal.part_esp,
             "Live" => pal.dim,
-            _ => PART_OTHER,
+            _ => pal.part_other,
         };
-        p.rfill(br, p.r(4), mix(bg, c, 0.25));
-        p.text_center_pad(br, bdg, 10.5, true, if pal.light { mix(c, hex(0x000000), 0.35) } else { c }, 4.0);
+        let fg = if pal.light { mix(c, hex(0x000000), 0.35) } else { mix(c, hex(0xffffff), 0.25) };
+        soft_badge(p, br, 6, c, fg, bdg, 10.5);
         bx += bw + 5.0;
     }
     if let Some(why) = locked {
         p.rfill_alpha(r, rad, pal.bg, 0.55);
         let lw = (p.text_w(why, 11.0, true).ceil() as i32 + 30).min(r.w - 16);
         let lr = Rect::new((r.x + r.w - lw - 8).max(r.x + 8), r.y + r.h - 24, lw, 20);
-        p.rfill(lr, p.r(5), pal.warn_bg);
-        p.lock((lr.x + 5) as f32, (lr.y + 3) as f32, 13.0, pal.warn);
-        p.text((lr.x + 22) as f32, (lr.y + 10) as f32, why, 11.0, true, pal.warn, (lw - 26).max(20) as f32);
+        p.rfill(lr, lr.h / 2, mix(bg, pal.warn, 0.16));
+        p.lock((lr.x + 6) as f32, (lr.y + 3) as f32, 13.0, pal.warn_fg);
+        p.text((lr.x + 23) as f32, (lr.y + 10) as f32, why, 11.0, true, pal.warn_fg, (lw - 28).max(20) as f32);
         f.hit(r, Action::None);
     } else {
         f.hit(r, Action::SelectDisk(d.path.clone()));
     }
 }
 
-fn page_disk(w: &Wizard, p: &mut Painter, f: &mut Frame, anchor: &mut Option<Rect>) {
+fn page_disk(w: &Wizard, p: &mut Painter, f: &mut Frame, anchor: &mut Option<Rect>, win_h: i32, fy: i32) {
     let pal = p.pal;
+    let compact_win = fy <= 590;
     let disks = w.disks();
     let max_disk_scroll = disks.len().saturating_sub(3);
     let disk_off = w.disk_scroll.min(max_disk_scroll);
@@ -1252,20 +1354,21 @@ fn page_disk(w: &Wizard, p: &mut Painter, f: &mut Frame, anchor: &mut Option<Rec
         None
     };
     disk_header(w, p, f, pager_txt.as_deref());
+    let card_h = if compact_win { 72 } else { 75 };
     // disk cards: 1..=3 single row, 4+ 3-card horizontal paged strip
     if disks.len() <= 3 {
         let n = disks.len().max(1) as i32;
         let gap = 12;
-        let cw = ((CW - gap * (n - 1)) / n).min(260);
+        let cw = ((CW - gap * (n - 1)) / n).min(266);
         for (i, d) in disks.iter().enumerate() {
-            let r = Rect::new(CX + i as i32 * (cw + gap), 92, cw, 72);
+            let r = Rect::new(CX + i as i32 * (cw + gap), 92, cw, card_h);
             draw_disk_card(w, p, f, d, r);
         }
     } else {
-        let strip_rect = Rect::new(CX, 92, CW, 72);
+        let strip_rect = Rect::new(CX, 92, CW, card_h);
         f.scrolls.push((strip_rect, Scroll::Disks, max_disk_scroll));
-        let left_r = Rect::new(CX, 92, 24, 72);
-        let right_r = Rect::new(CR - 24, 92, 24, 72);
+        let left_r = Rect::new(CX, 92, 24, card_h);
+        let right_r = Rect::new(CR - 24, 92, 24, card_h);
         let can_prev = disk_off > 0;
         let can_next = disk_off + 3 < disks.len();
         let draw_pager_btn = |p: &mut Painter, f: &mut Frame, r: Rect, glyph: &str, enabled: bool, act: Action| {
@@ -1279,29 +1382,31 @@ fn page_disk(w: &Wizard, p: &mut Painter, f: &mut Frame, anchor: &mut Option<Rec
             } else {
                 pal.card
             };
-            p.rfill(r, rad, border);
-            p.rfill(Rect::new(r.x + 1, r.y + 1, r.w - 2, r.h - 2), (rad - 1).max(0), fill);
-            p.text_center_pad(r, glyph, 16.0, true, if enabled { pal.text } else { pal.faint }, 2.0);
+            p.outlined_rrect(r, rad, 1.0, fill, border);
+            p.text_center_ink(r, glyph, 16.0, true, if enabled { pal.text } else { pal.faint }, 2.0);
             f.hit(r, if enabled { act } else { Action::None });
         };
         draw_pager_btn(p, f, left_r, "<", can_prev, Action::DiskPage(-1));
         draw_pager_btn(p, f, right_r, ">", can_next, Action::DiskPage(1));
         let gap = 8;
-        let cw = ((CW - 64) - 2 * gap) / 3; // 188 lpx each inside [CX + 32 .. CR - 32]
+        let cw = ((CW - 64) - 2 * gap) / 3;
         for (i, d) in disks.iter().skip(disk_off).take(3).enumerate() {
-            let r = Rect::new(CX + 32 + i as i32 * (cw + gap), 92, cw, 72);
+            let r = Rect::new(CX + 32 + i as i32 * (cw + gap), 92, cw, card_h);
             draw_disk_card(w, p, f, d, r);
         }
     }
     let Some(d) = w.selected_disk().cloned() else {
-        p.text(CX as f32, 220.0, w.tr_s("No disk can take NFUA OS: every disk is locked or smaller than 16 GB."), 13.5, true, pal.danger, CW as f32);
+        p.text(CX as f32, 220.0, w.tr_s("No disk can take NFUA OS: every disk is locked or smaller than 16 GB."), 13.5, true, pal.danger_fg, CW as f32);
         return;
     };
     // partition bar
-    partition_bar(w, p, f, &d, Rect::new(CX, 172, CW, 26));
+    let bar_y = if compact_win { 172 } else { 179 };
+    let bar_h = if compact_win { 26 } else { 28 };
+    partition_bar(w, p, f, &d, Rect::new(CX, bar_y, CW, bar_h));
     // mode cards (4 across)
-    let my = 228;
-    let mgap = 8;
+    let my = if compact_win { 224 } else { 239 };
+    let mh = if compact_win { 52 } else { 58 };
+    let mgap = 10;
     let mw = (CW - 3 * mgap) / 4;
     let can_shrink = !w.shrink_candidates().is_empty();
     let can_replace = !w.replace_candidates().is_empty();
@@ -1322,28 +1427,35 @@ fn page_disk(w: &Wizard, p: &mut Painter, f: &mut Frame, anchor: &mut Option<Rec
     for (i, (m, t, sub, ok)) in modes.into_iter().enumerate() {
         let x = CX + i as i32 * (mw + mgap);
         let w_card = if i == 3 { CR - x } else { mw };
-        let r = Rect::new(x, my, w_card, 54);
+        let r = Rect::new(x, my, w_card, mh);
         let on = w.mode == m;
         let hov = ok && p.hovered(r);
-        let rad = p.r(10);
-        p.rfill(r, rad, if on { pal.accent_fg } else if hov { pal.border_strong } else { pal.border });
-        let b = if on { 2 } else { 1 };
-        p.rfill(Rect::new(r.x + b, r.y + b, r.w - 2 * b, r.h - 2 * b), rad - b, if on { mix(pal.card, pal.accent, 0.12) } else if hov { pal.card_hover } else { pal.card });
-        radio(p, (r.x + 14) as f32, (r.y + 18) as f32, on, ok);
-        let max_tw = (r.w - 32) as f32;
-        let t_sz = if p.text_w(t, 12.5, true) > max_tw { 11.0 } else { 12.5 };
-        let s_sz = if p.text_w(sub, 10.5, false) > max_tw { 9.5 } else { 10.5 };
-        p.text((r.x + 26) as f32, (r.y + 18) as f32, t, t_sz, true, if ok { pal.text } else { pal.faint }, max_tw);
-        p.text((r.x + 26) as f32, (r.y + 38) as f32, sub, s_sz, false, if ok { pal.dim } else { pal.faint }, max_tw);
+        selectable_card(p, r, p.r(10), on, hov);
+        let top_y = r.y + if compact_win { 17 } else { 19 };
+        let sub_y = r.y + if compact_win { 36 } else { 40 };
+        radio(p, (r.x + 14) as f32, top_y as f32, on, ok);
+        let max_tw = (r.w - 30) as f32;
+        let t_sz = if p.text_w(t, 12.5, true) > max_tw { 11.2 } else { 12.5 };
+        let s_sz = if p.text_w(sub, 10.5, false) <= max_tw {
+            10.5
+        } else if p.text_w(sub, 9.5, false) <= max_tw {
+            9.5
+        } else {
+            8.8
+        };
+        p.text((r.x + 27) as f32, top_y as f32, t, t_sz, true, if ok { pal.text } else { pal.faint }, max_tw);
+        p.text((r.x + 27) as f32, sub_y as f32, sub, s_sz, false, if ok { pal.dim } else { pal.faint }, max_tw);
         f.hit(r, if ok { Action::SetMode(m) } else { Action::None });
     }
-    let oy = my + 68;
+    let oy = my + mh + if compact_win { 14 } else { 18 };
     match w.mode {
         DiskMode::Erase => {
-            label(p, CX, oy, w.tr_s("File system"));
+            label(p, CX, oy + 4, w.tr_s("File system"));
             let fw = (CW - 12) / 2;
-            fs_card(p, f, Rect::new(CX, oy + 14, fw, 54), RootFs::Btrfs, w.root_fs, "Btrfs", w.tr_s("Snapshots & Restore — Recommended"));
-            fs_card(p, f, Rect::new(CX + fw + 12, oy + 14, fw, 54), RootFs::Ext4, w.root_fs, "Ext4", w.tr_s("Classic and simple, no snapshots"));
+            let fs_y = oy + 18;
+            let fs_h = if compact_win { 52 } else { 58 };
+            fs_card(p, f, Rect::new(CX, fs_y, fw, fs_h), RootFs::Btrfs, w.root_fs, "Btrfs", w.tr_s("Snapshots & Restore — Recommended"));
+            fs_card(p, f, Rect::new(CX + fw + 12, fs_y, fw, fs_h), RootFs::Ext4, w.root_fs, "Ext4", w.tr_s("Classic and simple, no snapshots"));
             let lost: Vec<String> = d.partitions.iter().map(|q| format!("{} ({})", q.path.trim_start_matches("/dev/"), part_name(q))).collect();
             let msg = if lost.is_empty() {
                 format!("Everything on {} ({}, {}) will be erased.", d.path, if d.model.is_empty() { "disk" } else { &d.model }, human_size(d.size_bytes))
@@ -1351,10 +1463,11 @@ fn page_disk(w: &Wizard, p: &mut Painter, f: &mut Frame, anchor: &mut Option<Rec
                 format!("Everything on {} ({}) will be erased, including: {}", d.path, human_size(d.size_bytes), lost.join(", "))
             };
             let max_lines = if w.encrypt_luks2 && w.other_disk_has_os() { 2 } else { 3 };
-            let bh = danger_banner_lines(p, CX, oy + 74, CW, w.tr_s("This disk will be erased"), &msg, max_lines);
-            let mut after_banner = oy + 74 + bh;
+            let ban_y = fs_y + fs_h + if compact_win { 8 } else { 14 };
+            let bh = danger_banner_lines(p, CX, ban_y, CW, w.tr_s("This disk will be erased"), &msg, max_lines);
+            let mut after_banner = ban_y + bh;
             if w.other_disk_has_os() {
-                let ry = after_banner + 10;
+                let ry = after_banner + if compact_win { 12 } else { 16 };
                 p.circle((CX + 6) as f32, ry as f32, 4.0, pal.success);
                 p.text(
                     (CX + 16) as f32,
@@ -1365,44 +1478,49 @@ fn page_disk(w: &Wizard, p: &mut Painter, f: &mut Frame, anchor: &mut Option<Rec
                     pal.success,
                     (CW - 18) as f32,
                 );
-                after_banner += 18;
+                after_banner = ry + 10;
             }
-            let luks_y = (after_banner + 6).min(FOOT_Y - if w.encrypt_luks2 { 112 } else { 42 });
+            let luks_h_need = if w.encrypt_luks2 { 118 } else { 44 };
+            let luks_y = (after_banner + if compact_win { 8 } else { 14 }).min(fy - luks_h_need);
             luks_panel(w, p, f, luks_y, true, None);
         }
         DiskMode::Shrink => {
-            let next_y = shrink_section(w, p, f, anchor, oy);
-            let luks_y = (next_y + 4).min(FOOT_Y - 42);
+            let next_y = shrink_section(w, p, f, anchor, oy, compact_win);
+            let luks_y = (next_y + if compact_win { 6 } else { 12 }).min(fy - 44);
             luks_panel(w, p, f, luks_y, false, Some(w.tr_s("Erase disk only (needs unencrypted /boot)")));
         }
         DiskMode::Replace => {
-            let lw_rep = label(p, CX, oy, w.tr_s("Partition to replace"));
-            fs_toggle(p, f, w, oy, CX + lw_rep.ceil() as i32 + 12);
+            let hdr_cy = oy + 12;
+            let lw_rep = label(p, CX, hdr_cy, w.tr_s("Partition to replace"));
+            fs_toggle(p, f, w, hdr_cy, CX + lw_rep.ceil() as i32 + 12);
             let cands = w.replace_candidates();
-            let row = 27;
+            let row = if compact_win { 27 } else { 31 };
+            let row_gap = if compact_win { 4 } else { 6 };
             let vis = 4usize;
             let max_scroll = cands.len().saturating_sub(vis);
             let off = w.replace_scroll.min(max_scroll);
             let visible_count = cands.len().min(vis);
-            let list_h = if visible_count > 0 { visible_count as i32 * (row + 3) - 3 } else { row };
-            let list_rect = Rect::new(CX, oy + 13, CW, list_h);
+            let list_top = oy + if compact_win { 32 } else { 38 };
+            let list_h = if visible_count > 0 { visible_count as i32 * (row + row_gap) - row_gap } else { row };
+            let list_rect = Rect::new(CX, list_top, CW, list_h);
             f.scrolls.push((list_rect, Scroll::Replace, max_scroll));
             let row_w = if max_scroll > 0 { CW - 10 } else { CW };
             for (i, q) in cands.iter().skip(off).take(vis).enumerate() {
-                let r = Rect::new(CX, oy + 13 + i as i32 * (row + 3), row_w, row);
+                let r = Rect::new(CX, list_top + i as i32 * (row + row_gap), row_w, row);
                 let on = w.replace_part.as_deref() == Some(q.path.as_str());
                 let hov = p.hovered(r);
-                p.rfill(r, p.r(8), if on { pal.danger } else if hov { pal.border_strong } else { pal.border });
-                p.rfill(Rect::new(r.x + 1, r.y + 1, r.w - 2, r.h - 2), p.r(8) - 1, if on { pal.danger_bg } else if hov { pal.card_hover } else { pal.card });
+                let fill = if on { pal.danger_bg } else if hov { pal.card_hover } else { pal.card };
+                let (border, bw) = if on { (pal.danger, 1.5 * p.s) } else if hov { (pal.border_strong, 1.0) } else { (pal.border, 1.0) };
+                p.outlined_rrect(r, p.r(9), bw, fill, border);
                 radio(p, (r.x + 18) as f32, (r.y + row / 2) as f32, on, true);
                 let cy = (r.y + row / 2) as f32;
-                p.fill(r.x + 34, r.y + 7, 4, row - 14, part_color(q));
+                p.rfill(Rect::new(r.x + 34, r.y + 7, 4, row - 14), 2, part_color(pal, q));
                 let path_w = p.text((r.x + 46) as f32, cy, &q.path, 12.5, true, pal.text, 148.0);
                 let info_x = (r.x + 46) as f32 + path_w.max(100.0) + 10.0;
                 let info = part_info(q);
                 let right_txt = match (on, &q.os_hint) {
-                    (true, Some(h)) if !h.is_empty() => Some((format!("{h} · {}", w.tr_s("Will be formatted")), true, pal.danger)),
-                    (true, _) => Some((w.tr_s("Will be formatted").to_string(), true, pal.danger)),
+                    (true, Some(h)) if !h.is_empty() => Some((format!("{h} · {}", w.tr_s("Will be formatted")), true, pal.danger_fg)),
+                    (true, _) => Some((w.tr_s("Will be formatted").to_string(), true, pal.danger_fg)),
                     (false, Some(h)) if !h.is_empty() => Some((h.clone(), false, pal.faint)),
                     _ => None,
                 };
@@ -1420,48 +1538,60 @@ fn page_disk(w: &Wizard, p: &mut Painter, f: &mut Frame, anchor: &mut Option<Rec
             if max_scroll > 0 {
                 draw_vscrollbar(p, f, Scroll::Replace, CX + CW - 5, list_rect.y, list_h.max(24), vis as i32, cands.len() as i32, off, max_scroll, 20, false);
             }
-            let ey = oy + 13 + visible_count as i32 * (row + 3) + 4;
+            let ey = list_top + visible_count as i32 * (row + row_gap) + if compact_win { 4 } else { 10 };
             esp_note(w, p, f, anchor, ey);
-            let luks_y = if w.probe.uefi { (ey + 33).max(oy + 160) } else { (ey + 4).max(oy + 132) };
-            luks_panel(w, p, f, luks_y.min(468), false, Some(w.tr_s("Erase disk only (needs unencrypted /boot)")));
+            let luks_y = if w.probe.uefi {
+                ey + if compact_win { 34 } else { 42 }
+            } else {
+                ey + if compact_win { 4 } else { 12 }
+            };
+            luks_panel(w, p, f, luks_y.min(fy - 44), false, Some(w.tr_s("Erase disk only (needs unencrypted /boot)")));
         }
         DiskMode::Manual => {
-            let lw_man = label(p, CX, oy, w.tr_s("Partitions"));
-            fs_toggle(p, f, w, oy, CX + lw_man.ceil() as i32 + 12);
+            let hdr_cy = oy + 12;
+            let lw_man = label(p, CX, hdr_cy, w.tr_s("Partitions"));
+            fs_toggle(p, f, w, hdr_cy, CX + lw_man.ceil() as i32 + 12);
             type ManualRow<'a> = (&'a str, Dropdown, Option<&'a String>, ManualSlot, bool, bool);
             let rows: [ManualRow<'_>; 3] = [
                 ("System  /", Dropdown::ManualRoot, w.manual_root.as_ref(), ManualSlot::Root, w.manual_format_root, true),
                 ("EFI  /boot/efi", Dropdown::ManualEfi, w.manual_efi.as_ref(), ManualSlot::Efi, w.manual_format_efi, w.probe.uefi),
                 ("Home  /home", Dropdown::ManualHome, w.manual_home.as_ref(), ManualSlot::Home, w.manual_format_home, w.manual_home.is_some()),
             ];
+            let rows_y = oy + if compact_win { 38 } else { 42 };
+            let row_h = if compact_win { 28 } else { 34 };
+            let row_stride = if compact_win { 36 } else { 44 };
+            let dd_w = 342;
+            let cb_x = CX + 140 + dd_w + 14;
             for (i, (name, dd, cur, slot, fmt, en)) in rows.into_iter().enumerate() {
-                let y = oy + 12 + i as i32 * 34;
-                p.text(CX as f32, (y + 14) as f32, name, 12.5, true, pal.text, 130.0);
+                let y = rows_y + i as i32 * row_stride;
+                let cy = y + row_h / 2;
+                p.text(CX as f32, cy as f32, name, 12.5, true, pal.text, 130.0);
                 let main = cur.cloned().unwrap_or_else(|| if dd == Dropdown::ManualHome { w.tr_s("None").into() } else { w.tr_s("Choose…").into() });
                 let info = cur.and_then(|c| w.probe.partition(c)).map(|(_, q)| part_info(q)).unwrap_or_default();
                 let enabled = dd != Dropdown::ManualEfi || w.probe.uefi;
-                dropdown_button(p, f, w, Rect::new(CX + 140, y, 330, 28), dd, &main, &info, anchor, enabled);
-                let cb = Rect::new(CX + 480, y + 1, CR - (CX + 480), 26);
+                dropdown_button(p, f, w, Rect::new(CX + 140, y, dd_w, row_h), dd, &main, &info, anchor, enabled);
+                let cb = Rect::new(cb_x, y + (row_h - 26) / 2, CR - cb_x, 26);
                 let can_toggle = en && slot != ManualSlot::Root;
-                checkbox(p, cb.x, y + 14, fmt && en, can_toggle);
-                p.text((cb.x + 26) as f32, (y + 14) as f32, w.tr_s("Format partition"), 12.5, false, if en { if fmt { pal.danger } else { pal.text } } else { pal.faint }, (cb.w - 28).max(40) as f32);
+                checkbox(p, cb.x, cy, fmt && en, can_toggle);
+                p.text((cb.x + 26) as f32, cy as f32, w.tr_s("Format partition"), 12.5, false, if en { if fmt { pal.danger_fg } else { pal.text } } else { pal.faint }, (cb.w - 28).max(40) as f32);
                 f.hit(cb, if can_toggle { Action::ToggleFormat(slot) } else { Action::None });
             }
-            let mut next_y = oy + 12 + 3 * 34;
+            let mut next_y = rows_y + 2 * row_stride + row_h + if compact_win { 10 } else { 14 };
             if !w.manual_format_efi && w.probe.uefi {
                 esp_note(w, p, f, anchor, next_y);
-                next_y += 32;
+                next_y += if compact_win { 36 } else { 42 };
             }
-            luks_panel(w, p, f, next_y + 2, false, Some(w.tr_s("Erase disk only (needs unencrypted /boot)")));
+            luks_panel(w, p, f, next_y, false, Some(w.tr_s("Erase disk only (needs unencrypted /boot)")));
+            let hint_cy = manual_hint_cy_for(win_h);
             let hint = w.tr_s(MANUAL_HINT);
             if p.text_w(hint, 12.5, false) <= CW as f32 {
-                p.text(CX as f32, MANUAL_HINT_CY as f32, hint, 12.5, false, pal.dim, CW as f32);
+                p.text(CX as f32, hint_cy as f32, hint, 12.5, false, pal.dim, CW as f32);
             } else if p.text_w(hint, 11.5, false) <= CW as f32 {
-                p.text(CX as f32, MANUAL_HINT_CY as f32, hint, 11.5, false, pal.dim, CW as f32);
+                p.text(CX as f32, hint_cy as f32, hint, 11.5, false, pal.dim, CW as f32);
             } else {
                 let ls = p.wrap(hint, 11.5, false, CW as f32);
                 for (k, l) in ls.iter().take(2).enumerate() {
-                    p.text(CX as f32, (MANUAL_HINT_CY - 8 + k as i32 * 15) as f32, l, 11.5, false, pal.dim, CW as f32);
+                    p.text(CX as f32, (hint_cy - 8 + k as i32 * 15) as f32, l, 11.5, false, pal.dim, CW as f32);
                 }
             }
         }
@@ -1470,38 +1600,38 @@ fn page_disk(w: &Wizard, p: &mut Painter, f: &mut Frame, anchor: &mut Option<Rec
 
 /// Interactive visual dual-boot partition split slider, readouts, presets, warning, and EFI note.
 /// Returns the bottom Y coordinate of the section so `luks_panel` sits cleanly below.
-fn shrink_section(w: &Wizard, p: &mut Painter, f: &mut Frame, anchor: &mut Option<Rect>, oy: i32) -> i32 {
+fn shrink_section(w: &Wizard, p: &mut Painter, f: &mut Frame, anchor: &mut Option<Rect>, oy: i32, compact_win: bool) -> i32 {
     let pal = p.pal;
     let cands = w.shrink_candidates();
-    let label_w = label(p, CX, oy, w.tr_s("Dual-boot split"));
-    let format_lbl_w = p.text_w(w.tr_s("Format as"), 12.0, false).ceil().min(140.0) as i32;
-    let fs_toggle_total_w = format_lbl_w + 10 + 78 + 4 + 78;
-    let fs_toggle_left = CR - fs_toggle_total_w;
+    let hdr_cy = oy + 12;
+    let label_w = label(p, CX, hdr_cy, w.tr_s("Dual-boot split"));
+    let format_lbl_w = p.text_w(w.tr_s("Format as"), 11.5, false).ceil().min(140.0) as i32;
+    let fs_toggle_left = CR - 160 - 10 - format_lbl_w;
     let dx = CX + label_w.ceil() as i32 + 10;
-    let dw = (fs_toggle_left - 12 - dx).max(150);
+    let dw = (fs_toggle_left - 10 - dx).max(120);
     if cands.len() >= 2 {
         let (main, info) = match w.shrink_part.as_deref().and_then(|s| w.probe.partition(s)) {
             Some((_, q)) => (q.path.clone(), part_info(q)),
             None => (w.tr_s("Choose partition…").to_string(), String::new()),
         };
-        dropdown_button(p, f, w, Rect::new(dx, oy - 13, dw, 26), Dropdown::ShrinkPart, &main, &info, anchor, true);
+        dropdown_button(p, f, w, Rect::new(dx, hdr_cy - 14, dw, 28), Dropdown::ShrinkPart, &main, &info, anchor, true);
     } else if let Some((_, q)) = w.shrink_part.as_deref().and_then(|s| w.probe.partition(s)) {
         let tag = format!("{} · {}", q.path, crate::plan::gib(q.size_bytes));
-        p.text(dx as f32, oy as f32, &tag, 12.0, false, pal.dim, dw as f32);
+        p.text(dx as f32, hdr_cy as f32, &tag, 12.0, false, pal.dim, dw as f32);
     }
-    fs_toggle(p, f, w, oy, dx + dw + 8);
+    fs_toggle(p, f, w, hdr_cy, dx + dw + 6);
 
     let Some(bounds) = w.selected_shrink_bounds() else {
-        p.text(CX as f32, (oy + 40) as f32, w.tr_s("No resizable NTFS or ext4 partition selected."), 13.0, false, pal.danger, CW as f32);
-        return oy + 62;
+        p.text(CX as f32, (oy + 44) as f32, w.tr_s("No resizable NTFS or ext4 partition selected."), 13.0, false, pal.danger_fg, CW as f32);
+        return oy + 66;
     };
     let nfua_bytes = bounds.clamp_nfua(w.shrink_nfua_bytes);
     let existing_bytes = bounds.existing_for_nfua(nfua_bytes);
     let total = bounds.old_aligned_bytes.max(1) as f64;
 
     // Live GB readouts on both sides
-    let ry = oy + 22;
-    p.circle((CX + 5) as f32, ry as f32, 4.5, SPLIT_EXISTING);
+    let ry = oy + if compact_win { 34 } else { 38 };
+    p.circle((CX + 5) as f32, ry as f32, 4.5, pal.split_existing);
     let right_txt = format!("NFUA OS ({}): {}", w.root_fs.as_str(), crate::plan::gib(nfua_bytes));
     let rw_drawn = p.text_right_max(CR as f32, ry as f32, &right_txt, 12.0, true, pal.accent_fg, 260.0);
     p.circle(CR as f32 - rw_drawn - 10.0, ry as f32, 4.5, pal.accent);
@@ -1514,10 +1644,12 @@ fn shrink_section(w: &Wizard, p: &mut Painter, f: &mut Frame, anchor: &mut Optio
     let left_max = (CR as f32 - rw_drawn - 24.0 - (CX + 15) as f32).max(120.0);
     p.text((CX + 15) as f32, ry as f32, &left_txt, 12.0, true, pal.text, left_max);
 
-    // Interactive split bar
-    let bar = Rect::new(CX, oy + 34, CW, 30);
+    // Interactive split bar (calm 10 lpx rounded capsule with 1 phys px frame)
+    let bar_h = if compact_win { 28 } else { 30 };
+    let bar = Rect::new(CX, oy + if compact_win { 44 } else { 49 }, CW, bar_h);
     f.shrink_slider = Some(bar);
-    p.rfill(bar, p.r(6), pal.border_strong);
+    let bar_rad = p.r(9);
+    p.outlined_rrect(bar, bar_rad, 1.0, pal.card, pal.border);
     let inner_w = (bar.w - 2) as f64;
     let left_frac = (existing_bytes as f64 / total).clamp(0.05, 0.95);
     let split_px = (inner_w * left_frac).round() as i32;
@@ -1525,44 +1657,46 @@ fn shrink_section(w: &Wizard, p: &mut Painter, f: &mut Frame, anchor: &mut Optio
 
     let left_r = Rect::new(bar.x + 1, bar.y + 1, split_px.max(2), bar.h - 2);
     let right_r = Rect::new(split_x, bar.y + 1, (bar.x + bar.w - 1 - split_x).max(2), bar.h - 2);
-    p.rfill(left_r, p.r(5), SPLIT_EXISTING);
-    p.rfill(right_r, p.r(5), pal.accent);
+    let seg_rad = p.r(8);
+    p.rfill(left_r, seg_rad, pal.split_existing);
+    p.rfill(right_r, seg_rad, pal.accent);
     // Flatten the inner seam where the two halves meet
     if left_r.w > 8 && right_r.w > 8 {
-        p.fill((split_x - 5).max(left_r.x), left_r.y, 5, left_r.h, SPLIT_EXISTING);
-        p.fill(split_x, right_r.y, 5.min(right_r.w), right_r.h, pal.accent);
+        p.fill((split_x - 8).max(left_r.x), left_r.y, 8, left_r.h, pal.split_existing);
+        p.fill(split_x, right_r.y, 8.min(right_r.w), right_r.h, pal.accent);
     }
 
     // Safe limit boundary ticks (min Existing OS on left, min 20 GiB NFUA on right)
     let min_ex_x = bar.x + 1 + (inner_w * (bounds.min_existing_bytes as f64 / total)).round() as i32;
     let max_ex_x = bar.x + 1 + (inner_w * ((bounds.old_aligned_bytes - bounds.min_nfua_bytes) as f64 / total)).round() as i32;
     for tx in [min_ex_x, max_ex_x] {
-        if tx > bar.x + 4 && tx < bar.x + bar.w - 4 && (tx - split_x).abs() > 8 {
-            p.blend(tx, bar.y + 3, 2, bar.h - 6, hex(0xffffff), 0.35);
+        if tx > bar.x + 6 && tx < bar.x + bar.w - 6 && (tx - split_x).abs() > 10 {
+            p.blend(tx, bar.y + 4, 1, bar.h - 8, hex(0xffffff), 0.35);
         }
     }
 
     if left_r.w >= 110 {
         let lbl = format!("Existing · {}", crate::plan::gib(existing_bytes));
-        p.text_center(left_r, &lbl, 11.5, true, hex(0xffffff));
+        p.text_center_pad(left_r, &lbl, 11.5, true, hex(0xffffff), 8.0);
     }
     if right_r.w >= 100 {
         let lbl = format!("NFUA OS · {}", crate::plan::gib(nfua_bytes));
-        p.text_center(right_r, &lbl, 11.5, true, pal.on_accent);
+        p.text_center_pad(right_r, &lbl, 11.5, true, pal.on_accent, 8.0);
     }
 
     // Draggable center handle
     let handle = Rect::new((split_x - 7).clamp(bar.x, bar.x + bar.w - 14), bar.y - 4, 14, bar.h + 8);
     let h_hov = p.hovered(handle) || p.hovered(bar);
-    p.rfill(handle, p.r(5), if h_hov { pal.accent_fg } else { pal.border_strong });
-    p.rfill(Rect::new(handle.x + 1, handle.y + 1, handle.w - 2, handle.h - 2), p.r(4), if pal.light { hex(0xffffff) } else { hex(0xeceff4) });
+    let h_border = if h_hov { pal.accent_ring } else { pal.border_strong };
+    let h_fill = if pal.light { hex(0xffffff) } else { hex(0xf1f5f9) };
+    p.outlined_rrect(handle, p.r(5), if h_hov { 1.5 * p.s } else { 1.0 }, h_fill, h_border);
     for gx in [-2, 0, 2] {
-        p.fill(handle.x + handle.w / 2 + gx, handle.y + 10, 1, handle.h - 20, hex(0x475569));
+        p.fill(handle.x + handle.w / 2 + gx, handle.y + 10, 1, handle.h - 20, hex(0x64748b));
     }
     f.hit(Rect::new(bar.x, bar.y - 4, bar.w, bar.h + 8), Action::ShrinkDragStart);
 
-    // Quick-snap presets
-    let py = oy + 74;
+    // Quick-snap presets (measure at 12.0, draw via pill_sized at 12.0 so text never truncates!)
+    let py = bar.y + bar.h + if compact_win { 8 } else { 11 };
     let active = bounds.active_preset(nfua_bytes);
     let mut px = CX;
     for (preset, title) in [
@@ -1570,21 +1704,22 @@ fn shrink_section(w: &Wizard, p: &mut Painter, f: &mut Frame, anchor: &mut Optio
         (ShrinkPreset::MaxNfua, w.tr_s("Max NFUA")),
         (ShrinkPreset::CompactNfua, w.tr_s("Compact NFUA")),
     ] {
-        let pw = p.text_w(title, 12.0, active == Some(preset)).ceil() as i32 + 22;
-        let pr = Rect::new(px, py, pw, 24);
-        pill(p, f, pr, title, active == Some(preset), true, Action::ShrinkPreset(preset));
+        let is_on = active == Some(preset);
+        let pw = p.text_w(title, 12.0, is_on).ceil() as i32 + 24;
+        let pr = Rect::new(px, py, pw, 25);
+        pill_sized(p, f, pr, title, 12.0, is_on, Action::ShrinkPreset(preset));
         px += pw + 8;
     }
     let used_note = format!("Used: {} (+10% safety buffer)", crate::plan::gib(bounds.used_bytes));
-    let avail_used = (CR - px - 6) as f32;
+    let avail_used = (CR - px - 8) as f32;
     if avail_used >= 50.0 {
         p.text_right_max(CR as f32, (py + 12) as f32, &used_note, 11.5, false, pal.dim, avail_used);
     }
 
     // Clear warning note before install (wraps to 2 lines cleanly if needed)
-    let wy = oy + 104;
+    let wy = py + 25 + if compact_win { 7 } else { 10 };
     let warn_msg = w.tr_s("Existing OS files stay intact, but back up important data before resizing.");
-    let warn_avail = (CW - 42) as f32;
+    let warn_avail = (CW - 44) as f32;
     let (warn_sz, warn_lines) = if p.text_w(warn_msg, 11.5, false) <= warn_avail {
         (11.5, vec![warn_msg.to_string()])
     } else if p.text_w(warn_msg, 10.5, false) <= warn_avail {
@@ -1594,24 +1729,24 @@ fn shrink_section(w: &Wizard, p: &mut Painter, f: &mut Frame, anchor: &mut Optio
         ls.truncate(2);
         (11.0, ls)
     };
-    let wh = if warn_lines.len() >= 2 { 38 } else { 28 };
+    let wh = if warn_lines.len() >= 2 { 38 } else { 30 };
     let wr = Rect::new(CX, wy, CW, wh);
-    p.rfill(wr, p.r(7), pal.warn_bg);
-    p.fill(wr.x, wr.y + 4, 3, wr.h - 8, pal.warn);
+    p.outlined_rrect(wr, p.r(8), 1.0, pal.warn_bg, pal.warn_border);
+    p.rfill(Rect::new(wr.x + 1, wr.y + 5, 3, wr.h - 10), 2, pal.warn);
     p.circle((wr.x + 18) as f32, (wr.y + wr.h / 2) as f32, 7.5, pal.warn);
-    p.text_center_pad(Rect::new(wr.x + 10, wr.y + (wr.h - 16) / 2, 16, 16), "!", 11.0, true, hex(0x1a1200), 2.0);
+    p.text_center_ink(Rect::new(wr.x + 10, wr.y + (wr.h - 16) / 2, 16, 16), "!", 11.0, true, hex(0x1a1200), 2.0);
     if warn_lines.len() == 1 {
-        p.text((wr.x + 32) as f32, (wr.y + wr.h / 2) as f32, &warn_lines[0], warn_sz, false, pal.text, warn_avail);
+        p.text((wr.x + 34) as f32, (wr.y + wr.h / 2) as f32, &warn_lines[0], warn_sz, false, pal.text, warn_avail);
     } else {
         for (i, l) in warn_lines.iter().enumerate() {
-            p.text((wr.x + 32) as f32, (wr.y + 11 + i as i32 * 15) as f32, l, warn_sz, false, pal.text, warn_avail);
+            p.text((wr.x + 34) as f32, (wr.y + 11 + i as i32 * 15) as f32, l, warn_sz, false, pal.text, warn_avail);
         }
     }
 
     if w.probe.uefi {
-        let ey = wy + wh + 6;
+        let ey = wy + wh + if compact_win { 6 } else { 8 };
         esp_note(w, p, f, anchor, ey);
-        ey + 28
+        ey + 30
     } else {
         wy + wh
     }
@@ -1621,31 +1756,41 @@ fn shrink_section(w: &Wizard, p: &mut Painter, f: &mut Frame, anchor: &mut Optio
 fn luks_panel(w: &Wizard, p: &mut Painter, f: &mut Frame, y: i32, enabled: bool, disabled_note: Option<&str>) {
     let pal = p.pal;
     let expanded = w.encrypt_luks2 && enabled;
-    let h = if expanded { 108 } else { 36 };
+    let h = if expanded { 112 } else { 38 };
     let card = Rect::new(CX, y, CW, h);
-    let border = if expanded { pal.accent_fg } else { pal.border };
-    p.card(card, pal.card, border);
+    let hov_row = p.hovered(Rect::new(card.x + 2, card.y + 2, card.w - 4, 34));
+    let (fill, border, bw) = if expanded {
+        (pal.card, pal.accent_ring, 1.5 * p.s)
+    } else if hov_row && enabled {
+        (pal.card_hover, pal.border_strong, 1.0)
+    } else {
+        (pal.card, pal.border, 1.0)
+    };
+    p.outlined_rrect(card, p.r(10), bw, fill, border);
 
-    // Toggle switch row
-    let row = Rect::new(card.x + 2, card.y + 2, card.w - 4, 32);
-    let sw = Rect::new(card.x + 12, card.y + 8, 38, 20);
+    // Sleek 44x22 capsule toggle switch with 18 lpx smooth SDF circular thumb
+    let row = Rect::new(card.x + 2, card.y + 2, card.w - 4, 34);
+    let sw = Rect::new(card.x + 12, card.y + 8, 44, 22);
     let on = w.encrypt_luks2 && enabled;
     let track_c = if !enabled {
         pal.border
     } else if on {
         pal.accent
-    } else if p.hovered(row) {
-        pal.border_strong
+    } else if hov_row {
+        mix(pal.card, pal.text, 0.24)
     } else {
         mix(pal.card, pal.text, 0.16)
     };
-    p.rfill(sw, 10, track_c);
-    let knob_x = if on { sw.x + sw.w - 18 } else { sw.x + 2 };
-    p.circle((knob_x + 8) as f32, (sw.y + 10) as f32, 7.5, if enabled { hex(0xffffff) } else { pal.faint });
+    p.rfill(sw, 11, track_c);
+    let knob_cx = if on { (sw.x + sw.w - 11) as f32 } else { (sw.x + 11) as f32 };
+    p.circle(knob_cx, (sw.y + 11) as f32, 9.0, if enabled { hex(0xffffff) } else { pal.faint });
 
-    let cy = (card.y + 18) as f32;
+    let cy = (card.y + 19) as f32;
+    let left_lbl = w.tr_s("Encrypt disk with LUKS2 (AES-256-XTS)");
+    let right_max = if disabled_note.is_some() { 265.0 } else { 220.0 };
     let right_w = if let Some(msg) = disabled_note {
-        p.text_right_max((card.x + card.w - 12) as f32, cy, msg, 11.0, false, pal.faint, 245.0)
+        let sz = if p.text_w(msg, 11.0, false) > right_max { 10.0 } else { 11.0 };
+        p.text_right_max((card.x + card.w - 12) as f32, cy, msg, sz, false, pal.faint, right_max)
     } else {
         p.text_right_max(
             (card.x + card.w - 12) as f32,
@@ -1657,12 +1802,19 @@ fn luks_panel(w: &Wizard, p: &mut Painter, f: &mut Frame, y: i32, enabled: bool,
             220.0,
         )
     };
-    let left_max = (card.w as f32 - 72.0 - right_w - 14.0).max(160.0);
+    let left_max = (card.w as f32 - 80.0 - right_w - 12.0).max(160.0);
+    let left_sz = if p.text_w(left_lbl, 12.5, true) <= left_max {
+        12.5
+    } else if p.text_w(left_lbl, 11.2, true) <= left_max {
+        11.2
+    } else {
+        10.2
+    };
     p.text(
-        (sw.x + sw.w + 10) as f32,
+        (sw.x + sw.w + 12) as f32,
         cy,
-        w.tr_s("Encrypt disk with LUKS2 (AES-256-XTS)"),
-        12.5,
+        left_lbl,
+        left_sz,
         true,
         if enabled { pal.text } else { pal.faint },
         left_max,
@@ -1676,7 +1828,7 @@ fn luks_panel(w: &Wizard, p: &mut Painter, f: &mut Frame, y: i32, enabled: bool,
     let fw = (card.w - 36) / 2;
     let x1 = card.x + 12;
     let x2 = x1 + fw + 12;
-    let ly = card.y + 42;
+    let ly = card.y + 44;
     let lw1 = p.text(x1 as f32, ly as f32, w.tr_s("Passphrase"), 11.5, true, pal.dim, (fw as f32 * 0.55).max(80.0));
     let p_st = w.luks_passphrase_status();
     if let Err(m) = &p_st {
@@ -1689,28 +1841,32 @@ fn luks_panel(w: &Wizard, p: &mut Painter, f: &mut Frame, y: i32, enabled: bool,
         } else {
             m.as_str()
         };
-        let color = if m.is_empty() { pal.faint } else { pal.danger };
+        let color = if m.is_empty() { pal.faint } else { pal.danger_fg };
         p.text_right_max((x1 + fw) as f32, ly as f32, short, 11.0, false, color, (fw as f32 - lw1 - 10.0).max(80.0));
     }
 
-    let lw2 = p.text(x2 as f32, ly as f32, w.tr_s("Confirm passphrase"), 11.5, true, pal.dim, (fw as f32 * 0.55).max(100.0));
+    let lw2 = p.text(x2 as f32, ly as f32, w.tr_s("Confirm passphrase"), 11.0, true, pal.dim, (fw as f32 * 0.48).max(95.0));
     let c_st = w.luks_confirm_status();
+    let c_avail = (fw as f32 - lw2 - 8.0).max(80.0);
     match &c_st {
         Err(m) if !m.is_empty() => {
-            p.text_right_max((x2 + fw) as f32, ly as f32, m, 11.0, false, pal.danger, (fw as f32 - lw2 - 10.0).max(80.0));
+            let sz = if p.text_w(m, 11.0, false) <= c_avail { 11.0 } else { 10.0 };
+            p.text_right_max((x2 + fw) as f32, ly as f32, m, sz, false, pal.danger_fg, c_avail);
         }
         Ok(()) => {
-            p.text_right_max((x2 + fw) as f32, ly as f32, w.tr_s("Passphrases match"), 11.0, false, pal.success, (fw as f32 - lw2 - 10.0).max(80.0));
+            let ok_m = w.tr_s("Passphrases match");
+            let sz = if p.text_w(ok_m, 11.0, false) <= c_avail { 11.0 } else { 10.0 };
+            p.text_right_max((x2 + fw) as f32, ly as f32, ok_m, sz, false, pal.success, c_avail);
         }
         _ => {}
     }
 
-    let iy = card.y + 51;
-    input(p, f, w, Rect::new(x1, iy, fw, 30), Field::LuksPassphrase, w.tr_s("At least 8 ASCII characters"), true, Some(p_st));
-    input(p, f, w, Rect::new(x2, iy, fw, 30), Field::LuksConfirm, w.tr_s("Confirm passphrase"), true, Some(c_st));
+    let iy = card.y + 54;
+    input(p, f, w, Rect::new(x1, iy, fw, 32), Field::LuksPassphrase, w.tr_s("At least 8 ASCII characters"), true, Some(p_st));
+    input(p, f, w, Rect::new(x2, iy, fw, 32), Field::LuksConfirm, w.tr_s("Confirm passphrase"), true, Some(c_st));
 
     // Real-time strength meter
-    let my = card.y + 92;
+    let my = card.y + 98;
     let strength = w.luks_strength();
     let active_c = match strength {
         PassphraseStrength::Weak => pal.danger,
@@ -1735,7 +1891,7 @@ fn luks_panel(w: &Wizard, p: &mut Painter, f: &mut Frame, y: i32, enabled: bool,
     let hint_max = ((card.x + card.w - 12) as f32 - (str_x + str_w + 10.0)).max(80.0);
     let luks_caps = w.caps_lock && matches!(w.focus, Some(Field::LuksPassphrase | Field::LuksConfirm));
     if luks_caps {
-        p.text_right_max((card.x + card.w - 12) as f32, my as f32, w.tr_s("Caps Lock is on"), 11.5, true, pal.warn, hint_max);
+        p.text_right_max((card.x + card.w - 12) as f32, my as f32, w.tr_s("Caps Lock is on"), 11.5, true, pal.warn_fg, hint_max);
     } else {
         p.text_right_max((card.x + card.w - 12) as f32, my as f32, w.tr_s("ASCII only · unlocked at boot"), 11.0, false, pal.faint, hint_max);
     }
@@ -1759,15 +1915,15 @@ fn part_name(q: &crate::probe::PartInfo) -> String {
     }
 }
 
-fn part_color(q: &crate::probe::PartInfo) -> Rgb {
+fn part_color(pal: super::paint::Palette, q: &crate::probe::PartInfo) -> Rgb {
     match part_kind(q) {
-        "efi" => PART_ESP,
-        "linux" => PART_LINUX,
-        _ => PART_OTHER,
+        "efi" => pal.part_esp,
+        "linux" => pal.part_linux,
+        _ => pal.part_other,
     }
 }
 
-/// The selected disk as a proportional bar, with a legend.
+/// The selected disk as a calm 10 lpx rounded proportional bar, with legend below.
 fn partition_bar(w: &Wizard, p: &mut Painter, f: &mut Frame, d: &crate::probe::DiskInfo, r: Rect) {
     let pal = p.pal;
     let total = d.size_bytes.max(1) as f64;
@@ -1779,32 +1935,33 @@ fn partition_bar(w: &Wizard, p: &mut Painter, f: &mut Frame, d: &crate::probe::D
     }
     let erased = w.erased_paths();
     let whole = erased.contains(&d.path);
-    p.rfill(r, p.r(6), pal.border);
-    let min_w = 6.0;
+    let bar_rad = p.r(10);
+    let bar_border = if whole { pal.danger } else { pal.border };
+    p.outlined_rrect(r, bar_rad, 1.0, pal.card, bar_border);
+
+    let min_w = 8.0;
     let avail = r.w as f64 - 2.0 - (segs.len().saturating_sub(1)) as f64 * 2.0;
-    // proportional widths, small partitions get a visible minimum
     let raw: Vec<f64> = segs.iter().map(|s| (s.1 as f64 / total * avail).max(min_w)).collect();
     let k = avail / raw.iter().sum::<f64>().max(1.0);
     let mut x = r.x as f64 + 1.0;
     for (i, (part, size)) in segs.iter().enumerate() {
         let sw = raw[i] * k;
         let sr = Rect::new(x.round() as i32, r.y + 1, ((x + sw).round() - x.round()) as i32, r.h - 2);
-        let c = part.map_or(pal.free, part_color);
-        let rad = if i == 0 || i == segs.len() - 1 { p.r(5) } else { 0 };
-        p.rfill(sr, rad, c);
         let marked = whole || part.is_some_and(|q| erased.contains(&q.path));
-        if marked {
-            // diagonal stripes: this goes
-            let step = 11;
-            let mut sx = sr.x - sr.h;
-            while sx < sr.x + sr.w {
-                let x0 = (sx.max(sr.x)) as f32;
-                let y0 = (sr.y + sr.h - (x0 as i32 - sx)) as f32;
-                let x1 = ((sx + sr.h).min(sr.x + sr.w)) as f32;
-                let y1 = (sr.y + sr.h - (x1 as i32 - sx)) as f32;
-                p.line(x0, y0, x1, y1, 1.6, mix(c, pal.danger, 0.55));
-                sx += step;
+        let base_c = part.map_or(pal.free, |q| part_color(pal, q));
+        let fill_c = if marked { pal.erase_bg } else { base_c };
+        let rad = if segs.len() == 1 || i == 0 || i == segs.len() - 1 { p.r(9) } else { 0 };
+        p.rfill(sr, rad, fill_c);
+        // Flatten inner side of end-cap segments when there are multiple segments
+        if segs.len() > 1 && sr.w > rad {
+            if i == 0 {
+                p.fill(sr.x + sr.w - rad, sr.y, rad, sr.h, fill_c);
+            } else if i == segs.len() - 1 {
+                p.fill(sr.x, sr.y, rad, sr.h, fill_c);
             }
+        }
+        if marked {
+            p.diagonal_stripes_in_rrect(sr, rad, 11.0, 1.5, pal.erase_stripe);
         }
         if sr.w >= 34 {
             let full = match part {
@@ -1820,15 +1977,23 @@ fn partition_bar(w: &Wizard, p: &mut Painter, f: &mut Frame, d: &crate::probe::D
                 None
             };
             if let Some(t) = chosen {
-                let fg = if part.is_none() { if pal.light { pal.dim } else { hex(0xc9d1dc) } } else { hex(0x0b0f14) };
-                let tw = p.text_w(&t, 11.0, true).min((sr.w - 8).max(1) as f32);
+                let fg = if marked {
+                    pal.erase_fg
+                } else if part.is_none() {
+                    pal.dim
+                } else if pal.light {
+                    hex(0xffffff)
+                } else {
+                    hex(0xe2e8f0)
+                };
                 if marked {
-                    let pw = ((tw.ceil() as i32) + 10).min((sr.w - 4).max(0));
+                    let tw = p.text_w(&t, 11.0, true).min((sr.w - 8).max(1) as f32);
+                    let pw = ((tw.ceil() as i32) + 12).min((sr.w - 4).max(0));
                     if pw > 0 {
-                        p.rfill(Rect::new(sr.x + (sr.w - pw) / 2, sr.y + 5, pw, sr.h - 10), 4, c);
+                        p.rfill(Rect::new(sr.x + (sr.w - pw) / 2, sr.y + 4, pw, sr.h - 8), p.r(5), pal.erase_bg);
                     }
                 }
-                p.text_center_pad(sr, &t, 11.0, true, fg, 4.0);
+                p.text_center_ink(sr, &t, 11.0, true, fg, 4.0);
             }
         }
         if let Some(q) = part {
@@ -1838,21 +2003,24 @@ fn partition_bar(w: &Wizard, p: &mut Painter, f: &mut Frame, d: &crate::probe::D
         }
         x += sw + 2.0;
     }
-    if whole {
-        p.rstroke(r, p.r(6), 2.0, pal.danger);
-    }
-    // legend (measure right "Striped: ..." label first so items never collide)
-    let ly = r.y + r.h + 13;
+
+    // Legend below bar
+    let ly = r.y + r.h + 14;
     let right_start = if !erased.is_empty() {
         let t = if whole { "Striped: erased".to_string() } else { format!("Striped: formatted ({})", erased.len()) };
-        let rw = p.text_right_max(r.x as f32 + r.w as f32, ly as f32, &t, 11.5, true, pal.danger, 220.0);
+        let rw = p.text_right_max(r.x as f32 + r.w as f32, ly as f32, &t, 11.5, true, pal.danger_fg, 220.0);
         r.x as f32 + r.w as f32 - rw - 10.0
     } else {
         r.x as f32 + r.w as f32
     };
     let mut lx = r.x as f32;
     let sum = |kind: &str| -> u64 { d.partitions.iter().filter(|q| part_kind(q) == kind).map(|q| q.size_bytes).sum() };
-    let items: [(Rgb, &str, u64); 4] = [(PART_ESP, "EFI", sum("efi")), (PART_LINUX, "Linux", sum("linux")), (PART_OTHER, "NTFS / other", sum("other")), (pal.free, "Free", free)];
+    let items: [(Rgb, &str, u64); 4] = [
+        (pal.part_esp, "EFI", sum("efi")),
+        (pal.part_linux, "Linux", sum("linux")),
+        (pal.part_other, "NTFS / other", sum("other")),
+        (pal.free, "Free", free),
+    ];
     for (c, t, sz) in items {
         if sz == 0 {
             continue;
@@ -1862,7 +2030,7 @@ fn partition_bar(w: &Wizard, p: &mut Painter, f: &mut Frame, d: &crate::probe::D
         if lx + need > right_start {
             break;
         }
-        p.rfill(Rect::new(lx as i32, ly - 5, 10, 10), 2, c);
+        p.rfill(Rect::new(lx as i32, ly - 5, 10, 10), p.r(3), c);
         let tw = p.text(lx + 15.0, ly as f32, &s, 11.5, false, pal.dim, (right_start - (lx + 15.0)).max(1.0));
         lx += 15.0 + tw + 15.0;
     }
@@ -1872,28 +2040,28 @@ fn fs_card(p: &mut Painter, f: &mut Frame, r: Rect, fs: RootFs, cur: RootFs, t: 
     let pal = p.pal;
     let on = fs == cur;
     let hov = p.hovered(r);
-    let rad = p.r(10);
-    p.rfill(r, rad, if on { pal.accent_fg } else if hov { pal.border_strong } else { pal.border });
-    let b = if on { 2 } else { 1 };
-    p.rfill(Rect::new(r.x + b, r.y + b, r.w - 2 * b, r.h - 2 * b), rad - b, if on { mix(pal.card, pal.accent, 0.12) } else if hov { pal.card_hover } else { pal.card });
-    radio(p, (r.x + 20) as f32, (r.y + 20) as f32, on, true);
-    p.text((r.x + 36) as f32, (r.y + 20) as f32, t, 14.0, true, pal.text, (r.w - 44) as f32);
-    p.text((r.x + 36) as f32, (r.y + 40) as f32, sub, 12.0, false, if fs == RootFs::Btrfs { pal.accent_fg } else { pal.dim }, (r.w - 44) as f32);
+    selectable_card(p, r, p.r(10), on, hov);
+    let cy1 = r.y + r.h / 2 - 9;
+    let cy2 = r.y + r.h / 2 + 10;
+    radio(p, (r.x + 20) as f32, cy1 as f32, on, true);
+    p.text((r.x + 38) as f32, cy1 as f32, t, 14.0, true, pal.text, (r.w - 48) as f32);
+    p.text((r.x + 38) as f32, cy2 as f32, sub, 12.0, false, if fs == RootFs::Btrfs { pal.accent_fg } else { pal.dim }, (r.w - 48) as f32);
     f.hit(r, Action::SetFs(fs));
 }
 
-/// Compact Btrfs / Ext4 switch at the right of a section label.
+/// Compact Btrfs / Ext4 segmented switch at the right of a section label.
 fn fs_toggle(p: &mut Painter, f: &mut Frame, w: &Wizard, cy: i32, left_limit: i32) {
     let pal = p.pal;
     let lbl = w.tr_s("Format as");
     let pills_left = CR - 160;
-    let max_lbl_w = (pills_left - 10 - left_limit).clamp(40, 140) as f32;
-    p.text_right_max((pills_left - 10) as f32, cy as f32, lbl, 12.0, false, pal.dim, max_lbl_w);
-    pill(p, f, Rect::new(CR - 160, cy - 13, 78, 26), "Btrfs", w.root_fs == RootFs::Btrfs, true, Action::SetFs(RootFs::Btrfs));
-    pill(p, f, Rect::new(CR - 78, cy - 13, 78, 26), "Ext4", w.root_fs == RootFs::Ext4, true, Action::SetFs(RootFs::Ext4));
+    let max_lbl_w = (pills_left - 8 - left_limit).clamp(40, 140) as f32;
+    let lbl_sz = if p.text_w(lbl, 12.0, false) <= max_lbl_w { 12.0 } else { 10.8 };
+    p.text_right_max((pills_left - 8) as f32, cy as f32, lbl, lbl_sz, false, pal.dim, max_lbl_w);
+    pill_sized(p, f, Rect::new(CR - 160, cy - 13, 76, 26), "Btrfs", 12.0, w.root_fs == RootFs::Btrfs, Action::SetFs(RootFs::Btrfs));
+    pill_sized(p, f, Rect::new(CR - 76, cy - 13, 76, 26), "Ext4", 12.0, w.root_fs == RootFs::Ext4, Action::SetFs(RootFs::Ext4));
 }
 
-/// The kept EFI partition, badged.
+/// The kept EFI partition, soft-badged with calm amber surface.
 fn esp_note(w: &Wizard, p: &mut Painter, f: &mut Frame, anchor: &mut Option<Rect>, y: i32) {
     let pal = p.pal;
     if !w.probe.uefi {
@@ -1904,23 +2072,22 @@ fn esp_note(w: &Wizard, p: &mut Painter, f: &mut Frame, anchor: &mut Option<Rect
         DiskMode::Shrink => (w.shrink_efi.clone(), Some(Dropdown::ShrinkEfi)),
         _ => (w.efi_part.clone(), Some(Dropdown::ReplaceEfi)),
     };
-    let h = 28;
+    let h = 30;
     let r = Rect::new(CX, y, CW, h);
-    p.rfill(r, p.r(8), mix(pal.card, PART_ESP, 0.18));
-    let br = Rect::new(r.x + 10, r.y + (h - 18) / 2, 36, 18);
-    p.rfill(br, p.r(4), PART_ESP);
-    p.text_center_pad(br, "EFI", 11.0, true, hex(0x1a1200), 4.0);
+    p.outlined_rrect(r, p.r(8), 1.0, pal.warn_bg, pal.warn_border);
+    let br = Rect::new(r.x + 10, r.y + (h - 18) / 2, 34, 18);
+    soft_badge(p, br, p.r(5), pal.warn, pal.warn_fg, "EFI", 11.0);
     if let Some(d) = dd {
         if w.esp_choices().len() >= 2 {
             let (main, info) = match esp.as_deref().and_then(|e| w.probe.partition(e)) {
                 Some((_, q)) => (q.path.clone(), part_info(q)),
                 None => (w.tr_s("Choose…").to_string(), String::new()),
             };
-            dropdown_button(p, f, w, Rect::new(r.x + 56, r.y + 2, 235, r.h - 4), d, &main, &info, anchor, true);
+            dropdown_button(p, f, w, Rect::new(r.x + 52, r.y + 3, 235, r.h - 6), d, &main, &info, anchor, true);
             let efi_msg = w.tr_s("Existing EFI — kept untouched, NOT formatted");
-            let efi_max = (r.w - 56 - 235 - 22) as f32;
-            let efi_sz = if p.text_w(efi_msg, 12.0, true) > efi_max { 11.0 } else { 12.0 };
-            p.text((r.x + 56 + 235 + 12) as f32, (r.y + h / 2) as f32, efi_msg, efi_sz, true, pal.text, efi_max);
+            let efi_max = (r.w - 52 - 235 - 22) as f32;
+            let efi_sz = if p.text_w(efi_msg, 12.0, false) > efi_max { 11.0 } else { 12.0 };
+            p.text((r.x + 52 + 235 + 12) as f32, (r.y + h / 2) as f32, efi_msg, efi_sz, false, pal.text, efi_max);
             return;
         }
     }
@@ -1931,27 +2098,34 @@ fn esp_note(w: &Wizard, p: &mut Painter, f: &mut Frame, anchor: &mut Option<Rect
         }
         None => w.tr_s("No EFI partition found: choose Erase disk or Manual").into(),
     };
-    let max_w = (r.w - 66) as f32;
-    let sz = if p.text_w(&t, 12.0, true) > max_w { 11.0 } else { 12.0 };
-    p.text((r.x + 56) as f32, (r.y + h / 2) as f32, &t, sz, true, pal.text, max_w);
+    let max_w = (r.w - 64) as f32;
+    let sz = if p.text_w(&t, 12.0, false) > max_w { 11.0 } else { 12.0 };
+    p.text((r.x + 52) as f32, (r.y + h / 2) as f32, &t, sz, false, pal.text, max_w);
+}
+
+fn callout_banner(p: &mut Painter, r: Rect, danger: bool, head: &str, body_lines: &[String], shown: usize) {
+    let pal = p.pal;
+    let (fill, border, accent, fg, bang_fg) = if danger {
+        (pal.danger_bg, pal.danger_border, pal.danger, pal.danger_fg, hex(0xffffff))
+    } else {
+        (pal.warn_bg, pal.warn_border, pal.warn, pal.warn_fg, hex(0x1a1200))
+    };
+    p.outlined_rrect(r, p.r(12), 1.0, fill, border);
+    p.rfill(Rect::new(r.x + 1, r.y + 8, 3, r.h - 16), 2, accent);
+    p.circle((r.x + 24) as f32, (r.y + 21) as f32, 9.5, accent);
+    p.text_center_ink(Rect::new(r.x + 14, r.y + 11, 20, 20), "!", 13.0, true, bang_fg, 2.0);
+    p.text((r.x + 42) as f32, (r.y + 21) as f32, head, 13.5, true, fg, (r.w - 56) as f32);
+    for (i, l) in body_lines.iter().take(shown).enumerate() {
+        let t = if i + 1 == shown && body_lines.len() > shown { format!("{l} \u{2026}") } else { l.clone() };
+        p.text((r.x + 42) as f32, (r.y + 42 + i as i32 * 17) as f32, &t, 12.5, false, pal.text, (r.w - 56) as f32);
+    }
 }
 
 fn warn_banner(p: &mut Painter, x: i32, y: i32, w: i32, head: &str, body: &str) -> i32 {
-    let pal = p.pal;
-    let lines = p.wrap(body, 12.5, false, (w - 54) as f32);
+    let lines = p.wrap(body, 12.5, false, (w - 56) as f32);
     let shown = lines.len().clamp(1, 3);
-    let h = 38 + shown as i32 * 17 + 6;
-    let r = Rect::new(x, y, w, h);
-    p.rfill(r, p.r(10), mix(pal.warn, pal.border, 0.45));
-    p.rfill(Rect::new(r.x + 1, r.y + 1, r.w - 2, r.h - 2), p.r(10) - 1, pal.warn_bg);
-    p.fill(r.x + 1, r.y + 8, 3, r.h - 16, pal.warn);
-    p.circle((r.x + 24) as f32, (r.y + 20) as f32, 10.0, pal.warn);
-    p.text_center_pad(Rect::new(r.x + 14, r.y + 10, 20, 20), "!", 13.0, true, hex(0x1a1200), 2.0);
-    p.text((r.x + 42) as f32, (r.y + 20) as f32, head, 14.0, true, pal.warn, (r.w - 54) as f32);
-    for (i, l) in lines.iter().take(shown).enumerate() {
-        let t = if i + 1 == shown && lines.len() > shown { format!("{l} …") } else { l.clone() };
-        p.text((r.x + 42) as f32, (r.y + 40 + i as i32 * 17) as f32, &t, 12.5, false, pal.text, (r.w - 54) as f32);
-    }
+    let h = 40 + shown as i32 * 17 + 8;
+    callout_banner(p, Rect::new(x, y, w, h), false, head, &lines, shown);
     h
 }
 
@@ -1960,30 +2134,20 @@ fn danger_banner(p: &mut Painter, x: i32, y: i32, w: i32, head: &str, body: &str
 }
 
 fn danger_banner_lines(p: &mut Painter, x: i32, y: i32, w: i32, head: &str, body: &str, max_lines: usize) -> i32 {
-    let pal = p.pal;
-    let lines = p.wrap(body, 12.5, false, (w - 54) as f32);
+    let lines = p.wrap(body, 12.5, false, (w - 56) as f32);
     let shown = lines.len().clamp(1, max_lines.max(1));
-    let h = 38 + shown as i32 * 17 + 6;
-    let r = Rect::new(x, y, w, h);
-    p.rfill(r, p.r(10), pal.danger_border);
-    p.rfill(Rect::new(r.x + 1, r.y + 1, r.w - 2, r.h - 2), p.r(10) - 1, pal.danger_bg);
-    p.fill(r.x + 1, r.y + 8, 3, r.h - 16, pal.danger);
-    p.circle((r.x + 24) as f32, (r.y + 20) as f32, 10.0, pal.danger);
-    p.text_center_pad(Rect::new(r.x + 14, r.y + 10, 20, 20), "!", 13.0, true, hex(0xffffff), 2.0);
-    p.text((r.x + 42) as f32, (r.y + 20) as f32, head, 14.0, true, pal.danger, (r.w - 54) as f32);
-    for (i, l) in lines.iter().take(shown).enumerate() {
-        let t = if i + 1 == shown && lines.len() > shown { format!("{l} …") } else { l.clone() };
-        p.text((r.x + 42) as f32, (r.y + 40 + i as i32 * 17) as f32, &t, 12.5, false, pal.text, (r.w - 54) as f32);
-    }
+    let h = 40 + shown as i32 * 17 + 8;
+    callout_banner(p, Rect::new(x, y, w, h), true, head, &lines, shown);
     h
 }
 
 // ---------------------------------------------------------------------------------- page 4
 
-fn page_account(w: &Wizard, p: &mut Painter, f: &mut Frame) {
+fn page_account(w: &Wizard, p: &mut Painter, f: &mut Frame, fy: i32) {
     let pal = p.pal;
+    let compact_win = fy <= 590;
     title(p, w.tr(MsgKey::Accounts), w.tr_s("The first account is an administrator. Root stays locked."));
-    let fw = 392;
+    let fw = 404;
     type AccountFieldSpec<'a> = (&'a str, Field, &'a str, bool, Option<Result<(), String>>);
     let fields: [AccountFieldSpec<'_>; 5] = [
         (w.tr_s("Full name"), Field::FullName, "Anna Smith", false, if w.full_name.is_empty() { None } else { Some(w.full_name_status()) }),
@@ -1992,17 +2156,20 @@ fn page_account(w: &Wizard, p: &mut Painter, f: &mut Frame) {
         (w.tr_s("Password"), Field::Password, w.tr_s("Any length — you decide"), true, Some(w.password_status())),
         (w.tr_s("Confirm password"), Field::Confirm, w.tr_s("Type it again"), true, Some(w.confirm_status())),
     ];
+    let top_y = if compact_win { 96 } else { 104 };
+    let stride = if compact_win { 72 } else { 82 };
+    let in_h = if compact_win { 38 } else { 40 };
     for (i, (name, fld, ph, masked, st)) in fields.into_iter().enumerate() {
-        let y = 96 + i as i32 * 72;
+        let y = top_y + i as i32 * stride;
         let lw = p.text(CX as f32, (y + 8) as f32, name, 13.0, true, pal.text, 200.0);
         let max_right = (fw as f32 - lw - 10.0).max(80.0);
         let caps_warn = w.caps_lock && w.focus == Some(fld) && matches!(fld, Field::Password | Field::Confirm);
         match &st {
             Some(Err(m)) if !m.is_empty() => {
-                p.text_right_max((CX + fw) as f32, (y + 8) as f32, m, 12.0, false, pal.danger, max_right);
+                p.text_right_max((CX + fw) as f32, (y + 8) as f32, m, 12.0, false, pal.danger_fg, max_right);
             }
             _ if caps_warn => {
-                p.text_right_max((CX + fw) as f32, (y + 8) as f32, w.tr_s("Caps Lock is on"), 12.0, true, pal.warn, max_right);
+                p.text_right_max((CX + fw) as f32, (y + 8) as f32, w.tr_s("Caps Lock is on"), 12.0, true, pal.warn_fg, max_right);
             }
             Some(Ok(())) if fld == Field::Confirm => {
                 p.text_right_max((CX + fw) as f32, (y + 8) as f32, w.tr_s("Passwords match"), 12.0, false, pal.success, max_right);
@@ -2019,40 +2186,41 @@ fn page_account(w: &Wizard, p: &mut Painter, f: &mut Frame) {
                 }
             }
         }
-        input(p, f, w, Rect::new(CX, y + 20, fw, 38), fld, ph, masked, st);
+        input(p, f, w, Rect::new(CX, y + 20, fw, in_h), fld, ph, masked, st);
     }
-    let ay = 96 + 5 * 72 + 6;
+    let ay = top_y + 5 * stride + if compact_win { 6 } else { 10 };
     let row = Rect::new(CX, ay - 12, fw, 26);
     checkbox(p, CX, ay, w.autologin, true);
     p.text((CX + 28) as f32, ay as f32, w.tr_s("Log in automatically"), 13.5, false, pal.text, 300.0);
     f.hit(row, Action::ToggleAutologin);
-    // the account card (y = 116..476, flush with Log in automatically)
+    // the account card (flush with inputs top and Log in automatically)
     let cx = CX + fw + 24;
-    let cr = Rect::new(cx, 116, CR - cx, 360);
+    let card_y = top_y + 20;
+    let card_h = (ay + 12 - card_y).max(360);
+    let cr = Rect::new(cx, card_y, CR - cx, card_h);
     p.card(cr, pal.card, pal.border);
     let initials: String = w.full_name.text.split_whitespace().filter_map(|s| s.chars().next()).take(2).flat_map(char::to_uppercase).collect();
     let ccx = (cr.x + cr.w / 2) as f32;
-    p.circle(ccx, (cr.y + 54) as f32, 32.0, mix(pal.accent, pal.card, 0.15));
+    p.circle(ccx, (cr.y + 58) as f32, 32.0, mix(pal.accent, pal.card, 0.12));
     if initials.is_empty() {
-        p.emblem(ccx as i32 - 14, cr.y + 40, 28);
+        p.emblem(ccx as i32 - 14, cr.y + 44, 28);
     } else {
-        p.text_center(Rect::new(cr.x, cr.y + 22, cr.w, 64), &initials, 22.0, true, pal.on_accent);
+        p.text_center_ink(Rect::new(cr.x, cr.y + 26, cr.w, 64), &initials, 22.0, true, pal.on_accent, 4.0);
     }
     let name = if w.full_name.text.trim().is_empty() { w.tr_s("Your name").to_string() } else { w.full_name.text.trim().to_string() };
-    p.text_center(Rect::new(cr.x + 8, cr.y + 96, cr.w - 16, 22), &name, 15.0, true, pal.text);
+    p.text_center(Rect::new(cr.x + 8, cr.y + 102, cr.w - 16, 22), &name, 15.0, true, pal.text);
     let who = if w.username.is_empty() { "user@computer".to_string() } else { format!("{}@{}", w.username.text, if w.hostname.is_empty() { "computer" } else { &w.hostname.text }) };
-    p.text_center(Rect::new(cr.x + 8, cr.y + 118, cr.w - 16, 18), &who, 12.0, false, pal.dim);
+    p.text_center(Rect::new(cr.x + 8, cr.y + 125, cr.w - 16, 18), &who, 12.0, false, pal.dim);
     let admin_lbl = w.tr_s("Administrator");
     let admin_w = (p.text_w(admin_lbl, 11.5, true).ceil() as i32 + 24).clamp(96, cr.w - 24);
-    let br = Rect::new(ccx as i32 - admin_w / 2, cr.y + 144, admin_w, 22);
-    p.rfill(br, p.r(11), mix(pal.card, pal.accent, 0.2));
-    p.text_center_pad(br, admin_lbl, 11.5, true, pal.accent_fg, 6.0);
+    let br = Rect::new(ccx as i32 - admin_w / 2, cr.y + 152, admin_w, 22);
+    soft_badge(p, br, br.h / 2, pal.accent, pal.accent_fg, admin_lbl, 11.5);
     let notes = [
         w.tr_s("Can install apps and change system settings."),
         w.tr_s("Your password unlocks admin tasks."),
         w.tr_s("Forgot it? Reset from the NFUA OS USB."),
     ];
-    let mut ny = cr.y + 190;
+    let mut ny = cr.y + 200;
     let max_ny = cr.y + cr.h - 14;
     for n in notes {
         for l in p.wrap(n, 12.0, false, (cr.w - 32) as f32) {
@@ -2060,47 +2228,48 @@ fn page_account(w: &Wizard, p: &mut Painter, f: &mut Frame) {
                 break;
             }
             p.text((cr.x + 16) as f32, ny as f32, &l, 12.0, false, pal.dim, (cr.w - 32) as f32);
-            ny += 17;
+            ny += 18;
         }
-        ny += 6;
+        ny += 8;
     }
 }
 
 // ---------------------------------------------------------------------------------- page 5
 
-fn page_review(w: &Wizard, p: &mut Painter, f: &mut Frame) {
+fn page_review(w: &Wizard, p: &mut Painter, f: &mut Frame, fy: i32) {
     let pal = p.pal;
+    let compact_win = fy <= 590;
     title(p, w.tr_s("Review & Confirm"), w.tr_s("Nothing has been written yet. Check everything, then install."));
     match w.review() {
         Err(errs) => {
             let wrapped: Vec<Vec<String>> = errs
                 .iter()
-                .map(|e| p.wrap(e, 12.5, false, (CW - 70) as f32))
+                .map(|e| p.wrap(e, 12.5, false, (CW - 76) as f32))
                 .collect();
             let content_h: i32 = wrapped
                 .iter()
-                .map(|ls| ls.len().max(1) as i32 * 18 + 4)
+                .map(|ls| ls.len().max(1) as i32 * 18 + 6)
                 .sum();
-            let h = (60 + content_h).clamp(80, FOOT_Y - 96 - 42);
-            let r = Rect::new(CX, 96, CW, h);
-            p.rfill(r, p.r(10), pal.danger_border);
-            p.rfill(Rect::new(r.x + 1, r.y + 1, r.w - 2, r.h - 2), p.r(10) - 1, pal.danger_bg);
-            p.circle((r.x + 26) as f32, (r.y + 24) as f32, 11.0, pal.danger);
-            p.text_center_pad(Rect::new(r.x + 15, r.y + 13, 22, 22), "!", 14.0, true, hex(0xffffff), 2.0);
-            p.text((r.x + 46) as f32, (r.y + 24) as f32, w.tr_s("The installer can't continue yet"), 15.0, true, pal.danger, (r.w - 60) as f32);
-            let mut y = r.y + 54;
+            let h = (64 + content_h).clamp(84, fy - 96 - 42);
+            let r = Rect::new(CX, 98, CW, h);
+            p.outlined_rrect(r, p.r(12), 1.0, pal.danger_bg, pal.danger_border);
+            p.rfill(Rect::new(r.x + 8, r.y + 12, 3, r.h - 24), 2, pal.danger);
+            p.circle((r.x + 30) as f32, (r.y + 26) as f32, 10.5, pal.danger);
+            p.text_center_ink(Rect::new(r.x + 19, r.y + 15, 22, 22), "!", 13.5, true, hex(0xffffff), 2.0);
+            p.text((r.x + 50) as f32, (r.y + 26) as f32, w.tr_s("The installer can't continue yet"), 15.0, true, pal.danger_fg, (r.w - 64) as f32);
+            let mut y = r.y + 56;
             for lines in &wrapped {
                 for (k, l) in lines.iter().enumerate() {
-                    if y > r.y + r.h - 12 {
+                    if y > r.y + r.h - 14 {
                         break;
                     }
                     if k == 0 {
-                        p.circle((r.x + 50) as f32, y as f32, 2.5, pal.danger);
+                        p.circle((r.x + 54) as f32, y as f32, 2.5, pal.danger);
                     }
-                    p.text((r.x + 60) as f32, y as f32, l, 12.5, false, pal.text, (r.w - 70) as f32);
+                    p.text((r.x + 64) as f32, y as f32, l, 12.5, false, pal.text, (r.w - 76) as f32);
                     y += 18;
                 }
-                y += 4;
+                y += 6;
             }
             p.text(CX as f32, (r.y + r.h + 22) as f32, w.tr_s("Go Back and fix these. Nothing was changed on any disk."), 13.0, false, pal.dim, CW as f32);
         }
@@ -2115,12 +2284,12 @@ fn page_review(w: &Wizard, p: &mut Painter, f: &mut Frame) {
                 }) => Some((source_part, new_existing_bytes, nfua_alloc_bytes)),
                 _ => None,
             };
-            let mut y = 94;
+            let mut y = if compact_win { 92 } else { 98 };
             if !destructive.is_empty() {
                 let body = loss_summary(w);
                 let head = format!("{}: {}", w.tr_s("Will be erased"), w.erased_paths().join(", "));
                 let bh = danger_banner(p, CX, y, CW, &head, &body);
-                y += bh + 10;
+                y += bh + if compact_win { 10 } else { 14 };
             } else if let Some((ref src, new_ex, nfua_b)) = shrink_mode {
                 let head = format!(
                     "{}: {src} -> {} {} + {} NFUA OS",
@@ -2131,7 +2300,7 @@ fn page_review(w: &Wizard, p: &mut Painter, f: &mut Frame) {
                 );
                 let body = w.tr_s("Existing OS files are preserved, but back up important data before resizing. Never power off during resize.");
                 let bh = warn_banner(p, CX, y, CW, &head, body);
-                y += bh + 10;
+                y += bh + if compact_win { 10 } else { 14 };
             }
             // two summary cards
             let half = (CW - 12) / 2;
@@ -2150,9 +2319,10 @@ fn page_review(w: &Wizard, p: &mut Painter, f: &mut Frame) {
                 Some(m) if w.oobe().apply_live_display => format!("{} ({})", display::describe(m), w.tr_s("kept")),
                 _ => w.tr_s("chosen at first sign-in").into(),
             };
+            let card_h = if compact_win { 130 } else { 140 };
             summary_card(
                 p,
-                Rect::new(CX, y, half, 130),
+                Rect::new(CX, y, half, card_h),
                 w.tr(MsgKey::Region),
                 &[
                     (w.tr(MsgKey::Language), lang),
@@ -2164,7 +2334,7 @@ fn page_review(w: &Wizard, p: &mut Painter, f: &mut Frame) {
             );
             summary_card(
                 p,
-                Rect::new(CX + half + 12, y, half, 130),
+                Rect::new(CX + half + 12, y, CW - half - 12, card_h),
                 w.tr_s("Account"),
                 &[
                     (w.tr_s("Name"), if a.full_name.is_empty() { "—".into() } else { a.full_name.clone() }),
@@ -2174,21 +2344,23 @@ fn page_review(w: &Wizard, p: &mut Painter, f: &mut Frame) {
                     (w.tr_s("Files"), format!("{}{} · /home/{}", w.root_fs.as_str(), if w.encrypt_luks2 { " · LUKS2" } else { "" }, a.username)),
                 ],
             );
-            y += 140;
+            y += card_h + if compact_win { 10 } else { 14 };
             // the plan, step by step
-            let list = Rect::new(CX, y, CW, (FOOT_Y - 56 - y).max(72));
+            let confirm_h = 36;
+            let confirm_y = fy - 48;
+            let list = Rect::new(CX, y, CW, (confirm_y - 12 - y).max(72));
             p.card(list, pal.card, pal.border);
-            let line = 16;
-            let detail_w = (list.w - 170).max(120) as f32;
+            let line = if compact_win { 16 } else { 18 };
+            let detail_w = (list.w - 172).max(120) as f32;
             let step_lines: Vec<Vec<String>> = steps
                 .iter()
                 .map(|s| p.wrap(&s.detail, 12.0, false, detail_w))
                 .collect();
             let step_heights: Vec<i32> = step_lines
                 .iter()
-                .map(|ls| ls.len().clamp(1, 3) as i32 * line + 4)
+                .map(|ls| ls.len().clamp(1, 3) as i32 * line + 6)
                 .collect();
-            let avail_h = (list.h - 16).max(line);
+            let avail_h = (list.h - 18).max(line);
             let mut tail_h = 0;
             let mut max_off = steps.len();
             while max_off > 0 {
@@ -2201,33 +2373,33 @@ fn page_review(w: &Wizard, p: &mut Painter, f: &mut Frame) {
             }
             let off = w.review_scroll.min(max_off);
             f.scrolls.push((list, Scroll::Review, max_off));
-            let bottom = list.y + list.h - 8;
-            let mut ry = list.y + 8 + line / 2;
+            let bottom = list.y + list.h - 10;
+            let mut ry = list.y + 10 + line / 2;
             for (s, lines) in steps.iter().zip(step_lines.iter()).skip(off) {
                 let c = if s.destructive { pal.danger } else { pal.success };
                 if ry > bottom {
                     break;
                 }
-                p.circle((list.x + 16) as f32, ry as f32, 3.5, c);
-                p.text((list.x + 28) as f32, ry as f32, &s.title, 12.5, true, if s.destructive { pal.danger } else { pal.text }, 118.0);
+                p.circle((list.x + 18) as f32, ry as f32, 3.5, c);
+                p.text((list.x + 30) as f32, ry as f32, &s.title, 12.5, true, if s.destructive { pal.danger_fg } else { pal.text }, 118.0);
                 for (k, l) in lines.iter().enumerate() {
                     if ry > bottom {
                         break;
                     }
                     let more = k == 2 && lines.len() > 3;
-                    p.text((list.x + 150) as f32, ry as f32, &if more { format!("{l} …") } else { l.clone() }, 12.0, false, if s.destructive { pal.text } else { pal.dim }, detail_w);
+                    p.text((list.x + 154) as f32, ry as f32, &if more { format!("{l} …") } else { l.clone() }, 12.0, false, if s.destructive { pal.text } else { pal.dim }, detail_w);
                     ry += line;
                     if k == 2 {
                         break;
                     }
                 }
-                ry += 4;
+                ry += 6;
             }
             if max_off > 0 {
                 let total_h: i32 = step_heights.iter().sum::<i32>().max(1);
                 draw_vscrollbar(p, f, Scroll::Review, list.x + list.w - 7, list.y + 8, (list.h - 16).max(24), avail_h, total_h, off, max_off, 24, false);
             }
-            // the confirmation (wraps cleanly to 2 lines or steps down to 11.5 pt for long locales)
+            // the confirmation
             let t = if !destructive.is_empty() {
                 w.tr_s("I confirm the highlighted disk/partition may be erased")
             } else if shrink_mode.is_some() {
@@ -2235,13 +2407,13 @@ fn page_review(w: &Wizard, p: &mut Painter, f: &mut Frame) {
             } else {
                 w.tr_s("I am ready to install NFUA OS")
             };
-            let rr = Rect::new(CX, FOOT_Y - 44, CW, 36);
+            let rr = Rect::new(CX, confirm_y, CW, confirm_h);
             if p.hovered(rr) {
-                p.rfill(rr, p.r(6), mix(pal.bg, pal.text, 0.04));
+                p.rfill(rr, p.r(8), mix(pal.bg, pal.text, 0.04));
             }
             let cy = rr.y + rr.h / 2;
             checkbox(p, CX + 6, cy, w.confirm_erase, true);
-            let fg = if (destructive.is_empty() && shrink_mode.is_none()) || w.confirm_erase { pal.text } else { pal.danger };
+            let fg = if (destructive.is_empty() && shrink_mode.is_none()) || w.confirm_erase { pal.text } else { pal.danger_fg };
             let avail_t = (CW - 40) as f32;
             if p.text_w(t, 13.5, true) <= avail_t {
                 p.text((CX + 34) as f32, cy as f32, t, 13.5, true, fg, avail_t);
@@ -2298,11 +2470,15 @@ fn loss_summary(w: &Wizard) -> String {
 fn summary_card(p: &mut Painter, r: Rect, head: &str, rows: &[(&str, String)]) {
     let pal = p.pal;
     p.card(r, pal.card, pal.border);
+    let stride = if r.h >= 136 { 20 } else { 18 };
+    let top_row = if r.h >= 136 { 44 } else { 42 };
     p.text((r.x + 14) as f32, (r.y + 18) as f32, head, 13.5, true, pal.text, (r.w - 28) as f32);
+    let val_max = (r.w - 134) as f32;
     for (i, (k, v)) in rows.iter().enumerate() {
-        let cy = (r.y + 42 + i as i32 * 18) as f32;
-        p.text((r.x + 14) as f32, cy, k, 12.0, false, pal.faint, 104.0);
-        p.text((r.x + 124) as f32, cy, v, 12.5, false, pal.text, (r.w - 136) as f32);
+        let cy = (r.y + top_row + i as i32 * stride) as f32;
+        p.text((r.x + 14) as f32, cy, k, 12.0, false, pal.faint, 102.0);
+        let vsz = if p.text_w(v, 12.5, false) > val_max { 11.2 } else { 12.5 };
+        p.text((r.x + 122) as f32, cy, v, vsz, false, pal.text, val_max);
     }
 }
 
@@ -2319,7 +2495,7 @@ fn fmt_eta(s: u32) -> String {
 fn draw_install_progress_bar(p: &mut Painter, bar: Rect, percent: f32) {
     let pal = p.pal;
     let rad = bar.h / 2;
-    p.rfill(bar, rad, mix(pal.card, pal.text, 0.1));
+    p.rfill(bar, rad, mix(pal.card, pal.text, 0.09));
     let pct = percent.clamp(0.0, 100.0);
     if pct <= 0.0 {
         return;
@@ -2327,30 +2503,19 @@ fn draw_install_progress_bar(p: &mut Painter, bar: Rect, percent: f32) {
     let fill_w = ((bar.w as f32) * pct / 100.0).round() as i32;
     let clamped_w = fill_w.clamp(bar.h, bar.w);
     p.rfill(Rect::new(bar.x, bar.y, clamped_w, bar.h), rad, pal.accent);
-    // Keep any top highlight strictly inside the horizontal straight segment `[x + rad + 2 .. right - rad - 2)`
-    // so none of the 4 `r = bar.h / 2` end-cap curves ever get squared corners poking out.
-    let inner_w = clamped_w - 2 * rad - 4;
-    if inner_w > 0 && bar.h >= 6 {
-        p.fill(
-            bar.x + rad + 2,
-            bar.y + 1,
-            inner_w,
-            2,
-            mix(pal.accent, hex(0xffffff), 0.16),
-        );
-    }
 }
 
-fn page_install(w: &Wizard, p: &mut Painter, f: &mut Frame) {
+fn page_install(w: &Wizard, p: &mut Painter, f: &mut Frame, fy: i32) {
     let pal = p.pal;
+    let compact_win = fy <= 590;
     let v = &w.install;
     match &v.phase {
-        Phase::Done => return page_done(w, p, f),
-        Phase::Failed { stage, error } => return page_failed(w, p, f, stage, error),
+        Phase::Done => return page_done(w, p, f, fy),
+        Phase::Failed { stage, error } => return page_failed(w, p, f, stage, error, fy),
         _ => {}
     }
     title(p, w.tr(MsgKey::InstallNfua), if w.dry_run { w.tr_s("Dry run: every step is walked through, nothing is written.") } else { w.tr_s("This takes a while. You can keep using the live session.") });
-    let card = Rect::new(CX, 94, CW, 96);
+    let card = Rect::new(CX, 96, CW, 100);
     p.card(card, pal.card, pal.border);
     let stage_title = if !w.probe.uefi && v.stage_idx == 4 {
         std::borrow::Cow::Borrowed(w.tr_s("Checking boot setup"))
@@ -2360,7 +2525,7 @@ fn page_install(w: &Wizard, p: &mut Painter, f: &mut Frame) {
     let pct_txt = format!("{:.0} %", v.percent);
     let pct_w = p.text_right_max((card.x + card.w - 18) as f32, (card.y + 24) as f32, &pct_txt, 16.0, true, pal.accent_fg, 100.0);
     p.text((card.x + 18) as f32, (card.y + 24) as f32, &stage_title, 16.0, true, pal.text, (card.w as f32 - 36.0 - pct_w - 14.0).max(160.0));
-    let bar = Rect::new(card.x + 18, card.y + 44, card.w - 36, 10);
+    let bar = Rect::new(card.x + 18, card.y + 46, card.w - 36, 10);
     draw_install_progress_bar(p, bar, v.percent);
     let rate = match (v.speed_mbs, v.eta_secs) {
         (Some(s), Some(e)) => format!("{s:.0} MB/s · {}", fmt_eta(e)),
@@ -2368,7 +2533,7 @@ fn page_install(w: &Wizard, p: &mut Painter, f: &mut Frame) {
         _ => String::new(),
     };
     let rate_w = if !rate.is_empty() {
-        p.text_right_max((card.x + card.w - 18) as f32, (card.y + 74) as f32, &rate, 12.5, true, pal.text, 220.0)
+        p.text_right_max((card.x + card.w - 18) as f32, (card.y + 76) as f32, &rate, 12.5, true, pal.text, 220.0)
     } else {
         0.0
     };
@@ -2377,29 +2542,28 @@ fn page_install(w: &Wizard, p: &mut Painter, f: &mut Frame) {
     } else {
         (card.w - 36) as f32
     };
-    p.text((card.x + 18) as f32, (card.y + 74) as f32, &v.detail, 12.5, false, pal.dim, det_max);
+    p.text((card.x + 18) as f32, (card.y + 76) as f32, &v.detail, 12.5, false, pal.dim, det_max);
     // checklist or log
-    let top = 204;
+    let top = if compact_win { 210 } else { 216 };
     let lt = if v.show_log { w.tr_s("Hide log") } else { w.tr_s("Show log") };
     let lw_btn = (p.text_w(lt, 13.5, true).ceil() as i32 + 28).clamp(110, 190);
-    let toggle = Rect::new(CR - lw_btn, FOOT_Y + 12, lw_btn, 34);
+    let toggle = Rect::new(CR - lw_btn, fy + 12, lw_btn, 36);
     button(p, f, toggle, lt, Btn::Secondary, true, Action::ToggleLog);
-    p.fill(SIDEBAR_W, FOOT_Y, WIN_W - SIDEBAR_W, 1, pal.border);
+    p.hline_hair(SIDEBAR_W, fy, WIN_W - SIDEBAR_W, pal.sidebar_sep);
     let max_foot_w = (toggle.x - CX - 14).max(120);
     if v.close_blocked_notice {
         let notice = w.tr_s("Cannot close while installing — wait for installation to finish.");
         let pill_w = (p.text_w(notice, 12.0, true).ceil() as i32 + 38).min(max_foot_w);
-        let pr = Rect::new(CX, FOOT_Y + 14, pill_w, 30);
-        p.rfill(pr, p.r(8), mix(pal.warn, pal.border, 0.35));
-        p.rfill(Rect::new(pr.x + 1, pr.y + 1, pr.w - 2, pr.h - 2), (p.r(8) - 1).max(0), pal.warn_bg);
+        let pr = Rect::new(CX, fy + 15, pill_w, 30);
+        p.outlined_rrect(pr, p.r(8), 1.0, pal.warn_bg, pal.warn_border);
         p.circle((pr.x + 15) as f32, (pr.y + pr.h / 2) as f32, 7.0, pal.warn);
-        p.text_center_pad(Rect::new(pr.x + 8, pr.y + (pr.h - 14) / 2, 14, 14), "!", 10.5, true, hex(0x1a1200), 1.0);
-        p.text((pr.x + 28) as f32, (pr.y + pr.h / 2) as f32, notice, 12.0, true, pal.warn, (pr.w - 36).max(60) as f32);
+        p.text_center_ink(Rect::new(pr.x + 8, pr.y + (pr.h - 14) / 2, 14, 14), "!", 10.5, true, hex(0x1a1200), 1.0);
+        p.text((pr.x + 28) as f32, (pr.y + pr.h / 2) as f32, notice, 12.0, true, pal.warn_fg, (pr.w - 36).max(60) as f32);
     } else {
         let foot_msg = w.tr_s("Please keep the computer on and plugged in.");
-        p.text(CX as f32, (FOOT_Y + 29) as f32, foot_msg, 12.5, false, pal.dim, max_foot_w as f32);
+        p.text(CX as f32, (fy + 30) as f32, foot_msg, 12.5, false, pal.dim, max_foot_w as f32);
     }
-    let area = Rect::new(CX, top, CW, FOOT_Y - 14 - top);
+    let area = Rect::new(CX, top, CW, fy - 18 - top);
     if v.show_log {
         log_view(p, f, &v.log, v.log_scroll, area);
     } else {
@@ -2411,35 +2575,42 @@ fn checklist(p: &mut Painter, v: &InstallView, locale_code: &str, uefi: bool, ar
     let pal = p.pal;
     let half = (area.w - 12) / 2;
     let rows = STAGES.len().div_ceil(2);
-    let rh = (area.h / rows as i32).min(52);
+    let rh = (area.h / rows as i32).min(64);
+    let gap = 10;
     for (i, (raw_name, _)) in STAGES.iter().enumerate() {
         let raw = if !uefi && i == 4 { "Checking boot setup" } else { *raw_name };
         let name = nfua_common_rs::i18n::tr_dyn_locale(locale_code, raw);
         let col = i / rows;
         let rowi = (i % rows) as i32;
-        let r = Rect::new(area.x + col as i32 * (half + 12), area.y + rowi * rh, half, rh - 8);
+        let r = Rect::new(area.x + col as i32 * (half + 12), area.y + rowi * rh, half, (rh - gap).max(34));
         let done = i < v.stage_idx || v.phase == Phase::Done;
         let cur = i == v.stage_idx && v.phase == Phase::Running;
-        p.rfill(r, p.r(8), if cur { mix(pal.card, pal.accent, 0.14) } else { pal.card });
+        if cur {
+            p.outlined_rrect(r, p.r(10), 1.5 * p.s, pal.card_selected, pal.accent_ring);
+        } else {
+            p.outlined_rrect(r, p.r(10), 1.0, pal.card, pal.border);
+        }
         let cy = (r.y + r.h / 2) as f32;
         if done {
             p.circle((r.x + 20) as f32, cy, 10.0, pal.success);
             p.check((r.x + 13) as f32, cy - 7.0, 14.0, 2.0, hex(0xffffff));
         } else if cur {
-            p.ring((r.x + 20) as f32, cy, 10.0, 2.0, pal.accent_fg);
+            p.ring((r.x + 20) as f32, cy, 10.0, 1.5, pal.accent_fg);
             p.circle((r.x + 20) as f32, cy, 4.0, pal.accent_fg);
         } else {
-            p.ring((r.x + 20) as f32, cy, 10.0, 1.5, pal.border_strong);
+            p.ring((r.x + 20) as f32, cy, 10.0, 1.25, pal.border_strong);
         }
-        p.text((r.x + 40) as f32, cy, &name, 13.0, cur, if done || cur { pal.text } else { pal.faint }, (r.w - 50) as f32);
+        let max_nw = (r.w - 50) as f32;
+        let nsz = if p.text_w(&name, 13.0, cur) > max_nw { 11.5 } else { 13.0 };
+        p.text((r.x + 40) as f32, cy, &name, nsz, cur, if done || cur { pal.text } else { pal.faint }, max_nw);
     }
 }
 
 fn log_view(p: &mut Painter, f: &mut Frame, log: &[String], scroll: usize, area: Rect) {
     let pal = p.pal;
-    p.card(area, if pal.light { hex(0xf7f8fa) } else { hex(0x0d0f13) }, pal.border);
+    p.card(area, if pal.light { hex(0xf8fafc) } else { hex(0x0d1016) }, pal.border);
     f.hit(area, Action::None);
-    let row = 17;
+    let row = 18;
     let vis = ((area.h - 16) / row).max(1) as usize;
     let text_w = (area.w - 28).max(40) as f32;
     let mut visual: Vec<(String, bool)> = Vec::with_capacity(log.len());
@@ -2454,8 +2625,8 @@ fn log_view(p: &mut Painter, f: &mut Frame, log: &[String], scroll: usize, area:
     let off = max.saturating_sub(scroll.min(max));
     f.scrolls.push((area, Scroll::Log, max));
     for (i, (l, is_warn)) in visual.iter().skip(off).take(vis).enumerate() {
-        let c = if *is_warn { pal.warn } else { pal.dim };
-        p.mono((area.x + 12) as f32, (area.y + 10 + row / 2 + i as i32 * row) as f32, l, 11.5, c, text_w);
+        let c = if *is_warn { pal.warn_fg } else { pal.dim };
+        p.mono((area.x + 14) as f32, (area.y + 10 + row / 2 + i as i32 * row) as f32, l, 11.5, c, text_w);
     }
     if max > 0 {
         draw_vscrollbar(p, f, Scroll::Log, area.x + area.w - 7, area.y + 8, (area.h - 16).max(24), vis as i32, visual.len() as i32, off, max, 24, true);
@@ -2465,66 +2636,67 @@ fn log_view(p: &mut Painter, f: &mut Frame, log: &[String], scroll: usize, area:
     }
 }
 
-fn page_failed(w: &Wizard, p: &mut Painter, f: &mut Frame, stage: &str, error: &str) {
+fn page_failed(w: &Wizard, p: &mut Painter, f: &mut Frame, stage: &str, error: &str, fy: i32) {
     let pal = p.pal;
     title(
         p,
         w.tr_s("The installation did not finish"),
         w.tr_s("See the error and log below. You can go back to change settings or retry."),
     );
-    let lines = p.wrap(error, 12.5, false, (CW - 70) as f32);
+    let lines = p.wrap(error, 12.5, false, (CW - 76) as f32);
     let shown = lines.len().clamp(1, 6);
-    let r = Rect::new(CX, 94, CW, 78 + shown as i32 * 17);
-    p.rfill(r, p.r(10), pal.danger_border);
-    p.rfill(Rect::new(r.x + 1, r.y + 1, r.w - 2, r.h - 2), p.r(10) - 1, pal.danger_bg);
-    p.circle((r.x + 28) as f32, (r.y + 28) as f32, 13.0, pal.danger);
-    p.cross((r.x + 18) as f32, (r.y + 18) as f32, 20.0, 2.6, hex(0xffffff));
-    p.text((r.x + 52) as f32, (r.y + 22) as f32, w.tr_s("Installation failed"), 16.0, true, pal.danger, (r.w - 70) as f32);
+    let r = Rect::new(CX, 96, CW, 80 + shown as i32 * 18);
+    p.outlined_rrect(r, p.r(12), 1.0, pal.danger_bg, pal.danger_border);
+    p.rfill(Rect::new(r.x + 8, r.y + 12, 3, r.h - 24), 2, pal.danger);
+    p.circle((r.x + 32) as f32, (r.y + 28) as f32, 12.0, pal.danger);
+    p.cross((r.x + 23) as f32, (r.y + 19) as f32, 18.0, 2.2, hex(0xffffff));
+    p.text((r.x + 54) as f32, (r.y + 22) as f32, w.tr_s("Installation failed"), 16.0, true, pal.danger_fg, (r.w - 70) as f32);
     let tr_stage = nfua_common_rs::i18n::tr_dyn_locale(&w.locale_code, stage);
-    p.text((r.x + 52) as f32, (r.y + 42) as f32, &format!("{}: {tr_stage}", w.tr_s("Failed step")), 12.5, true, pal.text, (r.w - 70) as f32);
+    p.text((r.x + 54) as f32, (r.y + 42) as f32, &format!("{}: {tr_stage}", w.tr_s("Failed step")), 12.5, true, pal.text, (r.w - 70) as f32);
     for (i, l) in lines.iter().take(shown).enumerate() {
         let line_txt = if i + 1 == shown && lines.len() > shown {
             format!("{l} …")
         } else {
             l.clone()
         };
-        p.text((r.x + 52) as f32, (r.y + 66 + i as i32 * 17) as f32, &line_txt, 12.5, false, pal.text, (r.w - 70) as f32);
+        p.text((r.x + 54) as f32, (r.y + 68 + i as i32 * 18) as f32, &line_txt, 12.5, false, pal.text, (r.w - 70) as f32);
     }
     let ly = r.y + r.h + 22;
     p.text(CX as f32, ly as f32, w.tr_s("Log"), 13.0, true, pal.text, 100.0);
     let copy_lbl = if w.install.log_copied { w.tr_s("Copied") } else { w.tr_s("Copy log") };
     let copy_w = (p.text_w(copy_lbl, 12.5, true).ceil() as i32 + 24).clamp(84, 150);
-    small_button(p, f, Rect::new(CR - copy_w, ly - 11, copy_w, 22), copy_lbl, Action::CopyLog);
-    log_view(p, f, &w.install.log, w.install.log_scroll, Rect::new(CX, ly + 14, CW, FOOT_Y - 14 - ly - 14));
-    p.fill(SIDEBAR_W, FOOT_Y, WIN_W - SIDEBAR_W, 1, pal.border);
+    small_button(p, f, Rect::new(CR - copy_w, ly - 12, copy_w, 24), copy_lbl, Action::CopyLog);
+    log_view(p, f, &w.install.log, w.install.log_scroll, Rect::new(CX, ly + 16, CW, fy - 16 - ly - 16));
+    p.hline_hair(SIDEBAR_W, fy, WIN_W - SIDEBAR_W, pal.sidebar_sep);
     let back_lbl = w.tr(MsgKey::Back);
-    let bw = (p.text_w(back_lbl, 13.5, true).ceil() as i32 + 28).clamp(110, 170);
-    button(p, f, Rect::new(CX, FOOT_Y + 12, bw, 36), back_lbl, Btn::Secondary, true, Action::BackToReview);
+    let bw = (p.text_w(back_lbl, 13.5, true).ceil() as i32 + 30).clamp(110, 170);
+    button(p, f, Rect::new(CX, fy + 12, bw, 36), back_lbl, Btn::Secondary, true, Action::BackToReview);
     let retry_lbl = w.tr_s("Retry");
-    let rw_btn = (p.text_w(retry_lbl, 13.5, true).ceil() as i32 + 28).clamp(110, 190);
-    button(p, f, Rect::new(CR - rw_btn, FOOT_Y + 12, rw_btn, 36), retry_lbl, Btn::Primary, true, Action::Retry);
-    p.text(CX as f32 + (bw + 16) as f32, (FOOT_Y + 30) as f32, w.tr_s("Partitions already made stay as they are."), 12.0, false, pal.dim, (CR - rw_btn - CX - bw - 26).max(60) as f32);
+    let rw_btn = (p.text_w(retry_lbl, 13.5, true).ceil() as i32 + 30).clamp(110, 190);
+    button(p, f, Rect::new(CR - rw_btn, fy + 12, rw_btn, 36), retry_lbl, Btn::Primary, true, Action::Retry);
+    p.text(CX as f32 + (bw + 16) as f32, (fy + 30) as f32, w.tr_s("Partitions already made stay as they are."), 12.0, false, pal.dim, (CR - rw_btn - CX - bw - 26).max(60) as f32);
 }
 
-fn page_done(w: &Wizard, p: &mut Painter, f: &mut Frame) {
+fn page_done(w: &Wizard, p: &mut Painter, f: &mut Frame, fy: i32) {
     let pal = p.pal;
     if w.install.show_log {
-        log_view(p, f, &w.install.log, w.install.log_scroll, Rect::new(CX, 60, CW, FOOT_Y - 74));
+        log_view(p, f, &w.install.log, w.install.log_scroll, Rect::new(CX, 56, CW, fy - 72));
     } else {
-        let card = Rect::new(CX, 60, CW, 420);
+        let card_h = 440;
+        let card_y = ((fy - card_h) / 2).max(48);
+        let card = Rect::new(CX, card_y, CW, card_h);
         p.card(card, pal.card, pal.border);
-        // a calm glow behind the emblem
+        // calm glow behind the strict 90-degree 3x3 emblem
         let ccx = card.x + card.w / 2;
-        p.circle(ccx as f32, (card.y + 78) as f32, 52.0, mix(pal.card, hex(0x38bdf8), 0.12));
-        p.emblem(ccx - 36, card.y + 42, 72);
+        p.circle(ccx as f32, (card.y + 82) as f32, 52.0, mix(pal.card, hex(0x38bdf8), 0.10));
+        p.emblem(ccx - 36, card.y + 46, 72);
         let finish_lbl = w.tr(MsgKey::Finish);
-        let fw = (p.text_w(finish_lbl, 11.5, true).ceil() as i32 + 22).clamp(64, 150);
-        let fr = Rect::new(card.x + card.w - fw - 14, card.y + 14, fw, 22);
-        p.rfill(fr, p.r(6), mix(pal.card, pal.success, 0.22));
-        p.text_center(fr, finish_lbl, 11.5, true, pal.success);
-        p.text_center(Rect::new(card.x, card.y + 136, card.w, 34), w.tr_s("NFUA OS is installed!"), 26.0, true, pal.text);
+        let fw = (p.text_w(finish_lbl, 11.5, true).ceil() as i32 + 24).clamp(68, 150);
+        let fr = Rect::new(card.x + card.w - fw - 16, card.y + 16, fw, 22);
+        soft_badge(p, fr, fr.h / 2, pal.success, pal.success, finish_lbl, 11.5);
+        p.text_center(Rect::new(card.x, card.y + 142, card.w, 34), w.tr_s("NFUA OS is installed!"), 26.0, true, pal.text);
         let sub = if w.dry_run { w.tr_s("Dry run complete — nothing was written to any disk.") } else { w.tr_s("Restart and remove the USB stick when the screen goes dark.") };
-        p.text_center(Rect::new(card.x, card.y + 170, card.w, 22), sub, 13.5, false, pal.dim);
+        p.text_center(Rect::new(card.x, card.y + 178, card.w, 22), sub, 13.5, false, pal.dim);
         let a = w.account();
         let luks_tag = if w.encrypt_luks2 { " · LUKS2" } else { "" };
         let disk = match w.target_mode() {
@@ -2546,11 +2718,11 @@ fn page_done(w: &Wizard, p: &mut Painter, f: &mut Frame) {
             (w.tr(MsgKey::Appearance), format!("{} · {} · {}", pct(w.scale), if w.light { w.tr(MsgKey::Light) } else { w.tr(MsgKey::Dark) }, if w.modern { w.tr_s("Modern") } else { w.tr_s("Classic") })),
             (w.tr(MsgKey::Keyboard), keyboard_summary(&w.region())),
         ];
-        let key_right = card.x + 216;
+        let key_right = card.x + 220;
         for (i, (k, v)) in rows.iter().enumerate() {
-            let cy = (card.y + 222 + i as i32 * 26) as f32;
+            let cy = (card.y + 232 + i as i32 * 28) as f32;
             p.text_right_max(key_right as f32, cy, k, 12.5, false, pal.faint, 130.0);
-            p.text((key_right + 14) as f32, cy, v, 13.0, true, pal.text, (card.x + card.w - (key_right + 14) - 24) as f32);
+            p.text((key_right + 16) as f32, cy, v, 13.0, true, pal.text, (card.x + card.w - (key_right + 16) - 24) as f32);
         }
         let restart_lbl = if w.confirm_restart {
             w.tr_s("Confirm restart?")
@@ -2558,22 +2730,22 @@ fn page_done(w: &Wizard, p: &mut Painter, f: &mut Frame) {
             w.tr(MsgKey::RestartNow)
         };
         let live_lbl = w.tr_s("Keep testing");
-        let bw1 = (p.text_w(restart_lbl, 13.5, true).ceil() as i32 + 32).clamp(160, 270);
-        let bw2 = (p.text_w(live_lbl, 13.5, true).ceil() as i32 + 32).clamp(160, 270);
+        let bw1 = (p.text_w(restart_lbl, 13.5, true).ceil() as i32 + 34).clamp(160, 270);
+        let bw2 = (p.text_w(live_lbl, 13.5, true).ceil() as i32 + 34).clamp(160, 270);
         let total_bw = bw1 + 16 + bw2;
         let bx1 = ccx - total_bw / 2;
         let restart_kind = if w.confirm_restart { Btn::Danger } else { Btn::Primary };
-        button(p, f, Rect::new(bx1, card.y + card.h - 64, bw1, 42), restart_lbl, restart_kind, true, Action::Restart);
-        button(p, f, Rect::new(bx1 + bw1 + 16, card.y + card.h - 64, bw2, 42), live_lbl, Btn::Secondary, true, Action::KeepLive);
+        button(p, f, Rect::new(bx1, card.y + card.h - 66, bw1, 42), restart_lbl, restart_kind, true, Action::Restart);
+        button(p, f, Rect::new(bx1 + bw1 + 16, card.y + card.h - 66, bw2, 42), live_lbl, Btn::Secondary, true, Action::KeepLive);
     }
     let lt = if w.install.show_log { w.tr_s("Hide log") } else { w.tr_s("Show log") };
     let lw_btn = (p.text_w(lt, 13.5, true).ceil() as i32 + 28).clamp(110, 190);
-    let toggle = Rect::new(CR - lw_btn, FOOT_Y + 12, lw_btn, 34);
-    p.fill(SIDEBAR_W, FOOT_Y, WIN_W - SIDEBAR_W, 1, pal.border);
+    let toggle = Rect::new(CR - lw_btn, fy + 12, lw_btn, 36);
+    p.hline_hair(SIDEBAR_W, fy, WIN_W - SIDEBAR_W, pal.sidebar_sep);
     if w.install.show_log {
         let copy_lbl = if w.install.log_copied { w.tr_s("Copied") } else { w.tr_s("Copy log") };
         let cw_btn = (p.text_w(copy_lbl, 13.5, true).ceil() as i32 + 28).clamp(100, 170);
-        button(p, f, Rect::new(toggle.x - 10 - cw_btn, FOOT_Y + 12, cw_btn, 34), copy_lbl, Btn::Secondary, true, Action::CopyLog);
+        button(p, f, Rect::new(toggle.x - 10 - cw_btn, fy + 12, cw_btn, 36), copy_lbl, Btn::Secondary, true, Action::CopyLog);
     }
     button(p, f, toggle, lt, Btn::Secondary, true, Action::ToggleLog);
 }
@@ -2600,54 +2772,62 @@ mod tests {
     #[test]
     fn disk_page_header_and_hint_layout() {
         let Some(mut text) = TextEngine::new(None) else { return };
-        for s in [1.0f32, 2.0] {
-            for (light, modern) in [(false, false), (true, true)] {
-                for encrypt in [false, true] {
-                    for mode in [DiskMode::Erase, DiskMode::Shrink, DiskMode::Replace, DiskMode::Manual] {
-                        for status in [None, Some("Partition editor opened. When you are done, click Refresh to see the changes.")] {
-                            let mut w = demo();
-                            w.step = STEP_DISK;
-                            w.light = light;
-                            w.modern = modern;
-                            w.encrypt_luks2 = encrypt;
-                            w.set_mode(mode);
-                            assert_eq!(w.mode, mode);
-                            w.disk_status = status.map(String::from);
-                            let mut surf = ShmSurface::new_offscreen((WIN_W as f32 * s) as u32, (WIN_H as f32 * s) as u32);
-                            let mut p = Painter { surf: &mut surf, text: &mut text, s, pal: Palette::new(light), modern, pointer: None, pressed: None, clip_y: None };
-                            let f = render(&w, &mut p);
-                            let ctx = format!("{mode:?} s={s} light={light} enc={encrypt} status={}", status.is_some());
-                            let edit = find(&f, &Action::OpenDiskMgmt);
-                            let refresh = find(&f, &Action::RefreshDisks);
-                            for (r, _) in &f.hits {
-                                assert!(r.x >= 0 && r.y >= 0 && r.x + r.w <= WIN_W && r.y + r.h <= WIN_H, "{ctx}: {r:?} outside the window");
-                            }
-                            if mode == DiskMode::Shrink {
-                                assert!(f.shrink_slider.is_some(), "{ctx}: shrink slider missing");
-                            }
-                            // header row: right-aligned, beside the title, above the subtitle line
-                            assert_eq!(refresh.x + refresh.w, CR, "{ctx}");
-                            assert!(edit.x + edit.w + 8 <= refresh.x, "{ctx}");
-                            assert!(edit.x >= CX && edit.y >= 20 && edit.y + edit.h <= 62, "{ctx}: {edit:?}");
-                            assert!(CX as f32 + p.text_w("Disk & Partitions", 24.0, true) + 16.0 <= edit.x as f32, "{ctx}: title runs into the buttons");
-                            for (r, t) in [(edit, "Edit partitions…"), (refresh, "Refresh")] {
-                                assert!(p.text_w(t, 13.0, true) + 20.0 <= r.w as f32, "{ctx}: {t} is clipped");
-                            }
-                            for (r, a) in &f.hits {
-                                if matches!(a, Action::OpenDiskMgmt | Action::RefreshDisks) {
-                                    continue;
+        for wh in [WIN_H, WIN_H_COMPACT] {
+            let fy = foot_y_for(wh);
+            let hint_cy = manual_hint_cy_for(wh);
+            for s in [1.0f32, 2.0] {
+                for (light, modern) in [(false, false), (true, true)] {
+                    for encrypt in [false, true] {
+                        for mode in [DiskMode::Erase, DiskMode::Shrink, DiskMode::Replace, DiskMode::Manual] {
+                            for status in [None, Some("Partition editor opened. When you are done, click Refresh to see the changes.")] {
+                                let mut w = demo();
+                                w.step = STEP_DISK;
+                                w.light = light;
+                                w.modern = modern;
+                                w.encrypt_luks2 = encrypt;
+                                w.set_mode(mode);
+                                assert_eq!(w.mode, mode);
+                                w.disk_status = status.map(String::from);
+                                let mut surf = ShmSurface::new_offscreen((WIN_W as f32 * s) as u32, (wh as f32 * s) as u32);
+                                let mut p = Painter { surf: &mut surf, text: &mut text, s, pal: Palette::new(light), modern, pointer: None, pressed: None, clip_y: None };
+                                let f = render(&w, &mut p);
+                                let ctx = format!("{mode:?} wh={wh} s={s} light={light} enc={encrypt} status={}", status.is_some());
+                                let edit = find(&f, &Action::OpenDiskMgmt);
+                                let refresh = find(&f, &Action::RefreshDisks);
+                                for (r, _) in &f.hits {
+                                    assert!(r.x >= 0 && r.y >= 0 && r.x + r.w <= WIN_W && r.y + r.h <= wh, "{ctx}: {r:?} outside the window");
                                 }
-                                assert!(!overlaps(*r, edit) && !overlaps(*r, refresh), "{ctx}: {a:?} {r:?} overlaps a header button");
-                            }
-                            // everything of the page proper starts below the subtitle
-                            let page: Vec<&(Rect, Action)> = f.hits.iter().filter(|(r, a)| r.x >= CX && r.y < FOOT_Y && !matches!(a, Action::OpenDiskMgmt | Action::RefreshDisks)).collect();
-                            assert!(page.iter().all(|(r, _)| r.y >= 90), "{ctx}");
-                            if mode == DiskMode::Manual {
-                                let hint = Rect::new(CX, MANUAL_HINT_CY - 9, p.text_w(MANUAL_HINT, 12.5, false).ceil() as i32, 18);
-                                assert!(hint.w <= CW, "{ctx}: the hint is cut");
-                                assert!(hint.y + hint.h <= FOOT_Y, "{ctx}: the hint reaches the footer");
-                                for (r, a) in &page {
-                                    assert!(!overlaps(*r, hint), "{ctx}: {a:?} {r:?} overlaps the hint");
+                                if mode == DiskMode::Shrink {
+                                    assert!(f.shrink_slider.is_some(), "{ctx}: shrink slider missing");
+                                }
+                                // header row: right-aligned, beside the title, above the subtitle line
+                                assert_eq!(refresh.x + refresh.w, CR, "{ctx}");
+                                assert!(edit.x + edit.w + 8 <= refresh.x, "{ctx}");
+                                assert!(edit.x >= CX && edit.y >= 20 && edit.y + edit.h <= 62, "{ctx}: {edit:?}");
+                                assert!(CX as f32 + p.text_w("Disk & Partitions", 24.0, true) + 16.0 <= edit.x as f32, "{ctx}: title runs into the buttons");
+                                for (r, t) in [(edit, "Edit partitions…"), (refresh, "Refresh")] {
+                                    assert!(p.text_w(t, 13.0, true) + 20.0 <= r.w as f32, "{ctx}: {t} is clipped");
+                                }
+                                for (r, a) in &f.hits {
+                                    if matches!(a, Action::OpenDiskMgmt | Action::RefreshDisks) {
+                                        continue;
+                                    }
+                                    assert!(!overlaps(*r, edit) && !overlaps(*r, refresh), "{ctx}: {a:?} {r:?} overlaps a header button");
+                                }
+                                // everything of the page proper starts below the subtitle
+                                let page: Vec<&(Rect, Action)> = f.hits.iter().filter(|(r, a)| r.x >= CX && r.y < fy && !matches!(a, Action::OpenDiskMgmt | Action::RefreshDisks)).collect();
+                                assert!(page.iter().all(|(r, _)| r.y >= 90), "{ctx}");
+                                if mode == DiskMode::Manual {
+                                    let hint = Rect::new(CX, hint_cy - 9, p.text_w(MANUAL_HINT, 12.5, false).ceil() as i32, 18);
+                                    assert!(hint.w <= CW, "{ctx}: the hint is cut");
+                                    assert!(hint.y + hint.h <= fy, "{ctx}: the hint reaches the footer");
+                                    for (r, a) in &page {
+                                        assert!(!overlaps(*r, hint), "{ctx}: {a:?} {r:?} overlaps the hint");
+                                    }
+                                    // Verify generous breathing room below Partitions / Format as segmented control
+                                    let btrfs = find(&f, &Action::SetFs(RootFs::Btrfs));
+                                    let root_dd = find(&f, &Action::OpenDropdown(Dropdown::ManualRoot));
+                                    assert!(root_dd.y - (btrfs.y + btrfs.h) >= 12, "{ctx}: cramped gap below Format as: btrfs={btrfs:?} root_dd={root_dd:?}");
                                 }
                             }
                         }
@@ -2670,8 +2850,9 @@ mod tests {
         let mut surf = ShmSurface::new_offscreen(WIN_W as u32, WIN_H as u32);
         let mut p = Painter { surf: &mut surf, text: &mut text, s: 1.0, pal: Palette::new(false), modern: false, pointer: None, pressed: None, clip_y: None };
         let f = render(&w, &mut p);
-        let hint = Rect::new(CX, MANUAL_HINT_CY - 9, CW, 18);
-        assert!(f.hits.iter().filter(|(r, _)| r.x >= CX && r.y < FOOT_Y).all(|(r, _)| !overlaps(*r, hint)));
+        let fy = foot_y_for(WIN_H);
+        let hint = Rect::new(CX, manual_hint_cy_for(WIN_H) - 9, CW, 18);
+        assert!(f.hits.iter().filter(|(r, _)| r.x >= CX && r.y < fy).all(|(r, _)| !overlaps(*r, hint)));
         // the dropdown opened from a Manual row still draws over the page, header buttons included
         w.dropdown = Some(Dropdown::ManualRoot);
         let f = render(&w, &mut p);
@@ -2840,10 +3021,11 @@ mod tests {
                     }
 
                     // Every hit rect stays strictly inside window bounds and content hits stay above footer
+                    let fy = foot_y_for(WIN_H);
                     for (r, a) in &f.hits {
                         assert!(r.x >= 0 && r.y >= 0 && r.x + r.w <= WIN_W && r.y + r.h <= WIN_H, "{ctx}: {a:?} {r:?} out of bounds");
                         if r.x >= CX && !matches!(a, Action::KeepLive | Action::Next) {
-                            assert!(r.y + r.h <= FOOT_Y, "{ctx}: {a:?} {r:?} crosses footer");
+                            assert!(r.y + r.h <= fy, "{ctx}: {a:?} {r:?} crosses footer");
                         }
                     }
 
@@ -2955,11 +3137,11 @@ mod tests {
             let mut p = Painter { surf: &mut surf, text: &mut text, s: 1.0, pal: Palette::new(false), modern: true, pointer: None, pressed: None, clip_y: None };
             let f = render(&w, &mut p);
 
-            // Collect disk card rects at y=92, h=72 excluding the 24px pager arrows
+            // Collect disk card rects at y=92 excluding the 24px pager arrows
             let card_rects: Vec<&(Rect, Action)> = f
                 .hits
                 .iter()
-                .filter(|(r, _)| r.y == 92 && r.h == 72 && r.w > 24)
+                .filter(|(r, _)| r.y == 92 && r.h >= 72 && r.w > 24)
                 .collect();
             assert_eq!(card_rects.len(), n.min(3), "n={n}: expected {} visible cards", n.min(3));
 
@@ -2972,7 +3154,7 @@ mod tests {
                 let size_max_w = ((r.w / 2 - 10).max(40)) as f32;
                 let size_w = p.text_w(&size_txt, 14.0, true).min(size_max_w);
                 let tl = transport_label(d);
-                let natural_tw = p.text_w(tl, 11.0, true).ceil() as i32 + 12;
+                let natural_tw = p.text_w(tl, 11.0, true).ceil() as i32 + 14;
                 let max_tw = (r.w - 24 - size_w.ceil() as i32 - 8).max(32);
                 let tw = natural_tw.min(max_tw);
                 let pill_right = (r.x + 12 + tw) as f32;
@@ -3000,7 +3182,7 @@ mod tests {
                 assert!(!f.hits.iter().any(|(_, a)| matches!(a, Action::DiskPage(_))), "n={n}: unexpected DiskPage button");
             } else {
                 assert!(
-                    f.scrolls.iter().any(|(sr, sc, max)| *sc == Scroll::Disks && *max == n - 3 && *sr == Rect::new(CX, 92, CW, 72)),
+                    f.scrolls.iter().any(|(sr, sc, max)| *sc == Scroll::Disks && *max == n - 3 && *sr == Rect::new(CX, 92, CW, 75)),
                     "n={n}: missing Disks scroll"
                 );
                 // At scroll=0: left `<` disabled (Action::None), right `>` enabled (Action::DiskPage(1))
@@ -3132,10 +3314,10 @@ mod tests {
                 assert_eq!(rows.len(), 4, "Replace list renders 4 visible rows at a time");
             }
             // Verify LUKS2 header left/right non-overlap invariant
-            let right_w = p.text_w(w.tr_s("Erase disk only (needs unencrypted /boot)"), 11.0, false).min(245.0);
-            let left_max = (CW as f32 - 72.0 - right_w - 14.0).max(160.0);
+            let right_w = p.text_w(w.tr_s("Erase disk only (needs unencrypted /boot)"), 11.0, false).min(255.0);
+            let left_max = (CW as f32 - 82.0 - right_w - 12.0).max(160.0);
             assert!(
-                (CX + 60) as f32 + left_max + 10.0 <= (CR - 12) as f32 - right_w,
+                (CX + 70) as f32 + left_max + 10.0 <= (CR - 14) as f32 - right_w,
                 "LUKS2 header left label overlaps disabled_note"
             );
         }
@@ -3401,5 +3583,44 @@ mod tests {
         let (_, grab, _) = f.scrollbar_press(log_g.sb.track_x as f32 + 1.0, log_g.sb.thumb_y as f32 + 2.0).expect("Log thumb press");
         assert_eq!(log_g.drag_to_scroll(log_g.sb.track_y as f32 - 50.0, grab), log_g.sb.max_scroll as usize);
         assert_eq!(log_g.drag_to_scroll((log_g.sb.track_y + log_g.sb.track_h + 50) as f32, grab), 0);
+    }
+
+    #[test]
+    fn compact_640_and_full_708_render_without_footer_overlap() {
+        let Some(mut text) = TextEngine::new(None) else { return };
+        for h_lpx in [WIN_H_COMPACT, WIN_H] {
+            let mut surf = ShmSurface::new_offscreen(WIN_W as u32, h_lpx as u32);
+            let fy = foot_y_for(h_lpx);
+            for step in 0..=STEP_INSTALL {
+                let mut w = demo();
+                w.set_locale("uk");
+                w.step = step;
+                for mode in [DiskMode::Erase, DiskMode::Shrink, DiskMode::Replace, DiskMode::Manual] {
+                    if step == STEP_DISK {
+                        w.mode = mode;
+                        w.encrypt_luks2 = mode == DiskMode::Erase;
+                    } else if mode != DiskMode::Erase {
+                        continue;
+                    }
+                    let mut p = Painter {
+                        surf: &mut surf,
+                        text: &mut text,
+                        s: 1.0,
+                        pal: Palette::new(false),
+                        modern: true,
+                        pointer: None,
+                        pressed: None,
+                        clip_y: None,
+                    };
+                    let f = render(&w, &mut p);
+                    for (r, a) in &f.hits {
+                        if matches!(a, Action::Next | Action::Back | Action::Cancel | Action::KeepLive | Action::Install | Action::ToggleLog | Action::None) {
+                            continue;
+                        }
+                        assert!(r.y + r.h <= fy + 2, "hit {a:?} clipped footer at h={h_lpx}, step={step}, mode={mode:?}: rect={r:?} fy={fy}");
+                    }
+                }
+            }
+        }
     }
 }

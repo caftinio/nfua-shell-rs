@@ -176,29 +176,27 @@ fn test_x11_live_input_theme_reload_and_geometry_persist() {
     }
 
     let bin = PathBuf::from(env!("CARGO_BIN_EXE_nfua-tray-rs"));
-    let mut child_guard = ChildGuard(Some(
-        Command::new("prlimit")
-            .arg("--core=1:1")
-            .arg(&bin)
-            .arg("--demo")
-            .env_clear()
-            .env("PATH", env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".into()))
-            .env("HOME", &home)
-            .env("XDG_CONFIG_HOME", &xdg_cfg)
-            .env("XDG_CACHE_HOME", home.join(".cache"))
-            .env("XDG_DATA_HOME", home.join(".local/share"))
-            .env("XDG_RUNTIME_DIR", &xdg_run)
-            .env("DISPLAY", &xvfb.disp)
-            .env("NFUA_SCALE_FACTOR", "2")
-            .env("QT_NO_XDG_DESKTOP_PORTAL", "1")
-            .env("NFUA_SHELL_THEME_FILE", &theme_file)
-            .env("NFUA_SHELL_FONTS_FILE", &fonts_file)
-            .env("NFUA_TRAY_CONFIG_DIR", &tray_dir)
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .spawn()
-            .expect("spawn nfua-tray-rs"),
-    ));
+    let mut tray_cmd = Command::new("prlimit");
+    tray_cmd
+        .arg("--core=1:1")
+        .arg(&bin)
+        .arg("--demo")
+        .env_clear()
+        .env("PATH", env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".into()))
+        .env("HOME", &home)
+        .env("XDG_CONFIG_HOME", &xdg_cfg)
+        .env("XDG_CACHE_HOME", home.join(".cache"))
+        .env("XDG_DATA_HOME", home.join(".local/share"))
+        .env("XDG_RUNTIME_DIR", &xdg_run)
+        .env("DISPLAY", &xvfb.disp);
+    nfua_common_rs::test_env::command_with_scale(&mut tray_cmd, "2")
+        .env("QT_NO_XDG_DESKTOP_PORTAL", "1")
+        .env("NFUA_SHELL_THEME_FILE", &theme_file)
+        .env("NFUA_SHELL_FONTS_FILE", &fonts_file)
+        .env("NFUA_TRAY_CONFIG_DIR", &tray_dir)
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+    let mut child_guard = ChildGuard(Some(tray_cmd.spawn().expect("spawn nfua-tray-rs")));
 
     let (conn, screen_num) = RustConnection::connect(Some(&xvfb.disp)).unwrap();
     let root = conn.setup().roots[screen_num].root;
@@ -462,7 +460,8 @@ assert "tray-set " in actions_txt and '\\"new_icons\\":\\"bar\\"' in actions_txt
 print("DBUS_OK", flush=True)
 "#;
 
-    let res = Command::new("prlimit")
+    let mut res_cmd = Command::new("prlimit");
+    res_cmd
         .args(["--core=1:1", "dbus-run-session", "--", "python3", "-c", script])
         .arg(&bin)
         .arg(&actions_log)
@@ -473,13 +472,12 @@ print("DBUS_OK", flush=True)
         .env("XDG_CACHE_HOME", home.join(".cache"))
         .env("XDG_DATA_HOME", home.join(".local/share"))
         .env("XDG_RUNTIME_DIR", &xdg_run)
-        .env("DISPLAY", &xvfb.disp)
-        .env("NFUA_SCALE_FACTOR", "2")
+        .env("DISPLAY", &xvfb.disp);
+    nfua_common_rs::test_env::command_with_scale(&mut res_cmd, "2")
         .env("QT_NO_XDG_DESKTOP_PORTAL", "1")
         .env("NFUA_SHELL_THEME_FILE", shell_dir.join("theme.json"))
-        .env("NFUA_TRAY_CONFIG_DIR", &tray_dir)
-        .output()
-        .expect("run private dbus test");
+        .env("NFUA_TRAY_CONFIG_DIR", &tray_dir);
+    let res = res_cmd.output().expect("run private dbus test");
     assert!(
         res.status.success(),
         "private dbus test failed:\nstdout: {}\nstderr: {}",

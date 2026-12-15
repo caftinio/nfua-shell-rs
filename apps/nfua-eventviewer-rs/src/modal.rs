@@ -83,8 +83,7 @@ fn draw_text_vc(
     if max_x <= x || s.is_empty() {
         return;
     }
-    let (asc, desc, _) = text.line_metrics(lpx, scale, role);
-    let baseline = y + (h + asc - desc) / 2;
+    let baseline = text.optical_baseline_y(y, h, lpx, scale, role);
     let elided = text.elide_right(s, max_x - x, lpx, scale, role);
     let bw = surf.width();
     let bh = surf.height();

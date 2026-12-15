@@ -978,12 +978,16 @@ fn draw_centered_text(
     col: (u8, u8, u8),
 ) {
     let lines: Vec<&str> = s.split('\n').collect();
-    let (asc, desc, lh) = text.line_metrics(logical_px, scale, role);
-    let total_h = if lines.len() == 1 {
-        asc + desc
-    } else {
-        lh * (lines.len() as i32)
-    };
+    if lines.len() == 1 {
+        let line = lines[0];
+        let tw = text.measure_width(line, logical_px, scale, role);
+        let tx = rx + (rw - tw) / 2;
+        let by = text.optical_baseline_y(ry, rh, logical_px, scale, role);
+        surf.draw_text(text, tx, by, rx + rw, line, logical_px, scale, role, col);
+        return;
+    }
+    let (asc, _desc, lh) = text.line_metrics(logical_px, scale, role);
+    let total_h = lh * (lines.len() as i32);
     let top = ry + (rh - total_h) / 2;
     for (idx, line) in lines.iter().enumerate() {
         let tw = text.measure_width(line, logical_px, scale, role);
@@ -1009,12 +1013,20 @@ fn draw_aligned_text(
     right_align: bool,
 ) {
     let lines: Vec<&str> = s.split('\n').collect();
-    let (asc, desc, lh) = text.line_metrics(logical_px, scale, role);
-    let total_h = if lines.len() == 1 {
-        asc + desc
-    } else {
-        lh * (lines.len() as i32)
-    };
+    if lines.len() == 1 {
+        let line = lines[0];
+        let tw = text.measure_width(line, logical_px, scale, role);
+        let tx = if right_align {
+            (rx + rw - tw).max(rx)
+        } else {
+            rx
+        };
+        let by = text.optical_baseline_y(ry, rh, logical_px, scale, role);
+        surf.draw_text(text, tx, by, rx + rw + 2, line, logical_px, scale, role, col);
+        return;
+    }
+    let (asc, _desc, lh) = text.line_metrics(logical_px, scale, role);
+    let total_h = lh * (lines.len() as i32);
     let top = ry + (rh - total_h) / 2;
     for (idx, line) in lines.iter().enumerate() {
         let tw = text.measure_width(line, logical_px, scale, role);

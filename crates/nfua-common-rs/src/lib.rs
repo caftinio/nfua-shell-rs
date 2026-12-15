@@ -38,6 +38,8 @@ pub mod session;
 pub mod shm_surface;
 pub mod simd;
 pub mod snap;
+pub mod table_cols;
+pub mod test_env;
 pub mod text;
 pub mod theme;
 pub mod themes_gallery;
@@ -48,3 +50,6 @@ pub mod x11;
 pub mod xcursor;
 pub mod xdnd;
 pub mod xkb;
+
+pub use table_cols::{allocate_table_cols, allocate_table_cols_into, col_visible};
+pub use test_env::ScaleTestGuard;

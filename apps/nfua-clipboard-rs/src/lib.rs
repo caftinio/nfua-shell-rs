@@ -45,6 +45,7 @@ use nfua_common_rs::xkb;
 use nfua_common_rs::modern_ui::ModernTokens;
 use nfua_common_rs::monitor_scale::WindowScale;
 use nfua_common_rs::paths::{self, XdgKind};
+use nfua_common_rs::scrollbar::VScrollbar;
 use nfua_common_rs::shm_surface::{
     self, create_popup_window, PhysicalKeys, ShmSurface, XK_DELETE, XK_DOWN,
     XK_END, XK_ESCAPE, XK_HOME, XK_RETURN, XK_SPACE, XK_UP,
@@ -469,8 +470,8 @@ struct FlyoutState {
     pressed: Option<HitTarget>,
     emoji_pressed: Option<EmojiHit>,
     sb_hover: bool,
-    /// `(press_y, scroll_at_press, scroll_px_per_thumb_px)`
-    sb_drag: Option<(i32, i32, f64)>,
+    /// `(vscrollbar, grab_offset)` during active scrollbar thumb drag
+    sb_drag: Option<(VScrollbar, i32)>,
     /// `(press_y, scroll_at_press)` for drag-to-scroll
     content_press: Option<(i32, i32)>,
     content_drag: bool,
@@ -1166,7 +1167,8 @@ fn run_runtime(
             );
             let max_sel = st.layout.cards.len().saturating_sub(1);
             st.selected = st.selected.min(max_sel);
-            st.scroll = st.scroll.clamp(0, st.layout.max_scroll());
+            let sb = st.layout.scrollbar(st.scroll, false);
+            VScrollbar::clamp_to_optional(&mut st.scroll, sb.as_ref());
             if let Some(id) = st.follow_id.take() {
                 // Keep the focus on the card that was just pinned / unpinned, so Enter never
                 // pastes the neighbour that slid into its old slot.
@@ -2106,10 +2108,9 @@ fn run_runtime(
                         }
                         continue;
                     }
-                    if let Some((y0, s0, k)) = st.sb_drag {
+                    if let Some((sb, grab)) = st.sb_drag {
                         if btn_down {
-                            let next = (s0 as f64 + (ey - y0) as f64 * k).round() as i32;
-                            let clamped = next.clamp(0, st.layout.max_scroll());
+                            let clamped = sb.drag_scroll(ey, grab);
                             if clamped != st.scroll {
                                 st.scroll = clamped;
                                 need_repaint = true;
@@ -2450,28 +2451,19 @@ fn run_runtime(
                             continue;
                         }
                         if h == Some(HitTarget::Scrollbar) {
-                            if let Some((mut track, mut thumb)) =
-                                st.layout.scrollbar_rects(st.scroll, true)
-                            {
-                                if !thumb.contains(ex, ey) {
-                                    let denom = (track.h - thumb.h).max(1) as f64;
-                                    let frac = ((ey - track.y - thumb.h / 2) as f64 / denom)
-                                        .clamp(0.0, 1.0);
-                                    st.scroll = (frac * st.layout.max_scroll() as f64).round() as i32;
-                                    if let Some((t2, th2)) =
-                                        st.layout.scrollbar_rects(st.scroll, true)
-                                    {
-                                        track = t2;
-                                        thumb = th2;
+                            if let Some(sb) = st.layout.scrollbar(st.scroll, true) {
+                                let sx = ex.clamp(sb.hit_x, sb.hit_x + sb.hit_w - 1);
+                                if let Some((grab, jumped)) = sb.on_press(sx, ey) {
+                                    if let Some(ns) = jumped {
+                                        st.scroll = ns;
                                     }
+                                    st.sb_drag = Some((sb, grab));
+                                    st.sb_hover = true;
+                                    if let Some(ref mut cm) = cursors {
+                                        cm.set(&conn, pop_win, CursorKind::Grabbing);
+                                    }
+                                    need_repaint = true;
                                 }
-                                let k = st.layout.max_scroll() as f64 / (track.h - thumb.h).max(1) as f64;
-                                st.sb_drag = Some((ey, st.scroll, k));
-                                st.sb_hover = true;
-                                if let Some(ref mut cm) = cursors {
-                                    cm.set(&conn, pop_win, CursorKind::Grabbing);
-                                }
-                                need_repaint = true;
                             }
                             continue;
                         }

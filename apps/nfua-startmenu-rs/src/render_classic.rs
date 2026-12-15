@@ -1376,7 +1376,7 @@ pub fn paint_classic_with_glass(
                 let sb_w = p(8).max(6);
                 let sb_x = list_x + list_w - sb_w;
                 let track_h = (list_bottom - list_y).max(20);
-                let min_hit_w = p(14).max(14);
+                let min_hit_w = p(16).max(16);
                 if let Some(sb) = VScrollbar::from_counts(
                     sb_x,
                     list_y,
@@ -1385,7 +1385,7 @@ pub fn paint_classic_with_glass(
                     max_vis as i32,
                     rows.len() as i32,
                     clamped_off as i32,
-                    p(24),
+                    VScrollbar::min_thumb_px(sb_w, track_h).max(p(24)),
                     min_hit_w,
                 ) {
                     let sb_idx = hit_boxes.len();
@@ -1580,7 +1580,7 @@ pub fn paint_classic_with_glass(
                     let sb_w = p(8).max(6);
                     let sb_x = list_x + list_w - sb_w;
                     let track_h = (list_bottom - list_y).max(20);
-                    let min_hit_w = p(14).max(14);
+                    let min_hit_w = p(16).max(16);
                     if let Some(sb) = VScrollbar::from_counts(
                         sb_x,
                         list_y,
@@ -1589,7 +1589,7 @@ pub fn paint_classic_with_glass(
                         max_vis as i32,
                         rows.len() as i32,
                         clamped_off as i32,
-                        p(24),
+                        VScrollbar::min_thumb_px(sb_w, track_h).max(p(24)),
                         min_hit_w,
                     ) {
                         let sb_idx = hit_boxes.len();

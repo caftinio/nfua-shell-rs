@@ -521,6 +521,8 @@ struct ViewerApp {
     dragging_zoom_slider: bool,
     dragging_video_seek: bool,
     dragging_video_vol: bool,
+    dragging_info_scroll: Option<i32>,
+    dragging_props_scroll: Option<i32>,
     zoom_popup_open: bool,
     strip_offset_dp: f32,
     info_scroll_px: i32,
@@ -798,6 +800,8 @@ impl ViewerApp {
             dragging_zoom_slider: false,
             dragging_video_seek: false,
             dragging_video_vol: false,
+            dragging_info_scroll: None,
+            dragging_props_scroll: None,
             zoom_popup_open: false,
             strip_offset_dp: 0.0,
             info_scroll_px: 0,
@@ -805,6 +809,8 @@ impl ViewerApp {
             layout: LayoutInfo {
                 canvas_rect: Rect { x: 0, y: 0, w: win_w, h: win_h },
                 info_rect: None,
+                info_vscroll: None,
+                props_vscroll: None,
                 strip_rect: None,
                 zoom_popup_rect: None,
                 zoom_track_rect: None,
@@ -2419,6 +2425,13 @@ impl ViewerApp {
             &self.thumbs,
             &snap,
         );
+        self.info_scroll_px = self
+            .info_scroll_px
+            .clamp(0, self.layout.info_vscroll.map_or(0, |s| s.max_scroll));
+        if let ModalState::Properties { ref mut scroll_px } = self.modal {
+            *scroll_px = (*scroll_px)
+                .clamp(0, self.layout.props_vscroll.map_or(0, |s| s.max_scroll));
+        }
     }
 
     fn paint(&mut self) {
@@ -3164,6 +3177,8 @@ impl ViewerApp {
         self.space_held = false;
         self.dragging_nav = false;
         self.dragging_zoom_slider = false;
+        self.dragging_info_scroll = None;
+        self.dragging_props_scroll = None;
         self.dragging_video_seek = false;
         self.dragging_video_vol = false;
         self.zoom_popup_open = false;
@@ -3545,6 +3560,20 @@ impl ViewerApp {
             self.update_video_vol_from_x(mx);
             return true;
         }
+        if let Some(grab) = self.dragging_props_scroll {
+            if let (Some(sb), ModalState::Properties { ref mut scroll_px }) =
+                (self.layout.props_vscroll, &mut self.modal)
+            {
+                *scroll_px = sb.drag_scroll(my, grab);
+                return true;
+            }
+        }
+        if let Some(grab) = self.dragging_info_scroll {
+            if let Some(sb) = self.layout.info_vscroll {
+                self.info_scroll_px = sb.drag_scroll(my, grab);
+                return true;
+            }
+        }
         if self.dragging_zoom_slider {
             self.update_zoom_from_slider_y(my);
             return true;
@@ -3722,6 +3751,31 @@ impl ViewerApp {
             // Don't swallow click if clicking another button; fall through
         }
 
+        // Properties modal scrollbar thumb-drag / track-click
+        if let (ModalState::Properties { ref mut scroll_px }, Some(sb)) =
+            (&mut self.modal, self.layout.props_vscroll)
+        {
+            if let Some((grab, jump)) = sb.on_press(mx, my) {
+                if let Some(ns) = jump {
+                    *scroll_px = ns;
+                }
+                self.dragging_props_scroll = Some(grab);
+                return true;
+            }
+        }
+        // Info panel scrollbar thumb-drag / track-click
+        if self.modal == ModalState::None {
+            if let Some(sb) = self.layout.info_vscroll {
+                if let Some((grab, jump)) = sb.on_press(mx, my) {
+                    if let Some(ns) = jump {
+                        self.info_scroll_px = ns;
+                    }
+                    self.dragging_info_scroll = Some(grab);
+                    return true;
+                }
+            }
+        }
+
         // Check hit targets (buttons, modals, filmstrip, info link)
         if let Some(hit) = self
             .layout
@@ -3840,6 +3894,12 @@ impl ViewerApp {
             self.dragging_video_vol = false;
             dirty = true;
         }
+        if self.dragging_props_scroll.take().is_some() {
+            dirty = true;
+        }
+        if self.dragging_info_scroll.take().is_some() {
+            dirty = true;
+        }
         if self.dragging_zoom_slider {
             self.dragging_zoom_slider = false;
             dirty = true;
@@ -3908,7 +3968,8 @@ impl ViewerApp {
 
         // Properties modal scroll
         if let ModalState::Properties { ref mut scroll_px } = self.modal {
-            *scroll_px = (*scroll_px - dir * dp(32, self.scale)).max(0);
+            let max_s = self.layout.props_vscroll.map_or(0, |sb| sb.max_scroll);
+            *scroll_px = (*scroll_px - dir * dp(32, self.scale)).clamp(0, max_s);
             return true;
         }
         if self.modal != ModalState::None {
@@ -3918,7 +3979,8 @@ impl ViewerApp {
         // Info panel scroll
         if let Some(ir) = self.layout.info_rect {
             if ir.contains(mx, my) {
-                self.info_scroll_px = (self.info_scroll_px - dir * dp(36, self.scale)).clamp(0, dp(600, self.scale));
+                let max_s = self.layout.info_vscroll.map_or(0, |sb| sb.max_scroll);
+                self.info_scroll_px = (self.info_scroll_px - dir * dp(36, self.scale)).clamp(0, max_s);
                 return true;
             }
         }
@@ -5262,5 +5324,141 @@ mod tests {
         assert!(save_annotated_image(&svg_p, &svg_dec, &svg_dec.rgba).is_err());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_info_and_properties_scrollbars_wire_thumb_drag_and_track_click() {
+        let Some(mut text) = TextEngine::new(None) else {
+            return;
+        };
+        let mut glyphs = GlyphCache::new();
+        let thumbs = ThumbCache::new(4);
+        let pal = Palette::dark(None);
+        let dk = Palette::dark(None);
+        let cfg = ViewerConfig {
+            info_panel: true,
+            ..ViewerConfig::default()
+        };
+        let path = PathBuf::from("/tmp/very/long/sample/directory/for/overflow/photo_test.png");
+        let files = vec![path.clone()];
+        let cam = CameraInfo {
+            make: Some("NFUA Optics".into()),
+            model: Some("Pro 5000 Mark II".into()),
+            lens: Some("35mm f/1.4 Prime".into()),
+            taken: Some("2026-12-15 08:30:00".into()),
+            datetime: Some("2026-12-15 08:30:00".into()),
+            exposure: Some(0.004),
+            fnumber: Some(1.4),
+            iso: Some(100),
+            focal: Some(35.0),
+            focal35: Some(35),
+            bias: Some(0.0),
+            flash: Some(0),
+            software: Some("NFUA OS Camera Studio".into()),
+            artist: Some("NFUA Photographer".into()),
+            copyright: Some("Copyright 2026 NFUA OS".into()),
+            gps: Some((50.4501, 30.5234, Some(179.0))),
+        };
+        let empty_strokes: Vec<Stroke> = Vec::new();
+        let dirty_files: HashSet<PathBuf> = HashSet::new();
+        let annot_settings = AnnotSettings::default();
+        let mut surf = ShmSurface::new_offscreen(900, 320);
+
+        // Info panel overflowing at short window height exposes interactive VScrollbar
+        let modal_none = ModalState::None;
+        let snap = ViewSnapshot {
+            win_w: 900,
+            win_h: 320,
+            scale: 1.0,
+            pal: &pal,
+            dark_pal: &dk,
+            cfg: &cfg,
+            files: &files,
+            index: 0,
+            current_path: Some(&path),
+            image: None,
+            camera: &cam,
+            video_hud: None,
+            video_info: None,
+            loading: false,
+            error_msg: None,
+            is_fit: true,
+            eff_zoom: 1.0,
+            fit_scale: 1.0,
+            min_zoom: 0.1,
+            max_zoom: 10.0,
+            cx: 0.0,
+            cy: 0.0,
+            fullscreen: false,
+            slideshow: false,
+            slide_paused: false,
+            show_overlay: false,
+            show_nav: false,
+            zoom_popup_open: false,
+            toast: None,
+            hover_action: None,
+            press_action: None,
+            strip_offset_dp: 0.0,
+            info_scroll_px: 0,
+            modal: &modal_none,
+            can_paint: false,
+            modern_ui: true,
+            annotate_mode: false,
+            annot_settings: &annot_settings,
+            current_strokes: &empty_strokes,
+            active_stroke: None,
+            current_dirty: false,
+            current_can_undo: false,
+            current_can_redo: false,
+            current_can_save: false,
+            dirty_files: &dirty_files,
+        };
+        let lay = render_frame(&mut surf, &mut text, &mut glyphs, &thumbs, &snap);
+        let isb = lay.info_vscroll.expect("overflowing info panel must expose interactive VScrollbar");
+        let (grab, jump) = isb
+            .on_press(isb.track_x + isb.track_w / 2, isb.thumb_y + 2)
+            .expect("info thumb press");
+        assert!(jump.is_none());
+        assert_eq!(isb.drag_scroll(isb.track_y + isb.track_h + 200, grab), isb.max_scroll);
+
+        // Properties modal overflowing exposes interactive VScrollbar too
+        let modal_props = ModalState::Properties { scroll_px: 0 };
+        let snap2 = ViewSnapshot { modal: &modal_props, ..snap };
+        let lay2 = render_frame(&mut surf, &mut text, &mut glyphs, &thumbs, &snap2);
+        let psb = lay2.props_vscroll.expect("overflowing properties modal must expose interactive VScrollbar");
+        let (pgrab, pjump) = psb
+            .on_press(psb.track_x + psb.track_w / 2, psb.thumb_y + 2)
+            .expect("props thumb press");
+        assert!(pjump.is_none());
+        assert_eq!(psb.drag_scroll(psb.track_y + psb.track_h + 200, pgrab), psb.max_scroll);
+
+        // Growing the window so overflow disappears must clamp stale scroll offsets and render top content
+        let mut tall_surf_ref = ShmSurface::new_offscreen(900, 1200);
+        let mut tall_surf_stale = ShmSurface::new_offscreen(900, 1200);
+        let snap_tall_ref = ViewSnapshot { win_h: 1200, info_scroll_px: 0, ..snap };
+        let snap_tall_stale = ViewSnapshot { win_h: 1200, info_scroll_px: isb.max_scroll + 250, ..snap };
+        let lay_tall_ref = render_frame(&mut tall_surf_ref, &mut text, &mut glyphs, &thumbs, &snap_tall_ref);
+        let lay_tall_stale = render_frame(&mut tall_surf_stale, &mut text, &mut glyphs, &thumbs, &snap_tall_stale);
+        assert!(lay_tall_ref.info_vscroll.is_none());
+        assert!(lay_tall_stale.info_vscroll.is_none());
+        assert_eq!(
+            tall_surf_stale.pixels(),
+            tall_surf_ref.pixels(),
+            "stale info_scroll_px after window grow must render identically to clamped scroll=0"
+        );
+
+        let modal_props_zero = ModalState::Properties { scroll_px: 0 };
+        let modal_props_stale = ModalState::Properties { scroll_px: psb.max_scroll + 250 };
+        let snap_p_ref = ViewSnapshot { win_h: 1200, modal: &modal_props_zero, ..snap };
+        let snap_p_stale = ViewSnapshot { win_h: 1200, modal: &modal_props_stale, ..snap };
+        let lay_p_ref = render_frame(&mut tall_surf_ref, &mut text, &mut glyphs, &thumbs, &snap_p_ref);
+        let lay_p_stale = render_frame(&mut tall_surf_stale, &mut text, &mut glyphs, &thumbs, &snap_p_stale);
+        assert!(lay_p_ref.props_vscroll.is_none());
+        assert!(lay_p_stale.props_vscroll.is_none());
+        assert_eq!(
+            tall_surf_stale.pixels(),
+            tall_surf_ref.pixels(),
+            "stale Properties scroll_px after window grow must render identically to clamped scroll=0"
+        );
     }
 }

@@ -1,7 +1,7 @@
 //! The wizard window: X11 setup, the event loop, input, and the install worker thread.
 
 use super::keys::*;
-use super::pages::{self, Action, Frame, Scroll, ScrollbarGeom, WIN_H, WIN_W};
+use super::pages::{self, Action, Frame, Scroll, ScrollbarGeom, WIN_H, WIN_H_COMPACT, WIN_W};
 use super::paint::{Painter, Palette};
 use super::state::*;
 use super::{display, WizardOptions};
@@ -57,6 +57,8 @@ struct App {
     frame: Frame,
     /// Device pixels per logical pixel right now.
     s: f32,
+    /// Active logical window height (`WIN_H` or `WIN_H_COMPACT` on compact workareas).
+    win_h: i32,
     /// The monitor workarea the window sits inside (device pixels: taskbar already subtracted).
     mon: (i32, i32, i32, i32),
     /// Full primary monitor height (to detect whether workarea already excluded a taskbar).
@@ -118,6 +120,25 @@ fn workarea_on_monitor(m: nfua_common_rs::x11::Rect, raw_wa: nfua_common_rs::x11
     }
 }
 
+/// Select full airy logical height (`WIN_H`) when the monitor workarea can host it at `want`
+/// scale, or fall back cleanly to `WIN_H_COMPACT` (`640 lpx`) on compact displays (`1366×768@100%`,
+/// `1280×720@100%`, `1920×1080@150%`) so the window never downscales awkwardly.
+pub fn choose_win_h(want: f64, wa_w: i32, wa_h: i32, full_mon_h: i32) -> i32 {
+    let want_f = (want as f32).max(1.0);
+    let avail_h = if wa_h < full_mon_h {
+        wa_h as f32
+    } else {
+        (wa_h as f32 - FALLBACK_TASKBAR_LPX * want_f).max(0.0)
+    };
+    let need_full_h = (WIN_H as f32 + WM_FRAME_H_LPX) * want_f;
+    let need_full_w = (WIN_W as f32 + WM_FRAME_W_LPX) * want_f;
+    if avail_h + 0.5 >= need_full_h && (wa_w as f32) + 0.5 >= need_full_w {
+        WIN_H
+    } else {
+        WIN_H_COMPACT
+    }
+}
+
 /// The scale the window can use inside a usable workarea `wa_w × wa_h` device pixels, reserving
 /// properly scaled WM titlebar + bottom border (plus fallback taskbar room when `_NET_WORKAREA`
 /// equals the full monitor height) so the Next/Install footer never tucks under the taskbar at
@@ -128,8 +149,9 @@ pub fn fit_scale_in_workarea(want: f64, wa_w: i32, wa_h: i32, full_mon_h: i32) -
     } else {
         (wa_h as f32 - FALLBACK_TASKBAR_LPX * (want as f32).max(1.0)).max(0.0)
     };
+    let logical_h = choose_win_h(want, wa_w, wa_h, full_mon_h) as f32;
     let fit_w = wa_w as f32 / (WIN_W as f32 + WM_FRAME_W_LPX);
-    let fit_h = avail_h / (WIN_H as f32 + WM_FRAME_H_LPX);
+    let fit_h = avail_h / (logical_h + WM_FRAME_H_LPX);
     let fit = fit_w.min(fit_h);
     (want as f32).min(fit).max(0.5)
 }
@@ -246,8 +268,9 @@ pub fn run(opts: WizardOptions) -> Result<i32, String> {
     if forced {
         wiz.scale = nearest_pill(detected);
     }
+    let win_h = choose_win_h(want, mon.2, mon.3, mon_full_h);
     let s = fit_scale_in_workarea(want, mon.2, mon.3, mon_full_h);
-    let (w, h) = ((WIN_W as f32 * s).round() as u32, (WIN_H as f32 * s).round() as u32);
+    let (w, h) = ((WIN_W as f32 * s).round() as u32, (win_h as f32 * s).round() as u32);
     let (x, y) = place_window_in_workarea(mon, mon_full_h, w, h, s);
     let mask = EventMask::EXPOSURE
         | EventMask::STRUCTURE_NOTIFY
@@ -282,6 +305,7 @@ pub fn run(opts: WizardOptions) -> Result<i32, String> {
         wiz,
         frame: Frame::default(),
         s,
+        win_h,
         mon,
         mon_full_h,
         pointer: None,
@@ -530,9 +554,9 @@ impl App {
                 if w != self.surf.width() || h != self.surf.height() {
                     self.surf.ensure_size(&self.conn, w, h);
                     let exp_w = (WIN_W as f32 * self.s).round() as u32;
-                    let exp_h = (WIN_H as f32 * self.s).round() as u32;
+                    let exp_h = (self.win_h as f32 * self.s).round() as u32;
                     if w != exp_w || h != exp_h {
-                        self.s = (w as f32 / WIN_W as f32).min(h as f32 / WIN_H as f32).max(0.5);
+                        self.s = (w as f32 / WIN_W as f32).min(h as f32 / self.win_h as f32).max(0.5);
                     }
                     return true;
                 }
@@ -712,12 +736,14 @@ impl App {
 
     /// Resize the window for a new scale, centred on its monitor workarea.
     fn rescale(&mut self) {
+        let win_h = choose_win_h(self.wiz.scale, self.mon.2, self.mon.3, self.mon_full_h);
         let s = fit_scale_in_workarea(self.wiz.scale, self.mon.2, self.mon.3, self.mon_full_h);
-        if (s - self.s).abs() < 0.001 {
+        if (s - self.s).abs() < 0.001 && win_h == self.win_h {
             return;
         }
         self.s = s;
-        let (w, h) = ((WIN_W as f32 * s).round() as u32, (WIN_H as f32 * s).round() as u32);
+        self.win_h = win_h;
+        let (w, h) = ((WIN_W as f32 * s).round() as u32, (win_h as f32 * s).round() as u32);
         let (x, y) = place_window_in_workarea(self.mon, self.mon_full_h, w, h, s);
         window_geom::apply_normal_hints(&self.conn, self.win, x, y, w, h, w, h, Some((w, h)));
         let _ = self.conn.configure_window(self.win, &ConfigureWindowAux::new().x(x).y(y).width(w).height(h));
@@ -1369,29 +1395,38 @@ mod tests {
     #[test]
     fn window_fits_the_monitor() {
         assert_eq!(fit_scale(2.0, 3840, 2160), 2.0);
+        assert_eq!(choose_win_h(2.0, 3840, 2160, 2160), WIN_H);
         assert_eq!(fit_scale(1.0, 1920, 1080), 1.0);
+        assert_eq!(choose_win_h(1.0, 1920, 1080, 1080), WIN_H);
         assert_eq!(fit_scale(1.25, 1920, 1080), 1.25);
         let s = fit_scale(2.0, 1920, 1080);
-        assert!(s < 1.6 && WIN_H as f32 * s <= 1080.0 - 112.0, "{s}");
+        let h_1080 = choose_win_h(2.0, 1920, 1080, 1080) as f32;
+        assert!(s < 1.6 && h_1080 * s <= 1080.0 - 112.0, "{s}");
         let s_1366_full = fit_scale(1.25, 1366, 768);
+        let h_1366_full = choose_win_h(1.25, 1366, 768, 768) as f32;
+        assert_eq!(h_1366_full as i32, WIN_H_COMPACT);
         assert!(
-            (WIN_H as f32 + WM_FRAME_H_LPX) * s_1366_full <= 768.0 - FALLBACK_TASKBAR_LPX * 1.25 + 1.0,
+            (h_1366_full + WM_FRAME_H_LPX) * s_1366_full <= 768.0 - FALLBACK_TASKBAR_LPX * 1.25 + 1.0,
             "s={s_1366_full}"
         );
 
         // Exact scales on common HiDPI / HD workareas with WM_FRAME_H_LPX = 36.0:
-        // 1920x1080 @ 150% (60px taskbar -> workarea 1020px) => exact 1.50
+        // 1920x1080 @ 150% (60px taskbar -> workarea 1020px) => compact fallback 640 lpx, exact 1.50
+        assert_eq!(choose_win_h(1.5, 1920, 1020, 1080), WIN_H_COMPACT);
         assert_eq!(fit_scale_in_workarea(1.5, 1920, 1020, 1080), 1.5);
-        // 1280x720 @ 100% (40px taskbar -> workarea 680px) => exact 1.00
+        // 1280x720 @ 100% (40px taskbar -> workarea 680px) => compact fallback 640 lpx, exact 1.00
+        assert_eq!(choose_win_h(1.0, 1280, 680, 720), WIN_H_COMPACT);
         assert_eq!(fit_scale_in_workarea(1.0, 1280, 680, 720), 1.0);
-        // 3840x2160 @ 200% (80px taskbar -> workarea 2080px) => exact 2.00
+        // 3840x2160 @ 200% (80px taskbar -> workarea 2080px) => full airy 708 lpx, exact 2.00
+        assert_eq!(choose_win_h(2.0, 3840, 2080, 2160), WIN_H);
         assert_eq!(fit_scale_in_workarea(2.0, 3840, 2080, 2160), 2.0);
 
         // 640x480 fallback VGA fits without clipping the right edge / X close button (floor 0.5)
         let s_vga = fit_scale_in_workarea(1.0, 640, 440, 480);
+        let h_vga_lpx = choose_win_h(1.0, 640, 440, 480) as f32;
         assert!((0.5..=0.70).contains(&s_vga), "s_vga={s_vga}");
         let w_vga = (WIN_W as f32 * s_vga).round() as u32;
-        let h_vga = (WIN_H as f32 * s_vga).round() as u32;
+        let h_vga = (h_vga_lpx * s_vga).round() as u32;
         let fw_vga = (WM_FRAME_W_LPX * s_vga).round() as i32;
         let fh_vga = (WM_FRAME_H_LPX * s_vga).round() as i32;
         let (xv, yv) = place_window_in_workarea((0, 0, 640, 440), 480, w_vga, h_vga, s_vga);
@@ -1401,22 +1436,25 @@ mod tests {
         // 1920x1200 @ 1.75x with 70px taskbar (workarea height = 1130 px, 646 lpx @ 1.75x):
         // client height + scaled WM frame fits strictly inside workarea so footer buttons stay visible.
         let s_175 = fit_scale_in_workarea(1.75, 1920, 1130, 1200);
-        let h_175 = (WIN_H as f32 * s_175).round() as i32;
+        let h_175_lpx = choose_win_h(1.75, 1920, 1130, 1200) as f32;
+        let h_175 = (h_175_lpx * s_175).round() as i32;
         let frame_175 = (WM_FRAME_H_LPX * s_175).round() as i32;
         assert!(h_175 + frame_175 <= 1130, "s={s_175} h={h_175} frame={frame_175}");
         let (px, py) = place_window_in_workarea((0, 0, 1920, 1130), 1200, (WIN_W as f32 * s_175).round() as u32, h_175 as u32, s_175);
         assert!(px >= 0 && py >= 0 && py + h_175 + frame_175 <= 1130);
 
-        // 1366x768 @ 1.0x keeps 1.00 scale while fitting cleanly inside workarea (720 px).
+        // 1366x768 @ 1.0x uses compact 640 lpx and keeps 1.00 scale while fitting cleanly inside workarea (720 px).
         let s_1366 = fit_scale_in_workarea(1.0, 1366, 720, 768);
+        let h_1366 = choose_win_h(1.0, 1366, 720, 768);
+        assert_eq!(h_1366, WIN_H_COMPACT);
         assert_eq!(s_1366, 1.0);
-        assert!((WIN_H as f32 * s_1366).round() as i32 + WM_FRAME_H_LPX as i32 <= 720);
+        assert!((h_1366 as f32 * s_1366).round() as i32 + WM_FRAME_H_LPX as i32 <= 720);
 
         // Negative-origin left monitor keeps x inside [-1920, -w - frame_w] (never clamped to 0)
         let s_neg = fit_scale_in_workarea(1.5, 1920, 1020, 1080);
         assert_eq!(s_neg, 1.5);
         let w_neg = (WIN_W as f32 * s_neg).round() as u32;
-        let h_neg = (WIN_H as f32 * s_neg).round() as u32;
+        let h_neg = (choose_win_h(1.5, 1920, 1020, 1080) as f32 * s_neg).round() as u32;
         let fw_neg = (WM_FRAME_W_LPX * s_neg).round() as i32;
         let (nx, ny) = place_window_in_workarea((-1920, 0, 1920, 1020), 1080, w_neg, h_neg, s_neg);
         assert!(nx >= -1920 && nx + w_neg as i32 + fw_neg <= 0, "nx={nx} w={w_neg} fw={fw_neg}");

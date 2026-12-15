@@ -1312,8 +1312,7 @@ fn draw_vcentered_text(
     role: FontRole,
     col: Rgb,
 ) -> i32 {
-    let (asc, desc, _) = text.line_metrics(logical_px, scale, role);
-    let baseline = box_y + (box_h + asc - desc) / 2;
+    let baseline = text.optical_baseline_y(box_y, box_h, logical_px, scale, role);
     surf.draw_text(text, x, baseline, clip_max_x, s, logical_px, scale, role, col)
 }
 
@@ -1898,8 +1897,8 @@ fn render_ql_scrollbar(
         vis_rows as i32,
         total_rows as i32,
         scroll.min(max_scroll) as i32,
-        sp(20, scale),
-        (12.0 * scale).round() as i32,
+        VScrollbar::min_thumb_px(track_w, track_h),
+        sp(16, scale).max(16),
     ) {
         if !th.modern {
             surf.fill_rect(sb.track_x, sb.track_y, sb.track_w, sb.track_h, pal.scroll_track);

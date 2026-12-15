@@ -192,6 +192,52 @@ pub fn spx_min1(logical: i32, scale: f32) -> i32 {
     }
 }
 
+/// Break a single token that is wider than `budget` into chunks that fit within `budget`,
+/// preferring splits right after path/punctuation separators (`/`, `-`, `_`, `:`, `.`).
+fn break_long_token(
+    text_eng: &mut TextEngine,
+    token: &str,
+    budget: i32,
+    logical_px: f32,
+    scale: f32,
+    role: FontRole,
+) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut rest = token;
+    while !rest.is_empty() {
+        if text_eng.layout_line(rest, logical_px, scale, role).width_phys <= budget {
+            out.push(rest.to_string());
+            break;
+        }
+        let mut best_end = 0usize;
+        let mut sep_end = 0usize;
+        for (idx, ch) in rest.char_indices() {
+            let next = idx + ch.len_utf8();
+            let w = text_eng
+                .layout_line(&rest[..next], logical_px, scale, role)
+                .width_phys;
+            if w <= budget {
+                best_end = next;
+                if matches!(ch, '/' | '-' | '_' | ':' | '.') {
+                    sep_end = next;
+                }
+            } else {
+                break;
+            }
+        }
+        let cut = if sep_end > 0 {
+            sep_end
+        } else if best_end > 0 {
+            best_end
+        } else {
+            rest.chars().next().map_or(rest.len(), char::len_utf8)
+        };
+        out.push(rest[..cut].to_string());
+        rest = &rest[cut..];
+    }
+    out
+}
+
 /// Word-wrap `text` (preserving explicit `\n` breaks) to fit `max_w_phys`.
 pub fn wrap_text(
     text_eng: &mut TextEngine,
@@ -216,26 +262,62 @@ pub fn wrap_text(
             lines.push(String::new());
             continue;
         }
-        let mut cur = format!("{prefix}{}", words[0]);
-        for &w in &words[1..] {
-            let cand = format!("{cur} {w}");
-            let m = text_eng.layout_line(&cand, logical_px, scale, role);
-            if m.width_phys <= budget {
-                cur = cand;
+        let mut cur = String::new();
+        for &w in &words {
+            if cur.is_empty() {
+                let first = format!("{prefix}{w}");
+                if text_eng.layout_line(&first, logical_px, scale, role).width_phys <= budget {
+                    cur = first;
+                } else {
+                    let parts = break_long_token(text_eng, &first, budget, logical_px, scale, role);
+                    for p in parts.iter().take(parts.len().saturating_sub(1)) {
+                        lines.push(p.clone());
+                    }
+                    cur = parts.last().cloned().unwrap_or_default();
+                }
             } else {
-                lines.push(cur);
-                cur = format!("{prefix}{w}");
+                let cand = format!("{cur} {w}");
+                if text_eng.layout_line(&cand, logical_px, scale, role).width_phys <= budget {
+                    cur = cand;
+                } else {
+                    lines.push(cur);
+                    let next_line = format!("{prefix}{w}");
+                    if text_eng
+                        .layout_line(&next_line, logical_px, scale, role)
+                        .width_phys
+                        <= budget
+                    {
+                        cur = next_line;
+                    } else {
+                        let parts = break_long_token(
+                            text_eng,
+                            &next_line,
+                            budget,
+                            logical_px,
+                            scale,
+                            role,
+                        );
+                        for p in parts.iter().take(parts.len().saturating_sub(1)) {
+                            lines.push(p.clone());
+                        }
+                        cur = parts.last().cloned().unwrap_or_default();
+                    }
+                }
             }
         }
-        lines.push(cur);
+        if !cur.is_empty() {
+            lines.push(cur);
+        }
     }
     lines
 }
 
-/// Draw word-wrapped text and return the bottom Y coordinate (physical px).
+/// Draw word-wrapped text into a raw BGRA pixel buffer and return the bottom Y coordinate.
 #[allow(clippy::too_many_arguments)]
-pub fn draw_wrapped(
-    surf: &mut ShmSurface,
+pub fn draw_wrapped_in_buf(
+    buf: &mut [u8],
+    bw: u32,
+    bh: u32,
     text_eng: &mut TextEngine,
     x: i32,
     y: i32,
@@ -252,9 +334,11 @@ pub fn draw_wrapped(
     let asc = sample.ascent_phys.max(spx(12, scale));
     let mut cy = y;
     for line in &lines {
-        if !line.is_empty() {
-            surf.draw_text(
-                text_eng,
+        if !line.is_empty() && cy + line_h > 0 && cy < bh as i32 {
+            text_eng.draw_line_bgra(
+                buf,
+                bw,
+                bh,
                 x,
                 cy + asc,
                 x + max_w_phys,
@@ -268,6 +352,51 @@ pub fn draw_wrapped(
         cy += line_h;
     }
     cy
+}
+
+/// Blit an opaque BGRA buffer (`vw x vh`) onto `surf` at `(dx, dy)` clipped to surface bounds.
+pub fn blit_bgra_rect(surf: &mut ShmSurface, dx: i32, dy: i32, vw: i32, vh: i32, src: &[u8]) {
+    if vw <= 0 || vh <= 0 {
+        return;
+    }
+    let sw = surf.width() as i32;
+    let sh = surf.height() as i32;
+    let dst = surf.pixels_mut();
+    let sx0 = (-dx).max(0);
+    let sy0 = (-dy).max(0);
+    let sx1 = (sw - dx).min(vw);
+    let sy1 = (sh - dy).min(vh);
+    if sx0 >= sx1 || sy0 >= sy1 {
+        return;
+    }
+    let copy_bytes = ((sx1 - sx0) as usize) * 4;
+    for sy in sy0..sy1 {
+        let src_off = ((sy as usize) * (vw as usize) + (sx0 as usize)) * 4;
+        let dst_off = (((dy + sy) as usize) * (sw as usize) + ((dx + sx0) as usize)) * 4;
+        if src_off + copy_bytes <= src.len() && dst_off + copy_bytes <= dst.len() {
+            dst[dst_off..dst_off + copy_bytes].copy_from_slice(&src[src_off..src_off + copy_bytes]);
+        }
+    }
+}
+
+/// Draw word-wrapped text and return the bottom Y coordinate (physical px).
+#[allow(clippy::too_many_arguments)]
+pub fn draw_wrapped(
+    surf: &mut ShmSurface,
+    text_eng: &mut TextEngine,
+    x: i32,
+    y: i32,
+    max_w_phys: i32,
+    text: &str,
+    logical_px: f32,
+    scale: f32,
+    role: FontRole,
+    rgb: (u8, u8, u8),
+) -> i32 {
+    let w = surf.width();
+    let h = surf.height();
+    let buf = surf.pixels_mut();
+    draw_wrapped_in_buf(buf, w, h, text_eng, x, y, max_w_phys, text, logical_px, scale, role, rgb)
 }
 
 /// Measure height of wrapped text in physical pixels.
@@ -343,7 +472,7 @@ pub fn draw_button(
         lay.width_phys
     };
     let start_x = rect.x + (rect.w - content_w) / 2;
-    let baseline = rect.y + (rect.h + lay.ascent_phys - lay.descent_phys) / 2;
+    let baseline = text_eng.optical_baseline_y(rect.y, rect.h, UI_LPX, scale, FontRole::UiRegular);
 
     if let Some(ic) = st.icon {
         let iy = rect.y + (rect.h - icon_sz) / 2;

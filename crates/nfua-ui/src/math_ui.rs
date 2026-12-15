@@ -32,6 +32,196 @@ pub const SQUIRCLE_N: f32 = 4.0;
 /// An exponent above two gives zero curvature at the straight-edge joins.
 pub const WINDOW_N: f32 = 3.10;
 
+/// Maximum logical window corner radius (`0.0..=23.6` lpx) supported across SSD & CSD frames.
+pub const MAX_WINDOW_RADIUS_LPX: f32 = 23.6;
+
+/// 4x4 ordered Bayer matrix for smooth 8-bit shadow dithering with zero banding.
+const BAYER_4X4: [u8; 16] = [
+    0, 8, 2, 10,
+    12, 4, 14, 6,
+    3, 11, 1, 9,
+    15, 7, 13, 5,
+];
+
+/// T91 3-layer Gaussian outer drop-shadow parameters (`[ambient, mid, contact]`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct T91ShadowParams {
+    pub sigma1_lpx: f32,
+    pub dy1_lpx: f32,
+    pub amp1: f32,
+    pub sigma2_lpx: f32,
+    pub dy2_lpx: f32,
+    pub amp2: f32,
+    pub sigma0_lpx: f32,
+    pub amp0: f32,
+}
+
+impl T91ShadowParams {
+    pub const ACTIVE: Self = Self {
+        sigma1_lpx: 3.4,
+        dy1_lpx: 2.6,
+        amp1: 0.16,
+        sigma2_lpx: 1.1,
+        dy2_lpx: 0.7,
+        amp2: 0.13,
+        sigma0_lpx: 0.65,
+        amp0: 0.08,
+    };
+
+    pub const INACTIVE: Self = Self {
+        sigma1_lpx: 2.4,
+        dy1_lpx: 1.4,
+        amp1: 0.09,
+        sigma2_lpx: 0.85,
+        dy2_lpx: 0.5,
+        amp2: 0.07,
+        sigma0_lpx: 0.65,
+        amp0: 0.04,
+    };
+
+    #[inline]
+    pub const fn for_focus(active: bool) -> Self {
+        if active { Self::ACTIVE } else { Self::INACTIVE }
+    }
+}
+
+/// T91 outer shadow pads `(left, right, top, bottom)` in physical pixels for `scale` (`12/8/16 lpx`).
+#[inline]
+pub fn t91_shadow_pads(scale: f32) -> (i32, i32, i32, i32) {
+    let s = scale.max(1.0);
+    let side = (12.0 * s).round() as i32;
+    let top = (8.0 * s).round() as i32;
+    let bottom = (16.0 * s).round() as i32;
+    (side.max(4), side.max(4), top.max(4), bottom.max(6))
+}
+
+/// T91 outer edge fade span in physical pixels (`(3 * scale).max(2)`), guaranteeing literal `0`
+/// alpha at the outermost strip boundary (`edge_min == 255` over `#FFFFFF`).
+#[inline]
+pub fn t91_edge_fade_px(scale: f32) -> i32 {
+    (3.0 * scale.max(1.0)).round().max(2.0) as i32
+}
+
+/// Smooth C1 outer-edge fade multiplier `[0.0, 1.0]` at integer distance `dist_from_outer >= 0`
+/// from the strip's free outer boundary (`0` -> literal `0.0`, `>= fade_px` -> `1.0`).
+#[inline]
+pub fn t91_edge_fade_factor(dist_from_outer: i32, fade_px: i32) -> f32 {
+    if dist_from_outer <= 0 {
+        return 0.0;
+    }
+    if fade_px <= 1 || dist_from_outer >= fade_px {
+        return 1.0;
+    }
+    let t = (dist_from_outer as f32 / fade_px as f32).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// Exact horizontal half-width at height `dy` of the superellipse `|x|^n + |y|^n = rad^n`.
+#[inline]
+pub fn superellipse_dx(rad: f32, dy: f32, n: f32) -> f32 {
+    if rad <= 0.0 {
+        return 0.0;
+    }
+    let dy = dy.abs();
+    if dy <= 0.0 {
+        return rad;
+    }
+    if dy >= rad {
+        return 0.0;
+    }
+    if n == 2.0 {
+        (rad * rad - dy * dy).max(0.0).sqrt()
+    } else if n == 4.0 {
+        let (r2, d2) = (rad * rad, dy * dy);
+        (r2 * r2 - d2 * d2).max(0.0).sqrt().sqrt()
+    } else {
+        (rad.powf(n) - dy.powf(n)).max(0.0).powf(1.0 / n)
+    }
+}
+
+/// Shared G2 window box SDF (`WINDOW_N = 3.10`, `r <= 0.0` is crisp `90°` sharp).
+#[inline]
+pub fn g2_window_sdf(px: f32, py: f32, w: f32, h: f32, r: f32) -> f32 {
+    let (hx, hy) = (w * 0.5, h * 0.5);
+    sdf_squircle_box(px, py, hx, hy, hx, hy, r, WINDOW_N)
+}
+
+/// Shared G2 upper-left corner SDF (`WINDOW_N = 3.10`) in canonical `(px, py)` corner coords.
+#[inline]
+pub fn g2_corner_sdf(px: f32, py: f32, r: f32) -> f32 {
+    if r <= 0.0 || px >= r || py >= r {
+        return -px.min(py);
+    }
+    sdf_squircle_box(px, py, r, r, r, r, r, WINDOW_N)
+}
+
+/// Sub-pixel integrated outer coverage of the G2 window corner at canonical `(ux, uy)` for
+/// continuous radius `r` (`0.0..=23.6 * scale`). Folding about `x = y` keeps mirrors exact.
+#[inline]
+pub fn g2_outer_coverage(ux: i32, uy: i32, r: f32, distance: f32) -> f32 {
+    if r <= 0.0 {
+        return if ux >= 0 && uy >= 0 { 1.0 } else { 0.0 };
+    }
+    if distance.abs() > std::f32::consts::FRAC_1_SQRT_2 || (ux.max(uy) as f32) >= r {
+        return aa_coverage(distance);
+    }
+    let u = r - ux.max(uy) as f32;
+    let v = r - uy.min(ux) as f32;
+    let mut area = 0.0f32;
+    for i in 0..8 {
+        let offset = (u - (i as f32 + 0.5) / 8.0).max(0.0);
+        let span = superellipse_dx(r, offset, WINDOW_N);
+        area += (span - v + 1.0).clamp(0.0, 1.0);
+    }
+    area / 8.0
+}
+
+/// Evaluate the T91 3-layer analytical Gaussian outer drop shadow alpha at `(lx, ly)` in window
+/// coordinates (`[0..w] x [0..h]` with G2 corner radius `r`).
+#[allow(clippy::too_many_arguments)]
+#[inline]
+pub fn t91_shadow_alpha(
+    lx: f32,
+    ly: f32,
+    w: f32,
+    h: f32,
+    r: f32,
+    scale: f32,
+    active: bool,
+    edge_fade_factor: f32,
+) -> f32 {
+    if edge_fade_factor <= 0.0 {
+        return 0.0;
+    }
+    let p = T91ShadowParams::for_focus(active);
+    let s = scale.max(1.0);
+    let d0 = g2_window_sdf(lx, ly, w, h, r).max(0.0);
+    let d1 = g2_window_sdf(lx, ly - p.dy1_lpx * s, w, h, r).max(0.0);
+    let d2 = g2_window_sdf(lx, ly - p.dy2_lpx * s, w, h, r).max(0.0);
+    let s1 = p.sigma1_lpx * s;
+    let s2 = p.sigma2_lpx * s;
+    let s0 = p.sigma0_lpx * s;
+    let a1 = p.amp1 * (-d1 * d1 / (2.0 * s1 * s1)).exp();
+    let a2 = p.amp2 * (-d2 * d2 / (2.0 * s2 * s2)).exp();
+    let a0 = p.amp0 * (-d0 * d0 / (2.0 * s0 * s0)).exp();
+    let raw = 1.0 - (1.0 - a1) * (1.0 - a2) * (1.0 - a0);
+    (raw * edge_fade_factor).clamp(0.0, 1.0)
+}
+
+/// Blend T91 shadow `alpha` over `bg` at screen/strip pixel `(px, py)` with 4x4 Bayer dithering.
+/// Leaves `bg` bit-identical whenever `alpha <= 0.0005` (`edge_min == 255` over `#FFFFFF`).
+#[inline]
+pub fn t91_apply_shadow_rgb(bg: Rgb, alpha: f32, px: i32, py: i32) -> Rgb {
+    if alpha <= 0.0005 {
+        return bg;
+    }
+    let keep = (1.0 - alpha).clamp(0.0, 1.0);
+    let bayer = BAYER_4X4[(((py & 3) * 4 + (px & 3)) as usize) & 15] as f32;
+    let dither = (bayer - 7.5) * (1.0 / 16.0) * (alpha * 4.0).min(1.0);
+    let ch = |v: u8| ((f32::from(v) * keep + dither).round().clamp(0.0, 255.0)) as u8;
+    (ch(bg.0), ch(bg.1), ch(bg.2))
+}
+
 /// WCAG 2.x AA contrast for normal text.
 pub const WCAG_AA: f32 = 4.5;
 
@@ -159,26 +349,32 @@ fn blend_px(buf: &mut [u8], idx: usize, col: Rgb, alpha: f32) {
     buf[idx + 3] = 255;
 }
 
-/// Continue an existing rectangular client border around the four corners.
-/// The WM clips the exterior and blends the outer rim, so only the inner
-/// edge needs coverage here. Never repaint the rest of the client.
+/// Continue an existing rectangular client border around the four corners using the shared
+/// concentric G2 window curve (`WINDOW_N = 3.10`). The WM clips the exterior and blends the
+/// outer rim, so only the inner edge needs coverage here. Never repaint the rest of the client.
 pub fn paint_csd_corners(surf: &mut ShmSurface, radius: i32, border: i32, color: Rgb) {
+    paint_csd_corners_f(surf, radius.max(0) as f32, border, color);
+}
+
+/// Continuous-radius variant of [`paint_csd_corners`] (`radius` in physical px).
+pub fn paint_csd_corners_f(surf: &mut ShmSurface, radius: f32, border: i32, color: Rgb) {
     let (w, h) = (surf.width() as i32, surf.height() as i32);
-    let r = radius.min(w.min(h) / 2);
-    if r <= border || border <= 0 {
+    let rf = radius.min((w.min(h) / 2) as f32).max(0.0);
+    let r = rf.ceil() as i32;
+    if rf <= border as f32 || border <= 0 {
         return;
     }
-    let inner = (r - border) as f32;
+    let bf = border as f32;
     let buf = surf.pixels_mut();
     for y in border..r {
         for x in border..r {
-            let px = (x - border) as f32 + 0.5;
-            let py = (y - border) as f32 + 0.5;
-            let d = sdf_squircle_box(px, py, inner, inner, inner, inner, inner, WINDOW_N);
+            let sd_outer = g2_corner_sdf(x as f32 + 0.5, y as f32 + 0.5, rf);
+            let d = sd_outer + bf;
             if d > -0.5 {
+                let border_cov = aa_coverage(-d);
                 for row in [y, h - 1 - y] {
                     for col in [x, w - 1 - x] {
-                        blend_px(buf, (row * w + col) as usize * 4, color, aa_coverage(-d));
+                        blend_px(buf, (row * w + col) as usize * 4, color, border_cov);
                     }
                 }
             }
@@ -685,5 +881,39 @@ mod tests {
         assert!(srgb_to_oklch(h.0, h.1, h.2).0 > lb);
         let h = derive_hover_tint((250, 250, 250), (0, 120, 215), false);
         assert!(srgb_to_oklch(h.0, h.1, h.2).0 < srgb_to_oklch(250, 250, 250).0);
+    }
+
+    #[test]
+    fn t91_shadow_edge_fade_reaches_zero_and_g2_supports_23_6_lpx() {
+        for scale in [1.0f32, 1.25, 1.5, 1.75, 2.0] {
+            let r = MAX_WINDOW_RADIUS_LPX * scale;
+            let (pl, pr, pt, pb) = t91_shadow_pads(scale);
+            assert!(pl >= 12 && pr >= 12 && pt >= 8 && pb >= 16);
+            let fade = t91_edge_fade_px(scale);
+            assert!(fade >= 2);
+            assert_eq!(t91_edge_fade_factor(0, fade), 0.0);
+            assert_eq!(
+                t91_shadow_alpha(-pl as f32 + 0.5, 200.0, 800.0, 600.0, r, scale, true, t91_edge_fade_factor(0, fade)),
+                0.0
+            );
+            assert_eq!(t91_apply_shadow_rgb((255, 255, 255), 0.0, 0, 0), (255, 255, 255));
+            let near = t91_shadow_alpha(400.0, 600.5, 800.0, 600.0, r, scale, true, 1.0);
+            let far = t91_shadow_alpha(400.0, 600.5 + 8.0 * scale, 800.0, 600.0, r, scale, true, 1.0);
+            assert!(near > far && near <= 0.36 && far > 0.0, "scale={scale}: near={near} far={far}");
+            let inactive = t91_shadow_alpha(400.0, 600.5, 800.0, 600.0, r, scale, false, 1.0);
+            assert!(inactive > 0.0 && inactive < near);
+            // G2 SDF at r = 23.6 * scale stays continuous at straight edge join and 90 deg at r=0.
+            let sd_join = g2_corner_sdf(r + 0.5, 0.5, r);
+            assert!((sd_join + 0.5).abs() < 1e-4, "scale={scale} sd_join={sd_join}");
+            assert!((g2_corner_sdf(0.5, 0.5, 0.0) + 0.5).abs() < 1e-5);
+        }
+        // Concentric paint_csd_corners produces symmetric AA inner border.
+        let mut s = ShmSurface::new_offscreen(120, 80);
+        s.clear((240, 240, 240));
+        s.stroke_rect(0, 0, 120, 80, 2, (30, 40, 50));
+        paint_csd_corners_f(&mut s, 47.2, 2, (30, 40, 50));
+        assert_eq!(px(&s, 2, 2), px(&s, 117, 2));
+        assert_eq!(px(&s, 2, 2), px(&s, 2, 77));
+        assert_ne!(px(&s, 2, 2), (240, 240, 240));
     }
 }

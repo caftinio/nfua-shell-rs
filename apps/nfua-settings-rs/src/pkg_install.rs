@@ -116,12 +116,66 @@ impl Stage {
     }
 }
 
+/// Result of a package operation (`set_id` is present when a restore set was recorded for Undo).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct JobResult {
+    pub set_id: Option<String>,
+}
+
+/// True when `pkg` is an NVIDIA driver/userspace package that is safe to auto-accept removing
+/// during a driver branch switch or Mesa cleanup (never Mesa, Xorg core, kernels, or NFUA apps).
+pub fn is_safe_driver_removal(pkg: &str) -> bool {
+    let base = pkg.split(':').next().unwrap_or(pkg);
+    base == "nfua-os-nvidia"
+        || base.starts_with("nvidia-")
+        || base.starts_with("libnvidia-")
+        || base.starts_with("xserver-xorg-video-nvidia")
+        || base.starts_with("linux-modules-nvidia-")
+        || base.starts_with("linux-objects-nvidia-")
+        || base.starts_with("linux-signatures-nvidia-")
+        || base.starts_with("libxnvctrl")
+}
+
+/// Extract `(unaccepted_remove, unaccepted_downgrade)` from a `PlanChanged` error message.
+pub fn parse_plan_changed(message: &str) -> Option<(Vec<String>, Vec<String>)> {
+    let v: Value = serde_json::from_str(message).ok()?;
+    let un = v.get("unaccepted")?;
+    let list = |k: &str| -> Vec<String> {
+        un.get(k)
+            .and_then(Value::as_array)
+            .map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect())
+            .unwrap_or_default()
+    };
+    Some((list("remove"), list("downgrade")))
+}
+
 /// The package operations the install flow needs (the helper, or a fake in tests).
 pub trait PkgOps {
     /// Install `packages` in one job; `progress` gets the helper's (`phase`, `percent`) updates.
     fn install(&self, packages: &[&str], note: &str, progress: &mut dyn FnMut(&str, f64)) -> Result<(), PkgError>;
     /// Refresh the package lists.
     fn refresh(&self, progress: &mut dyn FnMut(&str, f64)) -> Result<(), PkgError>;
+    /// Atomic install + remove (`op: "change"`) returning any recorded restore set ID.
+    fn change(
+        &self,
+        _install: &[&str],
+        _remove: &[&str],
+        _accept_remove: &[&str],
+        _note: &str,
+        _progress: &mut dyn FnMut(&str, f64),
+    ) -> Result<JobResult, PkgError> {
+        Err(PkgError::new("NotSupported", "Package change operation is not supported by this backend."))
+    }
+    /// Undo a previously recorded package set by ID.
+    fn undo(
+        &self,
+        _set_id: &str,
+        _accept_remove: &[&str],
+        _accept_downgrade: &[&str],
+        _progress: &mut dyn FnMut(&str, f64),
+    ) -> Result<JobResult, PkgError> {
+        Err(PkgError::new("NotSupported", "Package undo operation is not supported by this backend."))
+    }
 }
 
 /// Install `packages`; when the download fails on stale package lists, refresh them once and try
@@ -143,6 +197,97 @@ pub fn install_packages(
             fwd("refresh", 0.0);
             pkg.refresh(&mut |_, _| fwd("refresh", 0.0))?;
             pkg.install(packages, note, &mut fwd)
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// Atomically install and/or remove driver packages (`op: "change"`), refreshing once on stale
+/// package lists and auto-accepting safe NVIDIA driver-family replacements on `PlanChanged`.
+pub fn change_packages(
+    pkg: &dyn PkgOps,
+    install: &[&str],
+    remove: &[&str],
+    note: &str,
+    stage: &mut dyn FnMut(Stage),
+) -> Result<JobResult, PkgError> {
+    if install.is_empty() && remove.is_empty() {
+        return Err(PkgError::new("Invalid", "No package changes requested."));
+    }
+    stage(Stage::Authorizing);
+    let mut fwd = |phase: &str, pct: f64| stage(Stage::from_helper(phase, pct));
+    let mut accept: Vec<String> = remove.iter().map(|s| (*s).to_string()).collect();
+    let run_once = |acc: &[String], f: &mut dyn FnMut(&str, f64)| -> Result<JobResult, PkgError> {
+        let refs: Vec<&str> = acc.iter().map(String::as_str).collect();
+        pkg.change(install, remove, &refs, note, f)
+    };
+    let mut refreshed = false;
+    let mut accepted_extra = false;
+    loop {
+        match run_once(&accept, &mut fwd) {
+            Ok(res) => return Ok(res),
+            Err(e) if e.stale_lists() && !refreshed => {
+                refreshed = true;
+                fwd("refresh", 0.0);
+                pkg.refresh(&mut |_, _| fwd("refresh", 0.0))?;
+            }
+            Err(e) if e.kind == "PlanChanged" && !accepted_extra => {
+                let Some((un_rm, un_dg)) = parse_plan_changed(&e.message) else {
+                    return Err(e);
+                };
+                if !un_dg.is_empty() || un_rm.iter().any(|p| !is_safe_driver_removal(p)) {
+                    return Err(PkgError::new(
+                        "PlanChanged",
+                        format!(
+                            "Refusing unsafe package change (unexpected removal/downgrade: rm={:?}, dg={:?})",
+                            un_rm, un_dg
+                        ),
+                    ));
+                }
+                for p in un_rm {
+                    if !accept.contains(&p) {
+                        accept.push(p);
+                    }
+                }
+                accepted_extra = true;
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+/// Undo a previously recorded driver package change set via `io.github.nfuaos.Install1.Undo`.
+pub fn undo_last_change(
+    pkg: &dyn PkgOps,
+    set_id: &str,
+    stage: &mut dyn FnMut(Stage),
+) -> Result<JobResult, PkgError> {
+    let set_id = set_id.trim();
+    if set_id.is_empty() {
+        return Err(PkgError::new("Invalid", "No previous driver change set to undo."));
+    }
+    stage(Stage::Authorizing);
+    let mut fwd = |phase: &str, pct: f64| stage(Stage::from_helper(phase, pct));
+    match pkg.undo(set_id, &[], &[], &mut fwd) {
+        Ok(res) => Ok(res),
+        Err(e) if e.kind == "PlanChanged" => {
+            let Some((un_rm, un_dg)) = parse_plan_changed(&e.message) else {
+                return Err(e);
+            };
+            if un_rm.iter().any(|p| !is_safe_driver_removal(p))
+                || un_dg.iter().any(|p| !is_safe_driver_removal(p))
+            {
+                return Err(PkgError::new(
+                    "PlanChanged",
+                    format!(
+                        "Refusing unsafe driver rollback (unexpected removal/downgrade: rm={:?}, dg={:?})",
+                        un_rm, un_dg
+                    ),
+                ));
+            }
+            let rm_refs: Vec<&str> = un_rm.iter().map(String::as_str).collect();
+            let dg_refs: Vec<&str> = un_dg.iter().map(String::as_str).collect();
+            pkg.undo(set_id, &rm_refs, &dg_refs, &mut fwd)
         }
         Err(e) => Err(e),
     }
@@ -178,12 +323,62 @@ pub fn run_request(token: &str, op: &str, packages: &[&str], note: &str) -> Valu
     v
 }
 
-/// The helper's job result (`{"ok": .., "tail": [..], "note": ..}`) as an outcome.
-pub fn parse_result(text: &str) -> Result<(), PkgError> {
+/// The `Run` request for an atomic install/remove driver change (`op: "change"`).
+pub fn change_request(
+    token: &str,
+    install: &[&str],
+    remove: &[&str],
+    accept_remove: &[&str],
+    note: &str,
+) -> Value {
+    let mut v = json!({
+        "token": token,
+        "op": "change",
+        "restore": { "type": "Driver" },
+    });
+    if !install.is_empty() {
+        v["packages"] = json!(install);
+    }
+    if !remove.is_empty() {
+        v["remove"] = json!(remove);
+    }
+    if !accept_remove.is_empty() {
+        v["accept"] = json!({ "remove": accept_remove });
+    }
+    let clean_note: String = note.chars().filter(|c| !c.is_control()).take(300).collect();
+    if !clean_note.trim().is_empty() {
+        v["note"] = json!(clean_note);
+    }
+    v
+}
+
+/// The `Undo` request for rolling back a previous package change set.
+pub fn undo_request(
+    token: &str,
+    set_id: &str,
+    accept_remove: &[&str],
+    accept_downgrade: &[&str],
+) -> Value {
+    let mut v = json!({
+        "token": token,
+        "set": set_id,
+    });
+    if !accept_remove.is_empty() || !accept_downgrade.is_empty() {
+        v["accept"] = json!({
+            "remove": accept_remove,
+            "downgrade": accept_downgrade,
+        });
+    }
+    v
+}
+
+/// The helper's job result (`{"ok": .., "tail": [..], "note": .., "set": ..}`) as a [`JobResult`].
+pub fn parse_job_result(text: &str) -> Result<JobResult, PkgError> {
     let v: Value = serde_json::from_str(text)
         .map_err(|_| PkgError::new("Failed", "The package helper gave an unreadable answer."))?;
     if v.get("ok").and_then(Value::as_bool) == Some(true) {
-        return Ok(());
+        let set_id = v.get("set").and_then(Value::as_str).map(str::to_string).filter(|s| !s.is_empty());
+        return Ok(JobResult { set_id });
     }
     let tail: Vec<String> = v
         .get("tail")
@@ -200,6 +395,12 @@ pub fn parse_result(text: &str) -> Result<(), PkgError> {
         (None, None) => "The package manager failed.".to_string(),
     };
     Err(PkgError { kind: "Failed".into(), message, tail })
+}
+
+/// The helper's job result (`{"ok": .., "tail": [..], "note": ..}`) as an outcome.
+#[cfg(test)]
+pub fn parse_result(text: &str) -> Result<(), PkgError> {
+    parse_job_result(text).map(drop)
 }
 
 /// A D-Bus error reply as a [`PkgError`] (`kind` from `...Install1.Error.<Kind>`).
@@ -242,9 +443,10 @@ impl HelperPkg {
     }
 
     fn run(&self, request: &Value, token: &str, progress: &mut dyn FnMut(&str, f64)) -> Result<(), PkgError> {
-        self.run_bounded(request, token, progress, SILENCE_TIMEOUT)
+        self.run_method("Run", request, token, progress).map(drop)
     }
 
+    #[cfg(test)]
     fn run_bounded(
         &self,
         request: &Value,
@@ -252,6 +454,27 @@ impl HelperPkg {
         progress: &mut dyn FnMut(&str, f64),
         silence: Duration,
     ) -> Result<(), PkgError> {
+        self.run_method_bounded("Run", request, token, progress, silence).map(drop)
+    }
+
+    fn run_method(
+        &self,
+        method: &'static str,
+        request: &Value,
+        token: &str,
+        progress: &mut dyn FnMut(&str, f64),
+    ) -> Result<JobResult, PkgError> {
+        self.run_method_bounded(method, request, token, progress, SILENCE_TIMEOUT)
+    }
+
+    fn run_method_bounded(
+        &self,
+        method: &'static str,
+        request: &Value,
+        token: &str,
+        progress: &mut dyn FnMut(&str, f64),
+        silence: Duration,
+    ) -> Result<JobResult, PkgError> {
         let bus = |e: zbus::Error| PkgError::new("Bus", e.to_string());
         let dbus = |method: &'static str, rule: &str| -> Result<(), PkgError> {
             let body = (rule,);
@@ -276,7 +499,7 @@ impl HelperPkg {
         );
         dbus("AddMatch", &rule)?;
         // 3. The call itself; polkit may show the password dialog.
-        let call = Message::method_call(OBJ_PATH, "Run")
+        let call = Message::method_call(OBJ_PATH, method)
             .and_then(|b| b.destination(BUS_NAME))
             .and_then(|b| b.interface(IFACE))
             .and_then(|b| b.with_flags(Flags::AllowInteractiveAuth))
@@ -314,7 +537,7 @@ impl HelperPkg {
                 }
                 MsgType::MethodReturn if hdr.reply_serial() == Some(serial) => {
                     break match msg.body().deserialize::<String>() {
-                        Ok(text) => parse_result(&text),
+                        Ok(text) => parse_job_result(&text),
                         Err(e) => Err(PkgError::new("Bus", e.to_string())),
                     };
                 }
@@ -340,6 +563,29 @@ impl PkgOps for HelperPkg {
     fn refresh(&self, progress: &mut dyn FnMut(&str, f64)) -> Result<(), PkgError> {
         let token = new_token();
         self.run(&run_request(&token, "refresh", &[], ""), &token, progress)
+    }
+
+    fn change(
+        &self,
+        install: &[&str],
+        remove: &[&str],
+        accept_remove: &[&str],
+        note: &str,
+        progress: &mut dyn FnMut(&str, f64),
+    ) -> Result<JobResult, PkgError> {
+        let token = new_token();
+        self.run_method("Run", &change_request(&token, install, remove, accept_remove, note), &token, progress)
+    }
+
+    fn undo(
+        &self,
+        set_id: &str,
+        accept_remove: &[&str],
+        accept_downgrade: &[&str],
+        progress: &mut dyn FnMut(&str, f64),
+    ) -> Result<JobResult, PkgError> {
+        let token = new_token();
+        self.run_method("Undo", &undo_request(&token, set_id, accept_remove, accept_downgrade), &token, progress)
     }
 }
 
@@ -557,5 +803,110 @@ mod tests {
         assert_eq!((e.kind.as_str(), e.message.as_str()), ("NoReply", HELPER_SILENT));
         assert!(t0.elapsed() < Duration::from_secs(5));
         drop(silent);
+    }
+
+    struct DriverScript {
+        changes: RefCell<Vec<Result<JobResult, PkgError>>>,
+        undos: RefCell<Vec<Result<JobResult, PkgError>>>,
+        calls: RefCell<Vec<String>>,
+    }
+    impl PkgOps for DriverScript {
+        fn install(&self, _: &[&str], _: &str, _: &mut dyn FnMut(&str, f64)) -> Result<(), PkgError> {
+            Ok(())
+        }
+        fn refresh(&self, p: &mut dyn FnMut(&str, f64)) -> Result<(), PkgError> {
+            self.calls.borrow_mut().push("refresh".into());
+            p("refresh", 0.0);
+            Ok(())
+        }
+        fn change(
+            &self,
+            install: &[&str],
+            remove: &[&str],
+            accept_remove: &[&str],
+            note: &str,
+            p: &mut dyn FnMut(&str, f64),
+        ) -> Result<JobResult, PkgError> {
+            self.calls.borrow_mut().push(format!(
+                "change +{:?} -{:?} acc={:?} [{note}]",
+                install, remove, accept_remove
+            ));
+            p("install", 55.0);
+            self.changes.borrow_mut().remove(0)
+        }
+        fn undo(
+            &self,
+            set_id: &str,
+            accept_remove: &[&str],
+            accept_downgrade: &[&str],
+            p: &mut dyn FnMut(&str, f64),
+        ) -> Result<JobResult, PkgError> {
+            self.calls.borrow_mut().push(format!(
+                "undo {set_id} rm={:?} dg={:?}",
+                accept_remove, accept_downgrade
+            ));
+            p("install", 90.0);
+            self.undos.borrow_mut().remove(0)
+        }
+    }
+
+    #[test]
+    fn change_and_undo_driver_packages() {
+        assert!(is_safe_driver_removal("nvidia-driver-595-open"));
+        assert!(is_safe_driver_removal("libnvidia-gl-595:i386"));
+        assert!(is_safe_driver_removal("nfua-os-nvidia"));
+        assert!(!is_safe_driver_removal("libgl1-mesa-dri"));
+        assert!(!is_safe_driver_removal("xserver-xorg-core"));
+        assert!(!is_safe_driver_removal("nfua-shell-bin"));
+
+        let t = new_token();
+        let req = change_request(&t, &["nvidia-driver-580"], &["nvidia-driver-595-open"], &["nvidia-driver-595-open"], "Switch");
+        assert_eq!(req["op"], "change");
+        assert_eq!(req["restore"], json!({"type": "Driver"}));
+        assert_eq!(req["packages"], json!(["nvidia-driver-580"]));
+        assert_eq!(req["remove"], json!(["nvidia-driver-595-open"]));
+        assert_eq!(req["accept"]["remove"], json!(["nvidia-driver-595-open"]));
+
+        // Safe PlanChanged removal is auto-accepted and succeeds with set_id.
+        let plan_err = PkgError::new(
+            "PlanChanged",
+            r#"{"unaccepted":{"remove":["libnvidia-gl-595"],"downgrade":[]}}"#,
+        );
+        let s = DriverScript {
+            changes: RefCell::new(vec![Err(plan_err), Ok(JobResult { set_id: Some("set-2026-01".into()) })]),
+            undos: RefCell::default(),
+            calls: RefCell::default(),
+        };
+        let res = change_packages(&s, &["nvidia-driver-580"], &["nvidia-driver-595-open"], "Switch", &mut |_| {}).unwrap();
+        assert_eq!(res.set_id.as_deref(), Some("set-2026-01"));
+        assert_eq!(s.calls.borrow().len(), 2);
+
+        // Unsafe removal (Mesa) is strictly refused!
+        let unsafe_err = PkgError::new(
+            "PlanChanged",
+            r#"{"unaccepted":{"remove":["mesa-vulkan-drivers"],"downgrade":[]}}"#,
+        );
+        let s = DriverScript {
+            changes: RefCell::new(vec![Err(unsafe_err)]),
+            undos: RefCell::default(),
+            calls: RefCell::default(),
+        };
+        let e = change_packages(&s, &[], &["nvidia-driver-595-open"], "Mesa", &mut |_| {}).unwrap_err();
+        assert_eq!(e.kind, "PlanChanged");
+        assert!(e.message.contains("Refusing unsafe"));
+
+        // Undo handles PlanChanged for driver package downgrade/removal.
+        let undo_plan_err = PkgError::new(
+            "PlanChanged",
+            r#"{"unaccepted":{"remove":["nvidia-driver-580"],"downgrade":["nvidia-utils-595"]}}"#,
+        );
+        let s = DriverScript {
+            changes: RefCell::default(),
+            undos: RefCell::new(vec![Err(undo_plan_err), Ok(JobResult { set_id: Some("set-2026-01".into()) })]),
+            calls: RefCell::default(),
+        };
+        let res = undo_last_change(&s, "set-2026-01", &mut |_| {}).unwrap();
+        assert_eq!(res.set_id.as_deref(), Some("set-2026-01"));
+        assert_eq!(s.calls.borrow().len(), 2);
     }
 }

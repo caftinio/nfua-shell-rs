@@ -23,7 +23,7 @@ from PIL import Image, ImageDraw, ImageFont
 
 ROOT = Path(__file__).resolve().parent.parent
 RUST_BIN = ROOT / "target/release/nfua-eventviewer-rs"
-PY_EV = Path.home() / "src/nfua-eventviewer/eventviewer.py"
+PY_EV = Path.home() / "Claude/nfua-eventviewer/eventviewer.py"
 OUT_DIR = ROOT / "bench/out/eventviewer_1to1"
 
 

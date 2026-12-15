@@ -142,9 +142,9 @@ impl XvfbEnv {
             .env("XDG_CONFIG_HOME", self.tmp.join("home/.config"))
             .env("XDG_DATA_HOME", self.tmp.join("home/.local/share"))
             .env("XDG_CACHE_HOME", self.tmp.join("home/.cache"))
-            .env("XDG_RUNTIME_DIR", self.tmp.join("rt"))
+            .env("XDG_RUNTIME_DIR", self.tmp.join("rt"));
+        nfua_common_rs::test_env::command_with_scale(&mut c, "2")
             .env("QT_SCREEN_SCALE_FACTORS", "2")
-            .env("NFUA_SCALE_FACTOR", "2")
             .env("QT_NO_XDG_DESKTOP_PORTAL", "1");
         c
     }

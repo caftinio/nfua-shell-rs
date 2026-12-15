@@ -122,9 +122,8 @@ pub(crate) fn draw_button(
     surf.stroke_rect(x, y, w, h, bw, border);
     let fg = if enabled { pal.text } else { pal.disabled };
     let tw = text.measure_width(label, 12.0, scale, FontRole::UiRegular);
-    let (asc, desc, _) = text.line_metrics(12.0, scale, FontRole::UiRegular);
     let tx = x + (w - tw) / 2;
-    let by = y + (h + asc - desc) / 2;
+    let by = text.optical_baseline_y(y, h, 12.0, scale, FontRole::UiRegular);
     surf.draw_text(text, tx, by, x + w - 2, label, 12.0, scale, FontRole::UiRegular, fg);
 }
 
@@ -705,8 +704,7 @@ fn draw_copy_details_toggle(
     } else {
         i18n::tr("More details")
     };
-    let (asc, desc, _) = text.line_metrics(11.5, scale, FontRole::UiRegular);
-    let by = y + (h + asc - desc) / 2;
+    let by = text.optical_baseline_y(y, h, 11.5, scale, FontRole::UiRegular);
     let tx = x + sp(26, scale);
     surf.draw_text(
         text,
@@ -1446,8 +1444,7 @@ pub(crate) fn draw_tab_strip(
             surf.fill_rect(tx, y + h - accent_h, tw, accent_h, pal.accent);
         }
         let role = if is_act { FontRole::UiBold } else { FontRole::UiRegular };
-        let (asc, desc, _) = text.line_metrics(12.0, scale, role);
-        let by = y + (h - accent_h + asc - desc) / 2;
+        let by = text.optical_baseline_y(y, h - accent_h, 12.0, scale, role);
         let lw = text.measure_width(label, 12.0, scale, role);
         surf.draw_text(
             text,
@@ -2099,9 +2096,8 @@ pub fn show_change_drive_letter_dialog(
                     format!("{lt}:")
                 };
                 let tw = text.measure_width(&lbl, 11.5, scale, FontRole::UiRegular);
-                let (asc, desc, _) = text.line_metrics(11.5, scale, FontRole::UiRegular);
                 let tx = r.0 + (r.2 - tw) / 2;
-                let by = r.1 + (r.3 + asc - desc) / 2;
+                let by = text.optical_baseline_y(r.1, r.3, 11.5, scale, FontRole::UiRegular);
                 dlg.surf.draw_text(
                     text,
                     tx,
@@ -4387,8 +4383,7 @@ fn draw_arranger_row_content(
             let tag_bg = if pal.light { (232, 232, 232) } else { (50, 50, 50) };
             surf.fill_rect(tag_x, tag_y, tag_w, tag_h, tag_bg);
             surf.stroke_rect(tag_x, tag_y, tag_w, tag_h, t1, pal.border);
-            let (tasc, tdesc, _) = text.line_metrics(10.0, scale, FontRole::UiRegular);
-            let tby = tag_y + (tag_h + tasc - tdesc) / 2;
+            let tby = text.optical_baseline_y(tag_y, tag_h, 10.0, scale, FontRole::UiRegular);
             surf.draw_text(
                 text,
                 tag_x + sp(6, scale),
@@ -4414,8 +4409,7 @@ fn draw_arranger_row_content(
     };
     let disp_label = crate::archive_text::tr_dyn(label);
     let disp = text.elide_right(&disp_label, avail_w, 12.0, scale, FontRole::UiRegular);
-    let (asc, desc, _) = text.line_metrics(12.0, scale, FontRole::UiRegular);
-    let by = ry + (row_h + asc - desc) / 2;
+    let by = text.optical_baseline_y(ry, row_h, 12.0, scale, FontRole::UiRegular);
     surf.draw_text(text, tx, by, text_right, &disp, 12.0, scale, FontRole::UiRegular, fg);
 
     switch_hit
@@ -4551,16 +4545,17 @@ pub fn show_menu_arranger_dialog(
             scroll = max_scroll;
         }
         let sb_w_vis = sp(10, scale);
+        let sb_track_h = (list_h - t1 * 2).max(1);
         let list_sb = VScrollbar::from_counts(
             list_x + list_w - sb_w_vis - t1,
             list_y + t1,
             sb_w_vis,
-            (list_h - t1 * 2).max(1),
+            sb_track_h,
             vis_rows as i32,
             rows.len() as i32,
             scroll as i32,
-            sp(20, scale),
-            (14.0 * scale).round() as i32,
+            VScrollbar::min_thumb_px(sb_w_vis, sb_track_h),
+            sp(16, scale).max(16),
         );
         if !rows.is_empty() && sel >= rows.len() {
             sel = rows.len() - 1;
@@ -5602,8 +5597,7 @@ pub(crate) fn draw_flat_input(
 
     let pad_x = sp(8, scale);
     let inner_w = (w - pad_x * 2 - right_inset).max(sp(16, scale));
-    let (asc, desc, _) = text.line_metrics(12.0, scale, FontRole::UiRegular);
-    let by = y + (h + asc - desc) / 2;
+    let by = text.optical_baseline_y(y, h, 12.0, scale, FontRole::UiRegular);
 
     if value.is_empty() {
         let ph = text.elide_right(placeholder, inner_w, 12.0, scale, FontRole::UiRegular);
@@ -5970,8 +5964,7 @@ pub fn show_map_network_drive_dialog(
                 .get(sel_letter_idx)
                 .map(|l| format!("{l}:"))
                 .unwrap_or_else(|| i18n::tr("None").into());
-            let (asc, desc, _) = text.line_metrics(12.0, scale, FontRole::UiRegular);
-            let d_by = drive_r.1 + (drive_r.3 + asc - desc) / 2;
+            let d_by = text.optical_baseline_y(drive_r.1, drive_r.3, 12.0, scale, FontRole::UiBold);
             dlg.surf.draw_text(
                 text,
                 drive_r.0 + sp(10, scale),
@@ -6292,7 +6285,12 @@ pub fn show_map_network_drive_dialog(
                         );
                     }
                     let lbl = format!("{lt}:");
-                    let rby = ry + (drop_row_h + asc - desc) / 2;
+                    let role = if is_sel {
+                        FontRole::UiBold
+                    } else {
+                        FontRole::UiRegular
+                    };
+                    let rby = text.optical_baseline_y(ry, drop_row_h, 12.0, scale, role);
                     dlg.surf.draw_text(
                         text,
                         letter_drop_r.0 + sp(10, scale),
@@ -6301,11 +6299,7 @@ pub fn show_map_network_drive_dialog(
                         &lbl,
                         12.0,
                         scale,
-                        if is_sel {
-                            FontRole::UiBold
-                        } else {
-                            FontRole::UiRegular
-                        },
+                        role,
                         pal.text,
                     );
                 }
@@ -6343,7 +6337,7 @@ pub fn show_map_network_drive_dialog(
                         scale,
                         FontRole::UiRegular,
                     );
-                    let rby = ry + (drop_row_h + asc - desc) / 2;
+                    let rby = text.optical_baseline_y(ry, drop_row_h, 11.5, scale, FontRole::UiRegular);
                     dlg.surf.draw_text(
                         text,
                         hist_drop_r.0 + sp(8, scale),
@@ -7176,16 +7170,17 @@ pub fn show_disconnect_drives_dialog(
         let row_h = sp(30, scale);
         let vis_rows = ((list_h - t1 * 2) / row_h.max(1)).max(1) as usize;
         let sb_w_vis = sp(10, scale);
+        let sb_track_h = (list_r.3 - t1 * 2).max(1);
         let list_sb = VScrollbar::from_counts(
             list_r.0 + list_r.2 - sb_w_vis - t1,
             list_r.1 + t1,
             sb_w_vis,
-            (list_r.3 - t1 * 2).max(1),
+            sb_track_h,
             vis_rows as i32,
             items.len() as i32,
             scroll as i32,
-            sp(20, scale),
-            (14.0 * scale).round() as i32,
+            VScrollbar::min_thumb_px(sb_w_vis, sb_track_h),
+            sp(16, scale).max(16),
         );
         let cancel_r = (w - pad - cancel_w, btn_y, cancel_w, btn_h);
         let ok_r = (cancel_r.0 - sp(8, scale) - ok_w, btn_y, ok_w, btn_h);
@@ -7232,7 +7227,6 @@ pub fn show_disconnect_drives_dialog(
             dlg.surf
                 .stroke_rect(list_r.0, list_r.1, list_r.2, list_r.3, t1, pal.border);
 
-            let (asc, desc, _) = text.line_metrics(12.0, scale, FontRole::UiRegular);
             let letter_col_w = sp(44, scale);
             for r_i in 0..vis_rows {
                 let idx = scroll + r_i;
@@ -7259,11 +7253,11 @@ pub fn show_disconnect_drives_dialog(
                         pal.hover,
                     );
                 }
-                let by = ry + (row_h + asc - desc) / 2;
+                let by_bold = text.optical_baseline_y(ry, row_h, 12.0, scale, FontRole::UiBold);
                 dlg.surf.draw_text(
                     text,
                     list_r.0 + sp(10, scale),
-                    by,
+                    by_bold,
                     list_r.0 + sp(10, scale) + letter_col_w,
                     lt,
                     12.0,
@@ -7274,10 +7268,11 @@ pub fn show_disconnect_drives_dialog(
                 let tx = list_r.0 + sp(10, scale) + letter_col_w;
                 let tw_max = list_r.0 + list_r.2 - tx - sp(10, scale);
                 let te = text.elide_right(target, tw_max, 12.0, scale, FontRole::UiRegular);
+                let by_reg = text.optical_baseline_y(ry, row_h, 12.0, scale, FontRole::UiRegular);
                 dlg.surf.draw_text(
                     text,
                     tx,
-                    by,
+                    by_reg,
                     tx + tw_max,
                     &te,
                     12.0,

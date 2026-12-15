@@ -8,6 +8,7 @@ use crate::model::{self, NetworkSnapshot};
 use crate::proxy::{self, ProxyConfig};
 use crate::regdomain::{self, RegDomainInfo};
 use crate::wifi;
+use nfua_common_rs::scrollbar::VScrollbar;
 use nfua_common_rs::xcursor::CursorKind;
 use std::time::Instant;
 
@@ -322,9 +323,9 @@ pub struct UiState {
     pub viewport_h: i32,
     pub scroll_track: Rect,
     pub scroll_thumb: Option<Rect>,
+    pub vscroll: Option<VScrollbar>,
+    pub scroll_grab_offset: i32,
     pub scroll_dragging: bool,
-    pub scroll_drag_start_y: i32,
-    pub scroll_drag_start_scroll: i32,
     pub mouse_x: i32,
     pub mouse_y: i32,
     pub focused_field: Option<FieldId>,
@@ -392,9 +393,16 @@ impl UiState {
         adapters_view: String,
         show_hidden_adapters: bool,
     ) -> Self {
-        let proxy_cfg = proxy::read();
+        let isolated = cfg!(test)
+            || nfua_common_rs::paths::in_test()
+            || std::env::var_os("NFUA_NETWORK_ISOLATED").is_some();
+        let proxy_cfg = if isolated {
+            ProxyConfig::default()
+        } else {
+            proxy::read()
+        };
         let hotspot_state = crate::actions::hotspot_state(&snap);
-        let wifi_reg = if snap.devices.iter().any(|d| d.kind == "wifi") {
+        let wifi_reg = if !isolated && snap.devices.iter().any(|d| d.kind == "wifi") {
             Some(regdomain::read())
         } else {
             None
@@ -420,9 +428,9 @@ impl UiState {
             viewport_h: 0,
             scroll_track: Rect::default(),
             scroll_thumb: None,
+            vscroll: None,
+            scroll_grab_offset: 0,
             scroll_dragging: false,
-            scroll_drag_start_y: 0,
-            scroll_drag_start_scroll: 0,
             mouse_x: -1,
             mouse_y: -1,
             focused_field: None,

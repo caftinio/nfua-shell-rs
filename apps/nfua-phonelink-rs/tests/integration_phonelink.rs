@@ -343,26 +343,23 @@ fn test_phonelink_live_x11_xtest_interactions_200_hidpi() {
     }
 
     // 2. Launch native X11 Phone Link GUI at 200% scale on private Xvfb
-    let mut ui = ProcGuard(Some(
-        Command::new(bin)
-            .arg("--no-autostart")
-            .env("DISPLAY", &disp)
-            .env("HOME", &tmp)
-            .env("XDG_CONFIG_HOME", &cfg)
-            .env("XDG_RUNTIME_DIR", &rt)
-            .env("DBUS_SESSION_BUS_ADDRESS", &bus_addr)
-            .env("NFUA_SCALE_FACTOR", "2")
-            .env("NFUA_SHELL_THEME", "dark")
-            .env("NFUA_HIDDEN_DISPLAY", "1")
-            .env("NFUA_PHONELINK_TEST", "1")
-            .env("NFUA_PHONELINK_ALLOW_WRITE", "1")
-            .env("NFUA_PHONELINK_SERVER", &d_sock)
-            .env("NFUA_PHONELINK_UI_SERVER", &u_sock)
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .expect("spawn gui"),
-    ));
+    let mut ui_cmd = Command::new(bin);
+    nfua_common_rs::test_env::command_with_scale(&mut ui_cmd, "2")
+        .arg("--no-autostart")
+        .env("DISPLAY", &disp)
+        .env("HOME", &tmp)
+        .env("XDG_CONFIG_HOME", &cfg)
+        .env("XDG_RUNTIME_DIR", &rt)
+        .env("DBUS_SESSION_BUS_ADDRESS", &bus_addr)
+        .env("NFUA_SHELL_THEME", "dark")
+        .env("NFUA_HIDDEN_DISPLAY", "1")
+        .env("NFUA_PHONELINK_TEST", "1")
+        .env("NFUA_PHONELINK_ALLOW_WRITE", "1")
+        .env("NFUA_PHONELINK_SERVER", &d_sock)
+        .env("NFUA_PHONELINK_UI_SERVER", &u_sock)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    let mut ui = ProcGuard(Some(ui_cmd.spawn().expect("spawn gui")));
 
     let dl = Instant::now() + Duration::from_secs(5);
     let mut painted = false;

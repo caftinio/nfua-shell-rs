@@ -229,6 +229,17 @@ fn count_mapped_override_redirect(conn: &RustConnection, root: u32) -> usize {
     n
 }
 
+fn wait_mapped_override_redirect(conn: &RustConnection, root: u32, expected: usize, timeout: Duration) -> usize {
+    let dl = Instant::now() + timeout;
+    loop {
+        let n = count_mapped_override_redirect(conn, root);
+        if n == expected || Instant::now() >= dl {
+            return n;
+        }
+        std::thread::sleep(Duration::from_millis(15));
+    }
+}
+
 fn assert_no_grab_leak(conn: &RustConnection, root: u32) {
     let k = conn
         .grab_keyboard(false, root, x11rb::CURRENT_TIME, GrabMode::ASYNC, GrabMode::ASYNC)
@@ -737,15 +748,14 @@ fn test_hw_polish_kernel_graph_summary_menubar_flyover_and_tray_sni() {
 
     // 2. Right-click CPU graph area opens CPU graph context menu cleanly (zero grab leak!)
     click_rect(&conn, &st, &st["rects"]["perf_graph"], 3);
-    std::thread::sleep(Duration::from_millis(80));
     assert_eq!(
-        count_mapped_override_redirect(&conn, root),
+        wait_mapped_override_redirect(&conn, root, 1, Duration::from_millis(600)),
         1,
         "right-clicking CPU graph did not map context menu"
     );
+    std::thread::sleep(Duration::from_millis(25));
     press_escape(&conn);
-    std::thread::sleep(Duration::from_millis(50));
-    assert_eq!(count_mapped_override_redirect(&conn, root), 0);
+    assert_eq!(wait_mapped_override_redirect(&conn, root, 0, Duration::from_millis(500)), 0);
     assert_no_grab_leak(&conn, root);
 
     // 3. Double-click CPU graph area toggles Graph summary view (summary_mode == 2) & back to 0!
@@ -773,8 +783,12 @@ fn test_hw_polish_kernel_graph_summary_menubar_flyover_and_tray_sni() {
     let menus = st_back["rects"]["menus"].as_object().expect("menubar rects");
     assert_eq!(menus.len(), 3, "expected File, Options, View menubar items");
     click_rect(&conn, &st_back, &menus["0"], 1);
-    std::thread::sleep(Duration::from_millis(80));
-    assert_eq!(count_mapped_override_redirect(&conn, root), 1, "File menu did not open");
+    assert_eq!(
+        wait_mapped_override_redirect(&conn, root, 1, Duration::from_millis(600)),
+        1,
+        "File menu did not open"
+    );
+    std::thread::sleep(Duration::from_millis(25));
     let mwx = st_back["win_x"].as_i64().unwrap() as i16;
     let mwy = st_back["win_y"].as_i64().unwrap() as i16;
     for key in ["1", "2", "0"] {
@@ -783,16 +797,15 @@ fn test_hw_polish_kernel_graph_summary_menubar_flyover_and_tray_sni() {
         let ty = mwy + arr[1].as_i64().unwrap() as i16 + (arr[3].as_i64().unwrap() as i16) / 2;
         conn.xtest_fake_input(6, 0, 0, 0, tx, ty, 0).unwrap();
         conn.flush().unwrap();
-        std::thread::sleep(Duration::from_millis(80));
         assert_eq!(
-            count_mapped_override_redirect(&conn, root),
+            wait_mapped_override_redirect(&conn, root, 1, Duration::from_millis(600)),
             1,
             "menubar flyover to menu {key} did not keep popup open"
         );
+        std::thread::sleep(Duration::from_millis(25));
     }
     press_escape(&conn);
-    std::thread::sleep(Duration::from_millis(60));
-    assert_eq!(count_mapped_override_redirect(&conn, root), 0);
+    assert_eq!(wait_mapped_override_redirect(&conn, root, 0, Duration::from_millis(500)), 0);
     assert_no_grab_leak(&conn, root);
 
     assert_eq!(ask(&sock, "QUIT"), "OK");

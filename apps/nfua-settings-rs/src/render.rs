@@ -211,6 +211,8 @@ pub struct RenderView<'a> {
     pub apps_light: bool,
     pub custom_colour_mode: bool,
     pub ui_style: theme::UiStyle,
+    pub corner_radius_lpx: i64,
+    pub focused_slider: Option<&'a str>,
     pub glass_cfg: GlassConfig,
     pub modern_palette: ModernPaletteId,
     pub accent_hex: &'a str,
@@ -288,6 +290,15 @@ pub struct RenderView<'a> {
     pub gpu_clk_result: Option<&'a (bool, String)>,
     /// GPU Tuning: the detected cards and the PC's form factor.
     pub gpu_tuning: Option<&'a crate::gpu_tuning::GpuTuningState>,
+    /// Graphics Drivers: hardware detection, APT branches, boot tracks, and rollback metadata.
+    pub gpu_drivers: Option<&'a crate::gpu_drivers::GpuDriversState>,
+    pub gpu_drv_busy: bool,
+    pub gpu_drv_stage: Option<crate::pkg_install::Stage>,
+    pub gpu_drv_result: Option<&'a (bool, String)>,
+    pub gpu_drv_needs_reboot: bool,
+    pub gpu_drv_confirm_legacy: Option<&'a str>,
+    pub gpu_drv_open_pkg: Option<&'a str>,
+    pub gpu_drv_prop_pkg: Option<&'a str>,
     /// The GPU picked in the switcher (None = the default card).
     pub gpu_sel: Option<usize>,
     pub cpu_clocks: Option<&'a crate::cpu_clocks::CpuClocksState>,
@@ -307,6 +318,8 @@ pub struct RenderView<'a> {
     pub timelang_state: Option<&'a sys_backends::TimeLangState>,
     pub default_apps: Option<&'a [sys_backends::DefaultAppRow]>,
     pub network_state: Option<&'a sys_backends::NetworkStatusState>,
+    pub network_full: Option<&'a crate::network_pages::NetworkFullState>,
+    pub net_ui: &'a crate::network_pages::NetworkUiState,
     pub steam_shader: Option<&'a sys_backends::SteamShaderState>,
     pub gaming_status: Option<&'a sys_backends::GamingLiveStatus>,
     pub framepace: Option<&'a crate::framepace::State>,
@@ -461,7 +474,7 @@ pub fn swatch_outline(rgb: (u8, u8, u8), page_is_light: bool, hovered: bool, sca
     }
 }
 
-fn darken_rgb(c: (u8, u8, u8), factor: f32) -> (u8, u8, u8) {
+pub(crate) fn darken_rgb(c: (u8, u8, u8), factor: f32) -> (u8, u8, u8) {
     (
         ((c.0 as f32) * factor).round().clamp(0.0, 255.0) as u8,
         ((c.1 as f32) * factor).round().clamp(0.0, 255.0) as u8,
@@ -1595,7 +1608,7 @@ fn draw_dropdown_popup(
         surf.height() as i32,
         scale,
     );
-    let bw = s(1).max(1);
+    let bw = 1;
     surf.fill_rect(g.x, g.y, g.w, g.h, pal.popup);
     surf.stroke_rect(g.x, g.y, g.w, g.h, bw, pal.popup_border);
     // The whole popup swallows clicks so padding / gaps never reach the page behind it.
@@ -1649,7 +1662,8 @@ fn draw_dropdown_popup(
         }
         let ink = if is_cur { theme::contrast_ink(pal.accent) } else { pal.text };
         let el = text.elide_right(lbl, g.row_w - s(20), 14.0, scale, FontRole::UiRegular);
-        surf.draw_text(text, g.x + s(10), ry + (g.row_h - lh) / 2 + a, g.x + g.row_w - s(8), &el, 14.0, scale, FontRole::UiRegular, ink);
+        let row_by = text.optical_baseline_y(ry, g.row_h, 14.0, scale, FontRole::UiRegular);
+        surf.draw_text(text, g.x + s(10), row_by, g.x + g.row_w - s(8), &el, 14.0, scale, FontRole::UiRegular, ink);
         hits.push(HitRect { id: hid, x: g.x, y: ry, w: g.row_w, h: g.row_h, cursor: CursorKind::Pointer });
     }
 
@@ -2461,6 +2475,256 @@ fn render_custom_widget(
                     crate::l10n::tr_for(
                         loc,
                         "Stored in: ~/.config/nfua/shell/theme.json → ui_style   ·   Applied by: all running shell daemons switch live",
+                    ),
+                    12.0,
+                    pal.dim,
+                    scale,
+                );
+            }
+            y + s(10)
+        }
+
+        CustomKind::CornerRoundness => {
+            y += s(8);
+            let (ha, _, hlh) = text.line_metrics(20.0, scale, FontRole::UiRegular);
+            if vis(y, hlh) {
+                surf.draw_text(
+                    text,
+                    x,
+                    y + ha,
+                    x + w,
+                    crate::l10n::tr_for(loc, "Window corner roundness"),
+                    20.0,
+                    scale,
+                    FontRole::UiRegular,
+                    pal.text,
+                );
+            }
+            y += hlh + s(4);
+            y = draw_wrapped_dim(
+                surf,
+                text,
+                x,
+                y,
+                w,
+                ph,
+                crate::l10n::tr_for(
+                    loc,
+                    "Adjust floating window corners live from sharp 90° (0 px) to lush G² curves (24 px). Maximized and tiled windows stay square.",
+                ),
+                13.0,
+                pal.dim,
+                scale,
+            );
+            y += s(8);
+
+            let val = view.corner_radius_lpx.clamp(0, 24);
+            let card_h = s(106);
+            let modern = view.ui_style == theme::UiStyle::Modern;
+            let slider_id = "slider:live_corner_radius";
+            let is_focused = view.focused_slider == Some("live_corner_radius");
+            let is_hovered = view.hover_id == Some(slider_id);
+
+            if vis(y, card_h) {
+                let card_bdr = if is_focused { pal.accent } else { pal.popup_border };
+                let card_bw = if is_focused { s(2).max(2) } else { s(1).max(1) };
+                if modern {
+                    let cr = s(10) as f32;
+                    fill_round_rect(surf, x, y, w, card_h, cr, pal.card, 255);
+                    stroke_round_rect(surf, x, y, w, card_h, cr, card_bw as f32, card_bdr);
+                } else {
+                    surf.fill_rect(x, y, w, card_h, pal.card);
+                    surf.stroke_rect(x, y, w, card_h, card_bw, card_bdr);
+                }
+
+                let pad_x = s(16);
+                let inner_x = x + pad_x;
+                let inner_w = (w - pad_x * 2).max(s(120));
+
+                // Top row: live corner preview glyph + style label + optically centered "{val} px" pill
+                let top_y = y + s(12);
+                let top_h = s(24);
+                let pv_sz = s(22);
+                let pv_r = ((val as f32 / 24.0) * (pv_sz as f32 * 0.45)).round();
+                let pv_y = top_y + (top_h - pv_sz) / 2;
+                let pv_bg = blend_rgb(pal.accent, pal.card, if pal.light { 0.14 } else { 0.24 });
+                if pv_r >= 1.0 {
+                    fill_round_rect(surf, inner_x, pv_y, pv_sz, pv_sz, pv_r, pv_bg, 255);
+                    stroke_round_rect(surf, inner_x, pv_y, pv_sz, pv_sz, pv_r, s(2).max(1) as f32, pal.accent);
+                } else {
+                    surf.fill_rect(inner_x, pv_y, pv_sz, pv_sz, pv_bg);
+                    surf.stroke_rect(inner_x, pv_y, pv_sz, pv_sz, s(2).max(1), pal.accent);
+                }
+
+                let tier_lbl = if val == 0 {
+                    crate::l10n::tr_for(loc, "Sharp 90°")
+                } else if val <= 14 {
+                    crate::l10n::tr_for(loc, "Balanced G²")
+                } else {
+                    crate::l10n::tr_for(loc, "Lush G²")
+                };
+                let (la, ld, _) = text.line_metrics(14.0, scale, FontRole::UiBold);
+                let top_base = top_y + (top_h + la - ld) / 2;
+
+                let readout = format!("{val} px");
+                let (ra, rd, _) = text.line_metrics(13.0, scale, FontRole::UiBold);
+                let rw = text.measure_width(&readout, 13.0, scale, FontRole::UiBold);
+                let pill_w = rw + s(18);
+                let pill_h = s(22);
+                let pill_x = inner_x + inner_w - pill_w;
+                let pill_y = top_y + (top_h - pill_h) / 2;
+                let pill_bg = blend_rgb(pal.accent, pal.card, if pal.light { 0.12 } else { 0.22 });
+                if modern {
+                    fill_round_rect(surf, pill_x, pill_y, pill_w, pill_h, (pill_h / 2) as f32, pill_bg, 255);
+                    stroke_round_rect(surf, pill_x, pill_y, pill_w, pill_h, (pill_h / 2) as f32, 1.0, pal.accent);
+                } else {
+                    surf.fill_rect(pill_x, pill_y, pill_w, pill_h, pill_bg);
+                    surf.stroke_rect(pill_x, pill_y, pill_w, pill_h, 1, pal.accent);
+                }
+                let pill_base = pill_y + (pill_h + ra - rd) / 2;
+                surf.draw_text(
+                    text,
+                    pill_x + (pill_w - rw) / 2,
+                    pill_base,
+                    pill_x + pill_w - s(4),
+                    &readout,
+                    13.0,
+                    scale,
+                    FontRole::UiBold,
+                    pal.accent,
+                );
+
+                surf.draw_text(
+                    text,
+                    inner_x + pv_sz + s(10),
+                    top_base,
+                    pill_x - s(8),
+                    tier_lbl,
+                    14.0,
+                    scale,
+                    FontRole::UiBold,
+                    pal.text,
+                );
+
+                // Middle row: sleek Apple-minimal slider track + circular thumb knob
+                let knob_d = s(18);
+                let knob_r = knob_d / 2;
+                let track_x = inner_x + knob_r;
+                let track_w = (inner_w - knob_d).max(s(80));
+                let track_row_y = y + s(44);
+                let track_row_h = s(24);
+                let cy = track_row_y + track_row_h / 2;
+                let track_h = s(4).max(3);
+                let frac = (val as f32 / 24.0).clamp(0.0, 1.0);
+                let fill_w = ((track_w as f32) * frac).round() as i32;
+                let kx = track_x + fill_w;
+
+                fill_round_rect(surf, track_x, cy - track_h / 2, track_w, track_h, (track_h / 2) as f32, pal.bar_bg, 255);
+                if fill_w > 0 {
+                    fill_round_rect(surf, track_x, cy - track_h / 2, fill_w.max(track_h), track_h, (track_h / 2) as f32, pal.accent, 255);
+                }
+                if is_focused || is_hovered {
+                    let halo = knob_d + s(6);
+                    fill_round_rect(
+                        surf,
+                        kx - halo / 2,
+                        cy - halo / 2,
+                        halo,
+                        halo,
+                        (halo / 2) as f32,
+                        pal.accent,
+                        if is_focused { 80 } else { 52 },
+                    );
+                }
+                let knob_bg = if pal.light { (0xff, 0xff, 0xff) } else { (0xf4, 0xf6, 0xfa) };
+                fill_round_rect(surf, kx - knob_r, cy - knob_r, knob_d, knob_d, knob_r as f32, knob_bg, 255);
+                stroke_round_rect(surf, kx - knob_r, cy - knob_r, knob_d, knob_d, knob_r as f32, s(2).max(1) as f32, pal.accent);
+
+                hits.push(HitRect {
+                    id: slider_id.to_string(),
+                    x: inner_x - s(4),
+                    y: track_row_y,
+                    w: inner_w + s(8),
+                    h: track_row_h,
+                    cursor: CursorKind::Pointer,
+                });
+                sliders.push(SliderTrack {
+                    key: "live_corner_radius".to_string(),
+                    x: track_x,
+                    w: track_w,
+                    min: 0,
+                    max: 24,
+                    step: 1,
+                });
+
+                // Bottom row: clickable quick presets (0 px, 12 px, 24 px) optically centered
+                let chip_y = y + s(74);
+                let chip_h = s(22);
+                let (ca, cd, _) = text.line_metrics(11.5, scale, FontRole::UiRegular);
+                let chip_base = chip_y + (chip_h + ca - cd) / 2;
+                let presets: [(i64, &str, &str); 3] = [
+                    (0, "live:corner_radius_0", "0 px"),
+                    (12, "live:corner_radius_12", "12 px"),
+                    (24, "live:corner_radius_24", "24 px"),
+                ];
+                for (idx, (pv, hid, lbl)) in presets.iter().enumerate() {
+                    let lw = text.measure_width(lbl, 11.5, scale, FontRole::UiRegular);
+                    let cw = lw + s(16);
+                    let cx = match idx {
+                        0 => inner_x,
+                        1 => inner_x + (inner_w - cw) / 2,
+                        _ => inner_x + inner_w - cw,
+                    };
+                    let active = val == *pv;
+                    let chov = view.hover_id == Some(*hid);
+                    let cbg = if active {
+                        blend_rgb(pal.accent, pal.card, if pal.light { 0.14 } else { 0.24 })
+                    } else if chov {
+                        pal.hover
+                    } else {
+                        pal.control
+                    };
+                    let cbdr = if active { pal.accent } else { pal.popup_border };
+                    if modern {
+                        fill_round_rect(surf, cx, chip_y, cw, chip_h, s(6) as f32, cbg, 255);
+                        stroke_round_rect(surf, cx, chip_y, cw, chip_h, s(6) as f32, 1.0, cbdr);
+                    } else {
+                        surf.fill_rect(cx, chip_y, cw, chip_h, cbg);
+                        surf.stroke_rect(cx, chip_y, cw, chip_h, 1, cbdr);
+                    }
+                    surf.draw_text(
+                        text,
+                        cx + (cw - lw) / 2,
+                        chip_base,
+                        cx + cw - s(2),
+                        lbl,
+                        11.5,
+                        scale,
+                        FontRole::UiRegular,
+                        if active { pal.accent } else { pal.dim },
+                    );
+                    hits.push(HitRect {
+                        id: (*hid).to_string(),
+                        x: cx,
+                        y: chip_y,
+                        w: cw,
+                        h: chip_h,
+                        cursor: CursorKind::Pointer,
+                    });
+                }
+            }
+            y += card_h + s(6);
+            if view.show_details {
+                y = draw_wrapped_dim(
+                    surf,
+                    text,
+                    x,
+                    y,
+                    w,
+                    ph,
+                    crate::l10n::tr_for(
+                        loc,
+                        "Stored in: ~/.config/nfua/frames/config.json → corner_radius_lpx   ·   Applied by: nfua-wm --reload updates open windows live",
                     ),
                     12.0,
                     pal.dim,
@@ -4861,15 +5125,15 @@ pub(crate) fn draw_styled_combo(
         stroke_round_rect(surf, x, y, w, h, at.r_input, if hovered { 1.5 } else { 1.0 }, border);
     } else {
         surf.fill_rect(x, y, w, h, at.field_bg);
-        surf.stroke_rect(x, y, w, h, s(2).max(2), border);
+        surf.stroke_rect(x, y, w, h, if hovered { s(2).max(2) } else { 1 }, border);
     }
     let ink = theme::ensure_visible_on_bg(at.text, at.field_bg, 4.5);
-    let (a, _, lh) = text.line_metrics(13.5, scale, FontRole::UiRegular);
     let el = text.elide_right(label, w - s(36), 13.5, scale, FontRole::UiRegular);
+    let by = text.optical_baseline_y(y, h, 13.5, scale, FontRole::UiRegular);
     surf.draw_text(
         text,
         x + s(10),
-        y + (h - lh) / 2 + a,
+        by,
         x + w - s(26),
         &el,
         13.5,

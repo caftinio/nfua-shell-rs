@@ -31,6 +31,7 @@ use nfua_common_rs::monitor_scale::WindowScale;
 use nfua_common_rs::modern_ui::{
     draw_card, draw_toggle_switch, fill_rounded_rect, stroke_rounded_rect, ModernTokens,
 };
+use nfua_common_rs::scrollbar::VScrollbar;
 use nfua_common_rs::shm_surface::{
     self, PhysicalKeys, ShmSurface, XK_DELETE, XK_DOWN, XK_END, XK_ESCAPE, XK_HOME, XK_LEFT,
     XK_RETURN, XK_RIGHT, XK_TAB, XK_UP,
@@ -428,6 +429,7 @@ struct AppState {
     cpl_scroll: i32,
     /// Largest useful `cpl_scroll` for the current page, measured at every render.
     cpl_max_scroll: i32,
+    cpl_sb: Option<VScrollbar>,
     // CPL form fields
     f_name: TextField,
     f_display: TextField,
@@ -449,6 +451,9 @@ struct AppState {
     lusr_scroll: i32,
     /// Rows that fit in the Local Users & Groups table (measured at every render).
     lusr_rows_visible: usize,
+    lusr_sb: Option<VScrollbar>,
+    sb_drag: Option<(bool, i32)>,
+    sb_hover: Option<bool>,
     // Netplwiz state
     net_tab: usize,
     net_sel: usize,
@@ -477,12 +482,24 @@ struct AppState {
 }
 
 impl AppState {
+    fn should_isolate_probes() -> bool {
+        (cfg!(test) || nfua_common_rs::paths::in_test() || std::env::var_os("NFUA_ACCOUNTS_ISOLATED").is_some())
+            && std::env::var_os("DBUS_SYSTEM_BUS_ADDRESS").is_none()
+    }
+
     fn new(opts: &LaunchOpts) -> Self {
         let mut bus = Bus::new(None);
-        let state = A::read_state(&mut bus);
-        let gate_reason = C::gate(&mut bus);
+        let (state, gate_reason) = if Self::should_isolate_probes() {
+            (State::default(), Some("isolated".to_string()))
+        } else {
+            (A::read_state(&mut bus), C::gate(&mut bus))
+        };
         let settings = AppSettings::load();
-        let auto = AL::effective().user;
+        let auto = if Self::should_isolate_probes() {
+            String::new()
+        } else {
+            AL::effective().user
+        };
 
         let mut app = Self {
             mode: opts.mode,
@@ -493,6 +510,7 @@ impl AppState {
             forward: Vec::new(),
             cpl_scroll: 0,
             cpl_max_scroll: 0,
+            cpl_sb: None,
             f_name: TextField::new("", 100),
             f_display: TextField::new("", 100).with_placeholder(i18n::tr("New account name")),
             f_login: TextField::new("", names::MAX_LEN),
@@ -511,6 +529,9 @@ impl AppState {
             lusr_sel_group: 0,
             lusr_scroll: 0,
             lusr_rows_visible: 1,
+            lusr_sb: None,
+            sb_drag: None,
+            sb_hover: None,
             net_tab: 0,
             net_sel: 0,
             net_must_sign_in: auto.is_empty(),
@@ -1310,6 +1331,23 @@ impl AppState {
 // Rendering
 // ---------------------------------------------------------------------------
 
+fn render_and_clamp(
+    app: &mut AppState,
+    surf: &mut ShmSurface,
+    text: &mut TextEngine,
+    icons: &mut IconLoader,
+    scale: f32,
+) {
+    render(app, surf, text, icons, scale);
+    let prev_cpl = app.cpl_scroll;
+    let prev_lusr = app.lusr_scroll;
+    app.cpl_scroll = clamp_scroll(app.cpl_scroll, app.cpl_max_scroll);
+    VScrollbar::clamp_to_optional(&mut app.lusr_scroll, app.lusr_sb.as_ref());
+    if app.cpl_scroll != prev_cpl || app.lusr_scroll != prev_lusr {
+        render(app, surf, text, icons, scale);
+    }
+}
+
 fn render(
     app: &mut AppState,
     surf: &mut ShmSurface,
@@ -1320,6 +1358,8 @@ fn render(
     let pal = app.palette();
     app.hits.clear();
     app.menubar_rects.clear();
+    app.cpl_sb = None;
+    app.lusr_sb = None;
 
     match app.mode {
         ViewMode::Cpl => render_cpl(app, surf, text, icons, scale, &pal),
@@ -1509,6 +1549,29 @@ fn render_cpl(
     let painted = painted.map(|b| if b >= h { h + px(120.0, scale) } else { b });
     let content_bottom = hit_bottom.max(painted).unwrap_or(body_y);
     app.cpl_max_scroll = cpl_max_scroll(app.cpl_scroll, content_bottom, h, px(24.0, scale));
+    let sb_w = px(6.0, scale).max(6);
+    let sb_track_y = body_y + px(6.0, scale);
+    let sb_track_h = (body_h - px(12.0, scale)).max(1);
+    let content_h = body_h + app.cpl_max_scroll;
+    app.cpl_sb = VScrollbar::compute(
+        w - sb_w - px(5.0, scale),
+        sb_track_y,
+        sb_w,
+        sb_track_h,
+        body_h,
+        content_h,
+        app.cpl_scroll,
+        VScrollbar::min_thumb_px(sb_w, sb_track_h),
+        px(16.0, scale).max(16),
+    );
+    if let Some(sb) = app.cpl_sb {
+        let is_drag = app.sb_drag.is_some_and(|(is_cpl, _)| is_cpl);
+        let is_hov = app.sb_hover == Some(true);
+        let rad = (sb.track_w / 2).max(2);
+        fill_rounded_rect(surf, sb.track_x, sb.track_y, sb.track_w, sb.track_h, rad, pal.tok.card2);
+        let col = if is_drag || is_hov { pal.accent } else { pal.tok.border };
+        fill_rounded_rect(surf, sb.track_x, sb.thumb_y, sb.track_w, sb.thumb_h, rad, col);
+    }
 
     // 2. Left Navigation Sidebar (Code C nav pills on Titanium Neon sidebar)
     surf.fill_rect(0, body_y, nav_w, body_h, pal.cp_nav);
@@ -4941,11 +5004,36 @@ fn render_lusrmgr(
     let data_y0 = card_y + hdr_h + px(8.0, scale);
     let max_rows = ((table_h - hdr_h - px(14.0, scale)) / row_h).max(1) as usize;
     app.lusr_rows_visible = max_rows;
+    let total_rows = if app.lusr_node == LusrNode::Users {
+        app.lusr_users().len()
+    } else {
+        app.lusr_groups().len()
+    };
+    let lusr_sb_w = px(6.0, scale).max(6);
+    let lusr_track_h = (table_h - hdr_h - px(14.0, scale)).max(1);
+    app.lusr_sb = VScrollbar::from_counts(
+        mid_x + mid_w - lusr_sb_w - px(6.0, scale),
+        data_y0,
+        lusr_sb_w,
+        lusr_track_h,
+        max_rows as i32,
+        total_rows as i32,
+        app.lusr_scroll,
+        VScrollbar::min_thumb_px(lusr_sb_w, lusr_track_h),
+        px(16.0, scale).max(16),
+    );
+    let sb_gutter = if app.lusr_sb.is_some() {
+        lusr_sb_w + px(8.0, scale)
+    } else {
+        0
+    };
+    let avail_w = (mid_w - sb_gutter).max(60);
 
     let is_en = i18n::active_locale() == "en";
     if app.lusr_node == LusrNode::Users {
-        let c0 = px(145.0, scale);
-        let c1 = px(140.0, scale);
+        let min_c = px(48.0, scale).min(avail_w / 4).max(16);
+        let mut c0 = px(145.0, scale);
+        let mut c1 = px(140.0, scale);
         let max_role_w = [
             i18n::tr("System"),
             i18n::tr("Admin"),
@@ -4955,7 +5043,15 @@ fn render_lusrmgr(
         .map(|s| text.measure_width(s, 11.0, scale, FontRole::UiBold) + px(24.0, scale))
         .max()
         .unwrap_or(0);
-        let c2 = max_role_w.max(px(92.0, scale)).min(px(140.0, scale));
+        let mut c2 = max_role_w.max(px(92.0, scale)).min(px(140.0, scale));
+        let fixed_cap = (avail_w - min_c).max(min_c * 3);
+        let fixed_sum = c0 + c1 + c2;
+        if fixed_sum > fixed_cap && fixed_sum > 0 {
+            c0 = ((c0 as i64 * fixed_cap as i64) / fixed_sum as i64) as i32;
+            c1 = ((c1 as i64 * fixed_cap as i64) / fixed_sum as i64) as i32;
+            c2 = (fixed_cap - c0 - c1).max(1);
+        }
+        let c3 = (avail_w - c0 - c1 - c2 - px(14.0, scale)).max(0);
         let h_user = if is_en { "USER".to_string() } else { i18n::tr("User").to_uppercase() };
         let h_full = i18n::tr("FULL NAME").to_string();
         let h_role = if is_en { "ROLE".to_string() } else { i18n::tr("Role").to_uppercase() };
@@ -4966,7 +5062,7 @@ fn render_lusrmgr(
             (mid_x + c0 + c1 + px(8.0, scale), c2, h_role.as_str()),
             (
                 mid_x + c0 + c1 + c2 + px(8.0, scale),
-                (mid_w - c0 - c1 - c2 - px(14.0, scale)).max(40),
+                c3,
                 h_desc.as_str(),
             ),
         ];
@@ -4977,7 +5073,7 @@ fn render_lusrmgr(
                 cx,
                 card_y + px(4.0, scale),
                 hdr_h,
-                cx + cw - px(6.0, scale),
+                (cx + cw - px(6.0, scale)).max(cx),
                 lbl,
                 10.5,
                 scale,
@@ -4995,7 +5091,7 @@ fn render_lusrmgr(
             let r = Rect::new(
                 mid_x + px(6.0, scale),
                 ry + px(1.0, scale),
-                mid_w - px(12.0, scale),
+                (avail_w - px(12.0, scale)).max(20),
                 row_h - px(2.0, scale),
             );
             let sel = idx == app.lusr_sel_user;
@@ -5121,7 +5217,7 @@ fn render_lusrmgr(
                 });
             let d_el = text.elide_right(
                 &desc,
-                (mid_w - c0 - c1 - c2 - px(20.0, scale)).max(20),
+                (avail_w - c0 - c1 - c2 - px(20.0, scale)).max(0),
                 11.5,
                 scale,
                 FontRole::UiRegular,
@@ -5132,7 +5228,7 @@ fn render_lusrmgr(
                 mid_x + c0 + c1 + c2 + px(8.0, scale),
                 r.y,
                 r.h,
-                mid_x + mid_w - px(10.0, scale),
+                (mid_x + avail_w - px(10.0, scale)).max(mid_x + c0 + c1 + c2 + px(8.0, scale)),
                 &d_el,
                 11.5,
                 scale,
@@ -5147,11 +5243,18 @@ fn render_lusrmgr(
             });
         }
     } else {
-        let c0 = px(150.0, scale);
+        let min_c = px(48.0, scale).min(avail_w / 3).max(16);
+        let mut c0 = px(150.0, scale);
         let h_grp = if is_en { "GROUP".to_string() } else { i18n::tr("Group").to_uppercase() };
         let h_mem = if is_en { "MEMBERS".to_string() } else { i18n::tr("Members").to_uppercase() };
         let h_desc = if is_en { "DESCRIPTION".to_string() } else { i18n::tr("Description").to_uppercase() };
-        let c1 = (text.measure_width(&h_mem, 10.5, scale, FontRole::UiBold) + px(22.0, scale)).max(px(92.0, scale));
+        let mut c1 = (text.measure_width(&h_mem, 10.5, scale, FontRole::UiBold) + px(22.0, scale)).max(px(92.0, scale));
+        let fixed_cap = (avail_w - min_c).max(min_c * 2);
+        if c0 + c1 > fixed_cap && (c0 + c1) > 0 {
+            let sum = c0 + c1;
+            c0 = ((c0 as i64 * fixed_cap as i64) / sum as i64) as i32;
+            c1 = (fixed_cap - c0).max(1);
+        }
         widgets::draw_text_vcenter(
             surf,
             text,
@@ -5184,7 +5287,7 @@ fn render_lusrmgr(
             mid_x + c0 + c1 + px(8.0, scale),
             card_y + px(4.0, scale),
             hdr_h,
-            mid_x + mid_w - px(10.0, scale),
+            (mid_x + avail_w - px(10.0, scale)).max(mid_x + c0 + c1 + px(8.0, scale)),
             &h_desc,
             10.5,
             scale,
@@ -5200,7 +5303,7 @@ fn render_lusrmgr(
             let r = Rect::new(
                 mid_x + px(6.0, scale),
                 ry + px(1.0, scale),
-                mid_w - px(12.0, scale),
+                (avail_w - px(12.0, scale)).max(20),
                 row_h - px(2.0, scale),
             );
             let sel = idx == app.lusr_sel_group;
@@ -5276,7 +5379,7 @@ fn render_lusrmgr(
                 .unwrap_or_else(|| i18n::tr_dyn(&g.description).into_owned());
             let d_el = text.elide_right(
                 &desc,
-                (mid_w - c0 - c1 - px(20.0, scale)).max(20),
+                (avail_w - c0 - c1 - px(20.0, scale)).max(0),
                 11.5,
                 scale,
                 FontRole::UiRegular,
@@ -5287,7 +5390,7 @@ fn render_lusrmgr(
                 mid_x + c0 + c1 + px(8.0, scale),
                 r.y,
                 r.h,
-                mid_x + mid_w - px(10.0, scale),
+                (mid_x + avail_w - px(10.0, scale)).max(mid_x + c0 + c1 + px(8.0, scale)),
                 &d_el,
                 11.5,
                 scale,
@@ -5301,6 +5404,15 @@ fn render_lusrmgr(
                 enabled: true,
             });
         }
+    }
+
+    if let Some(sb) = app.lusr_sb {
+        let is_drag = app.sb_drag.is_some_and(|(is_cpl, _)| !is_cpl);
+        let is_hov = app.sb_hover == Some(false);
+        let rad = (sb.track_w / 2).max(2);
+        fill_rounded_rect(surf, sb.track_x, sb.track_y, sb.track_w, sb.track_h, rad, pal.tok.card2);
+        let col = if is_drag || is_hov { pal.accent } else { pal.tok.border };
+        fill_rounded_rect(surf, sb.track_x, sb.thumb_y, sb.track_w, sb.thumb_h, rad, col);
     }
 
     if note_h > 0 {
@@ -8854,7 +8966,7 @@ pub fn run_gui(opts: LaunchOpts, mut server: Option<LineServer>) -> i32 {
     let mut text_keys = TextKeymap::from_connection(&conn);
 
     // Zero-flash: paint first frame BEFORE mapping!
-    render(&mut app, &mut surf, &mut text, &mut icons, scale);
+    render_and_clamp(&mut app, &mut surf, &mut text, &mut icons, scale);
 
     if let Some(ref shot_path) = opts.shot_path {
         if let Some(parent) = shot_path.parent() {
@@ -9038,6 +9150,30 @@ pub fn run_gui(opts: LaunchOpts, mut server: Option<LineServer>) -> i32 {
                             dirty = true;
                         }
                     } else if bp.detail == 1 {
+                        let active_sb = if app.modal.is_none() {
+                            match app.mode {
+                                ViewMode::Cpl => app.cpl_sb.map(|sb| (true, sb)),
+                                ViewMode::Lusrmgr => app.lusr_sb.map(|sb| (false, sb)),
+                                ViewMode::Netplwiz => None,
+                            }
+                        } else {
+                            None
+                        };
+                        if let Some((is_cpl, sb)) = active_sb {
+                            if let Some((grab, jumped)) = sb.on_press(mx, my) {
+                                app.sb_drag = Some((is_cpl, grab));
+                                app.sb_hover = Some(is_cpl);
+                                if let Some(ns) = jumped {
+                                    if is_cpl {
+                                        app.cpl_scroll = clamp_scroll(ns, app.cpl_max_scroll);
+                                    } else {
+                                        app.lusr_scroll = ns.max(0);
+                                    }
+                                }
+                                dirty = true;
+                                continue;
+                            }
+                        }
                         let picked = app
                             .hits
                             .iter()
@@ -9300,26 +9436,60 @@ pub fn run_gui(opts: LaunchOpts, mut server: Option<LineServer>) -> i32 {
                         dirty = true;
                     }
                 }
+                Event::ButtonRelease(br) if br.detail == 1 && app.sb_drag.take().is_some() => {
+                    app.sb_hover = None;
+                    dirty = true;
+                }
                 _ => {}
             }
         }
 
         if let Some((mx, my)) = last_motion {
-            let new_hov = app
-                .hits
-                .iter()
-                .enumerate()
-                .rev()
-                .find(|(_, h)| h.rect.contains(mx, my))
-                .map(|(i, _)| i);
-            let cur_kind = new_hov
-                .and_then(|i| app.hits.get(i))
-                .map(|h| h.cursor)
-                .unwrap_or(CursorKind::Arrow);
-            cursors.set(&conn, win.window, cur_kind);
-            if new_hov != app.hover_idx {
-                app.hover_idx = new_hov;
-                dirty = true;
+            if let Some((is_cpl, grab)) = app.sb_drag {
+                let sb = if is_cpl { app.cpl_sb } else { app.lusr_sb };
+                if let Some(sb) = sb {
+                    let ns = sb.drag_scroll(my, grab);
+                    if is_cpl {
+                        let clamped = clamp_scroll(ns, app.cpl_max_scroll);
+                        if app.cpl_scroll != clamped {
+                            app.cpl_scroll = clamped;
+                            dirty = true;
+                        }
+                    } else if app.lusr_scroll != ns.max(0) {
+                        app.lusr_scroll = ns.max(0);
+                        dirty = true;
+                    }
+                }
+            } else {
+                let next_sb_hov = if app.modal.is_none() {
+                    match app.mode {
+                        ViewMode::Cpl if app.cpl_sb.is_some_and(|sb| sb.hit_track(mx, my)) => Some(true),
+                        ViewMode::Lusrmgr if app.lusr_sb.is_some_and(|sb| sb.hit_track(mx, my)) => Some(false),
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
+                if next_sb_hov != app.sb_hover {
+                    app.sb_hover = next_sb_hov;
+                    dirty = true;
+                }
+                let new_hov = app
+                    .hits
+                    .iter()
+                    .enumerate()
+                    .rev()
+                    .find(|(_, h)| h.rect.contains(mx, my))
+                    .map(|(i, _)| i);
+                let cur_kind = new_hov
+                    .and_then(|i| app.hits.get(i))
+                    .map(|h| h.cursor)
+                    .unwrap_or(CursorKind::Arrow);
+                cursors.set(&conn, win.window, cur_kind);
+                if new_hov != app.hover_idx {
+                    app.hover_idx = new_hov;
+                    dirty = true;
+                }
             }
         }
 
@@ -9330,7 +9500,7 @@ pub fn run_gui(opts: LaunchOpts, mut server: Option<LineServer>) -> i32 {
                 window_geom::set_window_title(&conn, win.window, &new_title);
                 last_title = new_title;
             }
-            render(&mut app, &mut surf, &mut text, &mut icons, scale);
+            render_and_clamp(&mut app, &mut surf, &mut text, &mut icons, scale);
             let _ = surf.present(&conn, win.window, win.gc, win.depth);
             let _ = conn.flush();
         }
@@ -9626,5 +9796,79 @@ mod qa_tests {
         let code = src.split("#[cfg(test)]").next().unwrap();
         assert!(code.contains("WindowScale::attach(&conn, win.root, win.window, scale)"));
         assert!(code.contains("win_scale.on_event(&conn, &ev)"));
+    }
+
+    #[test]
+    fn w4_lusr_vscrollbar_thumb_drag_and_resize_grow_clamp() {
+        let Some(mut text) = TextEngine::new(None) else {
+            return;
+        };
+        let opts = crate::LaunchOpts {
+            mode: ViewMode::Lusrmgr,
+            ..Default::default()
+        };
+        let mut app = AppState::new(&opts);
+        app.state.users = (0..40)
+            .map(|i| User {
+                path: None,
+                name: format!("user{i:02}"),
+                uid: 1000 + i,
+                real_name: format!("User {i}"),
+                home: format!("/home/user{i:02}"),
+                shell: "/bin/bash".into(),
+                account_type: A::STANDARD,
+                icon: String::new(),
+                locked: false,
+                password_mode: 0,
+                hint_set: false,
+                autologin: false,
+                system: false,
+                local: true,
+                login_time: 0,
+                groups: Vec::new(),
+                signed_in: false,
+                has_processes: false,
+                me: i == 0,
+                known: true,
+            })
+            .collect();
+        app.lusr_scroll = 25;
+        let mut icons = IconLoader::new();
+
+        // Compact height triggers interactive VScrollbar
+        let mut surf_small = ShmSurface::new_offscreen(760, 320);
+        render_and_clamp(&mut app, &mut surf_small, &mut text, &mut icons, 1.0);
+        let sb = app.lusr_sb.expect("lusr scrollbar expected");
+        assert!(sb.hit_w >= 16, "hit width {} < 16", sb.hit_w);
+        assert!(sb.thumb_h >= VScrollbar::min_thumb_px(sb.track_w, sb.track_h));
+
+        let (grab, jumped) = sb.on_press(sb.hit_x + 1, sb.thumb_y + sb.thumb_h / 2).expect("thumb press");
+        assert!(jumped.is_none());
+        assert_eq!(sb.drag_scroll(sb.track_y + sb.track_h + 200, grab), sb.max_scroll);
+
+        // Resize-grow until all 40 rows fit -> clamps scroll to 0 and re-renders cleanly
+        let mut surf_tall = ShmSurface::new_offscreen(900, 1800);
+        render_and_clamp(&mut app, &mut surf_tall, &mut text, &mut icons, 1.0);
+        assert!(app.lusr_sb.is_none());
+        assert_eq!(app.lusr_scroll, 0);
+
+        let by = text.optical_baseline_y(20, 32, 12.0, 1.0, FontRole::UiRegular);
+        assert!(by > 20 && by < 52);
+    }
+
+    #[test]
+    fn w4_lusr_narrow_width_renders_without_overflow() {
+        let Some(mut text) = TextEngine::new(None) else {
+            return;
+        };
+        let opts = crate::LaunchOpts {
+            mode: ViewMode::Lusrmgr,
+            ..Default::default()
+        };
+        let mut app = AppState::new(&opts);
+        let mut icons = IconLoader::new();
+        let mut surf = ShmSurface::new_offscreen(420, 420);
+        render_and_clamp(&mut app, &mut surf, &mut text, &mut icons, 1.0);
+        assert!(surf.pixels().iter().any(|&b| b != 0));
     }
 }

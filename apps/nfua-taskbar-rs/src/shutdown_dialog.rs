@@ -551,11 +551,12 @@ fn draw_logo(surf: &mut ShmSurface, x: i32, y: i32, size: i32) {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn text_at(
+fn text_in_box(
     surf: &mut ShmSurface,
     text: &mut TextEngine,
     x: i32,
-    center_y: i32,
+    box_y: i32,
+    box_h: i32,
     clip: i32,
     s: &str,
     lpx: f32,
@@ -563,8 +564,8 @@ fn text_at(
     role: FontRole,
     col: Rgb,
 ) -> i32 {
-    let (asc, desc, _) = text.line_metrics(lpx, scale, role);
-    surf.draw_text(text, x, center_y - (asc + desc) / 2 + asc, clip, s, lpx, scale, role, col)
+    let base_y = text.optical_baseline_y(box_y, box_h, lpx, scale, role);
+    surf.draw_text(text, x, base_y, clip, s, lpx, scale, role, col)
 }
 
 /// Draw the whole box into `surf` (sized to [`layout`]). Returns the layout used.
@@ -576,23 +577,24 @@ pub fn render(surf: &mut ShmSurface, text: &mut TextEngine, scale: f32, view: &V
     surf.clear(pal.bg);
 
     // Header: emblem, word mark, version tag, hint.
-    surf.fill_rect(0, 0, l.w, s(HEADER_H), pal.header);
+    let head_h = s(HEADER_H);
+    surf.fill_rect(0, 0, l.w, head_h, pal.header);
     let logo = s(30);
-    let mid = s(HEADER_H) / 2;
+    let mid = head_h / 2;
     draw_logo(surf, s(PAD), mid - logo / 2, logo);
     let mut x = s(PAD) + logo + s(12);
-    x += text_at(surf, text, x, mid, l.w, "NFUA OS", 20.0, scale, FontRole::UiBold, pal.fg);
+    x += text_in_box(surf, text, x, 0, head_h, l.w, "NFUA OS", 20.0, scale, FontRole::UiBold, pal.fg);
     let tag_lpx = 11.0;
     let tw = text.measure_width(&view.version, tag_lpx, scale, FontRole::UiBold);
-    let (tx, th) = (x + s(10), s(18));
-    surf.fill_rect(tx, mid - th / 2, tw + s(12), th, pal.key_bg);
-    surf.stroke_rect(tx, mid - th / 2, tw + s(12), th, one, pal.key_bdr);
-    text_at(surf, text, tx + s(6), mid, tx + tw + s(12), &view.version, tag_lpx, scale, FontRole::UiBold, pal.dim);
+    let (tx, ty, th) = (x + s(10), mid - s(18) / 2, s(18));
+    surf.fill_rect(tx, ty, tw + s(12), th, pal.key_bg);
+    surf.stroke_rect(tx, ty, tw + s(12), th, one, pal.key_bdr);
+    text_in_box(surf, text, tx + s(6), ty, th, tx + tw + s(12), &view.version, tag_lpx, scale, FontRole::UiBold, pal.dim);
     let hint = i18n::tr(HINT);
     let hint_lpx = 12.0;
     let hw = text.measure_width(hint, hint_lpx, scale, FontRole::UiRegular);
-    text_at(surf, text, l.w - s(PAD) - hw, mid, l.w, hint, hint_lpx, scale, FontRole::UiRegular, pal.dim);
-    surf.fill_rect(0, s(HEADER_H), l.w, one, pal.divider);
+    text_in_box(surf, text, l.w - s(PAD) - hw, 0, head_h, l.w, hint, hint_lpx, scale, FontRole::UiRegular, pal.dim);
+    surf.fill_rect(0, head_h, l.w, one, pal.divider);
 
     // Tiles.
     for (i, (tile, r)) in TILES.iter().zip(l.tiles).enumerate() {
@@ -602,24 +604,25 @@ pub fn render(surf: &mut ShmSurface, text: &mut TextEngine, scale: f32, view: &V
     // Live description line.
     let (label, desc) = view.description();
     let desc_lpx = 12.5;
-    let cy = s(DESC_Y + DESC_H / 2);
+    let desc_y = s(DESC_Y);
+    let desc_h = s(DESC_H);
     let label_text = label.map(|t| format!("{t}:  "));
     let lw = label_text.as_deref().map_or(0, |t| text.measure_width(t, desc_lpx, scale, FontRole::UiBold));
     let dw = text.measure_width(desc, desc_lpx, scale, FontRole::UiRegular);
     let mut dx = ((l.w - lw - dw) / 2).max(s(PAD));
     if let (Some(t), Some(i)) = (label_text.as_deref(), view.described_tile()) {
-        dx += text_at(surf, text, dx, cy, l.w - s(PAD), t, desc_lpx, scale, FontRole::UiBold, pal.tint(TILES[i].tint));
+        dx += text_in_box(surf, text, dx, desc_y, desc_h, l.w - s(PAD), t, desc_lpx, scale, FontRole::UiBold, pal.tint(TILES[i].tint));
     }
     let desc_el = text.elide_right(desc, (l.w - s(PAD) - dx).max(16), desc_lpx, scale, FontRole::UiRegular);
-    text_at(surf, text, dx, cy, l.w - s(PAD), &desc_el, desc_lpx, scale, FontRole::UiRegular, pal.fg);
+    text_in_box(surf, text, dx, desc_y, desc_h, l.w - s(PAD), &desc_el, desc_lpx, scale, FontRole::UiRegular, pal.fg);
 
     // Footer: key legend and Cancel.
-    surf.fill_rect(0, s(FOOTER_Y), l.w, l.h - s(FOOTER_Y), pal.footer);
-    surf.fill_rect(0, s(FOOTER_Y), l.w, one, pal.divider);
+    let foot_y = s(FOOTER_Y);
+    surf.fill_rect(0, foot_y, l.w, l.h - foot_y, pal.footer);
+    surf.fill_rect(0, foot_y, l.w, one, pal.divider);
     let c = l.cancel;
-    let fy = c.y + c.h / 2;
     let legend = text.elide_right(i18n::tr(LEGEND), (c.x - s(12) - s(PAD)).max(24), 11.5, scale, FontRole::UiRegular);
-    text_at(surf, text, s(PAD), fy, c.x - s(12), &legend, 11.5, scale, FontRole::UiRegular, pal.dim);
+    text_in_box(surf, text, s(PAD), foot_y, l.h - foot_y, c.x - s(12), &legend, 11.5, scale, FontRole::UiRegular, pal.dim);
     let hover = view.hover == Some(Hit::Cancel);
     let down = view.shows_pressed(Hit::Cancel);
     let bg = if down {
@@ -635,7 +638,7 @@ pub fn render(surf: &mut ShmSurface, text: &mut TextEngine, scale: f32, view: &V
     let btn_lpx = 12.5;
     let bw = text.measure_width(cancel_lbl, btn_lpx, scale, FontRole::UiRegular);
     let off = if down { one } else { 0 };
-    text_at(surf, text, c.x + (c.w - bw) / 2, fy + off, c.x + c.w, cancel_lbl, btn_lpx, scale, FontRole::UiRegular, pal.fg);
+    text_in_box(surf, text, c.x + (c.w - bw) / 2, c.y + off, c.h, c.x + c.w, cancel_lbl, btn_lpx, scale, FontRole::UiRegular, pal.fg);
     l
 }
 
@@ -696,7 +699,7 @@ fn draw_tile(
     let key_lpx = 10.5;
     let kw = text.measure_width(&key, key_lpx, scale, FontRole::UiBold);
     let key_col = if focus || hover { tint } else { pal.dim };
-    text_at(surf, text, kx + (kc - kw) / 2, ky + kc / 2, kx + kc, &key, key_lpx, scale, FontRole::UiBold, key_col);
+    text_in_box(surf, text, kx + (kc - kw) / 2, ky, kc, kx + kc, &key, key_lpx, scale, FontRole::UiBold, key_col);
 
     // Icon.
     let ib = s(36);
@@ -707,7 +710,9 @@ fn draw_tile(
     let lab_lpx = 13.0;
     let el_lab = text.elide_right(lab_lbl, (r.w - 2 * one).max(8), lab_lpx, scale, FontRole::UiBold);
     let lw = text.measure_width(&el_lab, lab_lpx, scale, FontRole::UiBold);
-    text_at(surf, text, r.x + (r.w - lw) / 2, r.y + s(80) + off, r.x + r.w - one, &el_lab, lab_lpx, scale, FontRole::UiBold, pal.fg);
+    let lbl_y = r.y + s(68) + off;
+    let lbl_h = (r.y + r.h - lbl_y - s(6)).max(s(18));
+    text_in_box(surf, text, r.x + (r.w - lw) / 2, lbl_y, lbl_h, r.x + r.w - one, &el_lab, lab_lpx, scale, FontRole::UiBold, pal.fg);
 }
 
 /// Clean geometric icon for `act` inside a `size` square at `(x, y)`.

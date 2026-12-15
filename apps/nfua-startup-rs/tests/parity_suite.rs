@@ -474,16 +474,14 @@ fn live_x11_interactive_toggle_and_save_on_xvfb() {
     }
     let conn = conn_opt.expect("connect to Xvfb :517");
 
-    let app_child = sb
-        .cmd()
+    let mut app_cmd = sb.cmd();
+    nfua_common_rs::test_env::command_with_scale(&mut app_cmd, "2")
         .env("DISPLAY", disp)
-        .env("NFUA_SCALE_FACTOR", "2")
         .arg("--standalone")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .expect("spawn nfua-startup-rs");
+        .stderr(Stdio::null());
+    let app_child = app_cmd.spawn().expect("spawn nfua-startup-rs");
 
     let mut guard = Guard {
         xvfb,

@@ -812,7 +812,7 @@ fn paint_tabs(
                 icons,
                 GlyphKind::ChevronDown,
                 ((x + w) as f32 - 13.0) * sc,
-                (cy as f32 + chip_h as f32 / 2.0 + 0.5) * sc,
+                (cy as f32 + chip_h as f32 / 2.0) * sc,
                 8.5 * sc,
                 col,
             );
@@ -922,7 +922,7 @@ fn paint_tabs(
             icons,
             GlyphKind::ChevronDown,
             ((x + w) as f32 - 17.5) * sc,
-            (ty as f32 + tab_h as f32 / 2.0 + 0.5) * sc,
+            (ty as f32 + tab_h as f32 / 2.0) * sc,
             9.0 * sc,
             col,
         );
@@ -2338,11 +2338,7 @@ fn paint_box(
     } else {
         22.5 * sc
     };
-    let glyph_cy = if modern {
-        (br.y as f32 + br.h as f32 / 2.0 + 0.5) * sc
-    } else {
-        (br.y as f32 + br.h as f32 / 2.0 + 1.0) * sc
-    };
+    let glyph_cy = (br.y as f32 + br.h as f32 / 2.0) * sc;
     glyphs::draw_glyph(
         surf,
         icons,
@@ -2357,15 +2353,23 @@ fn paint_box(
     let tw_px = px(regions.box_text_w);
     let by_px = px(br.y);
     let bh_px = px(br.h);
+    let cw = if modern {
+        (1.5 * sc).round().max(2.0) as i32
+    } else {
+        px(1).max(1)
+    };
+    let placeholder_gap = (2.5 * sc).round().max(3.0) as i32;
 
     let caret_x_px = if ctx.query.is_empty() {
+        let ph_x = tx_px + cw + placeholder_gap;
+        let ph_w = (tw_px - cw - placeholder_gap).max(0);
         draw_text_vcenter(
             surf,
             text,
-            tx_px,
+            ph_x,
             by_px,
             bh_px,
-            tx_px + tw_px,
+            ph_x + ph_w,
             i18n::tr("Type here to search"),
             15.0,
             sc,
@@ -2466,13 +2470,13 @@ fn paint_box(
     };
 
     if ctx.blink && !ctx.pane_focus {
+        let by = text.optical_baseline_y(by_px, bh_px, 15.0, sc, FontRole::UiRegular);
+        let cap_h = text.cap_height_phys(15.0, sc, FontRole::UiRegular);
+        let (cy, ch) = nfua_common_rs::text::caret_rect(by, cap_h);
         if modern {
-            let cw = (1.5 * sc).round().max(2.0) as i32;
-            let ch = px((br.h - 18).max(12));
-            fill_rounded_rect(surf, caret_x_px, px(br.y + 9), cw, ch, cw / 2, caret_col);
+            fill_rounded_rect(surf, caret_x_px, cy, cw, ch, cw / 2, caret_col);
         } else {
-            let cw = px(1).max(1);
-            surf.fill_rect(caret_x_px, px(br.y + 11), cw, px(br.h - 22), caret_col);
+            surf.fill_rect(caret_x_px, cy, cw, ch, caret_col);
         }
     }
 
@@ -2676,14 +2680,23 @@ pub fn render_pill_overlay(
         i18n::tr_dyn(ctx.placeholder)
     };
 
+    let cw = if modern {
+        (1.5 * sc).round().max(2.0) as i32
+    } else {
+        px(1).max(1)
+    };
+    let placeholder_gap = (2.5 * sc).round().max(3.0) as i32;
+
     let caret_x_px = if ctx.query.is_empty() {
+        let ph_x = tx_px + cw + placeholder_gap;
+        let ph_w = (tw_px - cw - placeholder_gap).max(0);
         draw_text_vcenter(
             surf,
             text,
-            tx_px,
+            ph_x,
             0,
             ph,
-            tx_px + tw_px,
+            ph_x + ph_w,
             &placeholder,
             PILL_FONT_LPX,
             sc,
@@ -2794,13 +2807,12 @@ pub fn render_pill_overlay(
     };
 
     if ctx.blink && !ctx.pane_focus {
-        let ch = clamp_len(ph - px(12), px(12), ph - 4);
-        let cy = (ph - ch) / 2;
+        let by = text.optical_baseline_y(0, ph, PILL_FONT_LPX, sc, FontRole::UiRegular);
+        let cap_h = text.cap_height_phys(PILL_FONT_LPX, sc, FontRole::UiRegular);
+        let (cy, ch) = nfua_common_rs::text::caret_rect(by, cap_h);
         if modern {
-            let cw = (1.5 * sc).round().max(2.0) as i32;
             fill_rounded_rect(surf, caret_x_px, cy, cw, ch, cw / 2, caret_col);
         } else {
-            let cw = px(1).max(1);
             surf.fill_rect(caret_x_px, cy, cw, ch, caret_col);
         }
     }
@@ -2908,9 +2920,8 @@ fn draw_text_centered(
         return;
     }
     let tw = text.measure_width(s, logical_px, scale, role);
-    let (asc, _, lh) = text.line_metrics(logical_px, scale, role);
     let ox = x + (w - tw) / 2;
-    let by = y + (h - lh) / 2 + asc;
+    let by = text.optical_baseline_y(y, h, logical_px, scale, role);
     surf.draw_text(text, ox, by, x + w, s, logical_px, scale, role, rgb);
 }
 
@@ -2931,8 +2942,7 @@ fn draw_text_vcenter(
     if s.is_empty() {
         return;
     }
-    let (asc, _, lh) = text.line_metrics(logical_px, scale, role);
-    let by = y + (h - lh) / 2 + asc;
+    let by = text.optical_baseline_y(y, h, logical_px, scale, role);
     surf.draw_text(text, x, by, clip_max_x, s, logical_px, scale, role, rgb);
 }
 
@@ -2960,8 +2970,8 @@ fn draw_text_vcenter_clipped(
         return;
     }
     // Partial vertical clip at scroll boundary: draw only if baseline falls well inside
-    let (asc, _, lh) = text.line_metrics(logical_px, scale, role);
-    let by = y + (h - lh) / 2 + asc;
+    let (asc, _, _) = text.line_metrics(logical_px, scale, role);
+    let by = text.optical_baseline_y(y, h, logical_px, scale, role);
     if by - asc >= clip_y0 && by <= clip_y1 {
         surf.draw_text(text, x, by, clip_max_x, s, logical_px, scale, role, rgb);
     }
@@ -3011,8 +3021,7 @@ fn draw_text_vcenter_xclip(
         }
     }
 
-    let (asc, _, lh) = text.line_metrics(logical_px, scale, role);
-    let local_baseline = (y - min_y) + (h - lh) / 2 + asc;
+    let local_baseline = text.optical_baseline_y(y - min_y, h, logical_px, scale, role);
     text.draw_line_bgra(
         &mut scratch,
         cw,
@@ -3648,5 +3657,143 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn test_search_box_optical_centering_and_caret_200_percent() {
+        let Some(mut text) = TextEngine::new(None) else {
+            return;
+        };
+        let mut icons = IconLoader::new();
+        let mut thumbs = crate::glyphs::ThumbCache::new(8);
+        let (w, h, lw) = (790, 646, 371);
+        let sc = 2.0f32;
+        let regions = compute_panel_regions(
+            w,
+            h,
+            lw,
+            LayoutMode::Full,
+            FULL_METRICS,
+            true,
+            true,
+            UiStyle::Modern,
+        );
+        let br = regions.box_rect;
+        let bx = (br.x as f32 * sc).round() as i32;
+        let by = (br.y as f32 * sc).round() as i32;
+        let _bw = (br.w as f32 * sc).round() as i32;
+        let bh = (br.h as f32 * sc).round() as i32;
+
+        let mut surf = ShmSurface::new_offscreen((w as f32 * sc) as u32, (h as f32 * sc) as u32);
+        let th = ThemeSnapshot {
+            apps_mode: ThemeMode::Dark,
+            shell_mode: ThemeMode::Dark,
+            accent: "#0078D7".into(),
+            font_smoothing: theme::FontSmoothing::Off,
+        };
+        let status = DaemonStatus::default();
+        let snippets = HashMap::new();
+        let ctx = RenderCtx {
+            w,
+            h,
+            lw,
+            scale: sc,
+            mode: LayoutMode::Full,
+            expanded: true,
+            box_top: true,
+            has_box: true,
+            metrics: FULL_METRICS,
+            query: "",
+            cur: 0,
+            anchor: None,
+            blink: true,
+            cat: 0,
+            rows: &[],
+            sel: 0,
+            tile: 0,
+            scroll: 0,
+            content_h: 0,
+            dragging_scrollbar: false,
+            selected_item: None,
+            actions: &[],
+            pane_focus: false,
+            act_sel: 0,
+            hover: None,
+            home: None,
+            status: &status,
+            cfg_cap_on: false,
+            snippets: &snippets,
+            light_override: Some(false),
+            ui_style: UiStyle::Modern,
+            theme: &th,
+            custom_colors: None,
+        };
+        render_flyout(&mut surf, &mut text, &mut icons, &mut thumbs, &ctx);
+
+        let fbw = (1.5 * sc).round().max(2.0) as i32;
+        let int_y0 = by + fbw;
+        let int_y1 = by + bh - fbw;
+        let stride = surf.width() as usize;
+        let px = surf.pixels();
+        let tx_px = (regions.box_text_x as f32 * sc).round() as i32;
+        let bg_off = ((int_y0 + 2) as usize * stride + (tx_px + 12) as usize) * 4;
+        let bg = (px[bg_off + 2], px[bg_off + 1], px[bg_off]);
+
+        let mut mag_min_y = i32::MAX;
+        let mut mag_max_y = i32::MIN;
+        for y in int_y0..int_y1 {
+            for x in (bx + fbw + 2)..(bx + 70) {
+                let off = (y as usize * stride + x as usize) * 4;
+                if (px[off + 2], px[off + 1], px[off]) != bg {
+                    mag_min_y = mag_min_y.min(y);
+                    mag_max_y = mag_max_y.max(y);
+                }
+            }
+        }
+        assert!(mag_min_y <= mag_max_y, "magnifier must render ink");
+        let mag_top_gap = mag_min_y - int_y0;
+        let mag_bot_gap = (int_y1 - 1) - mag_max_y;
+        assert!(
+            (mag_top_gap - mag_bot_gap).abs() <= 1,
+            "magnifier top_gap={mag_top_gap} bot_gap={mag_bot_gap}"
+        );
+
+        // Caret & placeholder separation + caret height <= 1.4 * cap_h
+        let mut caret_min_x = i32::MAX;
+        let mut caret_max_x = i32::MIN;
+        let mut caret_min_y = i32::MAX;
+        let mut caret_max_y = i32::MIN;
+        for y in int_y0..int_y1 {
+            for x in tx_px..(tx_px + 6) {
+                let off = (y as usize * stride + x as usize) * 4;
+                if (px[off + 2], px[off + 1], px[off]) != bg {
+                    caret_min_x = caret_min_x.min(x);
+                    caret_max_x = caret_max_x.max(x);
+                    caret_min_y = caret_min_y.min(y);
+                    caret_max_y = caret_max_y.max(y);
+                }
+            }
+        }
+        assert!(caret_min_x <= caret_max_x, "caret must render");
+        let caret_h = caret_max_y - caret_min_y + 1;
+        let cap_h = text.cap_height_phys(15.0, sc, FontRole::UiRegular);
+        assert!(
+            (caret_h as f32) <= (cap_h as f32) * 1.4,
+            "caret_h={caret_h} exceeds 1.4*cap_h ({cap_h})"
+        );
+
+        let mut text_min_x = i32::MAX;
+        for y in int_y0..int_y1 {
+            for x in (caret_max_x + 1)..(tx_px + 40) {
+                let off = (y as usize * stride + x as usize) * 4;
+                if (px[off + 2], px[off + 1], px[off]) != bg {
+                    text_min_x = text_min_x.min(x);
+                }
+            }
+        }
+        assert!(
+            caret_max_x + 1 + 2 <= text_min_x,
+            "caret_max_x={caret_max_x} collides with text_min_x={text_min_x}"
+        );
     }
 }

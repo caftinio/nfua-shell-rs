@@ -9,6 +9,7 @@ use nfua_common_rs::glass::PopupGlassCache;
 use nfua_common_rs::icon_loader::{IconLoader, IconPixmap};
 use nfua_common_rs::i18n;
 use nfua_common_rs::modern_ui::{self, mix_rgb, ModernTokens};
+use nfua_common_rs::scrollbar::VScrollbar;
 use nfua_common_rs::shm_surface::ShmSurface;
 use nfua_common_rs::text::{FontRole, TextEngine};
 use nfua_common_rs::theme::{self, UiStyle};
@@ -449,8 +450,7 @@ fn draw_text_in_rect(
         return;
     };
     let pr = r_logical.to_phys(scale);
-    let (asc, _, lh) = e.line_metrics(px, scale, role);
-    let baseline = pr.y + (pr.h - lh) / 2 + asc;
+    let baseline = e.optical_baseline_y(pr.y, pr.h, px, scale, role);
     let tw = e.measure_width(text, px, scale, role);
     let tx = match align {
         Align::Left => pr.x,
@@ -550,6 +550,7 @@ pub struct PanelLayout {
     pub view_rect: Rect,
     pub list_top: i32,
     pub max_scroll: i32,
+    pub scrollbar: Option<VScrollbar>,
     pub bottom_start: i32,
     pub sub_rect: Option<Rect>,
     pub sub_power_rect: Rect,
@@ -1067,6 +1068,21 @@ pub fn compute_panel_layout(
     }
     lay.content_h = if lay.rows.is_empty() { 0 } else { ry + 8 };
     lay.max_scroll = (lay.content_h - lay.view_rect.h).max(0);
+    let sb_margin = if modern { 3 } else { 1 };
+    let min_thumb_lpx = VScrollbar::min_thumb_px(SB_W, lay.view_rect.h)
+        .max(30)
+        .min(lay.view_rect.h.max(0));
+    lay.scrollbar = VScrollbar::compute(
+        w - SB_W - sb_margin,
+        lay.view_rect.y,
+        SB_W,
+        lay.view_rect.h,
+        lay.view_rect.h,
+        lay.content_h,
+        st.scroll,
+        min_thumb_lpx,
+        16,
+    );
     let clamped_scroll = st.scroll.clamp(0, lay.max_scroll);
     lay.list_top = lay.view_rect.y - clamped_scroll + (lay.view_rect.h - lay.content_h).max(0);
 
@@ -1176,10 +1192,10 @@ pub fn compute_panel_layout(
             }
         }
     }
-    if lay.max_scroll > 0 {
+    if let Some(ref sb) = lay.scrollbar {
         lay.hits.push((
             PanelHit::Scrollbar,
-            Rect::new(w - 10, lay.view_rect.y, 10, lay.view_rect.h),
+            Rect::new(sb.hit_x, sb.track_y, (w - sb.hit_x).max(sb.hit_w), sb.track_h),
         ));
     }
 
@@ -2006,13 +2022,11 @@ pub fn render_panel_with_glass(
         }
 
         // Scrollbar
-        if lay.max_scroll > 0 {
-            let th = (vr.h * vr.h / lay.content_h.max(1)).max(30);
-            let ty = vr.y + ((vr.h - th) * st.scroll.clamp(0, lay.max_scroll)) / lay.max_scroll;
+        if let Some(ref sb) = lay.scrollbar {
             let wide = matches!(st.hover, Some(PanelHit::Scrollbar)) || st.sb_drag;
             let sw = if wide { 6 } else { SB_W };
             if modern {
-                let psb = Rect::new(st.width - sw - 3, ty, sw, th).to_phys(scale);
+                let psb = Rect::new(st.width - sw - 3, sb.thumb_y, sw, sb.thumb_h).to_phys(scale);
                 modern_ui::fill_rounded_rect(
                     surf,
                     psb.x,
@@ -2023,7 +2037,7 @@ pub fn render_panel_with_glass(
                     if wide { tok.muted } else { tok.border_strong },
                 );
             } else {
-                let psb = Rect::new(st.width - sw - 1, ty, sw, th).to_phys(scale);
+                let psb = Rect::new(st.width - sw - 1, sb.thumb_y, sw, sb.thumb_h).to_phys(scale);
                 surf.fill_rect(psb.x, psb.y, psb.w, psb.h, look.sb);
             }
         }

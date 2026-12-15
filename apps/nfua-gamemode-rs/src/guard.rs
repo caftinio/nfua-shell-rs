@@ -690,6 +690,10 @@ pub fn key_table() -> KeyTable {
         "auto_pause_wallpaper",
         KeySpec::bool(true, i18n::tr(core::AUTO_PAUSE_WALLPAPER_HELP)),
     );
+    kt.insert(
+        "cgroup_freeze",
+        KeySpec::bool(crate::freezer::DEFAULT_ENABLED, i18n::tr(core::CGROUP_FREEZE_HELP)),
+    );
     kt
 }
 
@@ -700,6 +704,9 @@ pub fn recover_stale_on_state() -> bool {
     let stale_on = st.get("on").and_then(Value::as_bool).unwrap_or(false)
         && !core::watcher_alive(Some(&st));
     if !stale_on {
+        if core::may_act() && !st.get("on").and_then(Value::as_bool).unwrap_or(false) {
+            let _ = crate::freezer::reconcile_default_ledger();
+        }
         return false;
     }
     if core::may_act() {
@@ -707,6 +714,7 @@ pub fn recover_stale_on_state() -> bool {
         let empty_pids = BTreeSet::new();
         let empty_units = BTreeSet::new();
         let _ = core::thaw_stopped_apps(None, None, &empty_pids, &empty_units, &[]);
+        let _ = crate::freezer::reconcile_default_ledger();
     }
     true
 }

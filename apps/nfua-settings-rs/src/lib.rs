@@ -15,12 +15,14 @@ mod display_scales;
 mod dropdown;
 mod framepace;
 mod gpu_clocks;
+mod gpu_drivers;
 mod gpu_tuning;
 mod hdr_page;
 mod l10n;
 pub mod lang_picker;
 pub mod mixed_hz;
 pub mod mouseprops;
+pub mod network_pages;
 mod pkg_install;
 mod render;
 mod render_live;
@@ -208,6 +210,13 @@ struct AsyncData {
     /// System → GPU Tuning: detected cards and the form factor.
     gpu_tuning: Option<gpu_tuning::GpuTuningState>,
     gpu_tuning_started: bool,
+    /// System → Graphics Drivers: PCI adapters, branches, boot tracks, and live progress.
+    gpu_drivers: Option<gpu_drivers::GpuDriversState>,
+    gpu_drivers_started: bool,
+    gpu_drv_busy: bool,
+    gpu_drv_stage: Option<pkg_install::Stage>,
+    gpu_drv_result: Option<(bool, String)>,
+    gpu_drv_needs_reboot: bool,
     cpu_clocks: Option<cpu_clocks::CpuClocksState>,
     /// A `SetCpuClockPolicy` call (maybe waiting on a polkit prompt) is running.
     cpu_busy: bool,
@@ -237,6 +246,8 @@ struct AsyncData {
     default_apps_started: bool,
     network_state: Option<sys_backends::NetworkStatusState>,
     network_started: bool,
+    network_full: Option<network_pages::NetworkFullState>,
+    network_full_started: bool,
     steam_shader: Option<sys_backends::SteamShaderState>,
     steam_shader_started: bool,
     gaming_status: Option<sys_backends::GamingLiveStatus>,
@@ -274,6 +285,7 @@ struct AppState {
     apps_light: bool,
     custom_colour_mode: bool,
     ui_style: UiStyle,
+    corner_radius_lpx: i64,
     glass_cfg: GlassConfig,
     modern_palette: ModernPaletteId,
     accent_hex: String,
@@ -303,6 +315,7 @@ struct AppState {
     update_check_pending: bool,
     open_dropdown: Option<OpenDropdown>,
     dragging_slider: Option<String>,
+    focused_slider: Option<String>,
     /// Button armed by a left press; it runs on release over the same hit (drag-off cancels).
     armed_hit: Option<String>,
     dragging_scrollbar: Option<i32>,
@@ -360,6 +373,12 @@ struct AppState {
     gpu_clk_draft: Option<gpu_clocks::ClockDraft>,
     /// The GPU picked in the GPU Tuning switcher (None = the default card).
     gpu_sel: Option<usize>,
+    /// Legacy pre-1600 GTX card override confirmation pending for an open-kernel package.
+    gpu_drv_confirm_legacy: Option<String>,
+    /// Selected Open-Kernel NVIDIA branch package in the collapsed Track B dropdown.
+    gpu_drv_open_pkg: Option<String>,
+    /// Selected Proprietary NVIDIA branch package in the collapsed Track C dropdown.
+    gpu_drv_prop_pkg: Option<String>,
     /// Unsaved CPU clock controls (None = show what is applied).
     cpu_draft: Option<cpu_clocks::CpuDraft>,
     mit_draft: Option<bool>,
@@ -372,6 +391,8 @@ struct AppState {
     font_preview: render::FontPreviewCell,
     /// Display page: "Pin GPU sync to fastest display" toggle state.
     mixed_hz_pin_enabled: bool,
+    net_ui: network_pages::NetworkUiState,
+    pending_copy_text: Option<String>,
     /// Language page: live search query for the 50-language picker.
     lang_query: String,
     /// Language page: selected BCP-47 locale tag awaiting Apply.
@@ -454,6 +475,7 @@ impl AppState {
             apps_light,
             custom_colour_mode: shell_light != apps_light,
             ui_style,
+            corner_radius_lpx: read_corner_radius_lpx(ui_style),
             glass_cfg,
             modern_palette,
             accent_hex: th.accent,
@@ -483,6 +505,7 @@ impl AppState {
             update_check_pending: false,
             open_dropdown: None,
             dragging_slider: None,
+            focused_slider: None,
             armed_hit: None,
             dragging_scrollbar: None,
             dragging_sidebar_scrollbar: None,
@@ -521,6 +544,9 @@ impl AppState {
             gpu_pl_draft: None,
             gpu_clk_draft: None,
             gpu_sel: None,
+            gpu_drv_confirm_legacy: None,
+            gpu_drv_open_pkg: None,
+            gpu_drv_prop_pkg: None,
             cpu_draft: None,
             mit_draft: None,
             page_items,
@@ -529,6 +555,8 @@ impl AppState {
             dd_ui: dropdown::DropdownUi::default(),
             font_preview: Default::default(),
             mixed_hz_pin_enabled: mixed_hz::read_pin_fastest_enabled(&mixed_hz::default_config_dir()),
+            net_ui: network_pages::NetworkUiState::default(),
+            pending_copy_text: None,
             lang_query: String::new(),
             lang_draft: None,
             lang_scroll: 0,
@@ -591,6 +619,17 @@ impl AppState {
                 drop(g);
                 std::thread::spawn(move || {
                     load_gpu_tuning_into(&ad);
+                    wake_fd(wake_w);
+                });
+            }
+            ViewMode::Page("gpu-drivers") if !g.gpu_drivers_started => {
+                g.gpu_drivers_started = true;
+                drop(g);
+                std::thread::spawn(move || {
+                    let gd = gpu_drivers::load_state();
+                    if let Ok(mut guard) = ad.lock() {
+                        guard.gpu_drivers = Some(gd);
+                    }
                     wake_fd(wake_w);
                 });
             }
@@ -794,6 +833,25 @@ impl AppState {
                     wake_fd(wake_w);
                 });
             }
+            ViewMode::Page(
+                "network-ethernet"
+                | "network-wifi"
+                | "network-airplanemode"
+                | "network-mobilehotspot"
+                | "network-vpn"
+                | "network-proxy",
+            ) if !g.network_full_started => {
+                g.network_full_started = true;
+                drop(g);
+                std::thread::spawn(move || {
+                    use crate::network_pages::NetworkBackend;
+                    let full = network_pages::RealNetworkBackend.load_full();
+                    if let Ok(mut guard) = ad.lock() {
+                        guard.network_full = Some(full);
+                    }
+                    wake_fd(wake_w);
+                });
+            }
             ViewMode::Page("gaming-gamemode" | "gaming-presets") if !g.gaming_status_started => {
                 g.gaming_status_started = true;
                 drop(g);
@@ -898,6 +956,7 @@ impl AppState {
         self.armed_hit = None;
         self.hover_id = None;
         self.dragging_slider = None;
+        self.focused_slider = None;
         self.dragging_scrollbar = None;
         self.dragging_sidebar_scrollbar = None;
         self.dragging_lang_scrollbar = None;
@@ -964,6 +1023,7 @@ impl AppState {
         self.armed_hit = None;
         self.hover_id = None;
         self.dragging_slider = None;
+        self.focused_slider = None;
         self.dragging_scrollbar = None;
         self.dragging_sidebar_scrollbar = None;
         self.dragging_lang_scrollbar = None;
@@ -975,6 +1035,7 @@ impl AppState {
         self.apps_light = th.apps_mode == ThemeMode::Light;
         self.custom_colour_mode = self.shell_light != self.apps_light;
         self.ui_style = backends::read_ui_style();
+        self.corner_radius_lpx = read_corner_radius_lpx(self.ui_style);
         self.glass_cfg = backends::read_glass_config();
         self.modern_palette = backends::read_modern_palette();
         self.accent_hex = th.accent;
@@ -1240,6 +1301,12 @@ impl AppState {
                     }
                 }
                 "gpu_tuning" => load_gpu_tuning_into(&ad),
+                "gpu_drivers" => {
+                    let gd = gpu_drivers::load_state();
+                    if let Ok(mut g) = ad.lock() {
+                        g.gpu_drivers = Some(gd);
+                    }
+                }
                 "cpu_clocks" => {
                     let cc = cpu_clocks::load();
                     if let Ok(mut g) = ad.lock() {
@@ -1677,12 +1744,23 @@ impl AppState {
         self.search_last_click_pos = (mx, my);
         self.search_click_count = click_count;
 
+        self.search_focused = false;
+        self.search_dragging = false;
+        self.focused_slider = None;
+        self.dragging_slider = None;
         let idx = layout
             .search_box
             .map(|g| text_char_index_at_x(text, &self.search_text, mx - g.text_x, g.font_px, scale))
             .unwrap_or_else(|| self.search_char_len());
 
         self.search_focused = true;
+        self.focused_slider = None;
+        self.dragging_slider = None;
+        self.focused_text_key = None;
+        self.focused_text_all = false;
+        self.focused_text_cursor = 0;
+        self.focused_text_sel_anchor = None;
+        self.focused_text_dragging = false;
         match click_count {
             2 => {
                 let (lo, hi) = word_bounds_at(&self.search_text, idx);
@@ -1850,6 +1928,10 @@ impl AppState {
         if self.focused_text_key.as_deref() == Some("lang_search") {
             self.lang_query = self.focused_text_buf.clone();
             self.lang_scroll = 0;
+        } else if let Some(k) = self.focused_text_key.clone() {
+            if k.starts_with("net_field:") {
+                self.net_ui.set_field_value(&k, self.focused_text_buf.clone());
+            }
         }
     }
 
@@ -2095,6 +2177,10 @@ impl AppState {
         self.focused_text_last_click_key = Some(key.to_string());
         self.focused_text_click_count = click_count;
 
+        self.search_focused = false;
+        self.search_dragging = false;
+        self.focused_slider = None;
+        self.dragging_slider = None;
         let idx = layout
             .text_box(key)
             .map(|g| text_char_index_at_x(text, &self.focused_text_buf, mx - g.text_x, g.font_px, scale))
@@ -2661,12 +2747,17 @@ fn paint_state(
         .cpu_result
         .as_ref()
         .map(|(ok, m)| (*ok, l10n::translate_backend_message(loc, m).into_owned()));
+    if let Some(ref full) = snap.network_full {
+        st.net_ui.sync_from_loaded(full);
+    }
     let view = RenderView {
         mode: st.mode,
         shell_light: st.shell_light,
         apps_light: st.apps_light,
         custom_colour_mode: st.custom_colour_mode,
         ui_style: st.ui_style,
+        corner_radius_lpx: st.corner_radius_lpx,
+        focused_slider: st.focused_slider.as_deref(),
         glass_cfg: st.glass_cfg,
         modern_palette: st.modern_palette,
         accent_hex: &st.accent_hex,
@@ -2730,6 +2821,14 @@ fn paint_state(
         gpu_clk_busy: snap.gpu_clk_busy,
         gpu_clk_result: gpu_res_tr.as_ref(),
         gpu_tuning: snap.gpu_tuning.as_ref(),
+        gpu_drivers: snap.gpu_drivers.as_ref(),
+        gpu_drv_busy: snap.gpu_drv_busy,
+        gpu_drv_stage: snap.gpu_drv_stage,
+        gpu_drv_result: snap.gpu_drv_result.as_ref(),
+        gpu_drv_needs_reboot: snap.gpu_drv_needs_reboot,
+        gpu_drv_confirm_legacy: st.gpu_drv_confirm_legacy.as_deref(),
+        gpu_drv_open_pkg: st.gpu_drv_open_pkg.as_deref(),
+        gpu_drv_prop_pkg: st.gpu_drv_prop_pkg.as_deref(),
         gpu_sel: st.gpu_sel,
         cpu_clocks: snap.cpu_clocks.as_ref(),
         cpu_draft: st.cpu_draft.as_ref(),
@@ -2747,6 +2846,8 @@ fn paint_state(
         timelang_state: snap.timelang_state.as_ref(),
         default_apps: snap.default_apps.as_deref(),
         network_state: snap.network_state.as_ref(),
+        network_full: snap.network_full.as_ref(),
+        net_ui: &st.net_ui,
         steam_shader: snap.steam_shader.as_ref(),
         gaming_status: snap.gaming_status.as_ref(),
         framepace: snap.framepace.as_ref(),
@@ -2947,6 +3048,10 @@ fn commit_focused_text(st: &mut AppState) {
         st.lang_query = st.focused_text_buf.clone();
         return;
     }
+    if key.starts_with("net_field:") {
+        st.net_ui.set_field_value(&key, st.focused_text_buf.clone());
+        return;
+    }
     let mut banner = None;
     let mut manual_coords = false;
     for item in &st.page_items {
@@ -3052,6 +3157,108 @@ fn apply_nightlight_location(items: &[PageItem], val: &str) -> String {
     }
 }
 
+/// Read the current window corner radius in logical px (`0..=24`) from `frames/config.json`,
+/// falling back to `frames/settings.json`, then `wm/config.json`, then `10` in Modern mode or `0`
+/// in Classic mode. Uses the exact same `corner_radius_lpx > corner_radius` precedence as `nfua-wm`.
+pub(crate) fn read_corner_radius_lpx(ui_style: UiStyle) -> i64 {
+    let parse_radius = |map: &serde_json::Map<String, Value>| -> Option<i64> {
+        for key in ["corner_radius_lpx", "corner_radius"] {
+            if let Some(v) = map.get(key) {
+                if let Some(n) = v.as_i64() {
+                    return Some(n.clamp(0, 24));
+                }
+                if let Some(f) = v.as_f64().filter(|f| f.is_finite()) {
+                    return Some((f.round() as i64).clamp(0, 24));
+                }
+                if let Some(s) = v.as_str().and_then(|s| s.trim().parse::<f64>().ok()).filter(|f| f.is_finite()) {
+                    return Some((s.round() as i64).clamp(0, 24));
+                }
+            }
+        }
+        None
+    };
+    for path in [
+        backends::frames_cfg_path(),
+        backends::app_cfg_path("frames", "settings.json"),
+        backends::app_cfg_path("wm", "config.json"),
+    ] {
+        let map = config::read(&path);
+        if let Some(r) = parse_radius(&map) {
+            return r;
+        }
+    }
+    match ui_style {
+        UiStyle::Modern => 10,
+        UiStyle::Classic => 0,
+    }
+}
+
+/// Persist the window corner radius (`0..=24` lpx) under the canonical `corner_radius_lpx` key
+/// in `frames/config.json` (removing any stale legacy `corner_radius` alias) and live-reload `nfua-wm`.
+pub(crate) fn write_corner_radius_lpx(val: i64) -> Result<i64, String> {
+    let clamped = val.clamp(0, 24);
+    let path = backends::frames_cfg_path();
+    let mut changes = serde_json::Map::new();
+    changes.insert("corner_radius_lpx".to_string(), json!(clamped));
+    config::merge_write(&path, &changes, &["corner_radius"], true)
+        .map_err(|e| e.to_string())?;
+    backends::notify_frames();
+    Ok(clamped)
+}
+
+fn apply_corner_radius_value(st: &mut AppState, val: i64) {
+    let clamped = val.clamp(0, 24);
+    let existing = config::read(&backends::frames_cfg_path());
+    let needs_sync = existing.contains_key("corner_radius")
+        || existing.get("corner_radius_lpx").is_none();
+    if st.corner_radius_lpx != clamped || needs_sync {
+        match write_corner_radius_lpx(clamped) {
+            Ok(saved) => {
+                st.corner_radius_lpx = saved;
+            }
+            Err(err) => {
+                st.set_status(
+                    format!("Could not save window corner roundness: {err}"),
+                    BannerKind::Error,
+                );
+            }
+        }
+    }
+}
+
+/// Step a focused slider via keyboard (Left/Right/Home/End) and clamp to its track bounds.
+pub(crate) fn step_slider(st: &mut AppState, layout: &FrameLayout, key: &str, delta_steps: i64) -> bool {
+    if key == "live_corner_radius" {
+        let step = layout
+            .sliders
+            .iter()
+            .find(|s| s.key == key)
+            .map_or(1, |s| s.step.max(1));
+        let next = st.corner_radius_lpx.saturating_add(delta_steps.saturating_mul(step)).clamp(0, 24);
+        let changed = next != st.corner_radius_lpx;
+        apply_corner_radius_value(st, next);
+        return changed;
+    }
+    let Some(tr) = layout.sliders.iter().find(|s| s.key == key).cloned() else {
+        return false;
+    };
+    let step = tr.step.max(1);
+    for item in &st.page_items {
+        if item.key == key {
+            if let ItemKind::Slider { binding, .. } = &item.kind {
+                let cur = binding.read_i64().clamp(tr.min, tr.max);
+                let next = cur.saturating_add(delta_steps.saturating_mul(step)).clamp(tr.min, tr.max);
+                if next != cur {
+                    let _ = binding.write(json!(next));
+                    return true;
+                }
+            }
+            return false;
+        }
+    }
+    false
+}
+
 fn apply_slider_at(st: &mut AppState, layout: &FrameLayout, key: &str, px: i32) {
     let Some(tr) = layout.sliders.iter().find(|s| s.key == key) else {
         return;
@@ -3064,6 +3271,10 @@ fn apply_slider_at(st: &mut AppState, layout: &FrameLayout, key: &str, px: i32) 
         (raw.round() as i64).clamp(tr.min, tr.max)
     };
     match key {
+        "live_corner_radius" => {
+            apply_corner_radius_value(st, stepped);
+            return;
+        }
         "live_mouse_speed" => {
             let adaptive = st
                 .async_data
@@ -3234,7 +3445,7 @@ fn handle_escape(st: &mut AppState) -> bool {
         st.search_dragging = false;
         return true;
     }
-    if st.search_focused || st.focused_text_key.is_some() {
+    if st.search_focused || st.focused_text_key.is_some() || st.focused_slider.is_some() {
         st.search_focused = false;
         st.search_all = false;
         st.search_sel_anchor = None;
@@ -3244,6 +3455,8 @@ fn handle_escape(st: &mut AppState) -> bool {
         st.focused_text_cursor = 0;
         st.focused_text_sel_anchor = None;
         st.focused_text_dragging = false;
+        st.focused_slider = None;
+        st.dragging_slider = None;
         return true;
     }
     if !st.status_banner.is_empty() {
@@ -3324,6 +3537,7 @@ fn handle_click(
     // an already-focused field places the caret / starts a drag / double-clicks without wiping edits.
     let same_focused_text = hit.as_ref().is_some_and(|h| {
         (h.id == "lang_search" && st.focused_text_key.as_deref() == Some("lang_search"))
+            || (h.id.starts_with("net_field:") && st.focused_text_key.as_deref() == Some(h.id.as_str()))
             || h.id
                 .strip_prefix("text:")
                 .is_some_and(|k| st.focused_text_key.as_deref() == Some(k))
@@ -3340,11 +3554,13 @@ fn handle_click(
         return repaint;
     }
     let Some(h) = hit else {
-        let had_sf = st.search_focused;
+        let had_sf = st.search_focused || st.focused_slider.is_some();
         st.search_focused = false;
         st.search_all = false;
         st.search_sel_anchor = None;
         st.search_dragging = false;
+        st.focused_slider = None;
+        st.dragging_slider = None;
         st.armed_hit = None;
         return had_sf;
     };
@@ -3358,6 +3574,10 @@ fn handle_click(
     st.search_sel_anchor = None;
     st.search_dragging = false;
     st.search_focused = id.starts_with("search_hit:");
+    if !id.starts_with("slider:") && !id.starts_with("live:corner_radius_") {
+        st.focused_slider = None;
+        st.dragging_slider = None;
+    }
     // MouseUp controls: the press only arms them; `ButtonRelease` runs them if still over `id`.
     if arms_on_release(id) && st.armed_hit.as_deref() != Some(id) {
         st.armed_hit = Some(id.to_string());
@@ -3373,6 +3593,17 @@ fn handle_click(
             st.focused_text_cursor = st.focused_text_buf.chars().count();
         }
         st.handle_focused_text_press(layout, "lang_search", mx, my, shift, Instant::now(), text, scale);
+        return true;
+    }
+    if id.starts_with("net_field:") {
+        if st.focused_text_key.as_deref() != Some(id) {
+            st.focused_text_key = Some(id.to_string());
+            st.focused_text_buf = st.net_ui.field_value(id).unwrap_or("").to_string();
+            st.focused_text_all = false;
+            st.focused_text_sel_anchor = None;
+            st.focused_text_cursor = st.focused_text_buf.chars().count();
+        }
+        st.handle_focused_text_press(layout, id, mx, my, shift, Instant::now(), text, scale);
         return true;
     }
     if id == "lang_sb" {
@@ -3655,10 +3886,20 @@ fn handle_click(
     if let Some(style_s) = id.strip_prefix("ui_style:") {
         if let Some(style) = UiStyle::from_str_opt(style_s) {
             st.apply_ui_style(style);
+            st.corner_radius_lpx = read_corner_radius_lpx(style);
             st.status_banner = match style {
                 UiStyle::Classic => "Shell & menu style set to Classic.".into(),
                 UiStyle::Modern => "Shell & menu style set to Modern (Soft).".into(),
             };
+            return true;
+        }
+    }
+    if let Some(val_s) = id.strip_prefix("live:corner_radius_") {
+        if let Ok(v) = val_s.parse::<i64>() {
+            st.search_focused = false;
+            st.focused_text_key = None;
+            st.focused_slider = Some("live_corner_radius".to_string());
+            apply_corner_radius_value(st, v);
             return true;
         }
     }
@@ -3929,8 +4170,45 @@ fn handle_click(
             _ => {}
         }
     }
+    if id == "live:net_hotspot_source" {
+        let opts: Vec<(String, String)> = st
+            .async_data
+            .lock()
+            .ok()
+            .and_then(|g| g.network_full.as_ref().map(|f| f.hotspot.available_sources.clone()))
+            .unwrap_or_else(|| vec!["Automatic".into()])
+            .into_iter()
+            .map(|s| (s.clone(), s))
+            .collect();
+        st.open_dropdown = Some(OpenDropdown {
+            key: "net_hotspot_source".into(),
+            x: h.x,
+            y: h.y + h.h,
+            w: h.w,
+            options: opts,
+            current: st.net_ui.hotspot_source.clone(),
+        });
+        return true;
+    }
+    if id == "live:net_hotspot_band" {
+        st.open_dropdown = Some(OpenDropdown {
+            key: "net_hotspot_band".into(),
+            x: h.x,
+            y: h.y + h.h,
+            w: h.w,
+            options: vec![
+                ("2.4 GHz".into(), "2.4 GHz".into()),
+                ("5 GHz".into(), "5 GHz".into()),
+            ],
+            current: st.net_ui.hotspot_band.clone(),
+        });
+        return true;
+    }
     if let Some(live_act) = id.strip_prefix("live:") {
         if handle_live_action(st, live_act) {
+            if let Some(txt) = st.pending_copy_text.take() {
+                clip.set_text(conn, win, txt);
+            }
             return true;
         }
     }
@@ -3975,6 +4253,16 @@ fn handle_click(
         }
     }
     if let Some(key) = id.strip_prefix("slider:") {
+        st.search_focused = false;
+        st.search_all = false;
+        st.search_sel_anchor = None;
+        st.search_dragging = false;
+        st.focused_text_key = None;
+        st.focused_text_all = false;
+        st.focused_text_cursor = 0;
+        st.focused_text_sel_anchor = None;
+        st.focused_text_dragging = false;
+        st.focused_slider = Some(key.to_string());
         apply_slider_at(st, layout, key, mx);
         st.dragging_slider = Some(key.to_string());
         return true;
@@ -4175,6 +4463,14 @@ fn dropdown_key(st: &mut AppState, layout: &FrameLayout, key: dropdown::DdKey) -
 fn apply_dd_pick(st: &mut AppState, key: &str, val: &str) -> bool {
     st.open_dropdown = None;
     st.dd_ui = dropdown::DropdownUi::default();
+    if key == "net_hotspot_source" {
+        st.net_ui.hotspot_source = val.to_string();
+        return true;
+    }
+    if key == "net_hotspot_band" {
+        st.net_ui.hotspot_band = val.to_string();
+        return true;
+    }
     if key == "colour_mode" {
         match val {
             "light" => {
@@ -4194,6 +4490,14 @@ fn apply_dd_pick(st: &mut AppState, key: &str, val: &str) -> bool {
             }
             _ => {}
         }
+        return true;
+    }
+    if key == "net_hotspot_source" {
+        st.net_ui.hotspot_source = val.to_string();
+        return true;
+    }
+    if key == "net_hotspot_band" {
+        st.net_ui.hotspot_band = val.to_string();
         return true;
     }
     if key == "advdisp_output" {
@@ -4537,6 +4841,15 @@ fn handle_live_dd_pick(st: &mut AppState, key: &str, val: &str) -> bool {
                     Err(e) => st.status_banner = e,
                 }
             }
+            true
+        }
+        "live_gpudrv_open_branch" => {
+            st.gpu_drv_open_pkg = Some(val.to_string());
+            st.gpu_drv_confirm_legacy = None;
+            true
+        }
+        "live_gpudrv_prop_branch" => {
+            st.gpu_drv_prop_pkg = Some(val.to_string());
             true
         }
         _ => false,
@@ -4972,6 +5285,51 @@ fn handle_live_choice_open(st: &mut AppState, key: &str, h: &render::HitRect) ->
             }
             true
         }
+        "live_gpudrv_open_branch" => {
+            if let Some(ref gd) = snap.gpu_drivers {
+                let legacy_only = gd.legacy_nvidia_only();
+                let opts = gpu_drivers::branch_dropdown_options(
+                    loc,
+                    &gd.open_branches,
+                    gd.installed_branch.as_deref(),
+                    true,
+                    legacy_only,
+                );
+                let cur = gpu_drivers::resolve_selected_branch(
+                    &gd.open_branches,
+                    st.gpu_drv_open_pkg.as_deref(),
+                    gd.installed_branch.as_deref(),
+                )
+                .map(|b| b.package.clone())
+                .unwrap_or_default();
+                if !opts.is_empty() {
+                    st.open_dropdown = Some(mk_dd(opts, cur));
+                }
+            }
+            true
+        }
+        "live_gpudrv_prop_branch" => {
+            if let Some(ref gd) = snap.gpu_drivers {
+                let opts = gpu_drivers::branch_dropdown_options(
+                    loc,
+                    &gd.proprietary_branches,
+                    gd.installed_branch.as_deref(),
+                    false,
+                    gd.legacy_nvidia_only(),
+                );
+                let cur = gpu_drivers::resolve_selected_branch(
+                    &gd.proprietary_branches,
+                    st.gpu_drv_prop_pkg.as_deref(),
+                    gd.installed_branch.as_deref(),
+                )
+                .map(|b| b.package.clone())
+                .unwrap_or_default();
+                if !opts.is_empty() {
+                    st.open_dropdown = Some(mk_dd(opts, cur));
+                }
+            }
+            true
+        }
         _ => false,
     }
 }
@@ -5041,6 +5399,7 @@ fn arms_on_release(id: &str) -> bool {
             | "dd_empty"
     ) || id.starts_with("slider:")
         || id.starts_with("text:")
+        || id.starts_with("net_field:")
         || id.starts_with("choice:")
         || id.starts_with("dd_pick:")
     {
@@ -5224,6 +5583,159 @@ fn handle_gpu_tuning_action(st: &mut AppState, act: &str) {
                 Err(e) => (false, e),
             });
             g.gpu_tuning = Some(fresh);
+        }
+        wake_fd(wake_w);
+    });
+}
+
+/// Handle `live:gpudrv_*` actions for System → Graphics Drivers.
+fn handle_gpu_drivers_action(st: &mut AppState, act: &str) {
+    if act == "refresh" {
+        st.gpu_drv_confirm_legacy = None;
+        if let Ok(mut g) = st.async_data.lock() {
+            g.gpu_drv_result = None;
+        }
+        st.refresh_live_async("gpu_drivers");
+        return;
+    }
+    if act == "cancel_warn" {
+        st.gpu_drv_confirm_legacy = None;
+        return;
+    }
+    if let Some(pkg) = act.strip_prefix("warn:") {
+        st.gpu_drv_confirm_legacy = Some(pkg.to_string());
+        return;
+    }
+    if act == "reboot_later" {
+        if let Ok(mut g) = st.async_data.lock() {
+            g.gpu_drv_needs_reboot = false;
+        }
+        return;
+    }
+    if act == "reboot_now" {
+        if let Some(dry) = gpu_drivers::dry_run_reason() {
+            st.set_status(dry, BannerKind::Info);
+            return;
+        }
+        let argv = nfua_common_rs::session::leave_argv(nfua_common_rs::session::Leave::Reboot);
+        if let Some((prog, args)) = argv.split_first() {
+            let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+            let msg = backends::spawn_external(prog, &arg_refs);
+            if !msg.is_empty() {
+                st.set_status(msg, BannerKind::Info);
+            }
+        }
+        return;
+    }
+
+    if let Some(dry) = gpu_drivers::dry_run_reason() {
+        st.gpu_drv_confirm_legacy = None;
+        st.set_status(dry.clone(), BannerKind::Info);
+        if let Ok(mut g) = st.async_data.lock() {
+            g.gpu_drv_result = Some((false, dry));
+        }
+        return;
+    }
+
+    let (snapshot, busy) = match st.async_data.lock() {
+        Ok(g) => (g.gpu_drivers.clone(), g.gpu_drv_busy),
+        Err(_) => return,
+    };
+    if busy {
+        return;
+    }
+
+    if let Some(track) = act.strip_prefix("boot:").map(str::to_string) {
+        if let Ok(mut g) = st.async_data.lock() {
+            g.gpu_drv_busy = true;
+            g.gpu_drv_stage = Some(pkg_install::Stage::Authorizing);
+            g.gpu_drv_result = None;
+        }
+        let ad = Arc::clone(&st.async_data);
+        let wake_w = st.wake_w;
+        std::thread::spawn(move || {
+            let backend = gpu_drivers::SystemDriverBackend::default();
+            let res = gpu_drivers::set_boot_track_with(&backend, &track);
+            let fresh = gpu_drivers::load_state_with(&backend);
+            if let Ok(mut g) = ad.lock() {
+                g.gpu_drv_busy = false;
+                g.gpu_drv_stage = None;
+                match res {
+                    Ok(out) => {
+                        g.gpu_drv_result = Some((true, out.message));
+                        g.gpu_drv_needs_reboot = out.needs_reboot && track != "stock";
+                    }
+                    Err(e) => g.gpu_drv_result = Some((false, e)),
+                }
+                g.gpu_drivers = Some(fresh);
+            }
+            wake_fd(wake_w);
+        });
+        return;
+    }
+
+    let Some(state) = snapshot else {
+        return;
+    };
+    st.gpu_drv_confirm_legacy = None;
+
+    enum DriverJob {
+        Apt(String),
+        Mesa,
+        Undo,
+    }
+    let job = if let Some(pkg) = act.strip_prefix("apt:") {
+        DriverJob::Apt(pkg.to_string())
+    } else if act == "mesa" {
+        DriverJob::Mesa
+    } else if act == "undo" {
+        DriverJob::Undo
+    } else {
+        return;
+    };
+
+    if let Ok(mut g) = st.async_data.lock() {
+        g.gpu_drv_busy = true;
+        g.gpu_drv_stage = Some(pkg_install::Stage::Authorizing);
+        g.gpu_drv_result = None;
+    }
+    let ad = Arc::clone(&st.async_data);
+    let wake_w = st.wake_w;
+    std::thread::spawn(move || {
+        let backend = gpu_drivers::SystemDriverBackend::default();
+        let res = pkg_install::HelperPkg::system().and_then(|pkg| {
+            let mut on_stage = |stage| {
+                if let Ok(mut g) = ad.lock() {
+                    g.gpu_drv_stage = Some(stage);
+                }
+                wake_fd(wake_w);
+            };
+            match job {
+                DriverJob::Apt(ref target) => {
+                    gpu_drivers::switch_apt_branch_with(&backend, &pkg, &state, target, &mut on_stage)
+                }
+                DriverJob::Mesa => {
+                    gpu_drivers::switch_to_mesa_with(&backend, &pkg, &state, &mut on_stage)
+                }
+                DriverJob::Undo => {
+                    gpu_drivers::undo_last_apt_switch_with(&backend, &pkg, &state, &mut on_stage)
+                }
+            }
+        });
+        let fresh = gpu_drivers::load_state_with(&backend);
+        if let Ok(mut g) = ad.lock() {
+            g.gpu_drv_busy = false;
+            g.gpu_drv_stage = None;
+            match res {
+                Ok(out) => {
+                    g.gpu_drv_result = Some((true, out.message));
+                    if out.needs_reboot {
+                        g.gpu_drv_needs_reboot = true;
+                    }
+                }
+                Err(e) => g.gpu_drv_result = Some((false, e.summary())),
+            }
+            g.gpu_drivers = Some(fresh);
         }
         wake_fd(wake_w);
     });
@@ -5419,6 +5931,15 @@ fn apply_pin_fastest_sync_click(
 }
 
 fn handle_live_action(st: &mut AppState, act: &str) -> bool {
+    if let Some(val_s) = act.strip_prefix("corner_radius_") {
+        if let Ok(v) = val_s.parse::<i64>() {
+            st.search_focused = false;
+            st.focused_text_key = None;
+            st.focused_slider = Some("live_corner_radius".to_string());
+            apply_corner_radius_value(st, v);
+            return true;
+        }
+    }
     if act.starts_with("laptop_") {
         return handle_laptop_action(st, act);
     }
@@ -5427,6 +5948,10 @@ fn handle_live_action(st: &mut AppState, act: &str) -> bool {
     }
     if let Some(rest) = act.strip_prefix("gput_") {
         handle_gpu_tuning_action(st, rest);
+        return true;
+    }
+    if let Some(rest) = act.strip_prefix("gpudrv_") {
+        handle_gpu_drivers_action(st, rest);
         return true;
     }
     if let Some(rest) = act.strip_prefix("cpuclk_") {
@@ -6011,8 +6536,301 @@ fn handle_live_action(st: &mut AppState, act: &str) -> bool {
             start_orca_install(st);
             true
         }
+        other if other.starts_with("net_") => handle_net_live_action(st, other),
         _ => false,
     }
+}
+
+fn reload_network_full(st: &AppState) {
+    let ad = Arc::clone(&st.async_data);
+    let wake_w = st.wake_w;
+    std::thread::spawn(move || {
+        use crate::network_pages::NetworkBackend;
+        let full = network_pages::RealNetworkBackend.load_full();
+        if let Ok(mut guard) = ad.lock() {
+            guard.network_full = Some(full);
+        }
+        wake_fd(wake_w);
+    });
+}
+
+fn finish_net_action(st: &mut AppState, res: Result<String, String>, ok_msg: &str) -> bool {
+    match res {
+        Ok(msg) => {
+            st.status_banner = if msg.is_empty() { ok_msg.into() } else { msg };
+            reload_network_full(st);
+        }
+        Err(e) => st.status_banner = e,
+    }
+    true
+}
+
+fn handle_net_live_action(st: &mut AppState, act: &str) -> bool {
+    use crate::network_pages::{NetworkBackend, ProxyState, RealNetworkBackend};
+    let snap_full = st
+        .async_data
+        .lock()
+        .ok()
+        .and_then(|g| g.network_full.clone());
+
+    if let Some(iface) = act.strip_prefix("net_eth_up:") {
+        return finish_net_action(st, RealNetworkBackend.eth_connect(iface, true), "Ethernet connected.");
+    }
+    if let Some(iface) = act.strip_prefix("net_eth_down:") {
+        return finish_net_action(st, RealNetworkBackend.eth_connect(iface, false), "Ethernet disconnected.");
+    }
+    if let Some(iface) = act.strip_prefix("net_eth_copy:") {
+        if let Some(a) = snap_full
+            .as_ref()
+            .and_then(|f| f.ethernet.iter().find(|e| e.iface == iface))
+        {
+            let txt = format!(
+                "Interface: {}\nStatus: {} {}\nIPv4: {}\nIPv6: {}\nGateway: {}\nDNS: {}\nMAC: {}\nDriver: {}",
+                a.iface, a.state, a.speed, a.ipv4, a.ipv6, a.gateway, a.dns, a.mac, a.driver
+            );
+            st.pending_copy_text = Some(txt);
+            st.status_banner = format!("Copied {} properties to clipboard.", a.iface);
+        }
+        return true;
+    }
+    if let Some(iface) = act.strip_prefix("net_eth_edit:") {
+        if st.net_ui.eth_edit_iface.as_deref() == Some(iface) {
+            st.net_ui.eth_edit_iface = None;
+        } else if let Some(a) = snap_full
+            .as_ref()
+            .and_then(|f| f.ethernet.iter().find(|e| e.iface == iface))
+        {
+            st.net_ui.eth_edit_iface = Some(iface.to_string());
+            st.net_ui.eth_manual = a.ipv4_method == "manual";
+            st.net_ui.eth_ip = a.ipv4.clone();
+            st.net_ui.eth_gw = a.gateway.clone();
+            st.net_ui.eth_dns = a.dns.clone();
+        }
+        return true;
+    }
+    if let Some(uuid) = act.strip_prefix("net_eth_metered:") {
+        let cur = snap_full
+            .as_ref()
+            .and_then(|f| f.ethernet.iter().find(|e| e.conn_uuid == uuid))
+            .is_some_and(|e| e.metered);
+        return finish_net_action(
+            st,
+            RealNetworkBackend.eth_set_metered(uuid, !cur),
+            "Metered setting updated.",
+        );
+    }
+    if let Some(uuid) = act.strip_prefix("net_eth_profile:") {
+        let cur_priv = snap_full
+            .as_ref()
+            .and_then(|f| f.ethernet.iter().find(|e| e.conn_uuid == uuid))
+            .is_some_and(|e| e.profile == "private");
+        return finish_net_action(
+            st,
+            RealNetworkBackend.eth_set_profile(uuid, !cur_priv),
+            "Network profile updated.",
+        );
+    }
+    if act == "net_eth_mode_toggle" {
+        st.net_ui.eth_manual = !st.net_ui.eth_manual;
+        return true;
+    }
+    if act == "net_eth_ip_cancel" {
+        st.net_ui.eth_edit_iface = None;
+        return true;
+    }
+    if act == "net_eth_ip_save" {
+        let uuid = st
+            .net_ui
+            .eth_edit_iface
+            .as_deref()
+            .and_then(|iface| {
+                snap_full
+                    .as_ref()
+                    .and_then(|f| f.ethernet.iter().find(|e| e.iface == iface))
+                    .map(|e| e.conn_uuid.clone())
+            })
+            .unwrap_or_default();
+        let res = RealNetworkBackend.eth_apply_ip(
+            &uuid,
+            st.net_ui.eth_manual,
+            &st.net_ui.eth_ip,
+            &st.net_ui.eth_gw,
+            &st.net_ui.eth_dns,
+        );
+        if res.is_ok() {
+            st.net_ui.eth_edit_iface = None;
+        }
+        return finish_net_action(st, res, "IP assignment updated.");
+    }
+    if act == "net_wifi_toggle" {
+        let cur = snap_full.as_ref().is_some_and(|f| f.wifi.enabled);
+        return finish_net_action(st, RealNetworkBackend.wifi_set_enabled(!cur), "Wi-Fi radio updated.");
+    }
+    if act == "net_wifi_scan" {
+        return finish_net_action(st, RealNetworkBackend.wifi_scan(), "Wi-Fi scan completed.");
+    }
+    if act == "net_wifi_known_toggle" {
+        st.net_ui.wifi_show_known = !st.net_ui.wifi_show_known;
+        return true;
+    }
+    if let Some(ssid) = act.strip_prefix("net_wifi_conn:") {
+        let needs_pw = snap_full
+            .as_ref()
+            .and_then(|f| f.wifi.networks.iter().find(|n| n.ssid == ssid))
+            .is_some_and(|n| !n.saved && !n.security.is_empty() && n.security != "--");
+        if needs_pw {
+            st.net_ui.wifi_connect_ssid = Some(ssid.to_string());
+            st.net_ui.wifi_pass.clear();
+            return true;
+        }
+        return finish_net_action(st, RealNetworkBackend.wifi_connect(ssid, None), "Connected to Wi-Fi.");
+    }
+    if act == "net_wifi_pass_join" {
+        if let Some(ssid) = st.net_ui.wifi_connect_ssid.clone() {
+            let pw = st.net_ui.wifi_pass.clone();
+            let res = RealNetworkBackend.wifi_connect(&ssid, Some(&pw));
+            if res.is_ok() {
+                st.net_ui.wifi_connect_ssid = None;
+                st.net_ui.wifi_pass.clear();
+            }
+            return finish_net_action(st, res, "Connected to Wi-Fi.");
+        }
+        return true;
+    }
+    if act == "net_wifi_pass_cancel" {
+        st.net_ui.wifi_connect_ssid = None;
+        st.net_ui.wifi_pass.clear();
+        return true;
+    }
+    if let Some(iface) = act.strip_prefix("net_wifi_disc:") {
+        return finish_net_action(st, RealNetworkBackend.wifi_disconnect(iface), "Disconnected Wi-Fi.");
+    }
+    if let Some(ssid) = act.strip_prefix("net_wifi_forget:") {
+        return finish_net_action(st, RealNetworkBackend.wifi_forget(ssid), "Forgot Wi-Fi network.");
+    }
+    if act == "net_airplane_all" {
+        let cur = snap_full.as_ref().is_some_and(|f| f.airplane.airplane_on);
+        return finish_net_action(st, RealNetworkBackend.airplane_set_all(!cur), "Airplane mode updated.");
+    }
+    if let Some(kind) = act.strip_prefix("net_radio_") {
+        let cur = snap_full.as_ref().is_some_and(|f| match kind {
+            "wifi" => f.airplane.wifi_on,
+            "bluetooth" => f.airplane.bt_on,
+            "wwan" => f.airplane.wwan_on,
+            _ => false,
+        });
+        return finish_net_action(st, RealNetworkBackend.radio_set(kind, !cur), "Wireless radio updated.");
+    }
+    if act == "net_hotspot_toggle" {
+        let (cur, iface) = snap_full
+            .as_ref()
+            .map(|f| (f.hotspot.active, f.hotspot.wifi_iface.clone()))
+            .unwrap_or_default();
+        return finish_net_action(
+            st,
+            RealNetworkBackend.hotspot_set(
+                !cur,
+                &iface,
+                &st.net_ui.hotspot_ssid,
+                &st.net_ui.hotspot_pass,
+                &st.net_ui.hotspot_band,
+            ),
+            "Mobile hotspot updated.",
+        );
+    }
+    if act == "net_hotspot_apply" {
+        let iface = snap_full
+            .as_ref()
+            .map(|f| f.hotspot.wifi_iface.clone())
+            .unwrap_or_default();
+        return finish_net_action(
+            st,
+            RealNetworkBackend.hotspot_set(
+                true,
+                &iface,
+                &st.net_ui.hotspot_ssid,
+                &st.net_ui.hotspot_pass,
+                &st.net_ui.hotspot_band,
+            ),
+            "Mobile hotspot started.",
+        );
+    }
+    if act == "net_vpn_add_toggle" {
+        st.net_ui.vpn_add_open = !st.net_ui.vpn_add_open;
+        return true;
+    }
+    if act == "net_vpn_import" {
+        let res = RealNetworkBackend.vpn_import(&st.net_ui.vpn_import_path);
+        if res.is_ok() {
+            st.net_ui.vpn_add_open = false;
+            st.net_ui.vpn_import_path.clear();
+        }
+        return finish_net_action(st, res, "VPN profile imported.");
+    }
+    if let Some(uuid) = act.strip_prefix("net_vpn_up:") {
+        return finish_net_action(st, RealNetworkBackend.vpn_toggle(uuid, true), "VPN connected.");
+    }
+    if let Some(uuid) = act.strip_prefix("net_vpn_down:") {
+        return finish_net_action(st, RealNetworkBackend.vpn_toggle(uuid, false), "VPN disconnected.");
+    }
+    if let Some(uuid) = act.strip_prefix("net_vpn_rm:") {
+        return finish_net_action(st, RealNetworkBackend.vpn_remove(uuid), "VPN removed.");
+    }
+    if act == "net_proxy_auto_detect" {
+        st.net_ui.proxy_auto_detect = !st.net_ui.proxy_auto_detect;
+        if st.net_ui.proxy_auto_detect {
+            st.net_ui.proxy_use_script = false;
+            st.net_ui.proxy_manual = false;
+        }
+        let ps = ProxyState {
+            auto_detect: st.net_ui.proxy_auto_detect,
+            use_script: st.net_ui.proxy_use_script,
+            script_url: st.net_ui.proxy_script_url.clone(),
+            manual_enabled: st.net_ui.proxy_manual,
+            host: st.net_ui.proxy_host.clone(),
+            port: st.net_ui.proxy_port.clone(),
+            bypass: st.net_ui.proxy_bypass.clone(),
+        };
+        return finish_net_action(st, RealNetworkBackend.proxy_apply(&ps), "Proxy settings saved.");
+    }
+    if act == "net_proxy_use_script" {
+        st.net_ui.proxy_use_script = !st.net_ui.proxy_use_script;
+        if st.net_ui.proxy_use_script {
+            st.net_ui.proxy_auto_detect = false;
+            st.net_ui.proxy_manual = false;
+        }
+        return true;
+    }
+    if act == "net_proxy_manual" {
+        st.net_ui.proxy_manual = !st.net_ui.proxy_manual;
+        if st.net_ui.proxy_manual {
+            st.net_ui.proxy_auto_detect = false;
+            st.net_ui.proxy_use_script = false;
+        }
+        let ps = ProxyState {
+            auto_detect: st.net_ui.proxy_auto_detect,
+            use_script: st.net_ui.proxy_use_script,
+            script_url: st.net_ui.proxy_script_url.clone(),
+            manual_enabled: st.net_ui.proxy_manual,
+            host: st.net_ui.proxy_host.clone(),
+            port: st.net_ui.proxy_port.clone(),
+            bypass: st.net_ui.proxy_bypass.clone(),
+        };
+        return finish_net_action(st, RealNetworkBackend.proxy_apply(&ps), "Proxy settings saved.");
+    }
+    if act == "net_proxy_save" {
+        let ps = ProxyState {
+            auto_detect: st.net_ui.proxy_auto_detect,
+            use_script: st.net_ui.proxy_use_script,
+            script_url: st.net_ui.proxy_script_url.clone(),
+            manual_enabled: st.net_ui.proxy_manual,
+            host: st.net_ui.proxy_host.clone(),
+            port: st.net_ui.proxy_port.clone(),
+            bypass: st.net_ui.proxy_bypass.clone(),
+        };
+        return finish_net_action(st, RealNetworkBackend.proxy_apply(&ps), "Proxy settings saved.");
+    }
+    false
 }
 
 /// Install the Orca pack through the root helper `io.github.nfuaos.Install1` on a worker thread
@@ -6126,6 +6944,355 @@ fn apply_locale_live(st: &mut AppState, target: &str) {
         }
         Err(e) => st.status_banner = e,
     }
+}
+
+trait KeyClipboard {
+    fn read_text(&mut self) -> Option<String>;
+    fn set_text(&mut self, text: String);
+}
+
+struct X11KeyClip<'a> {
+    clip: &'a mut ClipboardManager,
+    conn: &'a RustConnection,
+    win: Window,
+}
+
+impl KeyClipboard for X11KeyClip<'_> {
+    fn read_text(&mut self) -> Option<String> {
+        self.clip
+            .read_text(self.conn, self.win, false, Duration::from_millis(150))
+    }
+
+    fn set_text(&mut self, text: String) {
+        self.clip.set_text(self.conn, self.win, text);
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum KeyAction {
+    None,
+    Repaint,
+    OpenAbout,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct KeyInput {
+    ks: u32,
+    raw_ks: u32,
+    typed: Option<char>,
+    ctrl: bool,
+    alt: bool,
+    shift: bool,
+}
+
+fn handle_key_press(
+    state: &mut AppState,
+    layout: &FrameLayout,
+    ev: KeyInput,
+    clip: &mut dyn KeyClipboard,
+) -> KeyAction {
+    let KeyInput {
+        ks,
+        raw_ks,
+        typed,
+        ctrl,
+        alt,
+        shift,
+    } = ev;
+    if state.display_pending.is_some() {
+        if ks == XK_ESCAPE {
+            state.finish_display(false);
+            return KeyAction::Repaint;
+        }
+        return KeyAction::None;
+    }
+    if ks == XK_F1 {
+        return KeyAction::OpenAbout;
+    }
+    if ks == XK_F5 {
+        state.refresh_live();
+        return KeyAction::Repaint;
+    }
+    if ctrl && (ks == b'f' as u32 || ks == b'F' as u32) {
+        state.open_dropdown = None;
+        state.dd_ui = dropdown::DropdownUi::default();
+        state.focused_slider = None;
+        state.dragging_slider = None;
+        state.search_focused = true;
+        state.search_dragging = false;
+        state.search_select_all();
+        state.focused_text_key = None;
+        state.focused_text_all = false;
+        state.focused_text_cursor = 0;
+        state.focused_text_sel_anchor = None;
+        state.focused_text_dragging = false;
+        return KeyAction::Repaint;
+    }
+    if alt && ks == XK_LEFT {
+        state.go_back();
+        return KeyAction::Repaint;
+    }
+    if state.open_dropdown.is_some() {
+        let key = if ks == XK_UP {
+            Some(dropdown::DdKey::Up)
+        } else if ks == XK_DOWN {
+            Some(dropdown::DdKey::Down)
+        } else if ks == XK_PAGE_UP {
+            Some(dropdown::DdKey::PageUp)
+        } else if ks == XK_PAGE_DOWN {
+            Some(dropdown::DdKey::PageDown)
+        } else if ks == XK_HOME {
+            Some(dropdown::DdKey::Home)
+        } else if ks == XK_END {
+            Some(dropdown::DdKey::End)
+        } else if ks == XK_RETURN || ks == XK_KP_ENTER {
+            Some(dropdown::DdKey::Enter)
+        } else if ks == XK_ESCAPE {
+            Some(dropdown::DdKey::Escape)
+        } else if ks == XK_DELETE
+            || (ctrl && (ks == XK_BACKSPACE || ks == b'a' as u32 || ks == b'A' as u32))
+        {
+            Some(dropdown::DdKey::Clear)
+        } else if ks == XK_BACKSPACE {
+            Some(dropdown::DdKey::Backspace)
+        } else if ctrl && (ks == b'v' as u32 || ks == b'V' as u32) {
+            clip.read_text().map(dropdown::DdKey::Text)
+        } else {
+            typed.map(dropdown::DdKey::Char)
+        };
+        if let Some(key) = key {
+            if dropdown_key(state, layout, key) {
+                return KeyAction::Repaint;
+            }
+        }
+        return KeyAction::None;
+    }
+    if ks == XK_ESCAPE {
+        return if handle_escape(state) {
+            KeyAction::Repaint
+        } else {
+            KeyAction::None
+        };
+    }
+    if state.search_focused {
+        if ctrl && (ks == b'a' as u32 || ks == b'A' as u32) {
+            state.search_select_all();
+            return KeyAction::Repaint;
+        }
+        if ctrl && (ks == b'c' as u32 || ks == b'C' as u32) {
+            if let Some(sel) = state.search_selected_text() {
+                clip.set_text(sel);
+            }
+            return KeyAction::None;
+        }
+        if ctrl && (ks == b'x' as u32 || ks == b'X' as u32) {
+            if let Some(sel) = state.search_selected_text() {
+                clip.set_text(sel);
+                state.search_delete_selection();
+                state.update_search();
+                return KeyAction::Repaint;
+            }
+            return KeyAction::None;
+        }
+        if ctrl && (ks == b'v' as u32 || ks == b'V' as u32) {
+            if let Some(pasted) = clip.read_text() {
+                let clean: String = pasted.chars().filter(|c| *c >= ' ').take(80).collect();
+                state.search_insert_str(&clean);
+                return KeyAction::Repaint;
+            }
+            return KeyAction::None;
+        }
+        if ks == XK_LEFT || (typed.is_none() && raw_ks == XK_KP_LEFT) {
+            if ctrl {
+                state.search_move_word(-1, shift);
+            } else {
+                state.search_move_left(shift);
+            }
+            return KeyAction::Repaint;
+        }
+        if ks == XK_RIGHT || (typed.is_none() && raw_ks == XK_KP_RIGHT) {
+            if ctrl {
+                state.search_move_word(1, shift);
+            } else {
+                state.search_move_right(shift);
+            }
+            return KeyAction::Repaint;
+        }
+        if ks == XK_HOME || (typed.is_none() && raw_ks == XK_KP_HOME) {
+            state.search_move_home(shift);
+            return KeyAction::Repaint;
+        }
+        if ks == XK_END || (typed.is_none() && raw_ks == XK_KP_END) {
+            state.search_move_end(shift);
+            return KeyAction::Repaint;
+        }
+        if ks == XK_BACKSPACE {
+            if ctrl {
+                state.search_backspace_word();
+            } else {
+                state.search_backspace();
+            }
+            return KeyAction::Repaint;
+        }
+        if ks == XK_DELETE || (typed.is_none() && raw_ks == XK_KP_DELETE) {
+            if ctrl {
+                state.search_delete_word();
+            } else {
+                state.search_delete_forward();
+            }
+            return KeyAction::Repaint;
+        }
+        if ks == XK_DOWN && !state.search_hits.is_empty() {
+            state.search_sel = (state.search_sel + 1).min(state.search_hits.len() - 1);
+            return KeyAction::Repaint;
+        }
+        if ks == XK_UP {
+            state.search_sel = state.search_sel.saturating_sub(1);
+            return KeyAction::Repaint;
+        }
+        if ks == XK_RETURN || ks == XK_KP_ENTER {
+            if let Some(sh) = state.search_hits.get(state.search_sel).cloned() {
+                open_search_hit(state, &sh);
+                return KeyAction::Repaint;
+            }
+            return KeyAction::None;
+        }
+        if let Some(ch) = typed {
+            state.search_insert_str(ch.encode_utf8(&mut [0; 4]));
+            return KeyAction::Repaint;
+        }
+        return KeyAction::None;
+    }
+    if state.focused_text_key.is_some() {
+        let is_lang_search = state.focused_text_key.as_deref() == Some("lang_search");
+        if ctrl && (ks == b'a' as u32 || ks == b'A' as u32) {
+            state.focused_text_select_all();
+            return KeyAction::Repaint;
+        }
+        if ctrl && (ks == b'c' as u32 || ks == b'C' as u32) {
+            if let Some(sel) = state.focused_text_selected_text() {
+                clip.set_text(sel);
+            }
+            return KeyAction::None;
+        }
+        if ctrl && (ks == b'x' as u32 || ks == b'X' as u32) {
+            if let Some(sel) = state.focused_text_selected_text() {
+                clip.set_text(sel);
+                state.focused_text_delete_selection();
+                state.sync_focused_text_side_effects();
+                return KeyAction::Repaint;
+            }
+            return KeyAction::None;
+        }
+        if ctrl && (ks == b'v' as u32 || ks == b'V' as u32) {
+            if let Some(pasted) = clip.read_text() {
+                let clean: String = pasted.chars().filter(|c| *c >= ' ').take(200).collect();
+                state.focused_text_insert_str(&clean);
+                return KeyAction::Repaint;
+            }
+            return KeyAction::None;
+        }
+        if ks == XK_LEFT || (typed.is_none() && raw_ks == XK_KP_LEFT) {
+            if ctrl {
+                state.focused_text_move_word(-1, shift);
+            } else {
+                state.focused_text_move_left(shift);
+            }
+            return KeyAction::Repaint;
+        }
+        if ks == XK_RIGHT || (typed.is_none() && raw_ks == XK_KP_RIGHT) {
+            if ctrl {
+                state.focused_text_move_word(1, shift);
+            } else {
+                state.focused_text_move_right(shift);
+            }
+            return KeyAction::Repaint;
+        }
+        if ks == XK_HOME || (typed.is_none() && raw_ks == XK_KP_HOME) {
+            state.focused_text_move_home(shift);
+            return KeyAction::Repaint;
+        }
+        if ks == XK_END || (typed.is_none() && raw_ks == XK_KP_END) {
+            state.focused_text_move_end(shift);
+            return KeyAction::Repaint;
+        }
+        if ks == XK_BACKSPACE {
+            if ctrl {
+                state.focused_text_backspace_word();
+            } else {
+                state.focused_text_backspace();
+            }
+            return KeyAction::Repaint;
+        }
+        if ks == XK_DELETE || (typed.is_none() && raw_ks == XK_KP_DELETE) {
+            if ctrl {
+                state.focused_text_delete_word();
+            } else {
+                state.focused_text_delete_forward();
+            }
+            return KeyAction::Repaint;
+        }
+        if ks == XK_RETURN || ks == XK_KP_ENTER {
+            if is_lang_search {
+                if let Some(first) = lang_picker::filter_locales(&state.lang_query).first() {
+                    state.lang_draft = Some(first.code.to_string());
+                }
+            } else {
+                commit_focused_text(state);
+            }
+            return KeyAction::Repaint;
+        }
+        if let Some(ch) = typed {
+            state.focused_text_insert_str(ch.encode_utf8(&mut [0; 4]));
+            return KeyAction::Repaint;
+        }
+        return KeyAction::None;
+    }
+    if let Some(skey) = state.focused_slider.clone() {
+        if ks == XK_LEFT || (typed.is_none() && raw_ks == XK_KP_LEFT) {
+            if step_slider(state, layout, &skey, -1) {
+                return KeyAction::Repaint;
+            }
+            return KeyAction::None;
+        }
+        if ks == XK_RIGHT || (typed.is_none() && raw_ks == XK_KP_RIGHT) {
+            if step_slider(state, layout, &skey, 1) {
+                return KeyAction::Repaint;
+            }
+            return KeyAction::None;
+        }
+        if ks == XK_HOME || (typed.is_none() && raw_ks == XK_KP_HOME) {
+            if step_slider(state, layout, &skey, -1000) {
+                return KeyAction::Repaint;
+            }
+            return KeyAction::None;
+        }
+        if ks == XK_END || (typed.is_none() && raw_ks == XK_KP_END) {
+            if step_slider(state, layout, &skey, 1000) {
+                return KeyAction::Repaint;
+            }
+            return KeyAction::None;
+        }
+        if ks == XK_BACKSPACE {
+            state.go_back();
+            return KeyAction::Repaint;
+        }
+        return KeyAction::None;
+    }
+    if ks == XK_BACKSPACE {
+        state.go_back();
+        return KeyAction::Repaint;
+    }
+    if state.mode == ViewMode::Home && !ctrl && !alt {
+        if let Some(ch) = typed {
+            state.focused_slider = None;
+            state.dragging_slider = None;
+            state.search_focused = true;
+            state.search_insert_str(ch.encode_utf8(&mut [0; 4]));
+            return KeyAction::Repaint;
+        }
+    }
+    KeyAction::None
 }
 
 fn run_gui(
@@ -6284,6 +7451,7 @@ fn run_gui(
                 ViewMode::Page("laptop") => g.laptop_state.is_some(),
                 ViewMode::Page("performance") => g.mitigations.is_some() && g.mem_zram.is_some() && g.cpu_clocks.is_some(),
                 ViewMode::Page("gpu-tuning") => g.gpu_tuning.is_some(),
+                ViewMode::Page("gpu-drivers") => g.gpu_drivers.is_some(),
                 ViewMode::Page("signin" | "yourinfo" | "otherusers") => g.accounts_state.is_some(),
                 ViewMode::Page("dateandtime" | "region" | "region-formats" | "language" | "keyboard-layouts") => {
                     g.timelang_state.is_some()
@@ -6292,6 +7460,14 @@ fn run_gui(
                     g.default_apps.is_some()
                 }
                 ViewMode::Page("network") => g.network_state.is_some(),
+                ViewMode::Page(
+                    "network-ethernet"
+                    | "network-wifi"
+                    | "network-airplanemode"
+                    | "network-mobilehotspot"
+                    | "network-vpn"
+                    | "network-proxy",
+                ) => g.network_full.is_some(),
                 ViewMode::Page("gaming-compat") => g.adv_display.is_some() && g.steam_shader.is_some(),
                 ViewMode::Page("gaming-gamemode" | "gaming-presets") => g.gaming_status.is_some(),
                 ViewMode::Page("gaming-latency") => g.framepace.is_some(),
@@ -6665,238 +7841,44 @@ fn run_gui(
                     let ks = pkeys.group0_keysym(e.detail);
                     let raw_ks = text_keys.lookup_with_level3(e.detail, u16::from(e.state), level3);
                     let typed = typed_text_char(&text_keys, level3, e.detail, u16::from(e.state), ctrl || alt);
-
-                    if state.display_pending.is_some() {
-                        if ks == XK_ESCAPE {
-                            state.finish_display(false);
-                            need_repaint = true;
-                        }
-                    } else if ks == XK_F1 {
-                        let light_now = state.apps_light;
-                        let mut repaint_cb = || {
-                            let _ = surface.present(&conn, win, gc, depth);
-                            let _ = conn.flush();
-                        };
-                        let about = l10n::about_info(&state.active_locale);
-                        let about_info = about.as_about_info();
-                        dialogs::show_about_dialog(
-                            &conn,
-                            screen_num,
-                            win,
-                            &mut text,
-                            scale,
-                            light_now,
-                            &about_info,
-                            &mut repaint_cb,
-                        );
-                        need_repaint = true;
-                    } else if ks == XK_F5 {
-                        state.refresh_live();
-                        need_repaint = true;
-                    } else if ctrl && (ks == b'f' as u32 || ks == b'F' as u32) {
-                        state.open_dropdown = None;
-                        state.dd_ui = dropdown::DropdownUi::default();
-                        state.search_focused = true;
-                        state.search_dragging = false;
-                        state.search_select_all();
-                        state.focused_text_key = None;
-                        state.focused_text_all = false;
-                        state.focused_text_cursor = 0;
-                        state.focused_text_sel_anchor = None;
-                        state.focused_text_dragging = false;
-                        need_repaint = true;
-                    } else if alt && ks == XK_LEFT {
-                        state.go_back();
-                        need_repaint = true;
-                    } else if state.open_dropdown.is_some() {
-                        // An open dropdown takes the keyboard: search, navigation, Enter, Esc.
-                        let key = if ks == XK_UP {
-                            Some(dropdown::DdKey::Up)
-                        } else if ks == XK_DOWN {
-                            Some(dropdown::DdKey::Down)
-                        } else if ks == XK_PAGE_UP {
-                            Some(dropdown::DdKey::PageUp)
-                        } else if ks == XK_PAGE_DOWN {
-                            Some(dropdown::DdKey::PageDown)
-                        } else if ks == XK_HOME {
-                            Some(dropdown::DdKey::Home)
-                        } else if ks == XK_END {
-                            Some(dropdown::DdKey::End)
-                        } else if ks == XK_RETURN || ks == XK_KP_ENTER {
-                            Some(dropdown::DdKey::Enter)
-                        } else if ks == XK_ESCAPE {
-                            Some(dropdown::DdKey::Escape)
-                        } else if ks == XK_DELETE
-                            || (ctrl && (ks == XK_BACKSPACE || ks == b'a' as u32 || ks == b'A' as u32))
-                        {
-                            Some(dropdown::DdKey::Clear)
-                        } else if ks == XK_BACKSPACE {
-                            Some(dropdown::DdKey::Backspace)
-                        } else if ctrl && (ks == b'v' as u32 || ks == b'V' as u32) {
-                            clip.read_text(&conn, win, false, Duration::from_millis(150))
-                                .map(dropdown::DdKey::Text)
-                        } else {
-                            typed.map(dropdown::DdKey::Char)
-                        };
-                        if let Some(key) = key {
-                            if dropdown_key(&mut state, &layout, key) {
-                                need_repaint = true;
-                            }
-                        }
-                    } else if ks == XK_ESCAPE {
-                        if handle_escape(&mut state) {
-                            need_repaint = true;
-                        }
-                    } else if state.search_focused {
-                        if ctrl && (ks == b'a' as u32 || ks == b'A' as u32) {
-                            state.search_select_all();
-                            need_repaint = true;
-                        } else if ctrl && (ks == b'c' as u32 || ks == b'C' as u32) {
-                            if let Some(sel) = state.search_selected_text() {
-                                clip.set_text(&conn, win, sel);
-                            }
-                        } else if ctrl && (ks == b'x' as u32 || ks == b'X' as u32) {
-                            if let Some(sel) = state.search_selected_text() {
-                                clip.set_text(&conn, win, sel);
-                                state.search_delete_selection();
-                                state.update_search();
-                                need_repaint = true;
-                            }
-                        } else if ctrl && (ks == b'v' as u32 || ks == b'V' as u32) {
-                            if let Some(pasted) =
-                                clip.read_text(&conn, win, false, Duration::from_millis(150))
-                            {
-                                let clean: String = pasted.chars().filter(|c| *c >= ' ').take(80).collect();
-                                state.search_insert_str(&clean);
-                                need_repaint = true;
-                            }
-                        } else if ks == XK_LEFT || (typed.is_none() && raw_ks == XK_KP_LEFT) {
-                            if ctrl {
-                                state.search_move_word(-1, shift);
-                            } else {
-                                state.search_move_left(shift);
-                            }
-                            need_repaint = true;
-                        } else if ks == XK_RIGHT || (typed.is_none() && raw_ks == XK_KP_RIGHT) {
-                            if ctrl {
-                                state.search_move_word(1, shift);
-                            } else {
-                                state.search_move_right(shift);
-                            }
-                            need_repaint = true;
-                        } else if ks == XK_HOME || (typed.is_none() && raw_ks == XK_KP_HOME) {
-                            state.search_move_home(shift);
-                            need_repaint = true;
-                        } else if ks == XK_END || (typed.is_none() && raw_ks == XK_KP_END) {
-                            state.search_move_end(shift);
-                            need_repaint = true;
-                        } else if ks == XK_BACKSPACE {
-                            if ctrl {
-                                state.search_backspace_word();
-                            } else {
-                                state.search_backspace();
-                            }
-                            need_repaint = true;
-                        } else if ks == XK_DELETE || (typed.is_none() && raw_ks == XK_KP_DELETE) {
-                            if ctrl {
-                                state.search_delete_word();
-                            } else {
-                                state.search_delete_forward();
-                            }
-                            need_repaint = true;
-                        } else if ks == XK_DOWN && !state.search_hits.is_empty() {
-                            state.search_sel = (state.search_sel + 1).min(state.search_hits.len() - 1);
-                            need_repaint = true;
-                        } else if ks == XK_UP {
-                            state.search_sel = state.search_sel.saturating_sub(1);
-                            need_repaint = true;
-                        } else if ks == XK_RETURN || ks == XK_KP_ENTER {
-                            if let Some(sh) = state.search_hits.get(state.search_sel).cloned() {
-                                open_search_hit(&mut state, &sh);
-                                need_repaint = true;
-                            }
-                        } else if let Some(ch) = typed {
-                            state.search_insert_str(ch.encode_utf8(&mut [0; 4]));
-                            need_repaint = true;
-                        }
-                    } else if state.focused_text_key.is_some() {
-                        let is_lang_search = state.focused_text_key.as_deref() == Some("lang_search");
-                        if ctrl && (ks == b'a' as u32 || ks == b'A' as u32) {
-                            state.focused_text_select_all();
-                            need_repaint = true;
-                        } else if ctrl && (ks == b'c' as u32 || ks == b'C' as u32) {
-                            if let Some(sel) = state.focused_text_selected_text() {
-                                clip.set_text(&conn, win, sel);
-                            }
-                        } else if ctrl && (ks == b'x' as u32 || ks == b'X' as u32) {
-                            if let Some(sel) = state.focused_text_selected_text() {
-                                clip.set_text(&conn, win, sel);
-                                state.focused_text_delete_selection();
-                                state.sync_focused_text_side_effects();
-                                need_repaint = true;
-                            }
-                        } else if ctrl && (ks == b'v' as u32 || ks == b'V' as u32) {
-                            if let Some(pasted) =
-                                clip.read_text(&conn, win, false, Duration::from_millis(150))
-                            {
-                                let clean: String = pasted.chars().filter(|c| *c >= ' ').take(200).collect();
-                                state.focused_text_insert_str(&clean);
-                                need_repaint = true;
-                            }
-                        } else if ks == XK_LEFT || (typed.is_none() && raw_ks == XK_KP_LEFT) {
-                            if ctrl {
-                                state.focused_text_move_word(-1, shift);
-                            } else {
-                                state.focused_text_move_left(shift);
-                            }
-                            need_repaint = true;
-                        } else if ks == XK_RIGHT || (typed.is_none() && raw_ks == XK_KP_RIGHT) {
-                            if ctrl {
-                                state.focused_text_move_word(1, shift);
-                            } else {
-                                state.focused_text_move_right(shift);
-                            }
-                            need_repaint = true;
-                        } else if ks == XK_HOME || (typed.is_none() && raw_ks == XK_KP_HOME) {
-                            state.focused_text_move_home(shift);
-                            need_repaint = true;
-                        } else if ks == XK_END || (typed.is_none() && raw_ks == XK_KP_END) {
-                            state.focused_text_move_end(shift);
-                            need_repaint = true;
-                        } else if ks == XK_BACKSPACE {
-                            if ctrl {
-                                state.focused_text_backspace_word();
-                            } else {
-                                state.focused_text_backspace();
-                            }
-                            need_repaint = true;
-                        } else if ks == XK_DELETE || (typed.is_none() && raw_ks == XK_KP_DELETE) {
-                            if ctrl {
-                                state.focused_text_delete_word();
-                            } else {
-                                state.focused_text_delete_forward();
-                            }
-                            need_repaint = true;
-                        } else if ks == XK_RETURN || ks == XK_KP_ENTER {
-                            if is_lang_search {
-                                if let Some(first) = lang_picker::filter_locales(&state.lang_query).first() {
-                                    state.lang_draft = Some(first.code.to_string());
-                                }
-                            } else {
-                                commit_focused_text(&mut state);
-                            }
-                            need_repaint = true;
-                        } else if let Some(ch) = typed {
-                            state.focused_text_insert_str(ch.encode_utf8(&mut [0; 4]));
-                            need_repaint = true;
-                        }
-                    } else if ks == XK_BACKSPACE {
-                        state.go_back();
-                        need_repaint = true;
-                    } else if state.mode == ViewMode::Home && !ctrl && !alt {
-                        if let Some(ch) = typed {
-                            state.search_focused = true;
-                            state.search_insert_str(ch.encode_utf8(&mut [0; 4]));
+                    let mut xclip = X11KeyClip {
+                        clip: &mut clip,
+                        conn: &conn,
+                        win,
+                    };
+                    match handle_key_press(
+                        &mut state,
+                        &layout,
+                        KeyInput {
+                            ks,
+                            raw_ks,
+                            typed,
+                            ctrl,
+                            alt,
+                            shift,
+                        },
+                        &mut xclip,
+                    ) {
+                        KeyAction::None => {}
+                        KeyAction::Repaint => need_repaint = true,
+                        KeyAction::OpenAbout => {
+                            let light_now = state.apps_light;
+                            let mut repaint_cb = || {
+                                let _ = surface.present(&conn, win, gc, depth);
+                                let _ = conn.flush();
+                            };
+                            let about = l10n::about_info(&state.active_locale);
+                            let about_info = about.as_about_info();
+                            dialogs::show_about_dialog(
+                                &conn,
+                                screen_num,
+                                win,
+                                &mut text,
+                                scale,
+                                light_now,
+                                &about_info,
+                                &mut repaint_cb,
+                            );
                             need_repaint = true;
                         }
                     }
@@ -7979,8 +8961,23 @@ mod audit_tests {
         let at = |id: &str| sys.iter().position(|p| *p == id).unwrap_or_else(|| panic!("{id} in {sys:?}"));
         assert_eq!(at("advanced-display"), at("display") + 1, "Advanced display right after Display");
         assert_eq!(at("gpu-tuning"), at("advanced-display") + 1, "GPU Tuning right after Advanced display");
-        assert_eq!(at("performance"), at("gpu-tuning") + 1, "CPU Tuning right after GPU Tuning");
+        assert_eq!(at("gpu-drivers"), at("gpu-tuning") + 1, "Graphics Drivers right after GPU Tuning");
+        assert_eq!(at("performance"), at("gpu-drivers") + 1, "CPU Tuning right after Graphics Drivers");
         assert!(catalog::find_page("power").is_some_and(|p| p.id == "powersleep"), "System → Power & sleep");
+
+        for (page, key) in [("display", "display.gpudrv"), ("gpu-tuning", "gput.gpudrv")] {
+            let items = catalog::build_page_items(page, &hw);
+            let it = items.iter().find(|i| i.key == key).unwrap_or_else(|| panic!("{page}: {key} missing"));
+            assert_eq!(it.label, catalog::GPU_DRIVERS_LINK_TITLE);
+            assert!(matches!(it.kind, catalog::ItemKind::Link { action: catalog::ItemAction::OpenPage("gpu-drivers") }), "{page}");
+        }
+        for alias in ["gpu-drivers", "drivers", "nvidia-driver", "mesa", "gpu-driver"] {
+            assert!(catalog::find_page(alias).is_some_and(|p| p.id == "gpu-drivers"), "{alias}");
+        }
+        let drv_page = catalog::find_page("gpu-drivers").unwrap();
+        assert_eq!((drv_page.cat_id, drv_page.title, drv_page.icon), ("system", "Graphics Drivers", "page-gpu"));
+        let gd_items = catalog::build_page_items("gpu-drivers", &hw);
+        assert!(gd_items.iter().any(|i| i.key == catalog::GPU_DRIVERS_ITEM && matches!(i.kind, catalog::ItemKind::Custom { kind: catalog::CustomKind::GpuDrivers })));
 
         let gt = catalog::build_page_items("gpu-tuning", &hw);
         assert!(gt.iter().any(|i| i.key == catalog::GPU_TUNING_ITEM && matches!(i.kind, catalog::ItemKind::Custom { kind: catalog::CustomKind::GpuTuning })));
@@ -8001,7 +8998,10 @@ mod audit_tests {
         for (i, a) in hits.iter().enumerate() {
             assert!(a.w > 0 && a.h > 0 && a.x >= 0 && a.x + a.w <= pw && a.y + a.h <= ph, "{tag}: {} off-screen", a.id);
             // The moved Power Limit row keeps its press behaviour; sliders drag on press.
-            if !a.id.starts_with("slider:") && !a.id.starts_with("live:gpu_pl_") {
+            if !a.id.starts_with("slider:")
+                && !a.id.starts_with("live:gpu_pl_")
+                && !a.id.starts_with("choice:")
+            {
                 assert!(arms_on_release(&a.id), "{tag}: {} must run on MouseUp", a.id);
             }
             for b in &hits[i + 1..] {
@@ -8141,6 +9141,182 @@ mod audit_tests {
         let view = test_view(ViewMode::Page("gpu-tuning"), items);
         let lay = render::render_frame(&mut surf, &mut text, &mut assets, &view, 1.0);
         assert!(!lay.hits.iter().any(|h| ours(&h.id)));
+    }
+
+    #[test]
+    fn test_gpu_drivers_page_layout_and_hits() {
+        let Some(mut text) = TextEngine::new(None) else {
+            return;
+        };
+        let hw = HardwareInfo::default();
+        let items: &'static [PageItem] =
+            Box::leak(catalog::build_page_items("gpu-drivers", &hw).into_boxed_slice());
+        let sample: &'static gpu_drivers::GpuDriversState =
+            Box::leak(Box::new(gpu_drivers::sample_state_rtx_with_tracks()));
+        let mut legacy_val = gpu_drivers::sample_state_rtx_with_tracks();
+        legacy_val.has_turing_plus_nvidia = false;
+        legacy_val.has_legacy_nvidia = true;
+        legacy_val.adapters[0].device_id = 0x1b06;
+        legacy_val.adapters[0].model = "GeForce GTX 1080 Ti".into();
+        legacy_val.adapters[0].nvidia_arch = Some(gpu_drivers::NvidiaArch::Pascal);
+        let legacy: &'static gpu_drivers::GpuDriversState = Box::leak(Box::new(legacy_val));
+
+        let mut assets = SettingsAssets::new();
+        for scale in [1.0f32, 1.25, 1.5, 1.75, 2.0] {
+            let (pw, ph) = ((1130.0 * scale).round() as i32, (2200.0 * scale).round() as i32);
+            for (light, style) in [(false, theme::UiStyle::Modern), (true, theme::UiStyle::Classic)] {
+                for loc in ["en", "uk"] {
+                    let mut surf = ShmSurface::new_offscreen(pw as u32, ph as u32);
+                    let mut view = test_view(ViewMode::Page("gpu-drivers"), items);
+                    view.shell_light = light;
+                    view.apps_light = light;
+                    view.ui_style = style;
+                    view.active_locale = loc;
+                    view.gpu_drivers = Some(sample);
+                    view.gpu_drv_needs_reboot = true;
+                    let lay = render::render_frame(&mut surf, &mut text, &mut assets, &view, scale);
+                    let ids = check_cockpit_hits(
+                        &lay,
+                        &|id| id.starts_with("live:gpudrv_") || id.starts_with("choice:live_gpudrv_"),
+                        pw,
+                        ph,
+                        "gpu-drivers",
+                    );
+                    assert_eq!(
+                        ids.iter().filter(|i| i.as_str() == "choice:live_gpudrv_open_branch").count(),
+                        1,
+                        "expected 1 collapsed Track B dropdown at {scale}x ({loc})"
+                    );
+                    assert_eq!(
+                        ids.iter().filter(|i| i.as_str() == "choice:live_gpudrv_prop_branch").count(),
+                        1,
+                        "expected 1 collapsed Track C dropdown at {scale}x ({loc})"
+                    );
+                    for want in [
+                        "live:gpudrv_reboot_now",
+                        "live:gpudrv_reboot_later",
+                        "live:gpudrv_undo",
+                        "live:gpudrv_boot:rust",
+                        "live:gpudrv_boot:595",
+                        "choice:live_gpudrv_open_branch",
+                        "choice:live_gpudrv_prop_branch",
+                        "live:gpudrv_apt:nvidia-driver-580",
+                        "live:gpudrv_mesa",
+                        "live:gpudrv_refresh",
+                    ] {
+                        assert!(ids.iter().any(|i| i == want), "missing {want} at {scale}x ({loc})");
+                    }
+                    // Collapsed Track C must NOT repeat 550 as a second card when 580 is selected.
+                    assert!(!ids.iter().any(|i| i == "live:gpudrv_apt:nvidia-driver-550"));
+                    // Selecting 595-open and 550 updates the action buttons to those targets.
+                    let mut view_sel = test_view(ViewMode::Page("gpu-drivers"), items);
+                    view_sel.shell_light = light;
+                    view_sel.apps_light = light;
+                    view_sel.ui_style = style;
+                    view_sel.active_locale = loc;
+                    view_sel.gpu_drivers = Some(sample);
+                    view_sel.gpu_drv_needs_reboot = true;
+                    view_sel.gpu_drv_open_pkg = Some("nvidia-driver-595-open");
+                    view_sel.gpu_drv_prop_pkg = Some("nvidia-driver-550");
+                    let lay_sel = render::render_frame(&mut surf, &mut text, &mut assets, &view_sel, scale);
+                    let sel_ids = check_cockpit_hits(
+                        &lay_sel,
+                        &|id| id.starts_with("live:gpudrv_") || id.starts_with("choice:live_gpudrv_"),
+                        pw,
+                        ph,
+                        "gpu-drivers-selected",
+                    );
+                    assert!(sel_ids.iter().any(|i| i == "live:gpudrv_apt:nvidia-driver-595-open"));
+                    assert!(sel_ids.iter().any(|i| i == "live:gpudrv_apt:nvidia-driver-550"));
+                    assert!(!sel_ids.iter().any(|i| i == "live:gpudrv_apt:nvidia-driver-580"));
+
+                    // Legacy GTX 1080 Ti shows override button for selected non-installed open-kernel branch & busy bar.
+                    let mut view_leg = view;
+                    view_leg.gpu_drivers = Some(legacy);
+                    view_leg.gpu_drv_open_pkg = Some("nvidia-driver-595-open");
+                    view_leg.gpu_drv_busy = true;
+                    view_leg.gpu_drv_stage = Some(pkg_install::Stage::Downloading(48.0));
+                    let lay_leg = render::render_frame(&mut surf, &mut text, &mut assets, &view_leg, scale);
+                    let leg_ids = check_cockpit_hits(&lay_leg, &|id| id.starts_with("live:gpudrv_"), pw, ph, "gpu-drivers-legacy");
+                    assert!(leg_ids.contains(&"live:gpudrv_reboot_now".to_string()));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_gpu_drivers_collapsed_branch_dropdown_selection_and_popup() {
+        let Some(mut text) = TextEngine::new(None) else {
+            return;
+        };
+        let hw = HardwareInfo::default();
+        let items = catalog::build_page_items("gpu-drivers", &hw);
+        let mut st = test_app_state(ViewMode::Page("gpu-drivers"), items);
+        if let Ok(mut g) = st.async_data.lock() {
+            g.gpu_drivers = Some(gpu_drivers::sample_state_rtx_with_tracks());
+        }
+        let mut assets = SettingsAssets::new();
+        let (pw, ph) = (1130 * 2, 680 * 2);
+        let mut surf = ShmSurface::new_offscreen(pw as u32, ph as u32);
+
+        // Scroll so Track C is comfortably visible within 680 logical height.
+        st.scroll_y = 950;
+        let lay = paint_state(&mut surf, &mut text, &mut assets, &mut st, 2.0);
+        let prop_hit = lay
+            .hits
+            .iter()
+            .find(|h| h.id == "choice:live_gpudrv_prop_branch")
+            .cloned()
+            .expect("Track C branch dropdown hit");
+        assert!(prop_hit.y >= 0 && prop_hit.y + prop_hit.h <= ph);
+        assert!(handle_live_choice_open(&mut st, "live_gpudrv_prop_branch", &prop_hit));
+        let dd = st.open_dropdown.as_ref().expect("open dropdown for Track C");
+        assert_eq!(dd.current, "nvidia-driver-580");
+        assert_eq!(dd.options.len(), 2);
+        assert!(dd.options[0].1.contains("Available"));
+
+        // Render with the open dropdown popup and verify clamping + hit rects.
+        let lay_dd = paint_state(&mut surf, &mut text, &mut assets, &mut st, 2.0);
+        let dd_geom = lay_dd.dropdown.as_ref().expect("dropdown geometry");
+        assert!(dd_geom.x >= 0 && dd_geom.y >= 0);
+        assert!(dd_geom.x + dd_geom.w <= pw && dd_geom.y + dd_geom.h <= ph);
+        assert!(lay_dd.hits.iter().any(|h| h.id == "dd_pick:live_gpudrv_prop_branch:nvidia-driver-550"));
+
+        // Escape closes dropdown without changing selection.
+        assert!(dropdown_key(&mut st, &lay_dd, dropdown::DdKey::Escape));
+        assert!(st.open_dropdown.is_none());
+        assert_eq!(st.gpu_drv_prop_pkg, None);
+
+        // Re-open, then click outside -> closes without changing selection.
+        assert!(handle_live_choice_open(&mut st, "live_gpudrv_prop_branch", &prop_hit));
+        assert!(st.open_dropdown.is_some());
+        assert_eq!(handle_open_dropdown_press(&mut st, &lay_dd, None, 5, 5), Some(true));
+        assert!(st.open_dropdown.is_none());
+
+        // Pick 550 via dd_pick -> closes dropdown & updates action target to 550.
+        assert!(apply_dd_pick(&mut st, "live_gpudrv_prop_branch", "nvidia-driver-550"));
+        assert!(st.open_dropdown.is_none());
+        assert_eq!(st.gpu_drv_prop_pkg.as_deref(), Some("nvidia-driver-550"));
+
+        let lay_after = paint_state(&mut surf, &mut text, &mut assets, &mut st, 2.0);
+        assert!(lay_after.hits.iter().any(|h| h.id == "live:gpudrv_apt:nvidia-driver-550"));
+        assert!(!lay_after.hits.iter().any(|h| h.id == "live:gpudrv_apt:nvidia-driver-580"));
+
+        // Open Track B dropdown and pick 595-open; verify legacy warning state clears too.
+        st.gpu_drv_confirm_legacy = Some("nvidia-driver-620-open".into());
+        let open_hit = lay_after
+            .hits
+            .iter()
+            .find(|h| h.id == "choice:live_gpudrv_open_branch")
+            .cloned()
+            .unwrap_or(prop_hit);
+        assert!(handle_live_choice_open(&mut st, "live_gpudrv_open_branch", &open_hit));
+        let dd_open = st.open_dropdown.as_ref().expect("open dropdown for Track B");
+        assert_eq!(dd_open.current, "nvidia-driver-620-open");
+        assert!(dd_open.options[0].1.contains("Active"));
+        assert!(apply_dd_pick(&mut st, "live_gpudrv_open_branch", "nvidia-driver-595-open"));
+        assert_eq!(st.gpu_drv_open_pkg.as_deref(), Some("nvidia-driver-595-open"));
+        assert_eq!(st.gpu_drv_confirm_legacy, None);
     }
 
     #[test]
@@ -9056,6 +10232,8 @@ mod audit_tests {
             apps_light: false,
             custom_colour_mode: false,
             ui_style: theme::UiStyle::Classic,
+            corner_radius_lpx: 10,
+            focused_slider: None,
             glass_cfg: GlassConfig::default(),
             modern_palette: ModernPaletteId::from_str_opt("obsidian").unwrap(),
             accent_hex: "#0078d7",
@@ -9119,6 +10297,14 @@ mod audit_tests {
             gpu_clk_busy: false,
             gpu_clk_result: None,
             gpu_tuning: None,
+            gpu_drivers: None,
+            gpu_drv_busy: false,
+            gpu_drv_stage: None,
+            gpu_drv_result: None,
+            gpu_drv_needs_reboot: false,
+            gpu_drv_confirm_legacy: None,
+            gpu_drv_open_pkg: None,
+            gpu_drv_prop_pkg: None,
             gpu_sel: None,
             cpu_clocks: None,
             cpu_draft: None,
@@ -9136,6 +10322,8 @@ mod audit_tests {
             timelang_state: None,
             default_apps: None,
             network_state: None,
+            network_full: None,
+            net_ui: Box::leak(Box::new(network_pages::NetworkUiState::default())),
             steam_shader: None,
             gaming_status: None,
             framepace: None,
@@ -9181,6 +10369,8 @@ mod audit_tests {
             apps_light: false,
             custom_colour_mode: false,
             ui_style: theme::UiStyle::Classic,
+            corner_radius_lpx: 10,
+            focused_slider: None,
             glass_cfg: GlassConfig::default(),
             modern_palette: ModernPaletteId::from_str_opt("obsidian").unwrap(),
             accent_hex: "#0078d7",
@@ -9244,6 +10434,14 @@ mod audit_tests {
             gpu_clk_busy: false,
             gpu_clk_result: None,
             gpu_tuning: None,
+            gpu_drivers: None,
+            gpu_drv_busy: false,
+            gpu_drv_stage: None,
+            gpu_drv_result: None,
+            gpu_drv_needs_reboot: false,
+            gpu_drv_confirm_legacy: None,
+            gpu_drv_open_pkg: None,
+            gpu_drv_prop_pkg: None,
             gpu_sel: None,
             cpu_clocks: None,
             cpu_draft: None,
@@ -9261,6 +10459,8 @@ mod audit_tests {
             timelang_state: None,
             default_apps: None,
             network_state: None,
+            network_full: None,
+            net_ui: Box::leak(Box::new(network_pages::NetworkUiState::default())),
             steam_shader: None,
             gaming_status: None,
             framepace: None,
@@ -10287,6 +11487,7 @@ mod audit_tests {
             apps_light: false,
             custom_colour_mode: false,
             ui_style: theme::UiStyle::Classic,
+            corner_radius_lpx: 10,
             glass_cfg: GlassConfig::default(),
             modern_palette: ModernPaletteId::from_str_opt("obsidian").unwrap(),
             accent_hex: "#0078d7".into(),
@@ -10316,6 +11517,7 @@ mod audit_tests {
             update_check_pending: false,
             open_dropdown: None,
             dragging_slider: None,
+            focused_slider: None,
             armed_hit: None,
             dragging_scrollbar: None,
             dragging_sidebar_scrollbar: None,
@@ -10354,6 +11556,9 @@ mod audit_tests {
             gpu_pl_draft: None,
             gpu_clk_draft: None,
             gpu_sel: None,
+            gpu_drv_confirm_legacy: None,
+            gpu_drv_open_pkg: None,
+            gpu_drv_prop_pkg: None,
             cpu_draft: None,
             mit_draft: None,
             page_items,
@@ -10362,6 +11567,8 @@ mod audit_tests {
             dd_ui: dropdown::DropdownUi::default(),
             font_preview: Default::default(),
             mixed_hz_pin_enabled: true,
+            net_ui: network_pages::NetworkUiState::default(),
+            pending_copy_text: None,
             lang_query: String::new(),
             lang_draft: None,
             lang_scroll: 0,
@@ -11818,5 +13025,409 @@ mod audit_tests {
         assert!(src.contains("WindowScale::attach(&conn, root, win, scale)"));
         assert!(src.contains("if let Some(ch) = win_scale.on_event(&conn, &ev)"));
         assert!(src.contains("state.on_scale_change(ch)"));
+    }
+
+    #[test]
+    fn all_six_network_subpages_render_real_controls_and_zero_stub_text() {
+        let mut text = TextEngine::new(None).unwrap();
+        let mut assets = SettingsAssets::new();
+        let hw = HardwareInfo::default();
+        let mut net_full = network_pages::NetworkFullState {
+            ethernet: vec![network_pages::EthernetAdapter {
+                iface: "enp5s0".into(),
+                conn_name: "Wired 1".into(),
+                conn_uuid: "uuid-eth-1".into(),
+                state: "Connected".into(),
+                connected: true,
+                speed: "2.5 Gbps".into(),
+                ipv4: "192.168.1.50/24".into(),
+                ipv6: String::new(),
+                gateway: "192.168.1.1".into(),
+                dns: "1.1.1.1".into(),
+                mac: "AA:BB:CC:DD:EE:FF".into(),
+                driver: "r8169".into(),
+                ipv4_method: "auto".into(),
+                metered: false,
+                profile: "public".into(),
+            }],
+            wifi: network_pages::WifiState {
+                has_adapter: true,
+                iface: "wlan0".into(),
+                enabled: true,
+                networks: vec![network_pages::WifiAp {
+                    ssid: "HomeNet".into(),
+                    signal: 92,
+                    security: "WPA2".into(),
+                    in_use: true,
+                    saved: true,
+                    band: "5 GHz".into(),
+                }],
+                saved_ssids: vec!["HomeNet".into()],
+            },
+            airplane: network_pages::AirplaneState {
+                airplane_on: false,
+                wifi_present: true,
+                wifi_on: true,
+                wifi_hard: false,
+                bt_present: true,
+                bt_on: true,
+                bt_hard: false,
+                wwan_present: false,
+                wwan_on: false,
+            },
+            hotspot: network_pages::HotspotState {
+                has_ap_adapter: true,
+                wifi_iface: "wlan0".into(),
+                active: false,
+                ssid: "NFUA-Hotspot".into(),
+                password: String::new(),
+                band: "2.4 GHz".into(),
+                source_iface: "enp5s0".into(),
+                available_sources: vec!["enp5s0".into()],
+            },
+            vpn: network_pages::VpnState {
+                connections: vec![network_pages::VpnConn {
+                    name: "wg0".into(),
+                    uuid: "uuid-wg-1".into(),
+                    vpn_type: "WireGuard".into(),
+                    active: false,
+                    metered: false,
+                }],
+            },
+            proxy: network_pages::ProxyState::default(),
+        };
+        let mut net_ui = network_pages::NetworkUiState::default();
+        net_ui.sync_from_loaded(&net_full);
+        net_ui.vpn_add_open = true;
+        net_ui.proxy_use_script = true;
+
+        let expected: &[(&str, &[&str])] = &[
+            (
+                "network-ethernet",
+                &[
+                    "live:net_eth_down:enp5s0",
+                    "live:net_eth_copy:enp5s0",
+                    "live:net_eth_edit:enp5s0",
+                    "live:net_eth_metered:uuid-eth-1",
+                    "live:net_eth_profile:uuid-eth-1",
+                ],
+            ),
+            (
+                "network-wifi",
+                &[
+                    "live:net_wifi_toggle",
+                    "live:net_wifi_scan",
+                    "live:net_wifi_known_toggle",
+                    "live:net_wifi_disc:wlan0",
+                ],
+            ),
+            (
+                "network-airplanemode",
+                &[
+                    "live:net_airplane_all",
+                    "live:net_radio_wifi",
+                    "live:net_radio_bluetooth",
+                ],
+            ),
+            (
+                "network-mobilehotspot",
+                &[
+                    "live:net_hotspot_toggle",
+                    "live:net_hotspot_source",
+                    "net_field:hotspot_ssid",
+                    "net_field:hotspot_pass",
+                    "live:net_hotspot_band",
+                    "live:net_hotspot_apply",
+                ],
+            ),
+            (
+                "network-vpn",
+                &[
+                    "live:net_vpn_add_toggle",
+                    "net_field:vpn_import",
+                    "live:net_vpn_import",
+                    "live:net_vpn_up:uuid-wg-1",
+                    "live:net_vpn_rm:uuid-wg-1",
+                ],
+            ),
+            (
+                "network-proxy",
+                &[
+                    "live:net_proxy_auto_detect",
+                    "live:net_proxy_use_script",
+                    "net_field:proxy_script",
+                    "live:net_proxy_manual",
+                    "net_field:proxy_host",
+                    "net_field:proxy_port",
+                    "net_field:proxy_bypass",
+                    "live:net_proxy_save",
+                ],
+            ),
+        ];
+
+        let mut surf = ShmSurface::new_offscreen(1120, 820);
+        for (page, req_hits) in expected {
+            let items: &'static [PageItem] =
+                Box::leak(catalog::build_page_items(page, &hw).into_boxed_slice());
+            for item in items {
+                assert!(
+                    !item.label.contains("These settings live in the Network Settings app"),
+                    "stub text remained on {page}"
+                );
+            }
+            let view = RenderView {
+                network_full: Some(&net_full),
+                net_ui: &net_ui,
+                ..test_view(ViewMode::Page(page), items)
+            };
+            let lay = render::render_frame(&mut surf, &mut text, &mut assets, &view, 1.0);
+            for h_id in *req_hits {
+                assert!(
+                    lay.hits.iter().any(|h| h.id == *h_id),
+                    "page {page} missing hit {h_id}"
+                );
+            }
+        }
+
+        // Also verify graceful no-Wi-Fi / no-AP-adapter desktop hardware rendering
+        net_full.wifi.has_adapter = false;
+        net_full.hotspot.has_ap_adapter = false;
+        for page in ["network-wifi", "network-mobilehotspot"] {
+            let items: &'static [PageItem] =
+                Box::leak(catalog::build_page_items(page, &hw).into_boxed_slice());
+            let view = RenderView {
+                network_full: Some(&net_full),
+                net_ui: &net_ui,
+                ..test_view(ViewMode::Page(page), items)
+            };
+            let lay = render::render_frame(&mut surf, &mut text, &mut assets, &view, 2.0);
+            assert!(!lay.hits.is_empty(), "empty hardware page {page} should render cleanly");
+        }
+    }
+
+    #[test]
+    fn test_corner_roundness_slider_hit_drag_keyboard_clamp_and_scrollbar() {
+        let _g = ENV_LOCK.lock().unwrap();
+        let _env = TempEnv::new("corner_slider");
+        let hw = HardwareInfo::default();
+        let Some(mut text) = TextEngine::new(None) else {
+            return;
+        };
+        let mut assets = SettingsAssets::new();
+
+        // Build Appearance ("colours") page state and verify slider track + interactive scrollbar.
+        let items = catalog::build_page_items("colours", &hw);
+        assert!(
+            items.iter().any(|i| i.key == "shell.corner_radius"),
+            "colours page must expose shell.corner_radius"
+        );
+        let mut st = test_app_state(ViewMode::Page("colours"), items);
+        st.ui_style = theme::UiStyle::Modern;
+        st.corner_radius_lpx = read_corner_radius_lpx(st.ui_style);
+        assert_eq!(st.corner_radius_lpx, 10, "default Modern radius is 10 lpx");
+
+        // Tall offscreen surface ensures the CornerRoundness card renders cleanly across 100%/200%.
+        for scale in [1.0f32, 2.0f32] {
+            let mut surf = ShmSurface::new_offscreen(
+                (1120.0 * scale).round() as u32,
+                (1600.0 * scale).round() as u32,
+            );
+            let lay = paint_state(&mut surf, &mut text, &mut assets, &mut st, scale);
+            assert!(
+                lay.hits.iter().any(|h| h.id == "slider:live_corner_radius"),
+                "scale={scale}: missing slider:live_corner_radius hit rect"
+            );
+            let tr = lay
+                .sliders
+                .iter()
+                .find(|s| s.key == "live_corner_radius")
+                .expect("slider track present")
+                .clone();
+            assert_eq!((tr.min, tr.max, tr.step), (0, 24, 1));
+            assert!(tr.w > 0);
+        }
+
+        // Standard viewport height confirms the interactive page scrollbar is preserved.
+        let mut small_surf = ShmSurface::new_offscreen(1120, 720);
+        let small_lay = paint_state(&mut small_surf, &mut text, &mut assets, &mut st, 1.0);
+        assert!(
+            small_lay.scrollbar.is_some(),
+            "colours page keeps an interactive scrollbar when content exceeds viewport"
+        );
+
+        // Render tall frame to test track-click, thumb-drag clamping, and keyboard Left/Right/Home/End.
+        let mut surf = ShmSurface::new_offscreen(1120, 1800);
+        let lay = paint_state(&mut surf, &mut text, &mut assets, &mut st, 1.0);
+        let tr = lay
+            .sliders
+            .iter()
+            .find(|s| s.key == "live_corner_radius")
+            .expect("slider track")
+            .clone();
+
+        // Click midpoint -> 12 px and focuses slider.
+        let mid_x = tr.x + tr.w / 2;
+        st.focused_slider = Some("live_corner_radius".to_string());
+        st.dragging_slider = Some("live_corner_radius".to_string());
+        apply_slider_at(&mut st, &lay, "live_corner_radius", mid_x);
+        assert_eq!(st.corner_radius_lpx, 12);
+        assert_eq!(st.focused_slider.as_deref(), Some("live_corner_radius"));
+        assert_eq!(st.dragging_slider.as_deref(), Some("live_corner_radius"));
+
+        // Drag past right edge -> clamps cleanly to 24 px.
+        apply_slider_at(&mut st, &lay, "live_corner_radius", tr.x + tr.w + 200);
+        assert_eq!(st.corner_radius_lpx, 24);
+        assert_eq!(read_corner_radius_lpx(theme::UiStyle::Modern), 24);
+
+        // Drag past left edge -> clamps cleanly to 0 px (razor-sharp 90°).
+        apply_slider_at(&mut st, &lay, "live_corner_radius", tr.x - 200);
+        assert_eq!(st.corner_radius_lpx, 0);
+        assert_eq!(read_corner_radius_lpx(theme::UiStyle::Modern), 0);
+
+        // Keyboard Left at 0 clamps to 0; Right steps 0 -> 1 -> 2; End -> 24; Home -> 0.
+        assert!(!step_slider(&mut st, &lay, "live_corner_radius", -1));
+        assert_eq!(st.corner_radius_lpx, 0);
+        assert!(step_slider(&mut st, &lay, "live_corner_radius", 1));
+        assert_eq!(st.corner_radius_lpx, 1);
+        assert!(step_slider(&mut st, &lay, "live_corner_radius", 1));
+        assert_eq!(st.corner_radius_lpx, 2);
+        assert!(step_slider(&mut st, &lay, "live_corner_radius", 1000));
+        assert_eq!(st.corner_radius_lpx, 24);
+        assert!(step_slider(&mut st, &lay, "live_corner_radius", -1000));
+        assert_eq!(st.corner_radius_lpx, 0);
+
+        // Quick preset chip click sets exact value and persists canonical corner_radius_lpx (cleaning legacy corner_radius).
+        assert!(handle_live_action(&mut st, "corner_radius_12"));
+        assert_eq!(st.corner_radius_lpx, 12);
+        let saved = config::read(&backends::frames_cfg_path());
+        assert_eq!(saved.get("corner_radius_lpx").and_then(Value::as_i64), Some(12));
+        assert_eq!(saved.get("corner_radius"), None);
+    }
+
+    struct NullClip;
+    impl KeyClipboard for NullClip {
+        fn read_text(&mut self) -> Option<String> {
+            None
+        }
+        fn set_text(&mut self, _text: String) {}
+    }
+
+    #[test]
+    fn ui01_ctrl_f_and_text_focus_clear_slider_and_never_swallow_typing_or_backspace() {
+        let _g = ENV_LOCK.lock().unwrap();
+        let _env = TempEnv::new("ui01_focus");
+        let hw = HardwareInfo::default();
+        let Some(mut text) = TextEngine::new(None) else {
+            return;
+        };
+        let mut assets = SettingsAssets::new();
+        let items = catalog::build_page_items("colours", &hw);
+        let mut st = test_app_state(ViewMode::Page("colours"), items);
+        st.history.push(ViewMode::Home);
+        let mut surf = ShmSurface::new_offscreen(1120, 1800);
+        let lay = paint_state(&mut surf, &mut text, &mut assets, &mut st, 1.0);
+        let mut clip = NullClip;
+
+        // 1. Focus CornerRoundness slider, then press Ctrl+F -> slider focus clears, search focuses.
+        st.focused_slider = Some("live_corner_radius".to_string());
+        let key_ev = |ks: u32, typed: Option<char>, ctrl: bool| KeyInput {
+            ks,
+            raw_ks: ks,
+            typed,
+            ctrl,
+            alt: false,
+            shift: false,
+        };
+        assert_eq!(
+            handle_key_press(&mut st, &lay, key_ev(b'f' as u32, None, true), &mut clip),
+            KeyAction::Repaint
+        );
+        assert!(st.search_focused);
+        assert_eq!(st.focused_slider, None);
+
+        // 2. Typing into search works (not swallowed), and Backspace edits search (never navigates back!).
+        for ch in ['c', 'o'] {
+            assert_eq!(
+                handle_key_press(&mut st, &lay, key_ev(ch as u32, Some(ch), false), &mut clip),
+                KeyAction::Repaint
+            );
+        }
+        assert_eq!(st.search_text, "co");
+        assert_eq!(
+            handle_key_press(&mut st, &lay, key_ev(XK_BACKSPACE, None, false), &mut clip),
+            KeyAction::Repaint
+        );
+        assert_eq!(st.search_text, "c");
+        assert_eq!(st.mode, ViewMode::Page("colours"), "Backspace in search must not call go_back()");
+
+        // 3. Focusing another text input clears slider focus and handles typing + Backspace cleanly.
+        st.search_focused = false;
+        st.focused_slider = Some("live_corner_radius".to_string());
+        st.focused_text_key = Some("lang_search".to_string());
+        st.handle_focused_text_press(&lay, "lang_search", 0, 0, false, Instant::now(), &mut text, 1.0);
+        assert_eq!(st.focused_slider, None);
+        assert_eq!(
+            handle_key_press(&mut st, &lay, key_ev(b'u' as u32, Some('u'), false), &mut clip),
+            KeyAction::Repaint
+        );
+        assert_eq!(
+            handle_key_press(&mut st, &lay, key_ev(b'k' as u32, Some('k'), false), &mut clip),
+            KeyAction::Repaint
+        );
+        assert_eq!(st.focused_text_buf, "uk");
+        assert_eq!(
+            handle_key_press(&mut st, &lay, key_ev(XK_BACKSPACE, None, false), &mut clip),
+            KeyAction::Repaint
+        );
+        assert_eq!(st.focused_text_buf, "u");
+        assert_eq!(st.mode, ViewMode::Page("colours"));
+    }
+
+    #[test]
+    fn ui02_corner_radius_lpx_roundtrip_cleans_legacy_and_surfaces_write_errors() {
+        let _g = ENV_LOCK.lock().unwrap();
+        let env = TempEnv::new("ui02_roundtrip");
+        let cfg_path = backends::frames_cfg_path();
+
+        // 1. Seed conflicting legacy corner_radius and canonical corner_radius_lpx:
+        //    read_corner_radius_lpx MUST match nfua-wm precedence (corner_radius_lpx wins).
+        let mut init_map = serde_json::Map::new();
+        init_map.insert("corner_radius".into(), json!(4));
+        init_map.insert("corner_radius_lpx".into(), json!(18));
+        config::atomic_write_json(&cfg_path, &init_map).unwrap();
+        assert_eq!(read_corner_radius_lpx(theme::UiStyle::Modern), 18);
+
+        let hw = HardwareInfo::default();
+        let items = catalog::build_page_items("colours", &hw);
+        let mut st = test_app_state(ViewMode::Page("colours"), items);
+        st.ui_style = theme::UiStyle::Modern;
+        st.corner_radius_lpx = read_corner_radius_lpx(st.ui_style);
+        assert_eq!(st.corner_radius_lpx, 18);
+
+        // 2. Setting razor-sharp 0 writes canonical corner_radius_lpx=0 and removes stale corner_radius.
+        apply_corner_radius_value(&mut st, 0);
+        assert_eq!(st.corner_radius_lpx, 0);
+        let saved = config::read(&cfg_path);
+        assert_eq!(saved.get("corner_radius_lpx").and_then(Value::as_i64), Some(0));
+        assert_eq!(saved.get("corner_radius"), None);
+        assert_eq!(read_corner_radius_lpx(theme::UiStyle::Modern), 0);
+
+        // 3. SettingBinding::frames("corner_radius", ...) also writes canonical corner_radius_lpx & cleans alias.
+        let binding = backends::SettingBinding::frames("corner_radius", json!(0));
+        binding.write(json!("8")).unwrap();
+        assert_eq!(binding.read(), json!(8));
+        let saved2 = config::read(&cfg_path);
+        assert_eq!(saved2.get("corner_radius_lpx").and_then(Value::as_i64), Some(8));
+        assert_eq!(saved2.get("corner_radius"), None);
+
+        // 4. Write failure (e.g. symlinked .lock file refused by O_NOFOLLOW) MUST surface BannerKind::Error.
+        let lock_path = std::path::PathBuf::from(format!("{}.lock", cfg_path.display()));
+        let _ = std::fs::remove_file(&lock_path);
+        std::os::unix::fs::symlink(env.root.join("nonexistent-lock-target"), &lock_path).unwrap();
+        st.corner_radius_lpx = 8;
+        apply_corner_radius_value(&mut st, 16);
+        assert_eq!(st.corner_radius_lpx, 8, "failed write must not fake new radius");
+        assert!(!st.status_banner.is_empty(), "write error must be surfaced to status_banner");
+        assert_eq!(st.effective_banner_kind(), BannerKind::Error);
     }
 }

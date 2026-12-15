@@ -15,9 +15,9 @@ use crate::assets::{draw_radio_circle, draw_toggle_switch, fill_round_rect, stro
 use crate::backends;
 use crate::catalog::CustomKind;
 use crate::render::{
-    blend_rgb, draw_flat_btn, draw_live_toggle_block, draw_styled_btn, draw_styled_card,
-    draw_styled_combo, draw_wrapped_dim, sc, wrap_lines, AdvTheme, HitRect, Palette, RenderView,
-    SliderTrack,
+    blend_rgb, darken_rgb, draw_flat_btn, draw_live_toggle_block, draw_styled_btn,
+    draw_styled_card, draw_styled_combo, draw_wrapped_dim, sc, wrap_lines, AdvTheme, HitRect,
+    Palette, RenderView, SliderTrack,
 };
 use crate::sys_backends;
 
@@ -442,7 +442,7 @@ fn draw_section_heading(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn draw_kv_card(
+pub(crate) fn draw_kv_card(
     surf: &mut ShmSurface,
     text: &mut TextEngine,
     at: &AdvTheme,
@@ -523,7 +523,7 @@ fn draw_kv_card(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn draw_loading_card(
+pub(crate) fn draw_loading_card(
     surf: &mut ShmSurface,
     text: &mut TextEngine,
     at: &AdvTheme,
@@ -1241,6 +1241,970 @@ fn draw_gpu_tuning(
     }
 }
 
+struct BranchCardSpec<'a> {
+    title: &'a str,
+    subtitle: &'a str,
+    badge: (&'a str, bool),
+    choice_id: &'a str,
+    combo_label: &'a str,
+    btn_id: &'a str,
+    btn_label: &'a str,
+    btn_primary: bool,
+    btn_enabled: bool,
+}
+
+struct DrvCtx<'a, 'b> {
+    surf: &'a mut ShmSurface,
+    text: &'a mut TextEngine,
+    hits: &'a mut Vec<HitRect>,
+    at: &'a AdvTheme,
+    view: &'a RenderView<'b>,
+    ph: i32,
+    scale: f32,
+}
+
+impl DrvCtx<'_, '_> {
+    #[inline]
+    fn s(&self, v: i32) -> i32 {
+        sc(v, self.scale)
+    }
+
+    #[inline]
+    fn vis(&self, y: i32, h: i32) -> bool {
+        y + h > 0 && y < self.ph
+    }
+
+    fn optical_pill_btn(
+        &mut self,
+        id: &str,
+        label: &str,
+        (x, y, bh): (i32, i32, i32),
+        primary: bool,
+        enabled: bool,
+    ) -> i32 {
+        let pad_x = self.s(28);
+        let tw = self.text.measure_width(label, 13.5, self.scale, FontRole::UiRegular);
+        let bw = (tw + pad_x).max(self.s(96));
+        if self.vis(y, bh) {
+            let hov = enabled && self.view.hover_id == Some(id);
+            let pressed = hov && self.at.armed_id.as_deref() == Some(id);
+            let bg = if !enabled {
+                blend_rgb(self.at.btn_bg, self.at.card_bg, 0.5)
+            } else if primary {
+                if pressed {
+                    darken_rgb(self.at.accent, 0.80)
+                } else if hov {
+                    blend_rgb((255, 255, 255), self.at.accent, 0.12)
+                } else {
+                    self.at.accent
+                }
+            } else if pressed {
+                darken_rgb(self.at.btn_hover, if self.at.light { 0.86 } else { 0.78 })
+            } else if hov {
+                self.at.btn_hover
+            } else {
+                self.at.btn_bg
+            };
+            let border = if !enabled {
+                self.at.divider
+            } else if primary || hov {
+                self.at.accent
+            } else {
+                self.at.border
+            };
+            let ink = if !enabled {
+                theme::ensure_visible_on_bg(self.at.dim, bg, 2.5)
+            } else if primary {
+                self.at.accent_ink
+            } else {
+                theme::ensure_visible_on_bg(self.at.text, bg, 4.5)
+            };
+            if self.at.modern {
+                fill_round_rect(self.surf, x, y, bw, bh, self.at.r_input, bg, 255);
+                stroke_round_rect(self.surf, x, y, bw, bh, self.at.r_input, 1.0, border);
+            } else {
+                self.surf.fill_rect(x, y, bw, bh, bg);
+                self.surf.stroke_rect(x, y, bw, bh, self.s(1).max(1), border);
+            }
+            let by = self
+                .text
+                .optical_baseline_y(y, bh, 13.5, self.scale, FontRole::UiRegular);
+            self.surf.draw_text(
+                self.text,
+                x + (bw - tw) / 2,
+                by,
+                x + bw - self.s(4),
+                label,
+                13.5,
+                self.scale,
+                FontRole::UiRegular,
+                ink,
+            );
+            if enabled {
+                self.hits.push(HitRect {
+                    id: id.into(),
+                    x,
+                    y,
+                    w: bw,
+                    h: bh,
+                    cursor: CursorKind::Pointer,
+                });
+            }
+        }
+        bw
+    }
+
+    fn track_card(
+        &mut self,
+        (x, y, w): (i32, i32, i32),
+        title: &str,
+        badge: Option<(&str, bool)>,
+        desc: &str,
+        btn: Option<(&str, &str, bool, bool)>,
+    ) -> i32 {
+        let pad = self.s(16);
+        let bh = self.s(32);
+        let btn_w = btn
+            .map(|(_, lbl, _, _)| {
+                (self.text.measure_width(lbl, 13.5, self.scale, FontRole::UiRegular) + self.s(28))
+                    .max(self.s(96))
+                    .min(w - pad * 2)
+            })
+            .unwrap_or(0);
+        let side_btn = btn.is_some() && w >= self.s(460) && btn_w <= w / 2 - self.s(24);
+        let text_w = if side_btn {
+            (w - pad * 2 - btn_w - self.s(16)).max(self.s(160))
+        } else {
+            (w - pad * 2).max(self.s(160))
+        };
+
+        let (ta, _, tlh) = self.text.line_metrics(14.5, self.scale, FontRole::UiBold);
+        let (da, _, dlh) = self.text.line_metrics(13.0, self.scale, FontRole::UiRegular);
+        let desc_lines = wrap_lines(self.text, desc, text_w, 13.0, self.scale, FontRole::UiRegular, 3);
+        let desc_h = if desc_lines.is_empty() {
+            0
+        } else {
+            self.s(5) + (desc_lines.len() as i32) * (dlh + self.s(2)) - self.s(2)
+        };
+        let text_h = tlh + desc_h;
+        let card_h = if side_btn {
+            (text_h + self.s(24)).max(bh + self.s(24))
+        } else if btn.is_some() {
+            text_h + self.s(10) + bh + self.s(24)
+        } else {
+            text_h + self.s(24)
+        };
+
+        if self.vis(y, card_h) {
+            draw_styled_card(
+                self.surf,
+                self.at,
+                x,
+                y,
+                w,
+                card_h,
+                self.at.card_bg,
+                self.at.border,
+            );
+            let ink = theme::ensure_visible_on_bg(self.at.text, self.at.card_bg, 4.5);
+            let dim = theme::ensure_visible_on_bg(self.at.dim, self.at.card_bg, 3.5);
+            let ty = y + self.s(12);
+
+            let mut title_max = text_w;
+            let badge_dims = badge.map(|(blbl, accent)| {
+                let btw = self.text.measure_width(blbl, 11.5, self.scale, FontRole::UiBold);
+                let bw = btw + self.s(18);
+                let bhh = self.s(20);
+                (blbl, accent, bw, bhh)
+            });
+            if let Some((_, _, bw, _)) = badge_dims {
+                title_max = (text_w - bw - self.s(10)).max(self.s(80));
+            }
+            let title_el = self
+                .text
+                .elide_right(title, title_max, 14.5, self.scale, FontRole::UiBold);
+            let title_w = self
+                .text
+                .measure_width(&title_el, 14.5, self.scale, FontRole::UiBold);
+            self.surf.draw_text(
+                self.text,
+                x + pad,
+                ty + ta,
+                x + pad + title_max,
+                &title_el,
+                14.5,
+                self.scale,
+                FontRole::UiBold,
+                ink,
+            );
+
+            if let Some((blbl, accent, bw, bhh)) = badge_dims {
+                let bx = x + pad + title_w + self.s(8);
+                let by = ty + (tlh - bhh) / 2;
+                let b_bg = if accent { self.at.accent } else { self.at.card_alt };
+                let b_edge = if accent { self.at.accent } else { self.at.border };
+                if self.at.modern {
+                    fill_round_rect(self.surf, bx, by, bw, bhh, self.s(4) as f32, b_bg, 255);
+                    if !accent {
+                        stroke_round_rect(self.surf, bx, by, bw, bhh, self.s(4) as f32, 1.0, b_edge);
+                    }
+                } else {
+                    self.surf.fill_rect(bx, by, bw, bhh, b_bg);
+                    if !accent {
+                        self.surf.stroke_rect(bx, by, bw, bhh, 1, b_edge);
+                    }
+                }
+                let b_ink = if accent {
+                    self.at.accent_ink
+                } else {
+                    theme::ensure_visible_on_bg(self.at.text, b_bg, 4.5)
+                };
+                let btw = self.text.measure_width(blbl, 11.5, self.scale, FontRole::UiBold);
+                let ob = self
+                    .text
+                    .optical_baseline_y(by, bhh, 11.5, self.scale, FontRole::UiBold);
+                self.surf.draw_text(
+                    self.text,
+                    bx + (bw - btw) / 2,
+                    ob,
+                    bx + bw - self.s(4),
+                    blbl,
+                    11.5,
+                    self.scale,
+                    FontRole::UiBold,
+                    b_ink,
+                );
+            }
+
+            let mut dy = ty + tlh + self.s(5);
+            for ln in &desc_lines {
+                self.surf.draw_text(
+                    self.text,
+                    x + pad,
+                    dy + da,
+                    x + pad + text_w,
+                    ln,
+                    13.0,
+                    self.scale,
+                    FontRole::UiRegular,
+                    dim,
+                );
+                dy += dlh + self.s(2);
+            }
+
+            if let Some((bid, blbl, primary, enabled)) = btn {
+                let (bx, by) = if side_btn {
+                    (x + w - pad - btn_w, y + (card_h - bh) / 2)
+                } else {
+                    (x + pad, y + card_h - self.s(12) - bh)
+                };
+                self.optical_pill_btn(bid, blbl, (bx, by, bh), primary, enabled);
+            }
+        }
+        y + card_h + self.s(10)
+    }
+
+    fn measure_combo_w(
+        &mut self,
+        option_labels: &[(String, String)],
+        cur_label: &str,
+        inner_w: i32,
+    ) -> i32 {
+        let mut max_lbl_w = self
+            .text
+            .measure_width(cur_label, 13.5, self.scale, FontRole::UiRegular);
+        for (_, opt_lbl) in option_labels {
+            let ow = self
+                .text
+                .measure_width(opt_lbl, 14.0, self.scale, FontRole::UiRegular);
+            if ow > max_lbl_w {
+                max_lbl_w = ow;
+            }
+        }
+        (max_lbl_w + self.s(40))
+            .clamp(self.s(220), self.s(380))
+            .min(inner_w)
+    }
+
+    fn track_branch_card(
+        &mut self,
+        (x, y, w): (i32, i32, i32),
+        spec: BranchCardSpec<'_>,
+        option_labels: &[(String, String)],
+    ) -> i32 {
+        let pad = self.s(16);
+        let pad_v = self.s(14);
+        let inner_w = (w - pad * 2).max(self.s(160));
+        let bh = self.s(32);
+
+        let (badge_lbl, badge_accent) = spec.badge;
+        let btw = self
+            .text
+            .measure_width(badge_lbl, 11.5, self.scale, FontRole::UiBold);
+        let badge_w = btw + self.s(18);
+        let badge_h = self.s(20);
+
+        let (ta, _, tlh) = self.text.line_metrics(14.5, self.scale, FontRole::UiBold);
+        let (da, _, dlh) = self.text.line_metrics(13.0, self.scale, FontRole::UiRegular);
+        let title_max = (inner_w - badge_w - self.s(12)).max(self.s(80));
+        let desc_lines =
+            wrap_lines(self.text, spec.subtitle, inner_w, 13.0, self.scale, FontRole::UiRegular, 2);
+        let desc_h = if desc_lines.is_empty() {
+            0
+        } else {
+            self.s(5) + (desc_lines.len() as i32) * (dlh + self.s(2)) - self.s(2)
+        };
+
+        let btn_w = (self
+            .text
+            .measure_width(spec.btn_label, 13.5, self.scale, FontRole::UiRegular)
+            + self.s(28))
+        .max(self.s(96))
+        .min(inner_w);
+        let gap = self.s(10);
+        let want_combo_w = self.measure_combo_w(option_labels, spec.combo_label, inner_w);
+        let (inline_row, combo_w) = if want_combo_w + gap + btn_w <= inner_w {
+            (true, want_combo_w)
+        } else if inner_w - gap - btn_w >= self.s(180) {
+            (true, inner_w - gap - btn_w)
+        } else {
+            (false, want_combo_w.min(inner_w))
+        };
+        let controls_h = if inline_row { bh } else { bh * 2 + self.s(8) };
+        let card_h = pad_v + tlh + desc_h + self.s(12) + controls_h + pad_v;
+
+        if self.vis(y, card_h) {
+            draw_styled_card(
+                self.surf,
+                self.at,
+                x,
+                y,
+                w,
+                card_h,
+                self.at.card_bg,
+                self.at.border,
+            );
+            let ink = theme::ensure_visible_on_bg(self.at.text, self.at.card_bg, 4.5);
+            let dim = theme::ensure_visible_on_bg(self.at.dim, self.at.card_bg, 3.5);
+            let ty = y + pad_v;
+
+            let title_el =
+                self.text
+                    .elide_right(spec.title, title_max, 14.5, self.scale, FontRole::UiBold);
+            self.surf.draw_text(
+                self.text,
+                x + pad,
+                ty + ta,
+                x + pad + title_max,
+                &title_el,
+                14.5,
+                self.scale,
+                FontRole::UiBold,
+                ink,
+            );
+
+            let bx = x + w - pad - badge_w;
+            let by = ty + (tlh - badge_h) / 2;
+            let b_bg = if badge_accent {
+                self.at.accent
+            } else {
+                self.at.card_alt
+            };
+            let b_edge = if badge_accent {
+                self.at.accent
+            } else {
+                self.at.border
+            };
+            if self.at.modern {
+                fill_round_rect(self.surf, bx, by, badge_w, badge_h, self.s(4) as f32, b_bg, 255);
+                if !badge_accent {
+                    stroke_round_rect(self.surf, bx, by, badge_w, badge_h, self.s(4) as f32, 1.0, b_edge);
+                }
+            } else {
+                self.surf.fill_rect(bx, by, badge_w, badge_h, b_bg);
+                if !badge_accent {
+                    self.surf.stroke_rect(bx, by, badge_w, badge_h, 1, b_edge);
+                }
+            }
+            let b_ink = if badge_accent {
+                self.at.accent_ink
+            } else {
+                theme::ensure_visible_on_bg(self.at.text, b_bg, 4.5)
+            };
+            let ob = self
+                .text
+                .optical_baseline_y(by, badge_h, 11.5, self.scale, FontRole::UiBold);
+            self.surf.draw_text(
+                self.text,
+                bx + (badge_w - btw) / 2,
+                ob,
+                bx + badge_w - self.s(4),
+                badge_lbl,
+                11.5,
+                self.scale,
+                FontRole::UiBold,
+                b_ink,
+            );
+
+            let mut dy = ty + tlh + self.s(5);
+            for ln in &desc_lines {
+                self.surf.draw_text(
+                    self.text,
+                    x + pad,
+                    dy + da,
+                    x + pad + inner_w,
+                    ln,
+                    13.0,
+                    self.scale,
+                    FontRole::UiRegular,
+                    dim,
+                );
+                dy += dlh + self.s(2);
+            }
+
+            let cy = ty + tlh + desc_h + self.s(12);
+            draw_styled_combo(
+                self.surf,
+                self.text,
+                self.at,
+                x + pad,
+                cy,
+                combo_w,
+                bh,
+                spec.combo_label,
+                self.view.hover_id == Some(spec.choice_id),
+                self.scale,
+            );
+            self.hits.push(HitRect {
+                id: spec.choice_id.into(),
+                x: x + pad,
+                y: cy,
+                w: combo_w,
+                h: bh,
+                cursor: CursorKind::Pointer,
+            });
+
+            let (btn_x, btn_y) = if inline_row {
+                (x + pad + combo_w + gap, cy)
+            } else {
+                (x + pad, cy + bh + self.s(8))
+            };
+            self.optical_pill_btn(
+                spec.btn_id,
+                spec.btn_label,
+                (btn_x, btn_y, bh),
+                spec.btn_primary,
+                spec.btn_enabled,
+            );
+        }
+        y + card_h + self.s(10)
+    }
+}
+
+/// Settings → System → Graphics Drivers: hardware detection, 1-click driver switching & rollback.
+fn draw_gpu_drivers(
+    mut ctx: DrvCtx<'_, '_>,
+    pal: &Palette,
+    (x, mut y, w): (i32, i32, i32),
+) -> i32 {
+    use crate::gpu_drivers;
+    use crate::gpu_tuning::GpuVendor;
+
+    let (ph, scale, view) = (ctx.ph, ctx.scale, ctx.view);
+    let loc = crate::l10n::view_locale(view.active_locale);
+    let Some(gd) = view.gpu_drivers else {
+        return draw_loading_card(
+            ctx.surf,
+            ctx.text,
+            ctx.at,
+            x,
+            y,
+            w,
+            ph,
+            "Detecting graphics adapters, driver branches, and boot tracks…",
+            scale,
+        );
+    };
+
+    let s = |v: i32| sc(v, scale);
+    let busy = view.gpu_drv_busy;
+
+    // Top summary badges
+    let mut badges: Vec<(String, bool)> = Vec::new();
+    let drv_badge = if gd.active_version.is_empty() {
+        format!("Driver: {}", gd.active_driver)
+    } else {
+        format!("Driver: {} ({})", gd.active_driver, gd.active_version)
+    };
+    badges.push((drv_badge, true));
+    let sb_badge = match gd.secure_boot {
+        Some(true) => "Secure Boot: ON".to_string(),
+        Some(false) => "Secure Boot: OFF".to_string(),
+        None => "Secure Boot: Unknown".to_string(),
+    };
+    badges.push((sb_badge, false));
+    if gd.boot_tracks.available && gd.boot_tracks.active_track == "rust" {
+        badges.push(("Active Track: NFUA Rust 620".to_string(), true));
+    } else if gd.boot_tracks.available && gd.boot_tracks.active_track == "595" {
+        badges.push(("Active Track: 595 Secure Boot".to_string(), true));
+    }
+    y = draw_badge_row(ctx.surf, ctx.text, ctx.at, x, y, w, ph, &badges, scale);
+
+    // Hardware & live stack KV card
+    let mut rows: Vec<(&str, String)> = Vec::new();
+    if gd.adapters.is_empty() {
+        rows.push(("Graphics", "No PCI display adapter found under /sys/bus/pci/devices.".into()));
+    } else {
+        for a in &gd.adapters {
+            let arch_note = a
+                .nvidia_arch
+                .map(|g| format!(" · {}", g.label()))
+                .unwrap_or_default();
+            let drv = if a.driver.is_empty() { "unbound" } else { a.driver.as_str() };
+            rows.push((
+                if a.boot_vga { "Primary GPU" } else { "Secondary GPU" },
+                format!("{}{} [{} · {}]", a.display_name(), arch_note, a.pci_slot, drv),
+            ));
+        }
+    }
+    rows.push(("Kernel", gd.kernel_release.clone()));
+    if let Some(branch) = &gd.installed_branch {
+        rows.push(("Installed APT Branch", branch.clone()));
+    }
+    if gd.boot_tracks.available && !gd.boot_tracks.next_boot.is_empty() {
+        rows.push(("Next Boot Entry", gd.boot_tracks.next_boot.clone()));
+    }
+    y = draw_kv_card(ctx.surf, ctx.text, ctx.at, x, y, w, ph, &rows, scale);
+
+    // Live progress card during APT/helper operation
+    if busy {
+        let stage = view.gpu_drv_stage.unwrap_or(crate::pkg_install::Stage::Checking);
+        let msg = gpu_drivers::stage_text(stage);
+        let pct = gpu_drivers::stage_percent(stage).clamp(0.0, 100.0);
+        let ch = s(64);
+        if y + ch > 0 && y < ph {
+            draw_styled_card(ctx.surf, ctx.at, x, y, w, ch, ctx.at.card_bg, ctx.at.accent);
+            let (a, _, _) = ctx.text.line_metrics(13.5, scale, FontRole::UiBold);
+            let ink = theme::ensure_visible_on_bg(ctx.at.text, ctx.at.card_bg, 4.5);
+            ctx.surf.draw_text(
+                ctx.text,
+                x + s(16),
+                y + s(12) + a,
+                x + w - s(76),
+                &msg,
+                13.5,
+                scale,
+                FontRole::UiBold,
+                ink,
+            );
+            let pct_lbl = format!("{}%", pct.round() as u32);
+            let pw = ctx.text.measure_width(&pct_lbl, 13.0, scale, FontRole::UiBold);
+            ctx.surf.draw_text(
+                ctx.text,
+                x + w - s(16) - pw,
+                y + s(12) + a,
+                x + w - s(12),
+                &pct_lbl,
+                13.0,
+                scale,
+                FontRole::UiBold,
+                ctx.at.accent,
+            );
+            let bar_x = x + s(16);
+            let bar_y = y + s(40);
+            let bar_w = (w - s(32)).max(s(60));
+            let bar_h = s(8).max(4);
+            let fill_w = ((bar_w as f32) * (pct / 100.0)).round() as i32;
+            if ctx.at.modern {
+                fill_round_rect(ctx.surf, bar_x, bar_y, bar_w, bar_h, (bar_h / 2) as f32, pal.groove, 255);
+                if fill_w > 0 {
+                    fill_round_rect(ctx.surf, bar_x, bar_y, fill_w.max(bar_h), bar_h, (bar_h / 2) as f32, ctx.at.accent, 255);
+                }
+            } else {
+                ctx.surf.fill_rect(bar_x, bar_y, bar_w, bar_h, pal.groove);
+                if fill_w > 0 {
+                    ctx.surf.fill_rect(bar_x, bar_y, fill_w, bar_h, ctx.at.accent);
+                }
+            }
+        }
+        y += ch + s(10);
+    }
+
+    if let Some((ok, msg)) = view.gpu_drv_result {
+        let edge = if *ok { pal.ok } else { pal.err };
+        y = draw_status_banner(ctx.surf, ctx.text, ctx.at, x, y, w, ph, msg, edge, scale);
+    }
+
+    // Reboot banner after switch / boot-track arm
+    if view.gpu_drv_needs_reboot {
+        let pad = ctx.s(16);
+        let bh = ctx.s(32);
+        let card_h = ctx.s(88);
+        if ctx.vis(y, card_h) {
+            draw_styled_card(ctx.surf, ctx.at, x, y, w, card_h, ctx.at.card_bg, ctx.at.accent);
+            ctx.surf.fill_rect(x + 1, y + 1, ctx.s(4).max(3), card_h - 2, ctx.at.accent);
+            let (a, _, _) = ctx.text.line_metrics(14.5, scale, FontRole::UiBold);
+            let ink = theme::ensure_visible_on_bg(ctx.at.text, ctx.at.card_bg, 4.5);
+            ctx.surf.draw_text(
+                ctx.text,
+                x + pad + ctx.s(4),
+                y + ctx.s(12) + a,
+                x + w - pad,
+                "Restart to apply the graphics driver change",
+                14.5,
+                scale,
+                FontRole::UiBold,
+                ink,
+            );
+            let by = y + ctx.s(42);
+            let rw = ctx.optical_pill_btn("live:gpudrv_reboot_now", "Reboot Now", (x + pad + ctx.s(4), by, bh), true, true);
+            ctx.optical_pill_btn("live:gpudrv_reboot_later", "Later", (x + pad + ctx.s(4) + rw + ctx.s(8), by, bh), false, true);
+        }
+        y += card_h + ctx.s(12);
+    }
+
+    // Track E — 1-Click Rollback Banner (whenever one-shot armed/active or history exists)
+    let has_undo_set = gd.history.as_ref().and_then(|h| h.last_set_id.as_ref()).is_some();
+    let has_oneshot = gd.has_oneshot_boot_active_or_armed();
+    if has_oneshot || has_undo_set {
+        y = draw_live_subhead(ctx.surf, ctx.text, pal, x, y, w, ph, "1-Click Rollback", scale);
+        if has_oneshot {
+            let desc = if gd.boot_tracks.next_boot_track != "stock" {
+                format!("One-shot boot track '{}' is armed for next boot. Clear it to boot the default stock driver.", gd.boot_tracks.next_boot_track)
+            } else {
+                format!("Currently running one-shot track '{}'. Next boot already defaults to Stock 620.", gd.boot_tracks.active_track)
+            };
+            let can_clear = gd.boot_tracks.next_boot_track != "stock";
+            y = ctx.track_card(
+                (x, y, w),
+                "Return to Default Stock Driver",
+                Some((if can_clear { "One-Shot Armed" } else { "Default Restored" }, can_clear)),
+                &desc,
+                Some((
+                    "live:gpudrv_boot:stock",
+                    if can_clear { "Return to Default Stock Driver" } else { "Default Stock Armed" },
+                    can_clear,
+                    !busy && can_clear,
+                )),
+            );
+        }
+        if let Some(hist) = &gd.history {
+            if hist.last_set_id.is_some() {
+                let desc = format!(
+                    "Previous switch: {} → {}. Restores exact previous package versions via Install1.Undo.",
+                    hist.previous_driver, hist.target_driver
+                );
+                y = ctx.track_card(
+                    (x, y, w),
+                    "Undo Last Driver Change",
+                    Some(("Rollback Ready", false)),
+                    &desc,
+                    Some(("live:gpudrv_undo", "Undo Last Driver Change", false, !busy)),
+                );
+            }
+        }
+    }
+
+    // Track A — NFUA Rust GPU Driver (nvidia_rs 620)
+    if gd.boot_tracks.rust_staged || gd.boot_tracks.active_track == "rust" || gd.boot_tracks.available {
+        y = draw_live_subhead(ctx.surf, ctx.text, pal, x, y, w, ph, "NFUA Rust GPU Driver (nvidia_rs)", scale);
+        let badge = if gd.boot_tracks.active_track == "rust" {
+            Some(("Active", true))
+        } else if gd.boot_tracks.rust_verified {
+            Some(("Verified OK", false))
+        } else if gd.boot_tracks.rust_staged {
+            Some(("Staged", false))
+        } else {
+            Some(("Not Staged", false))
+        };
+        let mut desc = if gd.boot_tracks.rust_staged {
+            format!(
+                "Safe one-shot boot track (nvidia_rs {}). Power-cycling always returns to stock 620. Secure Boot OFF required.",
+                if gd.boot_tracks.rust_srcversion.is_empty() { "620" } else { gd.boot_tracks.rust_srcversion.as_str() }
+            )
+        } else {
+            "No staged nvidia_rs module set found in /lib/modules/*/updates/nvrs/manifest.".to_string()
+        };
+        if gd.boot_tracks.secure_boot_enabled {
+            desc.push_str(" Warning: Secure Boot is ON — disable Secure Boot before booting nvidia_rs.");
+        }
+        let armed_rust = gd.boot_tracks.next_boot_track == "rust";
+        let btn_lbl = if armed_rust {
+            "Armed for Next Boot"
+        } else {
+            "Test on Next Boot (Safe One-Shot)"
+        };
+        let enabled = !busy && gd.boot_tracks.available && gd.boot_tracks.rust_staged && gd.boot_tracks.rust_verified && !armed_rust;
+        y = ctx.track_card(
+            (x, y, w),
+            "NFUA Rust GPU Driver (nvidia_rs 620)",
+            badge,
+            &desc,
+            Some(("live:gpudrv_boot:rust", btn_lbl, !armed_rust && gd.boot_tracks.active_track != "rust", enabled)),
+        );
+    }
+
+    // Track B — Modern NVIDIA Open-Kernel (RTX 20-50 & GTX 16xx)
+    y = draw_live_subhead(
+        ctx.surf,
+        ctx.text,
+        pal,
+        x,
+        y,
+        w,
+        ph,
+        crate::l10n::tr_for(loc, "Modern NVIDIA Open-Kernel (RTX 20–50 & GTX 16xx)"),
+        scale,
+    );
+    if gd.legacy_nvidia_only() {
+        y = draw_status_banner(
+            ctx.surf,
+            ctx.text,
+            ctx.at,
+            x,
+            y,
+            w,
+            ph,
+            crate::l10n::tr_for(
+                loc,
+                "Not compatible with GTX 900/10xx — use Pre-1600 Proprietary below (open kernel modules require Turing GTX 16xx or RTX 20-series+).",
+            ),
+            pal.err,
+            scale,
+        );
+    }
+    if gd.boot_tracks.track_595_ready {
+        let armed_595 = gd.boot_tracks.next_boot_track == "595";
+        let active_595 = gd.boot_tracks.active_track == "595";
+        let desc = format!(
+            "Canonical-signed {} track on 7.0.0-48-generic · works with Secure Boot ON or OFF (one-shot boot).",
+            if gd.boot_tracks.track_595_version.is_empty() { "595" } else { gd.boot_tracks.track_595_version.as_str() }
+        );
+        y = ctx.track_card(
+            (x, y, w),
+            "595 Secure Boot Track",
+            Some((if active_595 { "Active" } else { "Secure Boot OK" }, active_595)),
+            &desc,
+            Some((
+                "live:gpudrv_boot:595",
+                if armed_595 { "Armed for Next Boot" } else { "Boot 595 Track (One-Shot)" },
+                false,
+                !busy && gd.boot_tracks.available && !armed_595,
+            )),
+        );
+    }
+    if let Some(br) = gpu_drivers::resolve_selected_branch(
+        &gd.open_branches,
+        view.gpu_drv_open_pkg,
+        gd.installed_branch.as_deref(),
+    ) {
+        let is_inst = gd.installed_branch.as_deref() == Some(br.branch.as_str());
+        let legacy_only = gd.legacy_nvidia_only();
+        let status_key = gpu_drivers::branch_status_key(
+            br,
+            gd.installed_branch.as_deref(),
+            true,
+            legacy_only,
+        );
+        let badge = (crate::l10n::tr_for(loc, status_key), is_inst);
+        let warn_override = view.gpu_drv_confirm_legacy == Some(br.package.as_str());
+        let (btn_id, btn_lbl, btn_primary, btn_enabled) = if is_inst {
+            (
+                format!("live:gpudrv_apt:{}", br.package),
+                crate::l10n::tr_for(loc, "Active"),
+                false,
+                false,
+            )
+        } else if legacy_only {
+            if !br.in_apt_cache {
+                (
+                    format!("live:gpudrv_apt:{}", br.package),
+                    crate::l10n::tr_for(loc, "Unavailable"),
+                    false,
+                    false,
+                )
+            } else if warn_override {
+                (
+                    format!("live:gpudrv_apt:{}", br.package),
+                    crate::l10n::tr_for(loc, "Confirm Incompatible Install"),
+                    true,
+                    !busy,
+                )
+            } else {
+                (
+                    format!("live:gpudrv_warn:{}", br.package),
+                    crate::l10n::tr_for(loc, "Incompatible (Override)"),
+                    false,
+                    !busy,
+                )
+            }
+        } else if br.in_apt_cache {
+            (
+                format!("live:gpudrv_apt:{}", br.package),
+                crate::l10n::tr_for(loc, "Switch"),
+                true,
+                !busy,
+            )
+        } else {
+            (
+                format!("live:gpudrv_apt:{}", br.package),
+                crate::l10n::tr_for(loc, "Unavailable"),
+                false,
+                false,
+            )
+        };
+        let combo_lbl = gpu_drivers::branch_combo_label(br);
+        let opts = gpu_drivers::branch_dropdown_options(
+            loc,
+            &gd.open_branches,
+            gd.installed_branch.as_deref(),
+            true,
+            legacy_only,
+        );
+        y = ctx.track_branch_card(
+            (x, y, w),
+            BranchCardSpec {
+                title: crate::l10n::tr_for(loc, "Open-Kernel NVIDIA (RTX 20–50 & GTX 16xx)"),
+                subtitle: crate::l10n::tr_for(
+                    loc,
+                    "Open-kernel driver branch for Turing GTX 16xx and RTX 20–50 series",
+                ),
+                badge,
+                choice_id: "choice:live_gpudrv_open_branch",
+                combo_label: &combo_lbl,
+                btn_id: &btn_id,
+                btn_label: btn_lbl,
+                btn_primary,
+                btn_enabled,
+            },
+            &opts,
+        );
+    }
+
+    // Track C — Pre-1600 GTX & Stable Proprietary NVIDIA
+    y = draw_live_subhead(
+        ctx.surf,
+        ctx.text,
+        pal,
+        x,
+        y,
+        w,
+        ph,
+        crate::l10n::tr_for(loc, "Pre-1600 GTX (900/10xx) & Stable Proprietary NVIDIA"),
+        scale,
+    );
+    if let Some(br) = gpu_drivers::resolve_selected_branch(
+        &gd.proprietary_branches,
+        view.gpu_drv_prop_pkg,
+        gd.installed_branch.as_deref(),
+    ) {
+        let is_inst = gd.installed_branch.as_deref() == Some(br.branch.as_str());
+        let status_key = gpu_drivers::branch_status_key(
+            br,
+            gd.installed_branch.as_deref(),
+            false,
+            gd.legacy_nvidia_only(),
+        );
+        let badge = (crate::l10n::tr_for(loc, status_key), is_inst);
+        let (btn_lbl, btn_primary, btn_enabled) = if is_inst {
+            (crate::l10n::tr_for(loc, "Active"), false, false)
+        } else if br.in_apt_cache {
+            (
+                crate::l10n::tr_for(loc, "Switch"),
+                gd.legacy_nvidia_only(),
+                !busy,
+            )
+        } else {
+            (crate::l10n::tr_for(loc, "Unavailable"), false, false)
+        };
+        let btn_id = format!("live:gpudrv_apt:{}", br.package);
+        let combo_lbl = gpu_drivers::branch_combo_label(br);
+        let opts = gpu_drivers::branch_dropdown_options(
+            loc,
+            &gd.proprietary_branches,
+            gd.installed_branch.as_deref(),
+            false,
+            gd.legacy_nvidia_only(),
+        );
+        y = ctx.track_branch_card(
+            (x, y, w),
+            BranchCardSpec {
+                title: crate::l10n::tr_for(loc, "Proprietary NVIDIA (Pre-1600 GTX & Legacy)"),
+                subtitle: crate::l10n::tr_for(
+                    loc,
+                    "Closed-kernel driver branch for GTX 900/10xx or stable fallback",
+                ),
+                badge,
+                choice_id: "choice:live_gpudrv_prop_branch",
+                combo_label: &combo_lbl,
+                btn_id: &btn_id,
+                btn_label: btn_lbl,
+                btn_primary,
+                btn_enabled,
+            },
+            &opts,
+        );
+    }
+
+    // Track D — Mesa / Open-Source (AMD, Intel, Nouveau)
+    y = draw_live_subhead(
+        ctx.surf,
+        ctx.text,
+        pal,
+        x,
+        y,
+        w,
+        ph,
+        "Mesa / Open-Source (AMD, Intel, Nouveau)",
+        scale,
+    );
+    let has_nv_pkgs = !gd.removable_nvidia_packages().is_empty();
+    let mesa_active = !has_nv_pkgs
+        && (gd.adapters.iter().any(|a| matches!(a.vendor, GpuVendor::Amd | GpuVendor::Intel))
+            || gd.active_driver == "nouveau");
+    let mesa_badge = if mesa_active {
+        Some(("Active", true))
+    } else if !has_nv_pkgs {
+        Some(("Clean", false))
+    } else {
+        Some(("Clean GPU Swap", false))
+    };
+    let mesa_desc = if has_nv_pkgs {
+        format!(
+            "Removes {} installed NVIDIA package(s) cleanly and falls back to Mesa / amdgpu / i915 / xe / nouveau. Never touches Mesa or Xorg core.",
+            gd.removable_nvidia_packages().len()
+        )
+    } else {
+        "Open-source Mesa stack is active with no NVIDIA driver packages installed.".to_string()
+    };
+    y = ctx.track_card(
+        (x, y, w),
+        "Switch to Mesa & Clean NVIDIA",
+        mesa_badge,
+        &mesa_desc,
+        Some((
+            "live:gpudrv_mesa",
+            if has_nv_pkgs { "Switch to Mesa & Clean NVIDIA" } else { "Mesa Active" },
+            false,
+            !busy && has_nv_pkgs,
+        )),
+    );
+
+    draw_action_row(
+        ctx.surf,
+        ctx.text,
+        ctx.hits,
+        ctx.at,
+        ctx.view,
+        x,
+        y + ctx.s(4),
+        w,
+        ph,
+        &[("live:gpudrv_refresh", "Refresh", false, !busy)],
+        scale,
+    )
+}
+
 /// Settings → System → Performance → CPU Clocks & Downclock Control.
 #[allow(clippy::too_many_arguments)]
 fn draw_cpu_clocks(
@@ -1745,6 +2709,11 @@ pub fn render_live_custom(
         }
 
         CustomKind::GpuTuning => draw_gpu_tuning(surf, text, hits, sliders, pal, &at, view, x, y, w, ph, scale),
+        CustomKind::GpuDrivers => draw_gpu_drivers(
+            DrvCtx { surf, text, hits, at: &at, view, ph, scale },
+            pal,
+            (x, y, w),
+        ),
         CustomKind::PerfCpuClocks => draw_cpu_clocks(surf, text, hits, sliders, pal, &at, view, x, y, w, ph, scale),
 
         CustomKind::SoundControls => {
@@ -2930,6 +3899,45 @@ pub fn render_live_custom(
                 y = draw_kv_card(surf, text, &at, x, y, w, ph, &rows, scale);
             }
             y
+        }
+
+        CustomKind::NetworkEthernetLive
+        | CustomKind::NetworkWifiLive
+        | CustomKind::NetworkAirplaneLive
+        | CustomKind::NetworkHotspotLive
+        | CustomKind::NetworkVpnLive
+        | CustomKind::NetworkProxyLive => {
+            let mut ctx = crate::network_pages::NetRenderCtx {
+                surf,
+                text,
+                hits,
+                text_boxes,
+                pal,
+                at: &at,
+                view,
+                scale,
+            };
+            match kind {
+                CustomKind::NetworkEthernetLive => {
+                    crate::network_pages::render_ethernet_page(&mut ctx, x, y, w, ph)
+                }
+                CustomKind::NetworkWifiLive => {
+                    crate::network_pages::render_wifi_page(&mut ctx, x, y, w, ph)
+                }
+                CustomKind::NetworkAirplaneLive => {
+                    crate::network_pages::render_airplane_page(&mut ctx, x, y, w, ph)
+                }
+                CustomKind::NetworkHotspotLive => {
+                    crate::network_pages::render_hotspot_page(&mut ctx, x, y, w, ph)
+                }
+                CustomKind::NetworkVpnLive => {
+                    crate::network_pages::render_vpn_page(&mut ctx, x, y, w, ph)
+                }
+                CustomKind::NetworkProxyLive => {
+                    crate::network_pages::render_proxy_page(&mut ctx, x, y, w, ph)
+                }
+                _ => y,
+            }
         }
 
         CustomKind::SteamShaderPrecache => {

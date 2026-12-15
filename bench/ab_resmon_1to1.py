@@ -23,7 +23,7 @@ from PIL import Image, ImageDraw, ImageFont
 
 ROOT = Path(__file__).resolve().parent.parent
 RUST_BIN = ROOT / "target/release/nfua-resmon-rs"
-PY_DIR = Path.home() / "src/nfua-resmon"
+PY_DIR = Path.home() / "Claude/nfua-resmon"
 PY_RUN = PY_DIR / "run.py"
 OUT_DIR = ROOT / "bench/out/resmon_1to1"
 

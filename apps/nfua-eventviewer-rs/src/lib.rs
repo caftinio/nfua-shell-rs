@@ -2320,6 +2320,28 @@ fn run_gui(opts: LaunchOpts) -> Result<(), String> {
                             }
                             need_paint = true;
                         }
+                        Some(HitTarget::PreviewMsgScrollbar) => {
+                            if let Some(sb) = state.msg_vscroll {
+                                if let Some((grab, jump)) = sb.on_press(mx, my) {
+                                    if let Some(ns) = jump {
+                                        state.msg_scroll = ns;
+                                    }
+                                    state.drag = Some(DragKind::PreviewMsgScroll { grab_off_y: grab });
+                                    need_paint = true;
+                                }
+                            }
+                        }
+                        Some(HitTarget::DetailsScrollbar) => {
+                            if let Some(sb) = state.details_vscroll {
+                                if let Some((grab, jump)) = sb.on_press(mx, my) {
+                                    if let Some(ns) = jump {
+                                        state.details_scroll = ns;
+                                    }
+                                    state.drag = Some(DragKind::DetailsScroll { grab_off_y: grab });
+                                    need_paint = true;
+                                }
+                            }
+                        }
                         Some(HitTarget::TableScrollbar) => {
                             let tr = state.table_thumb_rect;
                             if my >= tr.y && my < tr.y + tr.h {
@@ -2805,6 +2827,18 @@ fn run_gui(opts: LaunchOpts) -> Result<(), String> {
                             ((rel as i64 * max_s as i64) / avail as i64) as i32;
                         state.clamp_table_scroll();
                         need_paint = true;
+                    }
+                    DragKind::PreviewMsgScroll { grab_off_y } => {
+                        if let Some(sb) = state.msg_vscroll {
+                            state.msg_scroll = sb.drag_scroll(my, grab_off_y);
+                            need_paint = true;
+                        }
+                    }
+                    DragKind::DetailsScroll { grab_off_y } => {
+                        if let Some(sb) = state.details_vscroll {
+                            state.details_scroll = sb.drag_scroll(my, grab_off_y);
+                            need_paint = true;
+                        }
                     }
                 }
             } else {
@@ -3407,7 +3441,7 @@ mod tests {
                 .into_iter()
                 .enumerate()
                 {
-                    let mut ev = qa_event(i, "nfua-host", &format!("Payload line 1 for sev {lvl}\nPayload line 2"));
+                    let mut ev = qa_event(i, "nfua-pc", &format!("Payload line 1 for sev {lvl}\nPayload line 2"));
                     ev.level = lvl;
                     st.store.push_raw(ev);
                 }
@@ -3457,7 +3491,7 @@ mod tests {
         let mut text = TextEngine::new(None).expect("TextEngine init");
         let mut st = AppState::new(false, 2800, 1720, 2.0, true, "#0078d7".into());
         for i in 0..5 {
-            st.store.push_raw(qa_event(i, "nfua-host", &format!("Message {i}")));
+            st.store.push_raw(qa_event(i, "nfua-pc", &format!("Message {i}")));
         }
         st.recompute_view();
         st.selected_view_row = Some(2);
@@ -3481,5 +3515,52 @@ mod tests {
         let code = src.split("#[cfg(test)]").next().unwrap();
         assert!(code.contains("WindowScale::attach(&conn, win.root, win.window, scale)"));
         assert!(code.contains("win_scale.on_event(&conn, &ev)"));
+    }
+
+    #[test]
+    fn preview_msg_and_details_scrollbars_wire_thumb_drag_and_track_click() {
+        let Some(mut text) = TextEngine::new(None) else {
+            return;
+        };
+        let mut st = AppState::new(false, 1280, 760, 1.0, false, "#0078d7".into());
+        let long_msg = (0..30)
+            .map(|i| format!("Line {i}: kernel subsystem reported diagnostic payload chunk for scroll verification"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        st.store.push_raw(qa_event(0, "nfua-pc", &long_msg));
+        st.recompute_view();
+        st.selected_view_row = Some(0);
+        st.details_tab = DetailsTab::General;
+        let mut surf = ShmSurface::new_offscreen(1280, 760);
+        ui::render_app(&mut st, &mut surf, &mut text);
+        let msb = st
+            .msg_vscroll
+            .expect("overflowing preview message must expose interactive VScrollbar");
+        let (grab, jump) = msb
+            .on_press(msb.track_x + msb.track_w / 2, msb.thumb_y + 2)
+            .expect("thumb press");
+        assert!(jump.is_none());
+        let dragged = msb.drag_scroll(msb.track_y + msb.track_h + 150, grab);
+        assert_eq!(dragged, msb.max_scroll);
+        assert!(dragged > 0);
+        st.msg_scroll = dragged;
+        ui::render_app(&mut st, &mut surf, &mut text);
+        let msb2 = st.msg_vscroll.expect("msg vscroll at bottom");
+        let (_, jumped) = msb2
+            .on_press(msb2.track_x + msb2.track_w / 2, msb2.track_y + 1)
+            .expect("track click above thumb");
+        assert!(jumped.expect("jump up") < msb2.max_scroll);
+
+        // Details tab Text view also wires interactive VScrollbar when overflowing.
+        st.details_tab = DetailsTab::Details;
+        st.details_view = DetailsView::Text;
+        st.preview_h = 180;
+        ui::render_app(&mut st, &mut surf, &mut text);
+        if let Some(dsb) = st.details_vscroll {
+            let (dgrab, _) = dsb
+                .on_press(dsb.track_x + dsb.track_w / 2, dsb.thumb_y + 2)
+                .expect("details thumb press");
+            assert_eq!(dsb.drag_scroll(dsb.track_y + dsb.track_h + 100, dgrab), dsb.max_scroll);
+        }
     }
 }

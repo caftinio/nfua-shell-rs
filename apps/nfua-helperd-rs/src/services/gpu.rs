@@ -63,6 +63,8 @@ const METHODS: &[Method] = &[
     method("ApplyCpuPowerPlan", &[("plan", "s")], &[("result", "s")]),
     method("ApplyDisplayXorg", &[("spec_json", "s")], &[("result", "s")]),
     method("ClearDisplayXorg", &[], &[("result", "s")]),
+    method("GetDriverTracks", &[], &[("info", "s")]),
+    method("SetDriverBootTrack", &[("track", "s")], &[("result", "s")]),
 ];
 
 pub static INFO: Info = Info {
@@ -1790,6 +1792,183 @@ impl Gpu {
             "writes": writes, "warnings": warnings, "saved": false, "driver": f.driver,
         }))
     }
+
+    fn driver_tracks_json(&self) -> Value {
+        let gpu_boot_bin = self.cfg.path("/usr/local/sbin/nfua-gpu-boot");
+        let cmdline = read_optional(&self.cfg.path("/proc/cmdline")).ok().flatten().unwrap_or_default();
+        let has_nvrs_mod = self.cfg.path("/sys/module/nvidia_rs").exists();
+        let nv_mod_ver = read_optional(&self.cfg.path("/sys/module/nvidia/version"))
+            .ok()
+            .flatten()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let tree_595_ver = read_optional(&self.cfg.path("/opt/nfua/nvidia-595/VERSION"))
+            .ok()
+            .flatten()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+
+        let mut rust_staged = false;
+        let mut rust_verified = false;
+        let mut rust_srcversion = String::new();
+        let mut rust_signer = String::new();
+        let modules_dir = self.cfg.path("/lib/modules");
+        if let Ok(rd) = std::fs::read_dir(&modules_dir) {
+            let mut manifests: Vec<PathBuf> = rd
+                .flatten()
+                .map(|e| e.path().join("updates/nvrs/manifest"))
+                .filter(|p| p.exists())
+                .collect();
+            manifests.sort();
+            if let Some(mpath) = manifests.into_iter().next() {
+                if let Ok(Some(text)) = read_optional(&mpath) {
+                    rust_staged = true;
+                    for line in text.lines() {
+                        let parts: Vec<&str> = line.split_whitespace().collect();
+                        if parts.first() == Some(&"signer") {
+                            rust_signer = line.trim_start_matches("signer").trim().to_string();
+                        } else if parts.len() >= 4 && parts[0] == "module" && parts[1] == "nvidia_rs.ko" {
+                            rust_srcversion = parts[3].to_string();
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut available = false;
+        let mut live_track = String::new();
+        let mut live_driver = String::new();
+        let mut track_595_ready = false;
+        let mut track_595_version = tree_595_ver.clone().unwrap_or_default();
+        let mut secure_boot_enabled = false;
+        let mut secure_boot_text = String::new();
+        let mut next_boot = String::new();
+        let mut default_entry = String::new();
+        let mut raw_status = String::new();
+
+        if gpu_boot_bin.exists() {
+            if let Ok(out) = self.runner.run(Tool::GpuBoot, &["status"]) {
+                if out.ok {
+                    available = true;
+                    raw_status = out.stdout.clone();
+                    for line in out.stdout.lines() {
+                        let Some((k, v)) = line.split_once(':') else {
+                            continue;
+                        };
+                        let key = k.trim();
+                        let val = v.trim();
+                        match key {
+                            "live track" => live_track = val.to_string(),
+                            "live driver" => live_driver = val.to_string(),
+                            "staged Rust set" => {
+                                if !val.starts_with("none") {
+                                    rust_staged = true;
+                                    rust_verified = val.contains("verifies OK");
+                                    if rust_srcversion.is_empty() {
+                                        if let Some(rest) = val.strip_prefix("nvidia_rs ") {
+                                            if let Some(sv) = rest.split([',', ' ']).next() {
+                                                rust_srcversion = sv.to_string();
+                                            }
+                                        }
+                                    }
+                                    if rust_signer.is_empty() {
+                                        if let Some((_, tail)) = val.split_once("signer '") {
+                                            if let Some((sig, _)) = tail.split_once('\'') {
+                                                rust_signer = sig.to_string();
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            "595 track" => {
+                                track_595_ready = val.starts_with("ready");
+                                if let Some(inner) = val.strip_prefix("ready (").and_then(|s| s.split(',').next()) {
+                                    if !inner.trim().is_empty() {
+                                        track_595_version = inner.trim().to_string();
+                                    }
+                                }
+                            }
+                            "Secure Boot" => {
+                                secure_boot_text = val.to_string();
+                                secure_boot_enabled = val.to_ascii_lowercase().contains("enabled");
+                            }
+                            "next boot" => next_boot = val.to_string(),
+                            "default entry" => default_entry = val.to_string(),
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        }
+
+        if live_driver.is_empty() {
+            if has_nvrs_mod {
+                live_driver = "nvidia_rs".to_string();
+            } else if let Some(v) = &nv_mod_ver {
+                live_driver = format!("nvidia {v}");
+            }
+        }
+
+        let active_track = if cmdline.split_whitespace().any(|w| w == "nfua_rust_gpu=620") || has_nvrs_mod {
+            "rust"
+        } else if live_track.contains("595") {
+            "595"
+        } else {
+            "stock"
+        };
+
+        let next_boot_track = if next_boot.contains("Rust") || next_boot.contains("nfua-nvidia-620-rust") {
+            "rust"
+        } else if next_boot.contains("595") || next_boot.contains("nfua-nvidia-595-sb") {
+            "595"
+        } else {
+            "stock"
+        };
+
+        json!({
+            "available": available,
+            "active_track": active_track,
+            "next_boot_track": next_boot_track,
+            "live_track": live_track,
+            "live_driver": live_driver,
+            "rust_staged": rust_staged,
+            "rust_verified": rust_verified,
+            "rust_srcversion": rust_srcversion,
+            "rust_signer": rust_signer,
+            "track_595_ready": track_595_ready,
+            "track_595_version": track_595_version,
+            "secure_boot_enabled": secure_boot_enabled,
+            "secure_boot_text": secure_boot_text,
+            "next_boot": next_boot,
+            "default_entry": default_entry,
+            "raw_status": raw_status,
+        })
+    }
+
+    fn set_driver_boot_track(&self, track: &'static str) -> Result<Value> {
+        if self.cfg.root == Path::new("/") && nfua_common_rs::agent_gate::current_env_is_agent() {
+            return Err(HelperError::new(
+                crate::error::Kind::AutomationSession,
+                "agent session: changing the real GPU boot track is refused",
+            ));
+        }
+        if !self.cfg.path("/usr/local/sbin/nfua-gpu-boot").exists() {
+            return Err(HelperError::failed(
+                "multi-track boot switcher (nfua-gpu-boot) is not staged on this system",
+            ));
+        }
+        let out = self.runner.run(Tool::GpuBoot, &[track]).map_err(HelperError::failed)?;
+        if !out.ok {
+            return Err(HelperError::failed(out.why()));
+        }
+        let tracks = self.driver_tracks_json();
+        Ok(json!({
+            "ok": true,
+            "track": track,
+            "message": out.stdout.trim(),
+            "tracks": tracks,
+        }))
+    }
 }
 
 /// `nfua-helperd --cpu-boot-apply`: set the kept processor policy again (the balanced snappy preset
@@ -1993,6 +2172,26 @@ impl Service for Gpu {
             "ClearDisplayXorg" => Prepared::new(Access::Change(DISPLAY_XORG_ACTION), json!({}), move |_| {
                 self.clear_display_xorg().map(|v| Reply::Text(v.to_string()))
             }),
+            "GetDriverTracks" => Prepared::new(Access::Probe(None), json!({}), move |_| {
+                Ok(Reply::Text(self.driver_tracks_json().to_string()))
+            }),
+            "SetDriverBootTrack" => {
+                let (raw,): (String,) = args(body)?;
+                let track: &'static str = match raw.as_str() {
+                    "rust" => "rust",
+                    "595" => "595",
+                    "stock" => "stock",
+                    _ => {
+                        return Err(HelperError::invalid(format!(
+                            "unknown driver boot track {:?}: expected rust, 595, or stock",
+                            super::brief(&raw)
+                        )));
+                    }
+                };
+                Prepared::new(Access::Change(CLOCK_POLICY_ACTION), json!({"track": track}), move |_| {
+                    self.set_driver_boot_track(track).map(|v| Reply::Text(v.to_string()))
+                })
+            }
             _ => return Err(not_supported(method)),
         })
     }
@@ -2549,5 +2748,80 @@ NUM        MODE_NAME     SCLK_UP_HYST   SCLK_DOWN_HYST SCLK_ACTIVE_LEVEL\n\
         let b = bench(&r, &run);
         assert_eq!(b.error("SetClockPolicy", &("snappy", 0u32, 2400u32, false)), "Failed");
         assert_eq!(clock_calls(&run), ["-lmc 5001,10501", "-lgc 210,2400", "-rmc"]);
+    }
+
+    #[test]
+    fn driver_tracks_probe_and_boot_switch() {
+        let r = temp_root("gpu-driver-tracks");
+        r.write("/usr/local/sbin/nfua-gpu-boot", "#!/bin/sh\n");
+        r.write("/proc/cmdline", "BOOT_IMAGE=/vmlinuz nfua_rust_gpu=620 quiet\n");
+        r.write("/sys/module/nvidia_rs/srcversion", "04345853\n");
+        r.write(
+            "/lib/modules/7.3.8-nfua3/updates/nvrs/manifest",
+            "kernel 7.3.8-nfua3\nsigner Test Signer\nmodule nvidia_rs.ko abcd 04345853\n",
+        );
+        r.write("/opt/nfua/nvidia-595/VERSION", "595.112.07\n");
+
+        let status_out = "\
+live track:        620 Rust (nvidia_rs)   [kernel 7.3.8-nfua3]
+live driver:       nvidia_rs srcversion 04345853 (+ bridge: loaded)
+userspace:         no (system userspace in use)
+staged Rust set:   nvidia_rs 04345853, signer 'Test Signer', verifies OK
+595 track:         ready (595.112.07, Canonical-signed, 7.0.0-48-generic)
+Secure Boot:       SecureBoot disabled
+next boot:         NFUA OS — NVIDIA 620  [default]
+default entry:     NFUA OS — NVIDIA 620
+";
+        let run = MockRunner::new(move |t, a| match (t, a) {
+            (Tool::GpuBoot, ["status"]) => ok(status_out),
+            (Tool::GpuBoot, ["rust"]) => ok("Next boot ONLY: NFUA OS — NVIDIA 620 Rust (test)"),
+            (Tool::GpuBoot, ["595"]) => ok("Next boot ONLY: NFUA OS — NVIDIA 595 (Secure Boot)"),
+            (Tool::GpuBoot, ["stock"]) => ok("One-shot cleared: next boot is NFUA OS — NVIDIA 620."),
+            other => fail(&format!("{other:?}")),
+        });
+        let b = bench(&r, &run);
+        let info = b.json("GetDriverTracks", &());
+        assert_eq!(info["available"], json!(true));
+        assert_eq!(info["active_track"], json!("rust"));
+        assert_eq!(info["next_boot_track"], json!("stock"));
+        assert_eq!(info["rust_staged"], json!(true));
+        assert_eq!(info["rust_verified"], json!(true));
+        assert_eq!(info["track_595_ready"], json!(true));
+        assert_eq!(info["track_595_version"], json!("595.112.07"));
+        assert_eq!(info["secure_boot_enabled"], json!(false));
+
+        // Invalid tracks fail BEFORE polkit.
+        for bad in ["", "620", "invalid", "--grubenv", "rust\n"] {
+            assert_eq!(b.error("SetDriverBootTrack", &(bad,)), "Invalid", "{bad:?}");
+        }
+        assert!(b.auth.asked.lock().unwrap().is_empty());
+
+        for track in ["rust", "595", "stock"] {
+            let res = b.json("SetDriverBootTrack", &(track,));
+            assert_eq!(res["ok"], json!(true));
+            assert_eq!(res["track"], json!(track));
+        }
+        assert!(run.lines().contains(&"GpuBoot rust".to_string()));
+        assert!(run.lines().contains(&"GpuBoot 595".to_string()));
+        assert!(run.lines().contains(&"GpuBoot stock".to_string()));
+    }
+
+    #[test]
+    fn driver_tracks_refused_and_missing_binary() {
+        for (answer, gate, kind) in refusals() {
+            let r = temp_root("gpu-driver-refuse");
+            r.write("/usr/local/sbin/nfua-gpu-boot", "#!/bin/sh\n");
+            let run = MockRunner::new(|_, _| ok(""));
+            let b = Bench::with(&r.config(), Arc::new(Gpu::new(r.config(), run.clone())), answer, gate);
+            assert_eq!(b.error("SetDriverBootTrack", &("rust",)), kind);
+            assert!(run.lines().is_empty());
+        }
+
+        let r = temp_root("gpu-driver-absent");
+        let run = MockRunner::new(|_, _| fail("not installed"));
+        let b = bench(&r, &run);
+        let info = b.json("GetDriverTracks", &());
+        assert_eq!(info["available"], json!(false));
+        assert_eq!(b.error("SetDriverBootTrack", &("rust",)), "Failed");
     }
 }

@@ -1600,6 +1600,24 @@ fn tr_empty_library(info: &library::SteamInfo, games_dir: &std::path::Path) -> S
 // Rendering Engine (100% 1:1 with Python `window.py` + `grid.py` + `gamelist.py` + `panel.py` + `picks_card.py`)
 // ---------------------------------------------------------------------------
 
+/// Render the full window and re-render once if any scrollbar offset was clamped (for example
+/// after resize-grow shrinks max scroll), so stale scroll offsets are never presented.
+fn render_all_and_clamp(
+    surf: &mut ShmSurface,
+    text: &mut TextEngine,
+    covers: &mut CoverLoader,
+    st: &mut AppState,
+    scale: f32,
+) -> Vec<HitRect> {
+    let prev_grid = st.grid_scroll;
+    let prev_panel = st.panel_scroll;
+    let mut hits = render_all(surf, text, covers, st, scale);
+    if st.grid_scroll != prev_grid || st.panel_scroll != prev_panel {
+        hits = render_all(surf, text, covers, st, scale);
+    }
+    hits
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_all(
     surf: &mut ShmSurface,
@@ -1826,12 +1844,12 @@ fn render_topbar(
     // Row 1
     let r1_y = pad_t;
     let mut x = pad_l;
-    let (t_asc, _, t_lh) = text.line_metrics(17.0, scale, FontRole::UiBold);
+    let title_base = text.optical_baseline_y(r1_y, ctrl_h, 17.0, scale, FontRole::UiBold);
     draw_spaced_text(
         surf,
         text,
         x,
-        r1_y + (ctrl_h - t_lh) / 2 + t_asc,
+        title_base,
         x + title_w + s(8),
         &title_str,
         17.0,
@@ -2124,7 +2142,6 @@ fn render_sidebar(
         UiIcon::NavRunning,
         UiIcon::NavHidden,
     ];
-    let (asc11, _, lh11) = text.line_metrics(11.0, scale, FontRole::UiBold);
 
     for (idx, &(key, title)) in VIEWS.iter().enumerate() {
         let ry = nav_y0 + (idx as i32) * row_h;
@@ -2180,12 +2197,12 @@ fn render_sidebar(
         let nav_role = if on { FontRole::UiBold } else { FontRole::UiRegular };
         let nav_max_x = x + w - s(26) - cw;
         let nav_fs = fit_font_size(text, nav_lbl, (nav_max_x - (x + s(54))).max(30), 13.0, 10.5, scale, nav_role);
-        let (n_asc, _, n_lh) = text.line_metrics(nav_fs, scale, nav_role);
         let nav_el = text.elide_right(nav_lbl, (nav_max_x - (x + s(54))).max(30), nav_fs, scale, nav_role);
+        let nav_base = text.optical_baseline_y(ry, row_h, nav_fs, scale, nav_role);
         surf.draw_text(
             text,
             x + s(54),
-            ry + (row_h - n_lh) / 2 + n_asc,
+            nav_base,
             nav_max_x,
             &nav_el,
             nav_fs,
@@ -2193,10 +2210,11 @@ fn render_sidebar(
             nav_role,
             if on { pal.text } else { pal.text_dim },
         );
+        let cnt_base = text.optical_baseline_y(ry, row_h, 11.0, scale, FontRole::UiBold);
         surf.draw_text(
             text,
             x + w - s(20) - cw,
-            ry + (row_h - lh11) / 2 + asc11,
+            cnt_base,
             x + w - s(6),
             &cnt_s,
             11.0,
@@ -2524,17 +2542,17 @@ fn render_sidebar(
             draw_filled_circle_aa(surf, dot_x, dot_y, (2.6 * scale).max(2.0), pal.text_faint, 220, clip);
         }
         let role = if online { FontRole::UiBold } else { FontRole::UiRegular };
-        let (b_asc, _, b_lh) = text.line_metrics(11.5, scale, role);
         let tw = text.measure_width(lbl, 11.5, scale, role);
         let tx_area_x = ix + s(20);
         let tx_area_w = (inner_w - s(24)).max(20);
         let tx = tx_area_x + ((tx_area_w - tw).max(0)) / 2;
         if fy >= clip.y0 && fy + btn_h <= clip.y1 {
             let el = text.elide_right(lbl, tx_area_w, 11.5, scale, role);
+            let conn_base = text.optical_baseline_y(fy, btn_h, 11.5, scale, role);
             surf.draw_text(
                 text,
                 tx,
-                fy + (btn_h - b_lh) / 2 + b_asc,
+                conn_base,
                 ix + inner_w - s(5),
                 &el,
                 11.5,
@@ -3063,7 +3081,7 @@ fn render_game_grid(
 ) {
     let s = |v: i32| ((v as f32) * scale).round() as i32;
     let sb_w = s(SCROLLBAR_W);
-    let inner_w = (w - sb_w).max(s(120));
+    let inner_w = (w - sb_w).max(1);
     let clip = ClipRect::rect(x, y, inner_w, h);
 
     if st.visible_cache.is_empty() {
@@ -3122,7 +3140,7 @@ fn render_game_grid(
     let now = store::now_unix();
     let (n_asc, _, n_lh) = text.line_metrics(13.0, scale, FontRole::UiBold);
     let (sub_asc, _, _) = text.line_metrics(11.0, scale, FontRole::UiRegular);
-    let (pt_asc, _, pt_lh) = text.line_metrics(11.0, scale, FontRole::UiBold);
+    let (pt_asc, _, _) = text.line_metrics(11.0, scale, FontRole::UiBold);
     let (ini_asc, _, ini_lh) = text.line_metrics(34.0, scale, FontRole::UiBold);
     let (fb_asc, _, fb_lh) = text.line_metrics(12.5, scale, FontRole::UiBold);
 
@@ -3436,7 +3454,7 @@ fn render_game_grid(
         }
         if g.playtime > 0 {
             let pt_s = store::fmt_playtime_short(g.playtime);
-            let py_b = ty + th - s(28) + (s(22) - pt_lh) / 2 + pt_asc;
+            let py_b = text.optical_baseline_y(ty + th - s(28), s(22), 11.0, scale, FontRole::UiBold);
             if py_b - pt_asc >= clip.y0 && py_b <= clip.y1 {
                 surf.draw_text(
                     text,
@@ -3555,7 +3573,7 @@ fn render_game_list(
 ) {
     let s = |v: i32| ((v as f32) * scale).round() as i32;
     let sb_w = s(SCROLLBAR_W);
-    let inner_w = (w - sb_w).max(s(240));
+    let inner_w = (w - sb_w).max(1);
     let hdr_h = s(28);
     let row_h = s(30);
 
@@ -3574,7 +3592,8 @@ fn render_game_list(
             (k, lbl, min_w.max(need), ralign)
         })
         .collect();
-    let max_fixed_sum = (inner_w - s(140)).max(s(200));
+    let min_name_w = s(96).min(inner_w / 3);
+    let max_fixed_sum = (inner_w - min_name_w).max(0);
     let raw_fixed_sum: i32 = fixed_cols.iter().map(|c| c.2).sum();
     if raw_fixed_sum > max_fixed_sum && raw_fixed_sum > 0 {
         for c in &mut fixed_cols {
@@ -3582,12 +3601,12 @@ fn render_game_list(
         }
     }
     let fixed_sum: i32 = fixed_cols.iter().map(|c| c.2).sum();
-    let name_w = (inner_w - fixed_sum).max(s(140));
+    let name_w = (inner_w - fixed_sum).max(0);
 
     // Header row
     surf.fill_rect(x, y, inner_w, hdr_h, pal.nav);
     surf.fill_rect(x, y + hdr_h - s(1).max(1), inner_w, s(1).max(1), pal.gold_line);
-    let (h_asc, _, h_lh) = text.line_metrics(11.5, scale, FontRole::UiBold);
+    let hdr_base_y = text.optical_baseline_y(y, hdr_h, 11.5, scale, FontRole::UiBold);
     let cols_all: Vec<(&str, &str, i32, bool)> = std::iter::once(("name", i18n::tr("Name"), name_w, false))
         .chain(fixed_cols.iter().copied())
         .collect();
@@ -3607,7 +3626,7 @@ fn render_game_list(
         surf.draw_text(
             text,
             tx,
-            y + (hdr_h - h_lh) / 2 + h_asc,
+            hdr_base_y,
             cx + cw - s(4),
             &el_lbl,
             11.5,
@@ -3656,8 +3675,7 @@ fn render_game_list(
         return;
     }
 
-    let (r_asc, _, r_lh) = text.line_metrics(12.0, scale, FontRole::UiRegular);
-    let (i_asc, _, i_lh) = text.line_metrics(8.5, scale, FontRole::UiBold);
+    let (r_asc, _, _) = text.line_metrics(12.0, scale, FontRole::UiRegular);
     let ic_px = s(20);
 
     let first_row = (st.grid_scroll / row_h).max(0) as usize;
@@ -3732,10 +3750,11 @@ fn render_game_list(
             surf.fill_rect(ix, iy, ic_px, ic_px, pal.tile_a);
             let ini = initials(&g.name);
             let iw = text.measure_width(&ini, 8.5, scale, FontRole::UiBold);
+            let ini_base = text.optical_baseline_y(iy, ic_px, 8.5, scale, FontRole::UiBold);
             surf.draw_text(
                 text,
                 ix + (ic_px - iw) / 2,
-                iy + (ic_px - i_lh) / 2 + i_asc,
+                ini_base,
                 ix + ic_px,
                 &ini,
                 8.5,
@@ -3745,20 +3764,24 @@ fn render_game_list(
             );
         }
 
-        let base_y = ry + (row_h - r_lh) / 2 + r_asc;
+        let base_y = text.optical_baseline_y(ry, row_h, 12.0, scale, FontRole::UiRegular);
         if base_y - r_asc >= body_y && base_y <= body_y + body_h {
-            let el_name = text.elide_right(&g.name, name_w - ic_px - s(16), 12.0, scale, FontRole::UiRegular);
-            surf.draw_text(
-                text,
-                ix + ic_px + s(8),
-                base_y,
-                x + name_w - s(4),
-                &el_name,
-                12.0,
-                scale,
-                FontRole::UiRegular,
-                name_fg,
-            );
+            let name_max_x = x + name_w - s(4);
+            let name_tx = ix + ic_px + s(8);
+            if name_max_x - name_tx > s(8) {
+                let el_name = text.elide_right(&g.name, (name_max_x - name_tx).max(0), 12.0, scale, FontRole::UiRegular);
+                surf.draw_text(
+                    text,
+                    name_tx,
+                    base_y,
+                    name_max_x,
+                    &el_name,
+                    12.0,
+                    scale,
+                    FontRole::UiRegular,
+                    name_fg,
+                );
+            }
             let mut ccx = x + name_w;
             let vals = [
                 (i18n::tr_dyn(g.source_list_label()).into_owned(), dim_fg, false, fixed_cols[0].2),
@@ -3843,7 +3866,7 @@ fn render_panel(
 ) {
     let s = |v: i32| ((v as f32) * scale).round() as i32;
     let sb_w = s(SCROLLBAR_W);
-    let inner_w_area = (w - sb_w).max(s(200));
+    let inner_w_area = (w - sb_w).max(1);
     surf.fill_rect(x, y, w, h, pal.panel);
     let clip = ClipRect::rect(x, y, inner_w_area, h);
 
@@ -3992,7 +4015,7 @@ fn render_panel(
         p_sp = 0;
         p_tw = measure_spaced_text(text, &play_label, p_fs, scale, FontRole::UiBold, p_sp);
     }
-    let (p_asc, _, p_lh) = text.line_metrics(p_fs, scale, FontRole::UiBold);
+    let (p_asc, _, _) = text.line_metrics(p_fs, scale, FontRole::UiBold);
     let px_start = cx + ((play_w - p_tw - p_iw) / 2).max(s(8));
     if show_icon {
         draw_ui_icon(
@@ -4006,7 +4029,7 @@ fn render_panel(
             clip,
         );
     }
-    let p_base = py + (play_h - p_lh) / 2 + p_asc;
+    let p_base = text.optical_baseline_y(py, play_h, p_fs, scale, FontRole::UiBold);
     if p_base - p_asc >= clip.y0 && p_base <= clip.y1 {
         draw_spaced_text(
             surf,
@@ -4202,10 +4225,11 @@ fn render_panel(
     // Row 1: Game Mode segmented (Default | On | Off)
     if cy_c >= clip.y0 && cy_c + row_h <= clip.y1 {
         let gm_el = text.elide_right(perf_lbls[0], (val_x - cx - s(24)).max(40), 12.0, scale, FontRole::UiRegular);
+        let row_base = text.optical_baseline_y(cy_c, row_h, 12.0, scale, FontRole::UiRegular);
         surf.draw_text(
             text,
             cx + s(16),
-            cy_c + (row_h - r12_lh) / 2 + r12_asc,
+            row_base,
             val_x - s(8),
             &gm_el,
             12.0,
@@ -4252,10 +4276,11 @@ fn render_panel(
     // Row 2: CPUs for the game
     if cy_c >= clip.y0 && cy_c + row_h <= clip.y1 {
         let cpu_l_el = text.elide_right(perf_lbls[1], (val_x - cx - s(24)).max(40), 12.0, scale, FontRole::UiRegular);
+        let row_base = text.optical_baseline_y(cy_c, row_h, 12.0, scale, FontRole::UiRegular);
         surf.draw_text(
             text,
             cx + s(16),
-            cy_c + (row_h - r12_lh) / 2 + r12_asc,
+            row_base,
             val_x - s(8),
             &cpu_l_el,
             12.0,
@@ -4285,10 +4310,11 @@ fn render_panel(
     // Row 3: Frame cap spinbox
     if cy_c >= clip.y0 && cy_c + row_h <= clip.y1 {
         let fc_el = text.elide_right(perf_lbls[2], (val_x - cx - s(24)).max(40), 12.0, scale, FontRole::UiRegular);
+        let row_base = text.optical_baseline_y(cy_c, row_h, 12.0, scale, FontRole::UiRegular);
         surf.draw_text(
             text,
             cx + s(16),
-            cy_c + (row_h - r12_lh) / 2 + r12_asc,
+            row_base,
             val_x - s(8),
             &fc_el,
             12.0,
@@ -4341,10 +4367,11 @@ fn render_panel(
 
     // Row 3b: V-Sync segmented (Default | On | Off)
     if cy_c >= clip.y0 && cy_c + row_h <= clip.y1 {
+        let row_base = text.optical_baseline_y(cy_c, row_h, 12.0, scale, FontRole::UiRegular);
         surf.draw_text(
             text,
             cx + s(16),
-            cy_c + (row_h - r12_lh) / 2 + r12_asc,
+            row_base,
             val_x - s(8),
             i18n::tr("V-Sync"),
             12.0,
@@ -4375,10 +4402,11 @@ fn render_panel(
     // Row 4: Performance overlay
     if cy_c >= clip.y0 && cy_c + row_h <= clip.y1 {
         let po_el = text.elide_right(perf_lbls[4], (val_x - cx - s(24)).max(40), 12.0, scale, FontRole::UiRegular);
+        let row_base = text.optical_baseline_y(cy_c, row_h, 12.0, scale, FontRole::UiRegular);
         surf.draw_text(
             text,
             cx + s(16),
-            cy_c + (row_h - r12_lh) / 2 + r12_asc,
+            row_base,
             val_x - s(8),
             &po_el,
             12.0,
@@ -4415,10 +4443,11 @@ fn render_panel(
     // Row 5: Preset at start
     if cy_c >= clip.y0 && cy_c + row_h <= clip.y1 {
         let ps_el = text.elide_right(perf_lbls[5], (val_x - cx - s(24)).max(40), 12.0, scale, FontRole::UiRegular);
+        let row_base = text.optical_baseline_y(cy_c, row_h, 12.0, scale, FontRole::UiRegular);
         surf.draw_text(
             text,
             cx + s(16),
-            cy_c + (row_h - r12_lh) / 2 + r12_asc,
+            row_base,
             val_x - s(8),
             &ps_el,
             12.0,
@@ -4456,10 +4485,11 @@ fn render_panel(
     if cy_c >= clip.y0 && cy_c + s(22) <= clip.y1 {
         let res_lbl = i18n::tr("Put everything back when the game quits");
         let res_el = text.elide_right(res_lbl, (cw - s(40) - cb_sz).max(60), 12.0, scale, FontRole::UiRegular);
+        let cb_base = text.optical_baseline_y(cy_c + s(2), cb_sz, 12.0, scale, FontRole::UiRegular);
         surf.draw_text(
             text,
             cx + s(16) + cb_sz + s(8),
-            cy_c + s(2) + (cb_sz - r12_lh) / 2 + r12_asc,
+            cb_base,
             cx + cw - s(16),
             &res_el,
             12.0,
@@ -4546,10 +4576,11 @@ fn render_panel(
         if ly >= clip.y0 && ly + s(22) <= clip.y1 {
             let use_lbl = i18n::tr("Use Game Library settings for this game");
             let use_el = text.elide_right(use_lbl, (cw - s(40) - cb_sz).max(60), 12.0, scale, FontRole::UiRegular);
+            let cb_base = text.optical_baseline_y(ly + s(2), cb_sz, 12.0, scale, FontRole::UiRegular);
             surf.draw_text(
                 text,
                 cx + s(16) + cb_sz + s(6),
-                ly + s(2) + (cb_sz - r12_lh) / 2 + r12_asc,
+                cb_base,
                 cx + cw - s(16),
                 &use_el,
                 12.0,
@@ -4640,10 +4671,11 @@ fn render_panel(
             if ly >= clip.y0 && ly + row_h <= clip.y1 {
                 let slo_lbl = i18n::tr("Steam launch options");
                 let slo_el = text.elide_right(slo_lbl, (val_x - cx - s(24)).max(40), 12.0, scale, FontRole::UiRegular);
+                let row_base = text.optical_baseline_y(ly, row_h, 12.0, scale, FontRole::UiRegular);
                 surf.draw_text(
                     text,
                     cx + s(16),
-                    ly + (row_h - r12_lh) / 2 + r12_asc,
+                    row_base,
                     val_x - s(8),
                     &slo_el,
                     12.0,
@@ -4674,10 +4706,11 @@ fn render_panel(
             if ly >= clip.y0 && ly + row_h <= clip.y1 {
                 let wg_lbl = i18n::tr("With the Game Library");
                 let wg_el = text.elide_right(wg_lbl, (val_x - cx - s(24)).max(40), 12.0, scale, FontRole::UiRegular);
+                let row_base = text.optical_baseline_y(ly, row_h, 12.0, scale, FontRole::UiRegular);
                 surf.draw_text(
                     text,
                     cx + s(16),
-                    ly + (row_h - r12_lh) / 2 + r12_asc,
+                    row_base,
                     val_x - s(8),
                     &wg_el,
                     12.0,
@@ -4687,8 +4720,10 @@ fn render_panel(
                 );
             }
             let copy_lbl = i18n::tr("Copy");
-            let copy_w = (text.measure_width(copy_lbl, 11.5, scale, FontRole::UiRegular) + s(32)).max(s(78));
-            let field_w = (val_w - copy_w - s(6)).max(s(80));
+            let copy_w = (text.measure_width(copy_lbl, 11.5, scale, FontRole::UiRegular) + s(32))
+                .max(s(78))
+                .min((val_w - s(48)).max(s(40)));
+            let field_w = (val_w - copy_w - s(6)).max(s(24));
             draw_text_input(surf, text, val_x, ly, field_w, row_h, lo, None, "", false, false, pal, scale, clip);
             draw_icon_button(
                 surf,
@@ -4738,10 +4773,11 @@ fn render_panel(
         if ly >= clip.y0 && ly + row_h <= clip.y1 {
             let env_lbl = i18n::tr("Extra environment");
             let env_el = text.elide_right(env_lbl, (val_x - cx - s(24)).max(40), 12.0, scale, FontRole::UiRegular);
+            let row_base = text.optical_baseline_y(ly, row_h, 12.0, scale, FontRole::UiRegular);
             surf.draw_text(
                 text,
                 cx + s(16),
-                ly + (row_h - r12_lh) / 2 + r12_asc,
+                row_base,
                 val_x - s(8),
                 &env_el,
                 12.0,
@@ -4931,10 +4967,11 @@ fn render_panel(
         if ry >= clip.y0 && ry + s(22) <= clip.y1 {
             let w64_lbl = i18n::tr("Run in 64-bit mode (so the overlay works)");
             let w64_el = text.elide_right(w64_lbl, (cw - s(40) - cb_sz).max(60), 12.0, scale, FontRole::UiRegular);
+            let cb_base = text.optical_baseline_y(ry, cb_sz, 12.0, scale, FontRole::UiRegular);
             surf.draw_text(
                 text,
                 cx + s(16) + cb_sz + s(6),
-                ry + (cb_sz - r12_lh) / 2 + r12_asc,
+                cb_base,
                 cx + cw - s(16),
                 &w64_el,
                 12.0,
@@ -5577,7 +5614,7 @@ fn draw_easy_performance(
             stroke_chamfer_rect(surf, px, p_y, pw, ph, p_cut, ChamferCorners::TL_BR, s(1).max(1), p_brd, 255, clip);
             draw_filled_circle_aa(surf, px + pill_pad_x + s(3), p_y + ph / 2, dot_r, pal.running, 255, clip);
             if p_y >= clip.y0 && p_y + ph <= clip.y1 {
-                let cap_base = p_y + (ph + ((a9 as f32) * 0.72).round() as i32) / 2;
+                let cap_base = text.optical_baseline_y(p_y, ph, 9.0, scale, FontRole::UiBold);
                 draw_spaced_text(
                     surf,
                     text,
@@ -5952,7 +5989,8 @@ fn draw_section_heading(
     let ic = s(18);
     draw_ui_icon(surf, icon, x, y, ic, pal.gold, scale, clip);
     let (asc, _, lh) = text.line_metrics(12.0, scale, FontRole::UiBold);
-    let base = y + (ic - lh) / 2 + asc;
+    let _ = lh;
+    let base = text.optical_baseline_y(y, ic, 12.0, scale, FontRole::UiBold);
     if base - asc >= clip.y0 && base <= clip.y1 {
         draw_spaced_text(
             surf,
@@ -6031,7 +6069,7 @@ fn draw_icon_button_ex(
         }
     }
     let ic = s(14).min((w - s(8)).max(6)).min((h - s(4)).max(6));
-    let (asc, _, lh) = text.line_metrics(11.5, scale, FontRole::UiRegular);
+    let (asc, _, _) = text.line_metrics(11.5, scale, FontRole::UiRegular);
     let tw = text.measure_width(label, 11.5, scale, FontRole::UiRegular);
     let btn_clip = cl.intersect(ClipRect::rect(
         x + b,
@@ -6047,7 +6085,7 @@ fn draw_icon_button_ex(
         x + s(6)
     };
     draw_ui_icon(surf, icon, sx, y + (h - ic) / 2, ic, fg, scale, btn_clip);
-    let base = y + (h - lh) / 2 + asc;
+    let base = text.optical_baseline_y(y, h, 11.5, scale, FontRole::UiRegular);
     let text_x = sx + ic + s(5);
     let text_max_x = x + w - s(5);
     if base - asc >= btn_clip.y0 && base <= btn_clip.y1 && text_max_x - text_x >= s(8) {
@@ -6187,10 +6225,10 @@ fn draw_styled_button_sized(
     if !label.is_empty() {
         let max_tw = (w - 10).max(16);
         let fitted = fit_font_size(text, label, max_tw, font_size, (font_size - 2.5).max(8.5), scale, role);
-        let (asc, _, lh) = text.line_metrics(fitted, scale, role);
+        let (asc, _, _) = text.line_metrics(fitted, scale, role);
         let el = text.elide_right(label, max_tw, fitted, scale, role);
         let tw = text.measure_width(&el, fitted, scale, role);
-        let base = y + (h - lh) / 2 + asc;
+        let base = text.optical_baseline_y(y, h, fitted, scale, role);
         if base - asc >= cl.y0 && base <= cl.y1 {
             surf.draw_text(
                 text,
@@ -6265,12 +6303,12 @@ fn draw_dropdown_button(
     let b = s(1).max(1);
     fill_clipped(surf, div_x, y + div_pad, b, (h - div_pad * 2).max(2), pal.line, cl);
 
-    let (asc, _, lh) = text.line_metrics(12.0, scale, FontRole::UiRegular);
+    let (asc, _, _) = text.line_metrics(12.0, scale, FontRole::UiRegular);
     let text_area_w = (w - caret_zone - s(6)).max(16);
     let el = text.elide_right(label, text_area_w, 12.0, scale, FontRole::UiRegular);
     let tw = text.measure_width(&el, 12.0, scale, FontRole::UiRegular);
     let tx = x + ((w - caret_zone - tw).max(s(8))) / 2;
-    let base = y + (h - lh) / 2 + asc;
+    let base = text.optical_baseline_y(y, h, 12.0, scale, FontRole::UiRegular);
     if base - asc >= cl.y0 && base <= cl.y1 {
         surf.draw_text(
             text,
@@ -6332,8 +6370,8 @@ fn draw_combo_box(
             surf.blend_rect(sx0, sheen_y, sx1 - sx0, b, (255, 255, 255), if pal.dark { 14 } else { 70 });
         }
     }
-    let (asc, _, lh) = text.line_metrics(12.0, scale, FontRole::UiRegular);
-    let base = y + (h - lh) / 2 + asc;
+    let (asc, _, _) = text.line_metrics(12.0, scale, FontRole::UiRegular);
+    let base = text.optical_baseline_y(y, h, 12.0, scale, FontRole::UiRegular);
     if base - asc >= cl.y0 && base <= cl.y1 {
         let el = text.elide_right(label, (w - s(30)).max(12), 12.0, scale, FontRole::UiRegular);
         surf.draw_text(
@@ -6393,8 +6431,8 @@ fn draw_spinbox(
         surf.fill_rect(bx, y, b, h, pal.field_border);
         surf.fill_rect(bx, y + h / 2, btn_w, b, pal.field_border);
     }
-    let (asc, _, lh) = text.line_metrics(12.0, scale, FontRole::UiRegular);
-    let base = y + (h - lh) / 2 + asc;
+    let (asc, _, _) = text.line_metrics(12.0, scale, FontRole::UiRegular);
+    let base = text.optical_baseline_y(y, h, 12.0, scale, FontRole::UiRegular);
     if base - asc >= cl.y0 && base <= cl.y1 {
         surf.draw_text(
             text,
@@ -6464,8 +6502,8 @@ fn draw_text_input(
         draw_ui_icon(surf, UiIcon::Search, tx, y + (h - ic) / 2, ic, pal.text_dim, scale, cl);
         tx += ic + s(6);
     }
-    let (asc, _, lh) = text.line_metrics(12.0, scale, FontRole::UiRegular);
-    let base = y + (h - lh) / 2 + asc;
+    let (asc, _, _) = text.line_metrics(12.0, scale, FontRole::UiRegular);
+    let base = text.optical_baseline_y(y, h, 12.0, scale, FontRole::UiRegular);
     let max_x = x + w - if with_search_icon && !value.is_empty() { s(26) } else { s(8) };
     let max_w = (max_x - tx).max(16);
     if base - asc >= cl.y0 && base <= cl.y1 {
@@ -6630,10 +6668,10 @@ fn draw_segmented<F>(
         };
         let max_seg_w = (sw - 6).max(12);
         let seg_fs = fit_font_size(text, lbl, max_seg_w, 12.0, 9.0, scale, FontRole::UiBold);
-        let (s_asc, _, s_lh) = text.line_metrics(seg_fs, scale, FontRole::UiBold);
+        let (s_asc, _, _) = text.line_metrics(seg_fs, scale, FontRole::UiBold);
         let el_lbl = text.elide_right(lbl, max_seg_w, seg_fs, scale, FontRole::UiBold);
         let tw = text.measure_width(&el_lbl, seg_fs, scale, FontRole::UiBold);
-        let base = y + (h - s_lh) / 2 + s_asc;
+        let base = text.optical_baseline_y(y, h, seg_fs, scale, FontRole::UiBold);
         if base - s_asc >= clip.y0 && base <= clip.y1 {
             surf.draw_text(
                 text,
@@ -6671,8 +6709,9 @@ fn draw_scrollbar(
         return;
     }
     let s = |v: i32| ((v as f32) * scale).round() as i32;
-    let min_hit_w = (14.0 * scale).round() as i32;
-    let Some(sb) = VScrollbar::compute(x, y, w, h, h, content_h, scroll, s(32), min_hit_w) else {
+    let min_thumb = VScrollbar::min_thumb_px(w, h).max(s(32).min(h.max(1)));
+    let min_hit_w = (16.0 * scale).round().max(16.0) as i32;
+    let Some(sb) = VScrollbar::compute(x, y, w, h, h, content_h, scroll, min_thumb, min_hit_w) else {
         return;
     };
     let track = if pal.dark { pal.nav } else { pal.line };
@@ -6800,7 +6839,7 @@ fn show_settings_dialog(
         surf.stroke_rect(0, 0, w, h, s(1).max(1), pal.card_border);
 
         let (ha, _, hlh) = text.line_metrics(15.0, scale, FontRole::UiBold);
-        let (ra, _, rlh) = text.line_metrics(12.0, scale, FontRole::UiRegular);
+        let (ra, _, _) = text.line_metrics(12.0, scale, FontRole::UiRegular);
         let mut y = s(18);
         let dlg_head = i18n::tr("Settings").to_uppercase();
         draw_spaced_text(surf, text, s(20), y + ha, w - s(20), &dlg_head, 15.0, scale, FontRole::UiBold, s(2), pal.text);
@@ -6811,19 +6850,22 @@ fn show_settings_dialog(
         // 1. Ask for password
         draw_checkbox(surf, s(20), y, cb, st.settings.ask_password, &pal, scale, clip);
         let l1 = text.elide_right(lbls[0], tx_max, 12.0, scale, FontRole::UiRegular);
-        surf.draw_text(text, s(20) + cb + s(8), y + (cb - rlh) / 2 + ra, w - s(20), &l1, 12.0, scale, FontRole::UiRegular, pal.text);
+        let b1 = text.optical_baseline_y(y, cb, 12.0, scale, FontRole::UiRegular);
+        surf.draw_text(text, s(20) + cb + s(8), b1, w - s(20), &l1, 12.0, scale, FontRole::UiRegular, pal.text);
         y += s(34);
 
         // 2. Ask before starting a game
         draw_checkbox(surf, s(20), y, cb, st.settings.confirm_play, &pal, scale, clip);
         let l2 = text.elide_right(lbls[1], tx_max, 12.0, scale, FontRole::UiRegular);
-        surf.draw_text(text, s(20) + cb + s(8), y + (cb - rlh) / 2 + ra, w - s(20), &l2, 12.0, scale, FontRole::UiRegular, pal.text);
+        let b2 = text.optical_baseline_y(y, cb, 12.0, scale, FontRole::UiRegular);
+        surf.draw_text(text, s(20) + cb + s(8), b2, w - s(20), &l2, 12.0, scale, FontRole::UiRegular, pal.text);
         y += s(34);
 
         // 3. Also pick not-installed games (R22)
         draw_checkbox(surf, s(20), y, cb, st.settings.pick_not_installed, &pal, scale, clip);
         let l3 = text.elide_right(lbls[2], tx_max, 12.0, scale, FontRole::UiRegular);
-        surf.draw_text(text, s(20) + cb + s(8), y + (cb - rlh) / 2 + ra, w - s(20), &l3, 12.0, scale, FontRole::UiRegular, pal.text);
+        let b3 = text.optical_baseline_y(y, cb, 12.0, scale, FontRole::UiRegular);
+        surf.draw_text(text, s(20) + cb + s(8), b3, w - s(20), &l3, 12.0, scale, FontRole::UiRegular, pal.text);
         y += s(34);
 
         // 4. Forget snoozed picks button
@@ -8669,7 +8711,7 @@ pub fn run_window(opts: RunOptions) -> i32 {
 
     let mut surf = ShmSurface::new(&conn);
     surf.ensure_size(&conn, ww, wh);
-    let mut hits = render_all(&mut surf, &mut text, &mut covers, &mut st, scale);
+    let mut hits = render_all_and_clamp(&mut surf, &mut text, &mut covers, &mut st, scale);
     let _ = conn.map_window(win_h.window);
     let _ = surf.present(&conn, win_h.window, win_h.gc, screen.root_depth);
     let _ = conn.flush();
@@ -8948,7 +8990,7 @@ pub fn run_window(opts: RunOptions) -> i32 {
                             };
                             if let Some(gid) = gid_opt {
                                 st.select_game(&gid);
-                                hits = render_all(&mut surf, &mut text, &mut covers, &mut st, scale);
+                                hits = render_all_and_clamp(&mut surf, &mut text, &mut covers, &mut st, scale);
                                 let _ = surf.present(&conn, win_h.window, win_h.gc, screen.root_depth);
                                 let _ = conn.flush();
                                 open_game_context_menu(
@@ -9417,7 +9459,7 @@ pub fn run_window(opts: RunOptions) -> i32 {
         }
 
         if dirty {
-            hits = render_all(&mut surf, &mut text, &mut covers, &mut st, scale);
+            hits = render_all_and_clamp(&mut surf, &mut text, &mut covers, &mut st, scale);
             let _ = surf.present(&conn, win_h.window, win_h.gc, screen.root_depth);
             let _ = conn.flush();
         }
@@ -11437,6 +11479,15 @@ mod typed_text_tests {
 
     #[test]
     fn cpu_mode_label_reflects_nfua_scheduler_when_active() {
+        let _locale_g = TEST_I18N_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev_loc = i18n::current_locale();
+        struct LocaleReset(&'static str);
+        impl Drop for LocaleReset {
+            fn drop(&mut self) {
+                let _ = i18n::set_active_locale(self.0);
+            }
+        }
+        let _reset = LocaleReset(prev_loc);
         let _ = i18n::set_active_locale("en");
         assert_eq!(
             cpu_mode_display_label("default", Some("auto"), true),
@@ -11669,6 +11720,143 @@ mod typed_text_tests {
         assert_eq!(
             typed_char_keymap(&km, xkb::DEFAULT_LEVEL3_MASK, 88, g1 | xkb::DEFAULT_LEVEL3_MASK),
             Some('ґ')
+        );
+    }
+
+    #[test]
+    fn w4_games_optical_scrollbar_and_narrow_list_bounds() {
+        let Some(mut text) = TextEngine::new(None) else {
+            return;
+        };
+        text.set_mode(TextMode::HardPixel);
+
+        // 1. Optical baseline centers glyphs across fractional & integer scales.
+        for &scale in &[1.0_f32, 1.25, 1.5, 1.75, 2.0] {
+            let h = (30.0 * scale).round() as i32;
+            let base = text.optical_baseline_y(100, h, 12.0, scale, FontRole::UiRegular);
+            assert!(base > 100 && base < 100 + h);
+        }
+
+        // 2. Render panel in scrolled state, then resize-grow and narrow list render without overflow.
+        let mut games = Vec::new();
+        for i in 0..20 {
+            let mut g = Game::for_tests("local", vec!["test".into()]);
+            g.id = format!("local:{i}");
+            g.name = format!("Game Title Number {i}");
+            g.installed = true;
+            g.available = true;
+            games.push(g);
+        }
+        let mut st = AppState {
+            settings: Settings {
+                show: "all".into(),
+                ui_mode: "easy".into(),
+                theme: "dark".into(),
+                ..Default::default()
+            },
+            scan: LibraryScan {
+                games,
+                steam: library::SteamInfo::default(),
+                counts: library::LibraryCounts::default(),
+                games_dir: std::env::temp_dir(),
+                scan_ms: 1,
+            },
+            profiles: HashMap::new(),
+            steam_records: HashMap::new(),
+            pending_steam: HashSet::new(),
+            links: LinksSnapshot::default(),
+            view: "all".into(),
+            show_value: "all".into(),
+            search_text: String::new(),
+            search_edit: LineEditState::default(),
+            search_rect: (0, 0, 0, 0),
+            selected_id: Some("local:0".into()),
+            hover_tile: None,
+            hover_nav: None,
+            hover_play: false,
+            hover_target: HoverTarget::None,
+            focus: FocusField::Grid,
+            dragging_text: None,
+            advanced_open: false,
+            env_edit_text: String::new(),
+            env_edit: LineEditState::default(),
+            env_rect: (0, 0, 0, 0),
+            env_edit_gid: None,
+            env_select_all: false,
+            picks_open: false,
+            picks: Vec::new(),
+            picks_sub: String::new(),
+            grid_scroll: 0,
+            grid_max_scroll: 0,
+            grid_view_h: 0,
+            grid_row_stride: 0,
+            grid_row_h: 0,
+            grid_top_margin: 0,
+            panel_scroll: 0,
+            panel_max_scroll: 0,
+            list_sort_col: "name".into(),
+            list_sort_desc: false,
+            toast: None,
+            last_click_gid: None,
+            last_click_time: Instant::now(),
+            sync_covers: false,
+            pending_demo: false,
+            force_theme: Some("dark".into()),
+            drag_grid_sb: None,
+            drag_panel_sb: None,
+            mid_rect: (0, 0, 0, 0),
+            panel_rect: (0, 0, 0, 0),
+            fps_rect: (0, 0, 0, 0),
+            visible_cache: Vec::new(),
+            visible_cols: 3,
+            pressed: None,
+            refresh_hz: Some(144),
+            launch_status: HashMap::new(),
+            launch_status_mtime: None,
+            ge_installed: false,
+            status_watch_until: None,
+        };
+        st.rebuild_visible();
+
+        let mut surf = ShmSurface::new_offscreen(1020, 460);
+        let mut covers = CoverLoader::new();
+
+        // Compact height forces grid/panel scrolling; scroll to max then grow height cleanly.
+        let hits_small = render_all_and_clamp(&mut surf, &mut text, &mut covers, &mut st, 1.0);
+        let sb = hits_small
+            .iter()
+            .find_map(|hr| match hr.action {
+                HitAction::PanelScrollbar(sb) => {
+                    assert!(hr.w >= 16, "panel scrollbar hit_w={} < 16", hr.w);
+                    assert!(sb.thumb_h >= VScrollbar::MIN_THUMB_PX);
+                    Some(sb)
+                }
+                _ => None,
+            })
+            .expect("compact viewport should yield interactive panel scrollbar");
+        let (grab, _) = sb.on_press(sb.track_x, sb.thumb_y + sb.thumb_h / 2).expect("thumb press");
+        st.panel_scroll = sb.drag_scroll(sb.track_y + sb.track_h, grab);
+        assert!(st.panel_scroll > 0);
+
+        // Tall resize shrinks max_scroll; pre-present render_all_and_clamp clamps before returning hits.
+        let mut surf_tall = ShmSurface::new_offscreen(1020, 1800);
+        let _ = render_all_and_clamp(&mut surf_tall, &mut text, &mut covers, &mut st, 1.0);
+        assert!(st.panel_scroll <= st.panel_max_scroll);
+
+        // Narrow list mode: header columns stay strictly within panel bounds.
+        st.settings.layout = "list".into();
+        let mut surf_narrow = ShmSurface::new_offscreen(680, 600);
+        let list_hits = render_all_and_clamp(&mut surf_narrow, &mut text, &mut covers, &mut st, 1.0);
+        let hdr_right: i32 = list_hits
+            .iter()
+            .filter(|hr| matches!(hr.action, HitAction::ListHeader(_)))
+            .map(|hr| hr.x + hr.w)
+            .max()
+            .unwrap_or(0);
+        assert!(
+            hdr_right <= st.mid_rect.0 + st.mid_rect.2,
+            "narrow list header right={hdr_right} overflowed mid_rect={:?}",
+            st.mid_rect
         );
     }
 }

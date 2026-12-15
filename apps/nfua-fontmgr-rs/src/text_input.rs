@@ -339,8 +339,8 @@ impl TextField {
             .map(|cr| cr.x - (2.0 * scale).round() as i32)
             .unwrap_or(rect.x + rect.w - pad_x);
         let text_x = rect.x + pad_x;
-        let (asc, desc, lh) = text_eng.line_metrics(12.0, scale, FontRole::UiRegular);
-        let baseline_y = rect.y + (rect.h + asc - desc) / 2;
+        let (_asc, _desc, lh) = text_eng.line_metrics(12.0, scale, FontRole::UiRegular);
+        let baseline_y = text_eng.optical_baseline_y(rect.y, rect.h, 12.0, scale, FontRole::UiRegular);
         let bw = surf.width();
         let bh = surf.height();
 

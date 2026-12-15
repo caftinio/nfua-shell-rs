@@ -274,7 +274,7 @@ def restore_original(spec: AppSpec) -> str:
 
 
 def clean_session_env() -> dict[str, str]:
-    """Read live xfce4-session environment (stripping agent-session vars) for safe daemon restarts."""
+    """Read live xfce4-session environment (stripping agent/CLAUDE* vars) for safe daemon restarts."""
     env = {k: v for k, v in os.environ.items() if not k.startswith("CLAUDE")}
     try:
         for pid_dir in Path("/proc").iterdir():

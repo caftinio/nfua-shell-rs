@@ -22,6 +22,18 @@ pub fn measure_text(text: &mut TextEngine, s: &str, role: FontRole, lpx: f32, sc
     text.measure_width(s, lpx, scale, role)
 }
 
+pub fn draw_text_baseline(
+    surf: &mut ShmSurface,
+    text: &mut TextEngine,
+    s: &str,
+    pos: (i32, i32),
+    font: (FontRole, f32, f32),
+    rgb: Rgb,
+) {
+    let max_x = surf.width() as i32;
+    surf.draw_text(text, pos.0, pos.1, max_x, s, font.1, font.2, font.0, rgb);
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn draw_text_top(
     surf: &mut ShmSurface,
@@ -35,8 +47,7 @@ pub fn draw_text_top(
     rgb: Rgb,
 ) {
     let (asc, _, _) = text.line_metrics(lpx, scale, role);
-    let max_x = surf.width() as i32;
-    surf.draw_text(text, x, y_top + asc, max_x, s, lpx, scale, role, rgb);
+    draw_text_baseline(surf, text, s, (x, y_top + asc), (role, lpx, scale), rgb);
 }
 
 pub fn mix_rgb(a: Rgb, b: Rgb, t: f32) -> Rgb {
@@ -618,16 +629,13 @@ pub fn draw_pill_badge(
             None,
         );
     }
-    let lh = text_line_h(text, FontRole::UiBold, lpx, scale);
-    draw_text_top(
+    let baseline = text.optical_baseline_y(y, h, lpx, scale, FontRole::UiBold);
+    draw_text_baseline(
         surf,
         text,
         label,
-        x + pad_x + dot_space,
-        y + (h - lh) / 2,
-        FontRole::UiBold,
-        lpx,
-        scale,
+        (x + pad_x + dot_space, baseline),
+        (FontRole::UiBold, lpx, scale),
         fg,
     );
     w

@@ -382,16 +382,17 @@ pub fn show_batch_rename_dialog(
         let max_scroll = rows.len().saturating_sub(vis_rows);
         scroll_rows = scroll_rows.min(max_scroll);
         let sb_w_vis = sp(10, scale);
+        let sb_track_h = (tbl_rect.3 - head_h - t1 * 2).max(1);
         let tbl_sb = VScrollbar::from_counts(
             tbl_rect.0 + tbl_rect.2 - sb_w_vis - t1,
             tbl_rect.1 + head_h + t1,
             sb_w_vis,
-            (tbl_rect.3 - head_h - t1 * 2).max(1),
+            sb_track_h,
             vis_rows as i32,
             rows.len() as i32,
             scroll_rows as i32,
-            sp(20, scale),
-            (14.0 * scale).round() as i32,
+            VScrollbar::min_thumb_px(sb_w_vis, sb_track_h),
+            sp(16, scale).max(16),
         );
 
         if need_draw {

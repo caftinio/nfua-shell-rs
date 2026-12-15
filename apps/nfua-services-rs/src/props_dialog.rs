@@ -140,7 +140,7 @@ fn draw_pill_button(
     stroke_round_rect(surf, r.x, r.y, r.w, r.h, rad, b1, bdr);
     let tw = text.measure_width(label, 12.0, scale, role);
     let tx = r.x + ((r.w - tw) / 2).max(s(4, scale));
-    let ty = r.y + (r.h + s(9, scale)) / 2;
+    let ty = text.optical_baseline_y(r.y, r.h, 12.0, scale, role);
     draw_ellipsized(surf, text, tx, ty, (r.w - s(8, scale)).max(8), label, 12.0, scale, role, fg);
 }
 
@@ -432,7 +432,7 @@ pub fn show_message_modal(
                 s(2, scale).max(2),
                 if matched { pal.emerald } else { pal.accent },
             );
-            let f_base = fy + (fh + s(9, scale)) / 2;
+            let f_base = text.optical_baseline_y(fy, fh, 12.0, scale, FontRole::UiRegular);
             if typed_val.is_empty() {
                 surf.draw_text(
                     text,
@@ -1001,11 +1001,12 @@ pub fn show_properties_modal<FLookup, FAction>(
             };
             let tw = text.measure_width(lbl_tr, 11.5, scale, role);
             let tx = tr.x + ((tr.w - tw) / 2).max(s(4, scale));
+            let t_base = text.optical_baseline_y(tr.y, tr.h, 11.5, scale, role);
             draw_ellipsized(
                 surf,
                 text,
                 tx,
-                tr.y + (tr.h + s(8, scale)) / 2,
+                t_base,
                 (tr.w - s(8, scale)).max(8),
                 lbl_tr,
                 11.5,
@@ -1227,11 +1228,12 @@ pub fn show_properties_modal<FLookup, FAction>(
                 fill_round_rect(surf, vx, y, sp_w, sp_h, sp_rad, pill_bg);
                 stroke_round_rect(surf, vx, y, sp_w, sp_h, sp_rad, b1, pill_bdr);
                 fill_circle(surf, vx as f32 + s(9, scale) as f32 + dot_r, y as f32 + sp_h as f32 * 0.5, dot_r, dot_col);
+                let sp_base = text.optical_baseline_y(y, sp_h, 11.5, scale, FontRole::UiBold);
                 draw_ellipsized(
                     surf,
                     text,
                     vx + s(9, scale) + (dot_r * 2.0).round() as i32 + s(6, scale),
-                    y + (sp_h + s(8, scale)) / 2,
+                    sp_base,
                     (sp_w - s(24, scale)).max(8),
                     st_word,
                     11.5,

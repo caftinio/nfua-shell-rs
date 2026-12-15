@@ -701,6 +701,10 @@ pub struct WindowPreviewPopup {
     scr_h: i32,
     shaped_radius: i32,
     last_style: UiStyle,
+    last_scale: f32,
+    last_with_previews: bool,
+    scrollbar: Option<nfua_common_rs::scrollbar::VScrollbar>,
+    dragging_sb: Option<i32>,
 }
 
 impl WindowPreviewPopup {
@@ -730,6 +734,10 @@ impl WindowPreviewPopup {
             scr_h: 1080,
             shaped_radius: 0,
             last_style: UiStyle::Classic,
+            last_scale: 1.0,
+            last_with_previews: true,
+            scrollbar: None,
+            dragging_sb: None,
         }
     }
 
@@ -840,6 +848,9 @@ impl WindowPreviewPopup {
     }
 
     fn recompute_card_layout(&mut self, scale: f32, with_previews: bool, ui_style: UiStyle) {
+        self.last_scale = scale;
+        self.last_with_previews = with_previews;
+        self.last_style = ui_style;
         let p = |l: f32| (l * scale).round() as i32;
         let modern = ui_style.is_modern();
         let thumb_w = p(200.0);
@@ -895,6 +906,28 @@ impl WindowPreviewPopup {
             ui_style,
         );
         self.rect = [x, y, total_w, total_h];
+        self.scrollbar = if has_sb {
+            let outer_sb = if modern { p(6.0) } else { p(2.0) };
+            let track_h = (total_h - outer_sb * 2).max(12);
+            let sb_bar_w = p(4.0).max(3);
+            let sb_x = total_w - outer_sb - sb_bar_w;
+            nfua_common_rs::scrollbar::VScrollbar::from_counts(
+                sb_x,
+                outer_sb,
+                sb_bar_w,
+                track_h,
+                shown as i32,
+                self.cards.len() as i32,
+                self.scroll_offset as i32,
+                nfua_common_rs::scrollbar::VScrollbar::min_thumb_px(sb_bar_w, track_h).max(p(20.0)),
+                p(16.0).max(16),
+            )
+        } else {
+            None
+        };
+        let mut s_i32 = self.scroll_offset as i32;
+        nfua_common_rs::scrollbar::VScrollbar::clamp_to_optional(&mut s_i32, self.scrollbar.as_ref());
+        self.scroll_offset = s_i32.max(0) as usize;
         let close_sz = p(22.0);
         let close_inset = if modern { p(4.0) } else { p(3.0) };
         let vis_start = self.scroll_offset;
@@ -1228,17 +1261,8 @@ impl WindowPreviewPopup {
                     stroke_rounded_rect(surf, th_x, th_y, th_w, th_h, th_r, bdr, tok.border);
                 }
             }
-            if self.list_mode && self.cards.len() > self.visible_rows && self.visible_rows > 0 {
-                let outer = p(6.0);
-                let track_h = (h - outer * 2).max(12);
-                let sb_w = p(4.0).max(3);
-                let sb_x = w - outer - sb_w;
-                let max_off = (self.cards.len() - self.visible_rows).max(1);
-                let thumb_h = ((track_h as f32 * self.visible_rows as f32) / self.cards.len() as f32)
-                    .round()
-                    .max(p(20.0) as f32) as i32;
-                let thumb_y = outer + (((track_h - thumb_h).max(0) as f32 * self.scroll_offset as f32) / max_off as f32).round() as i32;
-                fill_rounded_rect(surf, sb_x, thumb_y, sb_w, thumb_h, sb_w / 2, tok.muted);
+            if let Some(sb) = self.scrollbar {
+                fill_rounded_rect(surf, sb.track_x, sb.thumb_y, sb.track_w, sb.thumb_h, sb.track_w / 2, tok.muted);
             }
             return shape_r;
         }
@@ -1324,17 +1348,8 @@ impl WindowPreviewPopup {
                 }
             }
         }
-        if self.list_mode && self.cards.len() > self.visible_rows && self.visible_rows > 0 {
-            let outer = p(2.0);
-            let track_h = (h - outer * 2).max(12);
-            let sb_w = p(4.0).max(3);
-            let sb_x = w - outer - sb_w;
-            let max_off = (self.cards.len() - self.visible_rows).max(1);
-            let thumb_h = ((track_h as f32 * self.visible_rows as f32) / self.cards.len() as f32)
-                .round()
-                .max(p(20.0) as f32) as i32;
-            let thumb_y = outer + (((track_h - thumb_h).max(0) as f32 * self.scroll_offset as f32) / max_off as f32).round() as i32;
-            surf.fill_rect(sb_x, thumb_y, sb_w, thumb_h, pal.dim);
+        if let Some(sb) = self.scrollbar {
+            surf.fill_rect(sb.track_x, sb.thumb_y, sb.track_w, sb.thumb_h, pal.dim);
         }
         0
     }
@@ -1391,6 +1406,17 @@ impl WindowPreviewPopup {
     }
 
     pub fn handle_motion(&mut self, mx: i32, my: i32) -> bool {
+        if let Some(grab) = self.dragging_sb {
+            if let Some(sb) = self.scrollbar {
+                let next = sb.drag_scroll(my, grab).max(0) as usize;
+                if next != self.scroll_offset {
+                    self.scroll_offset = next;
+                    self.recompute_card_layout(self.last_scale, self.last_with_previews, self.last_style);
+                    return true;
+                }
+            }
+            return false;
+        }
         let hit = |r: [i32; 4]| {
             r[2] > 0 && r[3] > 0 && mx >= r[0] && mx < r[0] + r[2] && my >= r[1] && my < r[1] + r[3]
         };
@@ -1440,16 +1466,33 @@ impl WindowPreviewPopup {
         PreviewHit::None
     }
 
-    pub fn handle_press(&mut self, mx: i32, my: i32, button: u8) {
+    pub fn handle_press(&mut self, mx: i32, my: i32, button: u8) -> bool {
+        if button == 1 {
+            if let Some(sb) = self.scrollbar {
+                if let Some((grab, jumped)) = sb.on_press(mx, my) {
+                    self.dragging_sb = Some(grab);
+                    self.pressed = None;
+                    if let Some(next) = jumped {
+                        self.scroll_offset = next.max(0) as usize;
+                        self.recompute_card_layout(self.last_scale, self.last_with_previews, self.last_style);
+                    }
+                    return true;
+                }
+            }
+        }
         let hit = self.handle_click(mx, my, button);
         self.pressed = (hit != PreviewHit::None).then_some((button, hit));
+        false
     }
 
     pub fn has_press(&self) -> bool {
-        self.pressed.is_some()
+        self.pressed.is_some() || self.dragging_sb.is_some()
     }
 
     pub fn handle_release(&mut self, mx: i32, my: i32, button: u8) -> PreviewHit {
+        if button == 1 && self.dragging_sb.take().is_some() {
+            return PreviewHit::None;
+        }
         let Some((pbtn, phit)) = self.pressed else {
             return PreviewHit::None;
         };
@@ -1545,6 +1588,8 @@ impl WindowPreviewPopup {
         self.visible_rows = 0;
         self.rect = [0; 4];
         self.shaped_radius = 0;
+        self.scrollbar = None;
+        self.dragging_sb = None;
     }
 }
 
@@ -4065,7 +4110,7 @@ fn draw_sharp_slider(
 
 /// Square scrollbar: `shown` of `total` rows from `first`.
 fn draw_scrollbar(surf: &mut ShmSurface, r: [i32; 4], first: usize, shown: usize, total: usize, rail: Rgb, thumb: Rgb) {
-    let min_thumb = (r[2] * 2).max(12);
+    let min_thumb = nfua_common_rs::scrollbar::VScrollbar::min_thumb_px(r[2], r[3]);
     let Some(sb) = nfua_common_rs::scrollbar::VScrollbar::from_counts(
         r[0],
         r[1],
@@ -4075,7 +4120,7 @@ fn draw_scrollbar(surf: &mut ShmSurface, r: [i32; 4], first: usize, shown: usize
         total as i32,
         first as i32,
         min_thumb,
-        r[2].max(14),
+        r[2].max(16),
     ) else {
         return;
     };
@@ -5999,8 +6044,8 @@ impl VolumeFlyoutPopup {
         if bar[2] <= 0 || total <= shown {
             return None;
         }
-        let min_thumb = (bar[2] * 2).max(12);
-        let min_hit = (bar[2] * 3).max(14);
+        let min_thumb = nfua_common_rs::scrollbar::VScrollbar::min_thumb_px(bar[2], bar[3]);
+        let min_hit = (bar[2] * 3).max(16);
         nfua_common_rs::scrollbar::VScrollbar::from_counts(
             bar[0],
             bar[1],
@@ -9238,12 +9283,25 @@ mod tests {
             scr_h: 420,
             shaped_radius: 0,
             last_style: UiStyle::Modern,
+            last_scale: 1.0,
+            last_with_previews: true,
+            scrollbar: None,
+            dragging_sb: None,
         };
         prev.recompute_card_layout(1.0, true, UiStyle::Modern);
         assert!(prev.list_mode, ">6 windows must switch to compact vertical list");
         assert!(prev.visible_rows < 10, "short screen must paginate scrollable list");
         assert!(prev.cards[0].card_rect[2] > 0);
         assert_eq!(prev.cards[9].card_rect[2], 0, "off-screen row must not be hittable");
+        let psb = prev.scrollbar.expect("list preview must compute interactive scrollbar");
+        assert!(psb.thumb_h >= nfua_common_rs::scrollbar::VScrollbar::MIN_THUMB_PX);
+        assert!(psb.hit_w >= 16);
+        assert!(prev.handle_press(psb.track_x + 1, psb.thumb_y + 2, 1));
+        assert!(prev.handle_motion(psb.track_x - 40, psb.track_y + psb.track_h + 20));
+        assert!(prev.scroll_offset > 0);
+        assert_eq!(prev.handle_release(-1, -1, 1), PreviewHit::None);
+        prev.scroll_offset = 0;
+        prev.recompute_card_layout(1.0, true, UiStyle::Modern);
 
         // Wheel down scrolls the list so later cards become visible
         assert!(prev.handle_wheel(-1, 1.0, true, UiStyle::Modern));

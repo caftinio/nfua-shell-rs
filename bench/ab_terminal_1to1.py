@@ -265,13 +265,13 @@ def reap_verified(proc: subprocess.Popen | None, expected_display: str | None = 
 
 def demo_shell_script() -> str:
     return (
-        'printf "\\033[32muser@nfua-host\\033[0m:\\033[34m~\\033[0m$ echo \\"NFUA OS — Привіт Київ є і ї ґ 0123456789\\"\\r\\n"; '
+        'printf "\\033[32muser@nfua-pc\\033[0m:\\033[34m~\\033[0m$ echo \\"NFUA OS — Привіт Київ є і ї ґ 0123456789\\"\\r\\n"; '
         'printf "NFUA OS — Привіт Київ є і ї ґ 0123456789\\r\\n"; '
-        'printf "\\033[32muser@nfua-host\\033[0m:\\033[34m~\\033[0m$ printf truecolor-bar\\r\\n"; '
+        'printf "\\033[32muser@nfua-pc\\033[0m:\\033[34m~\\033[0m$ printf truecolor-bar\\r\\n"; '
         'printf "\\033[48;2;239;68;68m   \\033[48;2;249;115;22m   \\033[48;2;245;158;11m   '
         '\\033[48;2;34;197;94m   \\033[48;2;6;182;212m   \\033[48;2;59;130;246m   '
         '\\033[48;2;139;92;246m   \\033[48;2;236;72;153m   \\033[0m  24-bit TrueColor OK\\r\\n"; '
-        'printf "\\033[32muser@nfua-host\\033[0m:\\033[34m~\\033[0m$ cargo te"; '
+        'printf "\\033[32muser@nfua-pc\\033[0m:\\033[34m~\\033[0m$ cargo te"; '
         'sleep 30'
     )
 

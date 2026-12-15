@@ -29,6 +29,7 @@ use nfua_common_rs::icon_loader::IconLoader;
 use nfua_common_rs::modern_ui::{
     self, draw_card, fill_rounded_rect, mix_rgb, stroke_rounded_rect, ModernPaletteId, ModernTokens,
 };
+use nfua_common_rs::scrollbar::VScrollbar;
 use nfua_common_rs::shm_surface::{self, PhysicalKeys, ShmSurface, XK_ESCAPE, XK_RETURN};
 use nfua_common_rs::text::{FontRole, TextEngine};
 use nfua_common_rs::theme::{self, ThemeMode, UiStyle};
@@ -421,7 +422,7 @@ pub struct Layout {
     pub tree_outer: IRect,
     pub tree_card: IRect,
     pub tree_inner: IRect,
-    pub tree_vscroll: IRect,
+    pub tree_vscroll: Option<VScrollbar>,
     pub splitter: IRect,
 
     pub main_canvas: IRect,
@@ -432,7 +433,7 @@ pub struct Layout {
     pub table_outer: IRect,
     pub table_header: IRect,
     pub table_body: IRect,
-    pub table_vscroll: IRect,
+    pub table_vscroll: Option<VScrollbar>,
     pub table_hscroll: IRect,
     pub row_copy_btn: Option<(usize, IRect)>,
 }
@@ -1549,31 +1550,44 @@ impl AppState {
         let tree_card = IRect::new(tree_card_x, tree_card_y, tree_card_w, tree_card_h);
 
         let sb_w = px(10.0).max(6);
+        let sb_hit_w = px(16.0).max(sb_w);
         let tree_row_h = self.tree_row_h();
         let vis_count = self.visible_tree_nodes().len() as i32;
         let tree_hdr_h = px(30.0).max(22);
         let tree_pad_bot = px(6.0);
         let tree_inner_h =
             (tree_card.h - 2 * px1 - tree_hdr_h - px(4.0) - tree_pad_bot).max(1);
-        let tree_need_v = vis_count * tree_row_h > tree_inner_h;
-        let tree_vscroll = if tree_need_v {
-            IRect::new(
-                tree_card.x + tree_card.w - px1 - sb_w - px(2.0),
-                tree_card.y + px1 + tree_hdr_h + px(4.0),
-                sb_w,
-                tree_inner_h,
-            )
-        } else {
-            IRect::default()
-        };
+        let tree_content_h = vis_count * tree_row_h;
+        let tree_need_v = tree_content_h > tree_inner_h;
         let tree_inner = IRect::new(
             tree_card.x + px1,
             tree_card.y + px1 + tree_hdr_h + px(4.0),
             (tree_card.w - 2 * px1 - if tree_need_v { sb_w + px(3.0) } else { 0 }).max(1),
             tree_inner_h,
         );
-        let max_tree_scroll = (vis_count * tree_row_h - tree_inner.h).max(0);
-        self.tree_scroll_y = self.tree_scroll_y.clamp(0, max_tree_scroll);
+        let tree_vscroll = if tree_need_v {
+            let track_x = tree_card.x + tree_card.w - px1 - sb_w - px(2.0);
+            let track_y = tree_inner.y;
+            let track_h = tree_inner.h;
+            let max_s = (tree_content_h - tree_inner.h).max(0);
+            self.tree_scroll_y = self.tree_scroll_y.clamp(0, max_s);
+            let sb = VScrollbar::compute(
+                track_x,
+                track_y,
+                sb_w,
+                track_h,
+                tree_inner.h,
+                tree_content_h,
+                self.tree_scroll_y,
+                VScrollbar::min_thumb_px(sb_w, track_h),
+                sb_hit_w,
+            );
+            VScrollbar::clamp_to_optional(&mut self.tree_scroll_y, sb.as_ref());
+            sb
+        } else {
+            VScrollbar::clamp_to_optional(&mut self.tree_scroll_y, None);
+            None
+        };
 
         // 4. Right Main Canvas
         let main_canvas = IRect::new(
@@ -1655,14 +1669,27 @@ impl AppState {
             body_h,
         );
         let table_vscroll = if need_v {
-            IRect::new(
-                table_outer.x + table_outer.w - px1 - sb_w,
-                table_body.y + px(2.0),
+            let track_x = table_outer.x + table_outer.w - px1 - sb_w;
+            let track_y = table_body.y + px(2.0);
+            let track_h = (body_h - px(4.0)).max(1);
+            let max_s = (total_rows_h - table_body.h).max(0);
+            self.table_scroll_y = self.table_scroll_y.clamp(0, max_s);
+            let sb = VScrollbar::compute(
+                track_x,
+                track_y,
                 sb_w,
-                (body_h - px(4.0)).max(1),
-            )
+                track_h,
+                table_body.h,
+                total_rows_h,
+                self.table_scroll_y,
+                VScrollbar::min_thumb_px(sb_w, track_h),
+                sb_hit_w,
+            );
+            VScrollbar::clamp_to_optional(&mut self.table_scroll_y, sb.as_ref());
+            sb
         } else {
-            IRect::default()
+            VScrollbar::clamp_to_optional(&mut self.table_scroll_y, None);
+            None
         };
         let table_hscroll = if need_h {
             IRect::new(
@@ -1676,7 +1703,6 @@ impl AppState {
         };
 
         let max_tbl_vy = (total_rows_h - table_body.h).max(0);
-        self.table_scroll_y = self.table_scroll_y.clamp(0, max_tbl_vy);
         let rendered_total_w: i32 = self.col_widths.iter().sum::<i32>().max(body_w);
         let max_tbl_hx = (rendered_total_w - table_body.w).max(0);
         self.table_scroll_x = self.table_scroll_x.clamp(0, max_tbl_hx);
@@ -1714,9 +1740,38 @@ impl AppState {
         if let Some(row) = self.pending_reveal_row.take() {
             self.ensure_table_row_visible(row);
             self.table_scroll_y = self.table_scroll_y.clamp(0, max_tbl_vy);
+            if let Some(sb) = self.layout.table_vscroll.as_mut() {
+                let updated = VScrollbar::compute(
+                    sb.track_x,
+                    sb.track_y,
+                    sb.track_w,
+                    sb.track_h,
+                    self.layout.table_body.h,
+                    total_rows_h,
+                    self.table_scroll_y,
+                    VScrollbar::min_thumb_px(sb.track_w, sb.track_h),
+                    sb_hit_w,
+                );
+                self.layout.table_vscroll = updated;
+            }
         }
         if std::mem::take(&mut self.pending_tree_reveal) {
             self.ensure_tree_selection_visible();
+            let max_tree_vy = (tree_content_h - self.layout.tree_inner.h).max(0);
+            self.tree_scroll_y = self.tree_scroll_y.clamp(0, max_tree_vy);
+            if let Some(sb) = self.layout.tree_vscroll {
+                self.layout.tree_vscroll = VScrollbar::compute(
+                    sb.track_x,
+                    sb.track_y,
+                    sb.track_w,
+                    sb.track_h,
+                    self.layout.tree_inner.h,
+                    tree_content_h,
+                    self.tree_scroll_y,
+                    VScrollbar::min_thumb_px(sb.track_w, sb.track_h),
+                    sb_hit_w,
+                );
+            }
         }
         let active_copy_row = match self.hover {
             HoverTarget::RowCopyBtn(ri) | HoverTarget::TableRow(ri) => Some(ri),
@@ -1729,25 +1784,11 @@ impl AppState {
 
     // ------------------------------------------------------------ Scrollbar thumb math
 
-    fn vscroll_thumb(&self, track: IRect, content_h: i32, view_h: i32, scroll: i32) -> IRect {
-        if track.h <= 0 || content_h <= view_h {
-            return IRect::default();
-        }
-        let min_h = self.px(26.0).min(track.h);
-        let th = ((track.h as f64 * view_h as f64 / content_h as f64).round() as i32)
-            .clamp(min_h, track.h);
-        let max_scroll = (content_h - view_h).max(1);
-        let ty = track.y
-            + ((track.h - th) as f64 * (scroll as f64 / max_scroll as f64)).round() as i32;
-        let m = self.px(2.0).max(1);
-        IRect::new(track.x + m, ty, (track.w - 2 * m).max(3), th)
-    }
-
-    fn hscroll_thumb(&self, track: IRect, content_w: i32, view_w: i32, scroll: i32) -> IRect {
+    pub fn hscroll_thumb(&self, track: IRect, content_w: i32, view_w: i32, scroll: i32) -> IRect {
         if track.w <= 0 || content_w <= view_w {
             return IRect::default();
         }
-        let min_w = self.px(26.0).min(track.w);
+        let min_w = VScrollbar::min_thumb_px(track.h, track.w).max(self.px(26.0).min(track.w));
         let tw = ((track.w as f64 * view_w as f64 / content_w as f64).round() as i32)
             .clamp(min_w, track.w);
         let max_scroll = (content_w - view_w).max(1);
@@ -1872,7 +1913,7 @@ impl AppState {
             h = HoverTarget::ChkSelected;
         } else if self.find_visible && self.layout.chk_names.contains(x, y) {
             h = HoverTarget::ChkNames;
-        } else if self.layout.tree_vscroll.contains(x, y) {
+        } else if self.layout.tree_vscroll.is_some_and(|sb| sb.hit_track(x, y)) {
             h = HoverTarget::TreeVThumb;
         } else if self.layout.tree_inner.contains(x, y) {
             let row_h = self.tree_row_h();
@@ -1887,7 +1928,7 @@ impl AppState {
         }
 
         if h == HoverTarget::None {
-            if self.layout.table_vscroll.contains(x, y) {
+            if self.layout.table_vscroll.is_some_and(|sb| sb.hit_track(x, y)) {
                 h = HoverTarget::TableVThumb;
             } else if self.layout.table_hscroll.contains(x, y) {
                 h = HoverTarget::TableHThumb;
@@ -1939,7 +1980,6 @@ impl AppState {
         let s = self.scale;
         let px1 = self.px_min1(1.0);
         let (asc, _desc, lh) = text.line_metrics(FONT_LOGICAL_PX, s, FontRole::UiRegular);
-        let (asc_b, _desc_b, lh_b) = text.line_metrics(FONT_LOGICAL_PX, s, FontRole::UiBold);
 
         // Canvas backdrop (`#060709` dark / `#f5f6f9` light)
         surf.clear(pal.window);
@@ -1991,7 +2031,7 @@ impl AppState {
         );
 
         // Live instant search box (`10 lpx` rounded)
-        self.render_search_box(surf, text, &pal, asc, lh);
+        self.render_search_box(surf, text, &pal);
 
         // Full-pill header action buttons (`Copy`, `Export…`, `Refresh`, `⋮`)
         self.draw_pill_button(
@@ -2132,9 +2172,7 @@ impl AppState {
             px1,
             pal.line,
         );
-        let (ch_asc, _, ch_lh) = text.line_metrics(10.0, s, FontRole::UiBold);
         let cat_cnt = format!("{}", self.flat_pages.len());
-        let (cc_asc, _, cc_lh) = text.line_metrics(9.5, s, FontRole::UiBold);
         let cc_tw = text.measure_width(&cat_cnt, 9.5, s, FontRole::UiBold);
         let cc_w = cc_tw + self.px(12.0);
         let cc_h = self.px(17.0);
@@ -2144,10 +2182,11 @@ impl AppState {
             let cc_r = pal.rad(tok.r_pill, cc_w, cc_h, s);
             fill_rounded_rect(surf, cc_x, cc_y, cc_w, cc_h, cc_r, pal.table);
             stroke_rounded_rect(surf, cc_x, cc_y, cc_w, cc_h, cc_r, px1, tok.border);
+            let cc_by = text.optical_baseline_y(cc_y, cc_h, 9.5, s, FontRole::UiBold);
             surf.draw_text(
                 text,
                 cc_x + (cc_w - cc_tw) / 2,
-                cc_y + (cc_h - cc_lh) / 2 + cc_asc,
+                cc_by,
                 cc_x + cc_w,
                 &cat_cnt,
                 9.5,
@@ -2157,10 +2196,11 @@ impl AppState {
             );
         }
         let cat_hdr = i18n::tr("Categories").to_uppercase();
+        let ch_by = text.optical_baseline_y(tc.y + px1, tc_hdr_h, 10.0, s, FontRole::UiBold);
         surf.draw_text(
             text,
             tc.x + self.px(12.0),
-            tc.y + px1 + (tc_hdr_h - ch_lh) / 2 + ch_asc,
+            ch_by,
             (cc_x - self.px(6.0)).max(tc.x + self.px(12.0)),
             &cat_hdr,
             10.0,
@@ -2256,7 +2296,6 @@ impl AppState {
             } else {
                 FontRole::UiRegular
             };
-            let (r_asc, r_lh) = if is_sel { (asc_b, lh_b) } else { (asc, lh) };
             let fg = if is_sel {
                 pal.row_sel_text
             } else if is_hov || fp.depth <= 1 {
@@ -2266,10 +2305,11 @@ impl AppState {
             };
             let fp_name = i18n::tr(fp.name);
             let elided = text.elide_right(fp_name, (max_tx - tx).max(0), FONT_LOGICAL_PX, s, role);
+            let row_by = text.optical_baseline_y(pill_y, pill_h, FONT_LOGICAL_PX, s, role);
             surf.draw_text(
                 text,
                 tx,
-                ry + (tree_row_h - r_lh) / 2 + r_asc,
+                row_by,
                 max_tx,
                 &elided,
                 FONT_LOGICAL_PX,
@@ -2280,14 +2320,7 @@ impl AppState {
         }
 
         // Sidebar sleek pill scrollbar
-        if self.layout.tree_vscroll.w > 0 {
-            let tv = self.layout.tree_vscroll;
-            let thumb = self.vscroll_thumb(
-                tv,
-                (vis_nodes.len() as i32) * tree_row_h,
-                ti.h,
-                self.tree_scroll_y,
-            );
+        if let Some(sb) = self.layout.tree_vscroll {
             let col = if self.hover == HoverTarget::TreeVThumb
                 || matches!(self.drag, DragKind::TreeVScroll { .. })
             {
@@ -2295,8 +2328,11 @@ impl AppState {
             } else {
                 pal.scroll_handle
             };
-            let rad = pal.rad(tok.r_pill, thumb.w, thumb.h, s);
-            fill_rounded_rect(surf, thumb.x, thumb.y, thumb.w, thumb.h, rad, col);
+            let m = self.px(2.0).max(1);
+            let vis_x = sb.track_x + m;
+            let vis_w = (sb.track_w - 2 * m).max(3);
+            let rad = pal.rad(tok.r_pill, vis_w, sb.thumb_h, s);
+            fill_rounded_rect(surf, vis_x, sb.thumb_y, vis_w, sb.thumb_h, rad, col);
         }
 
         // Re-stroke elevated tree card border crisply
@@ -2359,8 +2395,6 @@ impl AppState {
         surf: &mut ShmSurface,
         text: &mut TextEngine,
         pal: &Palette,
-        asc: i32,
-        lh: i32,
     ) {
         let fe = self.layout.find_edit;
         let s = self.scale;
@@ -2391,7 +2425,7 @@ impl AppState {
         draw_search_icon(surf, fe.x + self.px(15.0), fe.y + fe.h / 2, s, ic_col);
 
         let fe_tx = self.find_text_origin_x();
-        let fe_by = fe.y + (fe.h - lh) / 2 + asc;
+        let fe_by = text.optical_baseline_y(fe.y, fe.h, FONT_LOGICAL_PX, s, FontRole::UiRegular);
         let right_reserved = if self.layout.find_clear_btn.w > 0 {
             self.layout.find_clear_btn.w + self.px(10.0)
         } else if self.find_text.is_empty() && !focused && fe.w >= self.px(210.0) {
@@ -2446,7 +2480,8 @@ impl AppState {
             );
             // Crisp "Ctrl+F" shortcut keycap pill on right when empty & unfocused
             if !focused && fe.w >= self.px(210.0) {
-                let kw = self.px(42.0);
+                let ktw = text.measure_width("Ctrl+F", 10.0, s, FontRole::UiBold);
+                let kw = (ktw + self.px(12.0)).max(self.px(42.0));
                 let kh = self.px(19.0);
                 let kx = fe.x + fe.w - kw - self.px(7.0);
                 let ky = fe.y + (fe.h - kh) / 2;
@@ -2461,12 +2496,11 @@ impl AppState {
                     mix_rgb(pal.field, tok.border, 0.35),
                 );
                 stroke_rounded_rect(surf, kx, ky, kw, kh, kr, px1, tok.border);
-                let (k_asc, _, k_lh) = text.line_metrics(10.0, s, FontRole::UiBold);
-                let ktw = text.measure_width("Ctrl+F", 10.0, s, FontRole::UiBold);
+                let k_by = text.optical_baseline_y(ky, kh, 10.0, s, FontRole::UiBold);
                 surf.draw_text(
                     text,
                     kx + (kw - ktw) / 2,
-                    ky + (kh - k_lh) / 2 + k_asc,
+                    k_by,
                     kx + kw,
                     "Ctrl+F",
                     10.0,
@@ -2532,14 +2566,15 @@ impl AppState {
         let fp = self.current_page_def();
         let fp_title = i18n::tr(fp.name);
 
-        let (h_asc, _, h_lh) = text.line_metrics(15.5, s, FontRole::UiBold);
-        let title_w = text.measure_width(fp_title, 15.5, s, FontRole::UiBold);
+        let fp_elided = text.elide_right(fp_title, ph.w.max(0), 15.5, s, FontRole::UiBold);
+        let title_w = text.measure_width(&fp_elided, 15.5, s, FontRole::UiBold);
+        let ph_by = text.optical_baseline_y(ph.y, ph.h, 15.5, s, FontRole::UiBold);
         surf.draw_text(
             text,
             ph.x,
-            ph.y + (ph.h - h_lh) / 2 + h_asc,
+            ph_by,
             ph.x + ph.w,
-            fp_title,
+            &fp_elided,
             15.5,
             s,
             FontRole::UiBold,
@@ -2556,7 +2591,6 @@ impl AppState {
                 .filter(|r| r.iter().any(|c| !c.is_empty()))
                 .count();
             let badge_txt = i18n::format_items_count(i18n::current_locale(), non_blank);
-            let (b_asc, _, b_lh) = text.line_metrics(10.5, s, FontRole::UiBold);
             let btw = text.measure_width(&badge_txt, 10.5, s, FontRole::UiBold);
             let bw = btw + self.px(14.0);
             let bh = self.px(20.0);
@@ -2565,10 +2599,11 @@ impl AppState {
                 let br = pal.rad(tok.r_pill, bw, bh, s);
                 fill_rounded_rect(surf, cur_x, by, bw, bh, br, tok.card2);
                 stroke_rounded_rect(surf, cur_x, by, bw, bh, br, px1, tok.border);
+                let b_by = text.optical_baseline_y(by, bh, 10.5, s, FontRole::UiBold);
                 surf.draw_text(
                     text,
                     cur_x + (bw - btw) / 2,
-                    by + (bh - b_lh) / 2 + b_asc,
+                    b_by,
                     cur_x + bw,
                     &badge_txt,
                     10.5,
@@ -2582,7 +2617,6 @@ impl AppState {
 
         // Right-aligned transient toast ("Copied to clipboard") OR category note
         if let Some((ref msg, _)) = self.toast {
-            let (t_asc, _, t_lh) = text.line_metrics(11.0, s, FontRole::UiBold);
             let tw = text.measure_width(msg, 11.0, s, FontRole::UiBold);
             let pill_w = tw + self.px(18.0);
             let pill_h = self.px(22.0);
@@ -2600,10 +2634,11 @@ impl AppState {
                 };
                 fill_rounded_rect(surf, pill_x, pill_y, pill_w, pill_h, pr, bg);
                 stroke_rounded_rect(surf, pill_x, pill_y, pill_w, pill_h, pr, px1, bdr);
+                let t_by = text.optical_baseline_y(pill_y, pill_h, 11.0, s, FontRole::UiBold);
                 surf.draw_text(
                     text,
                     pill_x + (pill_w - tw) / 2,
-                    pill_y + (pill_h - t_lh) / 2 + t_asc,
+                    t_by,
                     pill_x + pill_w,
                     msg,
                     11.0,
@@ -3014,7 +3049,6 @@ impl AppState {
                         stroke_rounded_rect(surf, br.x, br.y, br.w, br.h, c_rad, px1, c_bdr);
                     }
                     let lbl = i18n::tr("Copy");
-                    let (c_asc, _, c_lh) = text.line_metrics(10.0, s, FontRole::UiBold);
                     let ltw = text.measure_width(lbl, 10.0, s, FontRole::UiBold);
                     let ic_w = self.px(10.0);
                     let gap = self.px(4.0);
@@ -3026,10 +3060,11 @@ impl AppState {
                         tok.accent
                     };
                     draw_copy_icon(surf, sx + ic_w / 2, br.y + br.h / 2, s * 0.85, ic_col);
+                    let c_by = text.optical_baseline_y(br.y, br.h, 10.0, s, FontRole::UiBold);
                     surf.draw_text(
                         text,
                         sx + ic_w + gap,
-                        br.y + (br.h - c_lh) / 2 + c_asc,
+                        c_by,
                         br.x + br.w - self.px(4.0),
                         lbl,
                         10.0,
@@ -3103,14 +3138,7 @@ impl AppState {
         );
 
         // 4. Modern pill scrollbars inside the Spec Table Card
-        if self.layout.table_vscroll.w > 0 {
-            let tv = self.layout.table_vscroll;
-            let thumb = self.vscroll_thumb(
-                tv,
-                (self.current_rows.len() as i32) * row_h,
-                body.h,
-                self.table_scroll_y,
-            );
+        if let Some(sb) = self.layout.table_vscroll {
             let col = if self.hover == HoverTarget::TableVThumb
                 || matches!(self.drag, DragKind::TableVScroll { .. })
             {
@@ -3118,8 +3146,11 @@ impl AppState {
             } else {
                 pal.scroll_handle
             };
-            let rad = pal.rad(tok.r_pill, thumb.w, thumb.h, s);
-            fill_rounded_rect(surf, thumb.x, thumb.y, thumb.w, thumb.h, rad, col);
+            let m = self.px(2.0).max(1);
+            let vis_x = sb.track_x + m;
+            let vis_w = (sb.track_w - 2 * m).max(3);
+            let rad = pal.rad(tok.r_pill, vis_w, sb.thumb_h, s);
+            fill_rounded_rect(surf, vis_x, sb.thumb_y, vis_w, sb.thumb_h, rad, col);
         }
         if self.layout.table_hscroll.h > 0 {
             let th = self.layout.table_hscroll;
@@ -3154,7 +3185,6 @@ impl AppState {
         let s = self.scale;
         let px1 = self.px_min1(1.0);
         let label = i18n::tr("•••• (redacted)");
-        let (p_asc, _, p_lh) = text.line_metrics(10.5, s, FontRole::UiBold);
         let tw = text.measure_width(label, 10.5, s, FontRole::UiBold);
         let lock_w = self.px(11.0);
         let pad_l = self.px(8.0);
@@ -3182,10 +3212,11 @@ impl AppState {
         );
         let tx = x + pad_l + lock_w + gap;
         let elided = text.elide_right(label, (x + pw - pad_r - tx).max(0), 10.5, s, FontRole::UiBold);
+        let p_by = text.optical_baseline_y(py, ph, 10.5, s, FontRole::UiBold);
         surf.draw_text(
             text,
             tx,
-            py + (ph - p_lh) / 2 + p_asc,
+            p_by,
             x + pw - self.px(4.0),
             &elided,
             10.5,
@@ -3246,9 +3277,8 @@ impl AppState {
         } else {
             FontRole::UiRegular
         };
-        let (asc, _, lh) = text.line_metrics(11.5, s, role);
         let tw = text.measure_width(label, 11.5, s, role);
-        let by = r.y + (r.h - lh) / 2 + asc;
+        let by = text.optical_baseline_y(r.y, r.h, 11.5, s, role);
 
         if let Some(ic) = icon {
             let ic_w = self.px(12.0);
@@ -3340,9 +3370,8 @@ impl AppState {
             stroke_rounded_rect(surf, bx, by, box_sz, box_sz, rad, px1, bdr);
         }
 
-        let (asc, _, lh) = text.line_metrics(11.5, s, FontRole::UiRegular);
         let tx = bx + box_sz + self.px(6.0);
-        let ty = r.y + (r.h - lh) / 2 + asc;
+        let ty = text.optical_baseline_y(r.y, r.h, 11.5, s, FontRole::UiRegular);
         surf.draw_text(
             text,
             tx,
@@ -3757,7 +3786,7 @@ pub fn show_export_dialog(
             pal.field_border_focus,
         );
         let (value, cursor) = (edit.value.as_str(), edit.cursor);
-        let fy = field_r.y + (field_r.h - lh) / 2 + asc;
+        let fy = text.optical_baseline_y(field_r.y, field_r.h, FONT_LOGICAL_PX, scale, FontRole::UiRegular);
         let fx = field_r.x + px(10.0);
         if edit.all_selected {
             let sw = text
@@ -3801,12 +3830,12 @@ pub fn show_export_dialog(
             tok.accent
         };
         fill_rounded_rect(surf, ok_r.x, ok_r.y, ok_r.w, ok_r.h, ok_rad, ok_bg);
-        let (btn_asc, _, btn_lh) = text.line_metrics(12.0, scale, FontRole::UiBold);
+        let ok_by = text.optical_baseline_y(ok_r.y, ok_r.h, 12.0, scale, FontRole::UiBold);
         let sw = text.measure_width(save_lbl, 12.0, scale, FontRole::UiBold);
         surf.draw_text(
             text,
             ok_r.x + (ok_r.w - sw) / 2,
-            ok_r.y + (ok_r.h - btn_lh) / 2 + btn_asc,
+            ok_by,
             ok_r.x + ok_r.w,
             save_lbl,
             12.0,
@@ -3841,10 +3870,11 @@ pub fn show_export_dialog(
             },
         );
         let cw_txt = text.measure_width(cancel_lbl, 12.0, scale, FontRole::UiRegular);
+        let can_by = text.optical_baseline_y(cancel_r.y, cancel_r.h, 12.0, scale, FontRole::UiRegular);
         surf.draw_text(
             text,
             cancel_r.x + (cancel_r.w - cw_txt) / 2,
-            cancel_r.y + (cancel_r.h - lh) / 2 + asc,
+            can_by,
             cancel_r.x + cancel_r.w,
             cancel_lbl,
             12.0,
@@ -3852,7 +3882,7 @@ pub fn show_export_dialog(
             FontRole::UiRegular,
             pal.text,
         );
-        let _ = b_lh;
+        let _ = (asc, lh, b_lh);
     };
 
     draw(&mut surf, text, &edit, hovered_ok, hovered_cancel);

@@ -1165,9 +1165,8 @@ fn draw_pill_button(
     };
     let shown = elide_text(text, label, (rect.w - s(10, scale)).max(8), pt, scale, role);
     let tw = text.measure_width(&shown, pt, scale, role);
-    let (asc, desc, _) = text.line_metrics(pt, scale, role);
     let tx = rect.x + ((rect.w - tw) / 2).max(s(4, scale));
-    let ty = rect.y + (rect.h + asc - desc) / 2;
+    let ty = text.optical_baseline_y(rect.y, rect.h, pt, scale, role);
     surf.draw_text(
         text,
         tx,
@@ -1196,7 +1195,6 @@ fn draw_badge_pill(
 ) -> i32 {
     let pt = 9.5;
     let tw = text.measure_width(label, pt, scale, FontRole::UiBold);
-    let (asc, desc, _) = text.line_metrics(pt, scale, FontRole::UiBold);
     let pad_x = s(7, scale);
     let h = s(18, scale);
     let w = tw + 2 * pad_x;
@@ -1204,8 +1202,9 @@ fn draw_badge_pill(
     let px1 = s(1, scale).max(1);
     fill_box(surf, x, y, w, h, rx, bg);
     stroke_box(surf, x, y, w, h, rx, px1, border);
-    let ty = y + (h + asc - desc) / 2;
-    surf.draw_text(text, x + pad_x, ty, x + w - pad_x + 2, label, pt, scale, FontRole::UiBold, fg);
+    let tx = x + (w - tw) / 2;
+    let ty = text.optical_baseline_y(y, h, pt, scale, FontRole::UiBold);
+    surf.draw_text(text, tx, ty, x + w - pad_x + 2, label, pt, scale, FontRole::UiBold, fg);
     w
 }
 
@@ -1250,8 +1249,7 @@ fn draw_combobox(
     let pad_l = s(9, scale);
     let max_tw = (rect.w - pad_l - arrow_w - s(2, scale)).max(8);
     let shown = elide_text(text, value, max_tw, 11.5, scale, FontRole::UiRegular);
-    let (asc, desc, _) = text.line_metrics(11.5, scale, FontRole::UiRegular);
-    let ty = rect.y + (rect.h + asc - desc) / 2;
+    let ty = text.optical_baseline_y(rect.y, rect.h, 11.5, scale, FontRole::UiRegular);
     surf.draw_text(
         text,
         rect.x + pad_l,
@@ -1301,8 +1299,7 @@ fn draw_line_edit(
     stroke_box(surf, rect.x, rect.y, rect.w, rect.h, rx, px1, border);
     let pad = s(8, scale);
     let shown = elide_text(text, value, rect.w - 2 * pad, 11.5, scale, FontRole::UiRegular);
-    let (asc, desc, _) = text.line_metrics(11.5, scale, FontRole::UiRegular);
-    let ty = rect.y + (rect.h + asc - desc) / 2;
+    let ty = text.optical_baseline_y(rect.y, rect.h, 11.5, scale, FontRole::UiRegular);
     let tw = text.measure_width(&shown, 11.5, scale, FontRole::UiRegular);
     let tx = if centered {
         rect.x + ((rect.w - tw) / 2).max(s(2, scale))
@@ -1374,8 +1371,7 @@ fn draw_checkbox(
         );
     }
     let lx = x + bsz + s(8, scale);
-    let (asc, desc, _) = text.line_metrics(11.5, scale, FontRole::UiRegular);
-    let ty = y + (row_h + asc - desc) / 2;
+    let ty = text.optical_baseline_y(y, row_h, 11.5, scale, FontRole::UiRegular);
     let fg = if enabled { pal.text } else { pal.text_disabled };
     let tw = text.measure_width(label, 11.5, scale, FontRole::UiRegular);
     surf.draw_text(
@@ -1422,8 +1418,7 @@ fn draw_radio(
         stroke_circle_aa(surf, cx, cy, r, sw, pal.field_border);
     }
     let lx = x + dsz + s(8, scale);
-    let (asc, desc, _) = text.line_metrics(11.5, scale, FontRole::UiRegular);
-    let ty = y + (row_h + asc - desc) / 2;
+    let ty = text.optical_baseline_y(y, row_h, 11.5, scale, FontRole::UiRegular);
     let fg = if enabled { pal.text } else { pal.text_disabled };
     let tw = text.measure_width(label, 11.5, scale, FontRole::UiRegular);
     surf.draw_text(
@@ -1624,7 +1619,6 @@ fn draw_segmented_pills<T: Copy + PartialEq, S: AsRef<str>>(
     fill_box(surf, tray_r.x, tray_r.y, tray_r.w, tray_r.h, tray_rad, pal.surface_alt);
     stroke_box(surf, tray_r.x, tray_r.y, tray_r.w, tray_r.h, tray_rad, px1, pal.border);
 
-    let (asc, desc, _) = text.line_metrics(11.0, scale, FontRole::UiBold);
     let mut cx = tray_x + pad;
     let mut out = Vec::with_capacity(items.len());
 
@@ -1649,7 +1643,7 @@ fn draw_segmented_pills<T: Copy + PartialEq, S: AsRef<str>>(
         let label_s = lbl.as_ref();
         let tw = text.measure_width(label_s, 11.0, scale, role);
         let tx = pr.x + ((pr.w - tw) / 2).max(s(4, scale));
-        let ty = pr.y + (pr.h + asc - desc) / 2;
+        let ty = text.optical_baseline_y(pr.y, pr.h, 11.0, scale, role);
         surf.draw_text(text, tx, ty, pr.x + pr.w - s(4, scale), label_s, 11.0, scale, role, fg);
         out.push((pr, *id));
         cx += pw + gap;
@@ -1672,7 +1666,7 @@ fn draw_filter_chip(
 ) -> HitRect {
     let pt = 10.0;
     let h = s(22, scale);
-    let pad_l = s(8, scale);
+    let pad_l = s(9, scale);
     let pad_r = s(9, scale);
     let dot_d = s(6, scale);
     let tw = text.measure_width(label, pt, scale, FontRole::UiRegular);
@@ -1708,8 +1702,7 @@ fn draw_filter_chip(
     } else {
         surf.fill_rect(x + pad_l, y + (h - dot_d) / 2, dot_d, dot_d, dot_col);
     }
-    let (asc, desc, _) = text.line_metrics(pt, scale, FontRole::UiRegular);
-    let ty = y + (h + asc - desc) / 2;
+    let ty = text.optical_baseline_y(y, h, pt, scale, FontRole::UiRegular);
     surf.draw_text(
         text,
         x + pad_l + dot_d + s(6, scale),
@@ -1819,23 +1812,9 @@ pub fn render_main_dialog(
     let logo_y = (header_h - logo_sz) / 2;
     surf.draw_nfua_logo_3x3(logo_x, logo_y, logo_sz);
 
-    let (asc_h, desc_h, _) = text.line_metrics(14.0, scale, FontRole::UiBold);
     let title_x = logo_x + logo_sz + s(10, scale);
-    let title_y = (header_h + asc_h - desc_h) / 2;
+    let title_y = text.optical_baseline_y(0, header_h, 14.0, scale, FontRole::UiBold);
     let app_title = tr_sound("Audio Center");
-    let app_title_w = text.measure_width(&app_title, 14.0, scale, FontRole::UiBold);
-    let title_max_x = title_x + s(130, scale).max(app_title_w + s(8, scale));
-    surf.draw_text(
-        text,
-        title_x,
-        title_y,
-        title_max_x,
-        &app_title,
-        14.0,
-        scale,
-        FontRole::UiBold,
-        pal.text,
-    );
 
     // Right-aligned 5-pill segmented navigation bar
     let nav_spec = [
@@ -1857,7 +1836,20 @@ pub fn render_main_dialog(
     }
     let tray_h = s(34, scale);
     let tray_y = (header_h - tray_h) / 2;
-    let tray_x = (w - s(16, scale) - nav_total_w).max(title_x + s(108, scale).max(app_title_w + s(12, scale)));
+    let tray_x = (w - s(16, scale) - nav_total_w).max(title_x + s(48, scale));
+    let title_max_x = (tray_x - s(10, scale)).max(title_x);
+    let title_el = elide_text(text, &app_title, (title_max_x - title_x).max(0), 14.0, scale, FontRole::UiBold);
+    surf.draw_text(
+        text,
+        title_x,
+        title_y,
+        title_max_x,
+        &title_el,
+        14.0,
+        scale,
+        FontRole::UiBold,
+        pal.text,
+    );
     let hov_tab = match state.hover_hit {
         Some(MainHit::Tab(t)) => Some(t),
         _ => None,
@@ -2397,12 +2389,12 @@ pub fn render_main_dialog(
                     } else {
                         pal.text
                     };
-                    let (asc_p, desc_p, _) = text.line_metrics(10.5, scale, FontRole::UiBold);
                     let ptw = text.measure_width(&pct_txt, 10.5, scale, FontRole::UiBold);
+                    let pct_ty = text.optical_baseline_y(ctrl_y, ctrl_h, 10.5, scale, FontRole::UiBold);
                     surf.draw_text(
                         text,
                         mid_x + mid_w - ptw,
-                        ctrl_y + (ctrl_h + asc_p - desc_p) / 2,
+                        pct_ty,
                         mid_x + mid_w + s(2, scale),
                         &pct_txt,
                         10.5,
@@ -2810,12 +2802,12 @@ pub fn render_main_dialog(
                     } else {
                         format!("{live_vol}%")
                     };
-                    let (asc_p, desc_p, _) = text.line_metrics(10.5, scale, FontRole::UiBold);
                     let ptw = text.measure_width(&pct_txt, 10.5, scale, FontRole::UiBold);
+                    let pct_ty = text.optical_baseline_y(ctrl_y, ctrl_h, 10.5, scale, FontRole::UiBold);
                     surf.draw_text(
                         text,
                         mid_x + mid_w - ptw,
-                        ctrl_y + (ctrl_h + asc_p - desc_p) / 2,
+                        pct_ty,
                         mid_x + mid_w + s(2, scale),
                         &pct_txt,
                         10.5,
@@ -3324,11 +3316,11 @@ pub fn render_main_dialog(
             );
             let slbl = tr_sound("Sound Scheme:");
             let slbl_w = text.measure_width(&slbl, 11.0, scale, FontRole::UiRegular);
-            let (asc_sl, desc_sl, _) = text.line_metrics(11.0, scale, FontRole::UiRegular);
+            let slbl_ty = text.optical_baseline_y(combo_r.y, combo_h, 11.0, scale, FontRole::UiRegular);
             surf.draw_text(
                 text,
                 combo_r.x - s(8, scale) - slbl_w,
-                combo_r.y + (combo_h + asc_sl - desc_sl) / 2,
+                slbl_ty,
                 combo_r.x - s(4, scale),
                 &slbl,
                 11.0,
@@ -3450,7 +3442,7 @@ pub fn render_main_dialog(
                 } else if state.hover_hit == Some(MainHit::EventRow(i)) {
                     surf.fill_rect(rr.x, rr.y, rr.w, rr.h, pal.card_hover);
                 }
-                let ty = ry + (row_h + asc - desc) / 2;
+                let ty = text.optical_baseline_y(ry, row_h, 11.5, scale, FontRole::UiRegular);
                 if ty >= inner_y + s(6, scale) && ty <= inner_y + inner_h - s(2, scale) {
                     let fname = match &ev.path {
                         Some(p) => std::path::Path::new(p)
@@ -3856,11 +3848,11 @@ pub fn render_main_dialog(
     let st_max_w = (ref_r.x - s(10, scale) - st_x).max(24);
     if st_max_w > s(36, scale) {
         let st_el = elide_text(text, &status_txt, st_max_w, 10.5, scale, FontRole::UiRegular);
-        let (asc_st, desc_st, _) = text.line_metrics(10.5, scale, FontRole::UiRegular);
+        let st_ty = text.optical_baseline_y(fy, footer_h, 10.5, scale, FontRole::UiRegular);
         surf.draw_text(
             text,
             st_x,
-            fy + (footer_h + asc_st - desc_st) / 2,
+            st_ty,
             ref_r.x - s(8, scale),
             &st_el,
             10.5,
@@ -3916,6 +3908,7 @@ pub fn render_main_dialog(
 
         let alogo = s(36, scale);
         surf.draw_nfua_logo_3x3(mx + s(18, scale), my + s(18, scale), alogo);
+        let (asc_h, _, _) = text.line_metrics(13.5, scale, FontRole::UiBold);
         surf.draw_text(
             text,
             mx + s(66, scale),

@@ -938,33 +938,46 @@ fn run_gui(
                             continue;
                         }
                         // 6. Scrollbar clicks
-                        if state.layout.tree_vscroll.contains(bx, by) {
-                            let tv = state.layout.tree_vscroll;
-                            let content_h = (state.visible_tree_nodes().len() as i32) * state.tree_row_h();
-                            let max_s = (content_h - state.layout.tree_inner.h).max(1);
-                            let frac = ((by - tv.y) as f64 / tv.h.max(1) as f64).clamp(0.0, 1.0);
-                            state.tree_scroll_y = (frac * max_s as f64).round() as i32;
-                            state.drag = DragKind::TreeVScroll { grab_offset: 0 };
+                        if let Some((grab_offset, jumped)) = state
+                            .layout
+                            .tree_vscroll
+                            .and_then(|sb| sb.on_press(bx, by))
+                        {
+                            if let Some(j) = jumped {
+                                state.tree_scroll_y = j;
+                            }
+                            state.drag = DragKind::TreeVScroll { grab_offset };
                             dirty = true;
                             continue;
                         }
-                        if state.layout.table_vscroll.contains(bx, by) {
-                            let tv = state.layout.table_vscroll;
-                            let content_h = (state.current_rows.len() as i32) * state.table_row_h();
-                            let max_s = (content_h - state.layout.table_body.h).max(1);
-                            let frac = ((by - tv.y) as f64 / tv.h.max(1) as f64).clamp(0.0, 1.0);
-                            state.table_scroll_y = (frac * max_s as f64).round() as i32;
-                            state.drag = DragKind::TableVScroll { grab_offset: 0 };
+                        if let Some((grab_offset, jumped)) = state
+                            .layout
+                            .table_vscroll
+                            .and_then(|sb| sb.on_press(bx, by))
+                        {
+                            if let Some(j) = jumped {
+                                state.table_scroll_y = j;
+                            }
+                            state.drag = DragKind::TableVScroll { grab_offset };
                             dirty = true;
                             continue;
                         }
                         if state.layout.table_hscroll.contains(bx, by) {
                             let th = state.layout.table_hscroll;
                             let total_w: i32 = state.rendered_col_widths().iter().sum();
-                            let max_s = (total_w - state.layout.table_body.w).max(1);
-                            let frac = ((bx - th.x) as f64 / th.w.max(1) as f64).clamp(0.0, 1.0);
-                            state.table_scroll_x = (frac * max_s as f64).round() as i32;
-                            state.drag = DragKind::TableHScroll { grab_offset: 0 };
+                            let thumb = state.hscroll_thumb(th, total_w, state.layout.table_body.w, state.table_scroll_x);
+                            let grab_offset = if bx >= thumb.x && bx < thumb.x + thumb.w {
+                                bx - thumb.x
+                            } else {
+                                let grab = thumb.w / 2;
+                                let max_s = (total_w - state.layout.table_body.w).max(1);
+                                let travel = (th.w - thumb.w).max(1);
+                                let pos = (bx - grab - th.x).clamp(0, travel);
+                                state.table_scroll_x =
+                                    ((pos as f64 / travel as f64) * max_s as f64).round() as i32;
+                                grab
+                            };
+                            state.drag = DragKind::TableHScroll { grab_offset };
                             dirty = true;
                             continue;
                         }
@@ -1357,28 +1370,27 @@ fn run_gui(
                         }
                     }
                 }
-                DragKind::TreeVScroll { .. } => {
-                    let tv = state.layout.tree_vscroll;
-                    let content_h = (state.visible_tree_nodes().len() as i32) * state.tree_row_h();
-                    let max_s = (content_h - state.layout.tree_inner.h).max(1);
-                    let frac = ((my - tv.y) as f64 / tv.h.max(1) as f64).clamp(0.0, 1.0);
-                    state.tree_scroll_y = (frac * max_s as f64).round() as i32;
-                    dirty = true;
+                DragKind::TreeVScroll { grab_offset } => {
+                    if let Some(sb) = state.layout.tree_vscroll {
+                        state.tree_scroll_y = sb.drag_scroll(my, grab_offset);
+                        dirty = true;
+                    }
                 }
-                DragKind::TableVScroll { .. } => {
-                    let tv = state.layout.table_vscroll;
-                    let content_h = (state.current_rows.len() as i32) * state.table_row_h();
-                    let max_s = (content_h - state.layout.table_body.h).max(1);
-                    let frac = ((my - tv.y) as f64 / tv.h.max(1) as f64).clamp(0.0, 1.0);
-                    state.table_scroll_y = (frac * max_s as f64).round() as i32;
-                    dirty = true;
+                DragKind::TableVScroll { grab_offset } => {
+                    if let Some(sb) = state.layout.table_vscroll {
+                        state.table_scroll_y = sb.drag_scroll(my, grab_offset);
+                        dirty = true;
+                    }
                 }
-                DragKind::TableHScroll { .. } => {
+                DragKind::TableHScroll { grab_offset } => {
                     let th = state.layout.table_hscroll;
                     let total_w: i32 = state.rendered_col_widths().iter().sum();
+                    let thumb = state.hscroll_thumb(th, total_w, state.layout.table_body.w, state.table_scroll_x);
                     let max_s = (total_w - state.layout.table_body.w).max(1);
-                    let frac = ((mx - th.x) as f64 / th.w.max(1) as f64).clamp(0.0, 1.0);
-                    state.table_scroll_x = (frac * max_s as f64).round() as i32;
+                    let travel = (th.w - thumb.w).max(1);
+                    let pos = (mx - grab_offset - th.x).clamp(0, travel);
+                    state.table_scroll_x =
+                        ((pos as f64 / travel as f64) * max_s as f64).round() as i32;
                     dirty = true;
                 }
                 DragKind::FindSelect => {
@@ -2424,5 +2436,45 @@ mod tests {
         let code = src.split("#[cfg(test)]").next().unwrap();
         assert!(code.contains("WindowScale::attach(&conn, zwin.root, zwin.window, scale)"));
         assert!(code.contains("win_scale.on_event(&conn, &ev)"));
+    }
+
+    #[test]
+    fn test_vscrollbars_thumb_drag_track_click_and_resize_clamp() {
+        let Some(mut text) = TextEngine::new(None) else {
+            return;
+        };
+        let root = fake_root("vsb");
+        let mut app = AppState::new(Src::new(Some(&root)), 1.0, false, "#0078d7".into());
+        for id in [PageId::HardwareResources, PageId::Components, PageId::SoftwareEnvironment] {
+            app.expanded.insert(id);
+        }
+        app.show_page(PageId::EnvironmentVariables);
+        app.current_rows = (0..60).map(|i| vec![format!("VAR_{i}"), format!("val_{i}")]).collect();
+        app.auto_fit_columns(&mut text);
+        app.compute_layout(960, 420, &mut text);
+
+        let tree_sb = app.layout.tree_vscroll.expect("tree scrollbar");
+        let tbl_sb = app.layout.table_vscroll.expect("table scrollbar");
+        assert!(tree_sb.thumb_h >= nfua_common_rs::scrollbar::VScrollbar::min_thumb_px(tree_sb.track_w, tree_sb.track_h));
+        assert!(tbl_sb.thumb_h >= nfua_common_rs::scrollbar::VScrollbar::min_thumb_px(tbl_sb.track_w, tbl_sb.track_h));
+        assert!(tree_sb.hit_w >= 16 && tbl_sb.hit_w >= 16);
+
+        // Thumb press starts drag without jumping, drag works off-track X
+        let (grab, jumped) = tbl_sb.on_press(tbl_sb.track_x + 1, tbl_sb.thumb_y + 4).expect("thumb press");
+        assert!(jumped.is_none());
+        let dragged = tbl_sb.drag_scroll(tbl_sb.thumb_y + 4 + 80, grab);
+        assert!(dragged > 0 && dragged <= tbl_sb.max_scroll);
+
+        // Track click below thumb jumps
+        let (_, jumped2) = tbl_sb.on_press(tbl_sb.track_x + 1, tbl_sb.track_y + tbl_sb.track_h - 4).expect("track click");
+        assert!(jumped2.is_some_and(|v| v > 0));
+
+        // Resize grow to no-overflow resets scroll_y to 0 via clamp_to_optional
+        app.table_scroll_y = dragged;
+        app.current_rows.truncate(2);
+        app.compute_layout(960, 800, &mut text);
+        assert!(app.layout.table_vscroll.is_none());
+        assert_eq!(app.table_scroll_y, 0);
+        let _ = fs::remove_dir_all(&root);
     }
 }

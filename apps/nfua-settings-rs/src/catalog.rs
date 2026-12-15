@@ -61,6 +61,46 @@ pub const GPU_TUNING_TITLE: &str = "GPU Tuning";
 pub const GPU_TUNING_ITEM: &str = "gput.cockpit";
 pub const GPU_TUNING_LINK_TITLE: &str = "Open GPU Tuning (Power Limit, VRAM Floor, Clocks & PowerMizer)";
 const GPU_TUNING_KW: &str = "gpu tuning graphics card power limit watts vram floor anti jelly powermizer gpu clocks clock core cap downclock snappy p3 nvidia amd radeon dpm performance level intel arc iris uhd gt frequency hybrid laptop rtd3 memory clock idle window drag lag telemetry";
+
+/// System → Graphics Drivers and the links to it.
+pub const GPU_DRIVERS_PAGE: &str = "gpu-drivers";
+pub const GPU_DRIVERS_TITLE: &str = "Graphics Drivers";
+pub const GPU_DRIVERS_ITEM: &str = "gpudrv.manager";
+pub const GPU_DRIVERS_LINK_TITLE: &str = "Graphics Drivers (NVIDIA / Mesa / Rollback)";
+const GPU_DRIVERS_KW: &str = "graphics drivers nvidia open proprietary gtx rtx 900 1060 1080 1650 2060 3080 4070 5090 rust nvidia_rs 595 620 580 570 550 535 mesa nouveau amd radeon intel arc iris rollback undo boot track secure boot";
+
+pub fn gpu_drivers_items() -> Vec<PageItem> {
+    vec![
+        PageItem::base(
+            "gpudrv.hdr",
+            "1-Click Graphics Drivers",
+            ItemKind::Header {
+                desc: "Install, switch, test one-shot boot tracks, or roll back your GPU driver without a terminal.",
+            },
+        ),
+        PageItem::base(
+            GPU_DRIVERS_ITEM,
+            GPU_DRIVERS_TITLE,
+            ItemKind::Custom { kind: CustomKind::GpuDrivers },
+        )
+        .desc("Hardware-aware NVIDIA Open, Legacy Proprietary, Rust driver track, Mesa cleanup, and 1-click Undo.")
+        .kw(GPU_DRIVERS_KW),
+        PageItem::base("gpudrv.rel_hdr", "Related settings", ItemKind::Header { desc: "" }),
+        gpu_tuning_link("gpudrv.gputune"),
+        PageItem::base("gpudrv.display", "Display", ItemKind::Link { action: ItemAction::OpenPage("display") }),
+        PageItem::base("gpudrv.advdisp", "Advanced display", ItemKind::Link { action: ItemAction::OpenPage("advanced-display") }),
+    ]
+}
+
+fn gpu_drivers_link(key: &'static str) -> PageItem {
+    PageItem::base(
+        key,
+        GPU_DRIVERS_LINK_TITLE,
+        ItemKind::Link { action: ItemAction::OpenPage(GPU_DRIVERS_PAGE) },
+    )
+    .desc("Switch NVIDIA Open / Proprietary branches, test Rust nvidia_rs boot track, clean to Mesa, or roll back.")
+    .kw(GPU_DRIVERS_KW)
+}
 /// System → Performance → CPU Clocks & Downclock Control.
 pub const CPU_CLOCKS_TITLE: &str = "CPU Clocks & Downclock Control";
 pub const CPU_CLOCKS_ITEM: &str = "perf.cpu_clocks";
@@ -74,6 +114,7 @@ pub fn gpu_tuning_items() -> Vec<PageItem> {
             .desc("Power limit, VRAM idle floor (anti-jelly), core clock cap, PowerMizer, AMD DPM levels and Intel GT clocks.")
             .kw(GPU_TUNING_KW),
         PageItem::base("gput.rel_hdr", "Related settings", ItemKind::Header { desc: "" }),
+        gpu_drivers_link("gput.gpudrv"),
         PageItem::base("gput.display", "Display", ItemKind::Link { action: ItemAction::OpenPage("display") }),
         PageItem::base("gput.advdisp", "Advanced display", ItemKind::Link { action: ItemAction::OpenPage("advanced-display") }),
         PageItem::base("gput.power", "Power & sleep", ItemKind::Link { action: ItemAction::OpenPage("powersleep") }),
@@ -128,6 +169,7 @@ pub enum CustomKind {
     ColourModePreview,
     UiStyleSelector,
     GlassTransparency,
+    CornerRoundness,
     ModernPalettePicker,
     AccentPalette,
     LiveWallpapers,
@@ -142,6 +184,7 @@ pub enum CustomKind {
     DisplayHdr,
     DisplayVrrAndGpu,
     GpuTuning,
+    GpuDrivers,
     AdvancedDisplay,
     AdvancedDisplayMode,
     AdvancedDisplayDriver,
@@ -171,6 +214,12 @@ pub enum CustomKind {
     DefaultAppsLive,
     DefaultAppsLock,
     NetworkStatusLive,
+    NetworkEthernetLive,
+    NetworkWifiLive,
+    NetworkAirplaneLive,
+    NetworkHotspotLive,
+    NetworkVpnLive,
+    NetworkProxyLive,
     SteamShaderPrecache,
     GameModeStatus,
     SmoothGaming,
@@ -364,10 +413,11 @@ pub const CATEGORIES: [CategoryDef; 12] = [
 ];
 
 pub const PAGES: &[PageDef] = &[
-    // --- System (16) ---
+    // --- System (17) ---
     PageDef { id: "display", cat_id: "system", title: "Display", icon: "page-display", aliases: &["system"], keywords: "brightness gsync resolution monitor variable refresh rate 144 160 240 360 480 500 540 1000 144hz 160hz 240hz 360hz 480hz 500hz 540hz 1000hz hz hdr color colour scale hidpi 100 150 200", hidden_in_nav: false },
     PageDef { id: "advanced-display", cat_id: "system", title: "Advanced display", icon: "page-advanced-display", aliases: &["display-advanced", "advanceddisplay", "input-lag"], keywords: "advanced display monitor resolution refresh rate 144 160 240 360 480 500 540 1000 144hz 160hz 240hz 360hz 480hz 500hz 540hz 1000hz hz input lag latency vrr gsync freesync vsync frame cap fps nvidia hdr color colour", hidden_in_nav: false },
     PageDef { id: "gpu-tuning", cat_id: "system", title: "GPU Tuning", icon: "page-gpu", aliases: &["gpu", "gpu-clocks", "graphics-tuning", "vram-floor", "powermizer"], keywords: "gpu tuning graphics power limit watts vram floor anti jelly clocks core cap powermizer downclock snappy p3 overclock undervolt fan cooling nvidia amd radeon intel arc iris hybrid laptop rtd3", hidden_in_nav: false },
+    PageDef { id: "gpu-drivers", cat_id: "system", title: "Graphics Drivers", icon: "page-gpu", aliases: &["drivers", "nvidia-driver", "mesa", "gpu-driver"], keywords: GPU_DRIVERS_KW, hidden_in_nav: false },
     PageDef { id: "performance", cat_id: "system", title: "CPU Tuning", icon: "page-cpu", aliases: &["system-performance", "perf", "performance", "cpu-tuning", "window-memory"], keywords: "performance cpu tuning clocks clock frequency downclock governor epp turbo boost overclock undervolt mitigations zram memory swap index benchmark boot restore", hidden_in_nav: false },
     PageDef { id: "nightlight", cat_id: "system", title: "Night light", icon: "page-display", aliases: &["nightlight-settings", "display-nightlight"], keywords: "night light blue light filter warm colour schedule sunset strength", hidden_in_nav: false },
     PageDef { id: "sound", cat_id: "system", title: "Sound", icon: "page-sound", aliases: &["audio", "volume"], keywords: "sound audio master volume mute speakers headphones output input microphone mixer", hidden_in_nav: false },
@@ -767,6 +817,14 @@ pub fn build_page_items(page_id: &str, hw: &crate::sysdata::HardwareInfo) -> Vec
             .desc("Translucent blurred taskbar, menus, and flyouts with zero compositor overhead. Auto-pauses in fullscreen games.")
             .stored("~/.config/nfua/shell/theme.json → glass_*", "all running shell daemons switch live")
             .kw("glass transparency uncomposited blur frosted smoked subtle balanced live wallpaper 144hz static snapshot taskbar start menu action center search context menu"),
+            PageItem::base(
+                "shell.corner_radius",
+                "Window corner roundness",
+                ItemKind::Custom { kind: CustomKind::CornerRoundness },
+            )
+            .desc("Live G² corner radius for floating windows (0 px = razor-sharp 90°, up to 24 px = lush rounding). Applies instantly.")
+            .stored("~/.config/nfua/frames/config.json → corner_radius_lpx", "nfua-wm --reload updates open windows live")
+            .kw("window corner roundness radius squircle g2 sharp 90 modern rounded corners slider"),
             PageItem::base(
                 "shell.modern_palette",
                 "Modern Color Palette",
@@ -1436,6 +1494,7 @@ pub fn build_page_items(page_id: &str, hw: &crate::sysdata::HardwareInfo) -> Vec
             .desc("Shows on screen, in a form a camera can film, that every refresh is drawn, and measures your mouse's real report rate.")
             .kw("latency frame skip stutter vblank proof camera flip present polling rate 8000 hz input lag"),
             gpu_tuning_link("display.gputune"),
+            gpu_drivers_link("display.gpudrv"),
             PageItem::base("disp.multi_hdr", "Multiple displays", ItemKind::Header { desc: "" }),
             PageItem::base(
                 "display.multimon_sync",
@@ -1456,6 +1515,7 @@ pub fn build_page_items(page_id: &str, hw: &crate::sysdata::HardwareInfo) -> Vec
         ],
 
         "gpu-tuning" => gpu_tuning_items(),
+        "gpu-drivers" => gpu_drivers_items(),
 
         "advanced-display" => {
             let mut items = vec![
@@ -2177,21 +2237,40 @@ pub fn build_page_items(page_id: &str, hw: &crate::sysdata::HardwareInfo) -> Vec
             PageItem::base("net.sharing", "Change advanced sharing settings", ItemKind::Link { action: ItemAction::Spawn("nfua-sharing", &["--advanced"]) }),
             PageItem::base("net.firewall", "NFUA Firewall", ItemKind::Link { action: ItemAction::Spawn("nfua-firewall", &[]) }),
         ],
-        p if p.starts_with("network-") => {
-            let args: &'static [&'static str] = match p {
-                "network-ethernet" => &["--page", "ethernet"],
-                "network-wifi" => &["--page", "wifi"],
-                "network-airplanemode" => &["--page", "airplane"],
-                "network-mobilehotspot" => &["--page", "hotspot"],
-                "network-vpn" => &["--page", "vpn"],
-                "network-proxy" => &["--page", "proxy"],
-                _ => &["--page", "status"],
-            };
-            vec![
-                PageItem::base("net.sub.open", "Open Network Settings", ItemKind::Link { action: ItemAction::Spawn("nfua-network", args) }),
-                PageItem::base("net.sub.note", "These settings live in the Network Settings app (nfua-network); Settings opens it on this page.", ItemKind::Note { tone: NoteTone::Dim }),
-            ]
-        }
+        "network-ethernet" => vec![
+            PageItem::base("net.eth.hdr", "Ethernet", ItemKind::Header { desc: "Wired LAN adapters, IP assignment, and connection profile." }),
+            PageItem::base("net.eth.live", "Ethernet adapters", ItemKind::Custom { kind: CustomKind::NetworkEthernetLive })
+                .kw("ethernet wired lan adapter ipv4 ipv6 gateway dns mac speed metered private public dhcp"),
+            PageItem::base("net.eth.rel", "Related settings", ItemKind::Header { desc: "" }),
+            PageItem::base("net.eth.adapters", "Change adapter options", ItemKind::Link { action: ItemAction::Spawn("nfua-network", &["--page", "adapters"]) }),
+        ],
+        "network-wifi" => vec![
+            PageItem::base("net.wifi.hdr", "Wi-Fi", ItemKind::Header { desc: "Wireless radio, available networks, and known profiles." }),
+            PageItem::base("net.wifi.live", "Wi-Fi networks", ItemKind::Custom { kind: CustomKind::NetworkWifiLive })
+                .kw("wifi wireless wlan ssid scan connect disconnect forget known networks"),
+            PageItem::base("net.wifi.rel", "Related settings", ItemKind::Header { desc: "" }),
+            PageItem::base("net.wifi.adapters", "Change adapter options", ItemKind::Link { action: ItemAction::Spawn("nfua-network", &["--page", "adapters"]) }),
+        ],
+        "network-airplanemode" => vec![
+            PageItem::base("net.air.hdr", "Airplane mode", ItemKind::Header { desc: "Stop all wireless communication or toggle individual radios." }),
+            PageItem::base("net.air.live", "Wireless radios", ItemKind::Custom { kind: CustomKind::NetworkAirplaneLive })
+                .kw("airplane flight mode wireless radios wifi bluetooth wwan rfkill"),
+        ],
+        "network-mobilehotspot" => vec![
+            PageItem::base("net.hs.hdr", "Mobile hotspot", ItemKind::Header { desc: "Share your Internet connection with other devices over Wi-Fi." }),
+            PageItem::base("net.hs.live", "Hotspot settings", ItemKind::Custom { kind: CustomKind::NetworkHotspotLive })
+                .kw("mobile hotspot share internet tethering ssid password band 2.4ghz 5ghz"),
+        ],
+        "network-vpn" => vec![
+            PageItem::base("net.vpn.hdr", "VPN", ItemKind::Header { desc: "Configured WireGuard and OpenVPN connections." }),
+            PageItem::base("net.vpn.live", "VPN connections", ItemKind::Custom { kind: CustomKind::NetworkVpnLive })
+                .kw("vpn virtual private network wireguard openvpn ovpn conf connect import"),
+        ],
+        "network-proxy" => vec![
+            PageItem::base("net.prx.hdr", "Proxy", ItemKind::Header { desc: "Automatic and manual proxy server settings." }),
+            PageItem::base("net.prx.live", "Proxy configuration", ItemKind::Custom { kind: CustomKind::NetworkProxyLive })
+                .kw("proxy automatic pac wpad manual host port bypass gsettings"),
+        ],
 
         // ============================================================ APPS
         "appsfeatures" => vec![

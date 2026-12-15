@@ -942,13 +942,13 @@ impl FontViewerWin {
                 scale,
                 FontRole::UiRegular,
             );
-            let (asc, desc, _) = text_eng.line_metrics(12.0, scale, FontRole::UiRegular);
+            let c_base = text_eng.optical_baseline_y(cr.y, cr.h, 12.0, scale, FontRole::UiRegular);
             text_eng.draw_line_bgra(
                 self.surf.pixels_mut(),
                 bw,
                 bh,
                 cr.x + px(8.0),
-                cr.y + (cr.h + asc - desc) / 2,
+                c_base,
                 cr.x + cr.w - arrow_w,
                 &elided,
                 12.0,
@@ -1669,7 +1669,7 @@ fn draw_push_button_toned(
     modern_ui::fill_rounded_rect(surf, r.x, r.y, r.w, r.h, brad, bg);
     modern_ui::stroke_rounded_rect(surf, r.x, r.y, r.w, r.h, brad, bdr, border);
     let tw = text_eng.measure_width(label, 12.0, scale, FontRole::UiBold);
-    let (asc, desc, _) = text_eng.line_metrics(12.0, scale, FontRole::UiBold);
+    let baseline = text_eng.optical_baseline_y(r.y, r.h, 12.0, scale, FontRole::UiBold);
     let bw = surf.width();
     let bh = surf.height();
     text_eng.draw_line_bgra(
@@ -1677,7 +1677,7 @@ fn draw_push_button_toned(
         bw,
         bh,
         r.x + (r.w - tw) / 2,
-        r.y + (r.h + asc - desc) / 2,
+        baseline,
         r.x + r.w - bdr,
         label,
         12.0,

@@ -88,7 +88,7 @@ impl Sandbox {
         c.env("NFUA_APPS_DIR", &self.apps);
         c.env("NFUA_ICONS_FILE", &self.icons_file);
         c.env("NFUA_HARNESS", "1");
-        c.env("NFUA_SCALE_FACTOR", "2");
+        nfua_common_rs::test_env::command_with_scale(&mut c, "2");
         if readonly {
             c.env("NFUA_STUDIO_READONLY", "1");
         }

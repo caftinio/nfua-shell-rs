@@ -1366,13 +1366,70 @@ fn mark_empty_folder(dir: PathBuf, dir_mtime: u64) {
     }
 }
 
-fn decode_ffmpeg_frame(src: &Path, sz: u32, vf: &str) -> Option<IconPixmap> {
-    icon_loader::decode_png_bytes(&ffmpeg_frame_png(src, vf)?, sz)
+fn frame_luma_stats(pix: &IconPixmap) -> (f32, u8) {
+    let (pixels, _) = pix.rgba.as_chunks::<4>();
+    let mut min_y = u8::MAX;
+    let mut max_y = 0u8;
+    let mut sum_y: u64 = 0;
+    let mut count: u64 = 0;
+    for &[r, g, b, _] in pixels.iter().step_by(4) {
+        let y = ((77 * r as u32 + 150 * g as u32 + 29 * b as u32) >> 8) as u8;
+        min_y = min_y.min(y);
+        max_y = max_y.max(y);
+        sum_y += y as u64;
+        count += 1;
+    }
+    if count == 0 {
+        return (0.0, 0);
+    }
+    (sum_y as f32 / count as f32, max_y.saturating_sub(min_y))
 }
 
-/// One frame (at 1 s, else the first) of `src` through the filter `vf`, as PNG bytes.
+fn frame_is_mostly_dark_or_flat(pix: &IconPixmap) -> bool {
+    let (mean_y, range_y) = frame_luma_stats(pix);
+    mean_y < 14.0 || range_y < 18
+}
+
+fn decode_ffmpeg_frame(src: &Path, sz: u32, vf: &str) -> Option<IconPixmap> {
+    ffmpeg_best_video_frame(src, vf, |b| icon_loader::decode_png_bytes(b, sz))
+}
+
+fn ffmpeg_best_video_frame(
+    src: &Path,
+    vf: &str,
+    decode: impl Fn(&[u8]) -> Option<IconPixmap>,
+) -> Option<IconPixmap> {
+    const SEEKS: &[&str] = &[
+        "00:01:00",
+        "00:03:00",
+        "00:00:15",
+        "00:00:03",
+        "00:00:01",
+        "00:00:00",
+    ];
+    let mut best: Option<((u8, u32), IconPixmap)> = None;
+    for &seek in SEEKS {
+        let Some(bytes) = ffmpeg_frame_png_at(src, vf, seek) else {
+            continue;
+        };
+        let Some(pix) = decode(&bytes) else {
+            continue;
+        };
+        if !frame_is_mostly_dark_or_flat(&pix) {
+            return Some(pix);
+        }
+        let (mean_y, range_y) = frame_luma_stats(&pix);
+        let score = (range_y, mean_y as u32);
+        if best.as_ref().is_none_or(|(s, _)| score > *s) {
+            best = Some((score, pix));
+        }
+    }
+    best.map(|(_, pix)| pix)
+}
+
+/// One frame of `src` at `seek` through the filter `vf`, as PNG bytes.
 /// Verifies `src` is a regular file (never blocking on FIFOs/devices) and enforces a strict timeout.
-fn ffmpeg_frame_png(src: &Path, vf: &str) -> Option<Vec<u8>> {
+fn ffmpeg_frame_png_at(src: &Path, vf: &str, seek: &str) -> Option<Vec<u8>> {
     use std::io::Read;
     use std::os::unix::fs::OpenOptionsExt;
     use std::os::unix::io::AsRawFd;
@@ -1472,7 +1529,7 @@ fn ffmpeg_frame_png(src: &Path, vf: &str) -> Option<Vec<u8>> {
         }
         Some(out)
     };
-    run_ffmpeg("00:00:01").or_else(|| run_ffmpeg("00:00:00"))
+    run_ffmpeg(seek)
 }
 
 fn decode_folder_media_thumb(path: &Path, decode_px: u32) -> Option<IconPixmap> {
@@ -1524,7 +1581,7 @@ fn run_thumb_job(job: ThumbJob) {
             let g = filmstrip::geometry_for_width(strip_w);
             let vf = filmstrip::ffmpeg_frame_vf(&g);
             // Decoded at its own 16:9 size: a fit-into-square decode would pad it.
-            let frame = ffmpeg_frame_png(&src, &vf).and_then(|b| icon_loader::decode_png_bytes_native(&b));
+            let frame = ffmpeg_best_video_frame(&src, &vf, icon_loader::decode_png_bytes_native);
             if let Some(frame) = frame {
                 let pix = filmstrip::compose(&frame, &g);
                 if write_rgba_png(&out_path, pix.w, pix.h, &pix.rgba) {

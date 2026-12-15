@@ -20,7 +20,7 @@ use x11rb::connection::Connection;
 use x11rb::protocol::shape::{self, SK, SO};
 use x11rb::protocol::xproto::{AtomEnum, ClipOrdering, ConnectionExt, Rectangle, Window};
 
-use crate::math_ui::{squircle_inset_x, SQUIRCLE_N};
+use crate::math_ui::{squircle_inset_x, superellipse_dx, SQUIRCLE_N, WINDOW_N};
 
 /// Let the WM own the clip so tiling, fullscreen and theme changes can
 /// remove it completely. Older WMs and bare X servers need a local mask.
@@ -37,9 +37,11 @@ pub fn wm_radius_atom(conn: &impl Connection, root: Window) -> Option<u32> {
 pub enum CornerProfile {
     /// Quarter circles (matches `modern_ui::fill_rounded_rect`).
     Circular,
-    /// Continuous-curvature superellipse corners (matches `math_ui::fill_squircle_rect`).
+    /// Continuous-curvature superellipse corners (matches `math_ui::fill_squircle_rect`, `n = 4`).
     #[default]
     Squircle,
+    /// Shared G2 floating window contour (`WINDOW_N = 3.10`).
+    Window,
 }
 
 impl CornerProfile {
@@ -48,6 +50,7 @@ impl CornerProfile {
         match self {
             CornerProfile::Circular => 2.0,
             CornerProfile::Squircle => SQUIRCLE_N,
+            CornerProfile::Window => WINDOW_N,
         }
     }
 }
@@ -100,11 +103,50 @@ pub fn mask_rects_squircle(w: u32, h: u32, radius_px: i32, n: f32) -> Vec<Rectan
     rects
 }
 
+/// Scanline rectangles of a superellipse-cornered mask with continuous radius `radius_px` and
+/// exponent `n` (`radius_px <= 0.0` gives the single full rectangle).
+pub fn mask_rects_squircle_f(w: u32, h: u32, radius_px: f32, n: f32) -> Vec<Rectangle> {
+    let (wi, hi) = (w as i32, h as i32);
+    if wi <= 0 || hi <= 0 {
+        return Vec::new();
+    }
+    let rf = radius_px.clamp(0.0, (wi.min(hi) as f32 * 0.5).max(0.0));
+    let r = rf.ceil() as i32;
+    if r <= 0 || rf <= 0.0 {
+        return vec![Rectangle { x: 0, y: 0, width: w.min(u16::MAX as u32) as u16, height: h.min(u16::MAX as u32) as u16 }];
+    }
+    let insets: Vec<i32> = (0..r)
+        .map(|row| {
+            let dy = rf - (row as f32 + 0.5);
+            if dy.abs() >= rf {
+                r
+            } else {
+                let dx = superellipse_dx(rf, dy, n);
+                (rf - dx - 0.5).ceil().clamp(0.0, (wi / 2) as f32) as i32
+            }
+        })
+        .collect();
+    let line = |y: i32, inset: i32| Rectangle { x: inset as i16, y: y as i16, width: (wi - inset * 2).max(1) as u16, height: 1 };
+    let mut rects = Vec::with_capacity(r as usize * 2 + 1);
+    rects.extend(insets.iter().enumerate().map(|(row, &i)| line(row as i32, i)));
+    if hi - r * 2 > 0 {
+        rects.push(Rectangle { x: 0, y: r as i16, width: wi as u16, height: (hi - r * 2) as u16 });
+    }
+    rects.extend(insets.iter().enumerate().rev().map(|(row, &i)| line(hi - 1 - row as i32, i)));
+    rects
+}
+
+/// Scanline rectangles of the shared G2 floating window contour (`WINDOW_N = 3.10`).
+pub fn mask_rects_window(w: u32, h: u32, radius_px: f32) -> Vec<Rectangle> {
+    mask_rects_squircle_f(w, h, radius_px, WINDOW_N)
+}
+
 /// Mask rectangles for `profile`.
 pub fn mask_rects_for(profile: CornerProfile, w: u32, h: u32, radius_px: i32) -> Vec<Rectangle> {
     match profile {
         CornerProfile::Circular => mask_rects(w, h, radius_px),
         CornerProfile::Squircle => mask_rects_squircle(w, h, radius_px, SQUIRCLE_N),
+        CornerProfile::Window => mask_rects_window(w, h, radius_px as f32),
     }
 }
 
@@ -338,5 +380,15 @@ mod tests {
         assert_eq!(c.plan(240, 120, 0), None, "already rectangular");
         c.reset();
         assert_eq!(c.plan(200, 100, 0), None);
+    }
+
+    #[test]
+    fn window_profile_uses_g2_3_10_and_supports_fractional_radius() {
+        let rects = mask_rects_window(400, 240, 47.2);
+        assert!(!covers(&rects, 0, 0), "corner cut at R=47.2");
+        assert!(covers(&rects, 200, 0), "top middle kept");
+        assert!(covers(&rects, 0, 120), "left middle kept");
+        assert_eq!(mask_rects_for(CornerProfile::Window, 400, 240, 0).len(), 1);
+        assert_eq!(CornerProfile::Window.exponent(), WINDOW_N);
     }
 }

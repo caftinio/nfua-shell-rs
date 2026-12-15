@@ -203,9 +203,9 @@ impl Lab {
             .env("XDG_CACHE_HOME", self.dir.join("cache"))
             .env("XDG_RUNTIME_DIR", self.dir.join("run"))
             .env("NFUA_HARNESS", "1")
-            .env("NFUA_SCALE_FACTOR", "2")
             .env("NFUA_WM_SHUTDOWN_CMD", format!("{} --shutdown-dialog", self.dir.join("shutdown-dialog.sh").display()))
             .stdin(Stdio::null());
+        nfua_common_rs::test_env::command_with_scale(&mut c, "2");
         c
     }
 
@@ -2921,14 +2921,28 @@ fn modern_soft_corners_blend_8bit_aa_drag_shape_and_clear_on_classic_or_fullscre
             .to_string()
     };
 
+    let assert_shadowed_backdrop_corner = |px: u32, label: &str| {
+        let (pr, pg, pb) = (((px >> 16) & 0xff) as i32, ((px >> 8) & 0xff) as i32, (px & 0xff) as i32);
+        let (br, bg, bb) = (
+            ((backdrop_rgb >> 16) & 0xff) as i32,
+            ((backdrop_rgb >> 8) & 0xff) as i32,
+            (backdrop_rgb & 0xff) as i32,
+        );
+        assert!(
+            pr <= br && pr >= (br * 65) / 100 && pg <= bg && pg >= (bg * 65) / 100 && pb <= bb && pb >= (bb * 65) / 100 && px < backdrop_rgb,
+            "{label}: expected T91-shadowed backdrop near 0x{backdrop_rgb:06x}, got 0x{px:06x}"
+        );
+    };
+
     // 1. Modern (Soft) default: 10 lpx @ 200% = 20 px, settled in silky 8-bit AA mode.
     assert_eq!(lab.rounded(win), Some(20));
     assert_eq!(corner_phase(&lab, win), "modern_settled_aa");
     let (ox, oy, fw, fh) = lab.outer(win);
-    assert_eq!(lab.pixel(ox, oy), backdrop_rgb, "outer vertex cut transparently to backdrop");
-    assert_eq!(lab.pixel(ox + fw - 1, oy), backdrop_rgb);
-    assert_eq!(lab.pixel(ox, oy + fh - 1), backdrop_rgb);
-    assert_eq!(lab.pixel(ox + fw - 1, oy + fh - 1), backdrop_rgb);
+    assert_shadowed_backdrop_corner(lab.pixel(ox, oy), "top-left vertex behind T91 shadow");
+    assert_shadowed_backdrop_corner(lab.pixel(ox + fw - 1, oy), "top-right vertex behind T91 shadow");
+    assert_shadowed_backdrop_corner(lab.pixel(ox, oy + fh - 1), "bottom-left vertex behind T91 shadow");
+    assert_shadowed_backdrop_corner(lab.pixel(ox + fw - 1, oy + fh - 1), "bottom-right vertex behind T91 shadow");
+    assert_eq!(lab.pixel((ox - 32).max(0), (oy - 32).max(0)), backdrop_rgb, "outside shadow pad is exact backdrop");
 
     // Scan the full G2 22x22 top-left corner patch on screen: MUST contain true 8-bit intermediate
     // AA pixels (NOT binary backdrop_rgb / border_rgb) AND ease smoothly along y=0 up to x=R=20!
@@ -2963,7 +2977,8 @@ fn modern_soft_corners_blend_8bit_aa_drag_shape_and_clear_on_classic_or_fullscre
     });
     let (nx, ny, _, _) = lab.outer(win);
     assert!(nx > ox && ny > oy, "window moved during drag");
-    assert_eq!(lab.pixel(nx, ny), backdrop_rgb, "cut corner stays clean after drag");
+    assert_shadowed_backdrop_corner(lab.pixel(nx, ny), "cut corner stays clean over T91 shadow after drag");
+    assert_eq!(lab.pixel((nx - 32).max(0), (ny - 32).max(0)), backdrop_rgb, "outside new shadow pad is exact backdrop");
 
     // 3. Maximized clears rounding immediately; restoring returns to Modern AA.
     let (h, v) = (lab.a._NET_WM_STATE_MAXIMIZED_HORZ, lab.a._NET_WM_STATE_MAXIMIZED_VERT);

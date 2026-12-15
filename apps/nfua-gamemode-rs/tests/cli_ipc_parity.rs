@@ -515,3 +515,118 @@ fn watcher_safety_net_token_guard_and_death_rollback() {
     );
 }
 
+#[test]
+fn cgroup_freezer_toggle_status_and_startup_reconciliation_on_fake_cgroupfs() {
+    let env = TestEnv::new("cgroup-freeze");
+
+    // 1. Default OFF (opt-in) in --keys, --get, and --status
+    let rkj = env.cmd(true).args(["--keys", "--json"]).output().unwrap();
+    assert_eq!(rkj.status.code(), Some(0));
+    let kj: Value = serde_json::from_slice(&rkj.stdout).unwrap();
+    assert_eq!(kj["cgroup_freeze"]["kind"], json!("bool"));
+    assert_eq!(kj["cgroup_freeze"]["default"], json!(false));
+
+    let rg = env.cmd(true).args(["--get", "cgroup_freeze"]).output().unwrap();
+    assert_eq!(rg.status.code(), Some(0));
+    assert_eq!(serde_json::from_slice::<Value>(&rg.stdout).unwrap(), json!(false));
+
+    let rs = env.cmd(true).args(["--set", "cgroup_freeze=true"]).output().unwrap();
+    assert_eq!(rs.status.code(), Some(0));
+    let rg2 = env.cmd(true).args(["--get", "cgroup_freeze"]).output().unwrap();
+    assert_eq!(serde_json::from_slice::<Value>(&rg2.stdout).unwrap(), json!(true));
+
+    // 2. Build an isolated fake cgroupfs tree + fake /proc inside temp dir (NEVER touches /sys/fs/cgroup!)
+    let uid = unsafe {
+        extern "C" {
+            fn getuid() -> u32;
+        }
+        getuid()
+    };
+    let fake_cg = env.dir.join("fake_cgroup");
+    let fake_proc = env.dir.join("fake_proc");
+    let app_slice = fake_cg.join(format!("user.slice/user-{uid}.slice/user@{uid}.service/app.slice"));
+    let chrome_scope = app_slice.join("app-google\\x2dchrome-7001.scope");
+    fs::create_dir_all(&chrome_scope).unwrap();
+    fs::write(chrome_scope.join("cgroup.freeze"), "1\n").unwrap();
+    fs::write(chrome_scope.join("cgroup.procs"), "7001\n").unwrap();
+    fs::create_dir_all(fake_proc.join("7001")).unwrap();
+    fs::write(fake_proc.join("7001/comm"), "chrome\n").unwrap();
+    fs::write(
+        fake_proc.join("7001/stat"),
+        "7001 (chrome) S 1 7001 7001 0 -1 4194304 0 0 0 0 1 1 0 0 20 0 1 0 100 1000 100 0\n",
+    )
+    .unwrap();
+    fs::write(fake_proc.join("7001/cmdline"), b"/opt/google/chrome/chrome\0").unwrap();
+
+    // Seed a crash-leftover persistent ledger (`frozen-cgroups.json`)
+    let ledger_dir = env.rt.join("nfua/gamemode");
+    fs::create_dir_all(&ledger_dir).unwrap();
+    let rel = format!("user.slice/user-{uid}.slice/user@{uid}.service/app.slice/app-google\\x2dchrome-7001.scope");
+    let ledger = json!({
+        "version": 1,
+        "owner_pid": 999999,
+        "updated_at": 1.0,
+        "entries": [{
+            "cgroup_rel_path": rel,
+            "scope_name": "app-google\\x2dchrome-7001.scope",
+            "category": "browser",
+            "frozen_at": 1.0,
+            "pids": [7001],
+        }]
+    });
+    fs::write(
+        ledger_dir.join("frozen-cgroups.json"),
+        serde_json::to_string_pretty(&ledger).unwrap(),
+    )
+    .unwrap();
+
+    // --status reports active frozen cgroup from ledger + fake cgroupfs availability
+    let st_out = env
+        .cmd(true)
+        .env("NFUA_GAMEMODE_CGROUP_ROOT", &fake_cg)
+        .env("NFUA_GAMEMODE_PROC_ROOT", &fake_proc)
+        .arg("--status")
+        .output()
+        .unwrap();
+    assert_eq!(st_out.status.code(), Some(0));
+    let st: Value = serde_json::from_slice(&st_out.stdout).unwrap();
+    assert_eq!(st["cgroup_freeze"], true);
+    assert_eq!(st["cgroup_freezer"]["enabled"], true);
+    assert_eq!(st["cgroup_freezer"]["available"], true);
+    assert_eq!(st["cgroup_freezer"]["active"], true);
+    assert_eq!(st["cgroup_freezer"]["frozen_count"], 1);
+
+    // 3. Starting --daemon reconciles stale ledger automatically and thaws cgroup.freeze -> 0!
+    let mut daemon = env
+        .cmd(true)
+        .env("NFUA_GAMEMODE_CGROUP_ROOT", &fake_cg)
+        .env("NFUA_GAMEMODE_PROC_ROOT", &fake_proc)
+        .arg("--daemon")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn daemon");
+    assert!(
+        wait_for(|| env.sock.exists(), Duration::from_secs(4)),
+        "daemon socket did not appear"
+    );
+    assert!(
+        wait_for(
+            || fs::read_to_string(chrome_scope.join("cgroup.freeze"))
+                .map(|s| s.trim() == "0")
+                .unwrap_or(false),
+            Duration::from_secs(3)
+        ),
+        "daemon startup reconciliation failed to thaw leftover frozen cgroup"
+    );
+    assert!(!ledger_dir.join("frozen-cgroups.json").exists());
+
+    // Cleanly stop daemon
+    let _ = env.cmd(true).arg("--quit").status();
+    let _ = wait_for(
+        || daemon.try_wait().ok().flatten().is_some(),
+        Duration::from_secs(4),
+    );
+    reap(&mut daemon);
+}
+

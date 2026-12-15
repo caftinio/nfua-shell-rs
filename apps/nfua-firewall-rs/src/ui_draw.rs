@@ -385,9 +385,7 @@ pub fn draw_text_centered_y_clipped<S: PixelTarget>(
     role: FontRole,
     color: Rgb,
 ) -> i32 {
-    let (ascent, descent, _lh) = text.line_metrics(logical_px, scale, role);
-    let text_h = ascent + descent;
-    let baseline = y + (box_h - text_h) / 2 + ascent;
+    let baseline = text.optical_baseline_y(y, box_h, logical_px, scale, role);
     draw_line_clipped(surf, text, x, baseline, clip, s, logical_px, scale, role, color)
 }
 

@@ -16,6 +16,7 @@ use crate::theme::{NetPalette, Rgb};
 use crate::wifi;
 use nfua_common_rs::i18n;
 use nfua_common_rs::modern_ui::{mix_rgb, ModernTokens};
+use nfua_common_rs::scrollbar::VScrollbar;
 use nfua_common_rs::shm_surface::ShmSurface;
 use nfua_common_rs::text::{FontRole, TextEngine};
 use nfua_common_rs::theme::ensure_visible_on_bg;
@@ -1211,6 +1212,22 @@ fn tr_prop_item(key: &str, en_label: &'static str, en_desc: &'static str) -> (&'
 #[allow(dead_code)]
 fn _keep_unused_warnings_away() {}
 
+pub fn render_and_clamp(
+    surf: &mut ShmSurface,
+    text: &mut TextEngine,
+    icons_cache: &mut NetIconCache,
+    st: &mut UiState,
+    pal: &NetPalette,
+    scale: f32,
+) {
+    render(surf, text, icons_cache, st, pal, scale);
+    let prev = st.scroll_y;
+    VScrollbar::clamp_to_optional(&mut st.scroll_y, st.vscroll.as_ref());
+    if st.scroll_y != prev {
+        render(surf, text, icons_cache, st, pal, scale);
+    }
+}
+
 pub fn render(
     surf: &mut ShmSurface,
     text: &mut TextEngine,
@@ -1223,6 +1240,7 @@ pub fn render(
     st.menubar_rects.clear();
     st.scroll_track = Rect::default();
     st.scroll_thumb = None;
+    st.vscroll = None;
 
     let w = surf.width() as i32;
     let h = surf.height() as i32;
@@ -1538,9 +1556,8 @@ fn draw_settings_row(
     };
 
     let t_elided = text.elide_right(title, avail_w, 12.6, scale, FontRole::UiBold);
-    let t_lay = text.layout_line(&t_elided, 12.6, scale, FontRole::UiBold);
     if desc.is_empty() {
-        let base = row_y + (row_h + t_lay.ascent_phys - t_lay.descent_phys) / 2;
+        let base = text.optical_baseline_y(row_y, row_h, 12.6, scale, FontRole::UiBold);
         draw::draw_text_clipped(
             surf,
             text,
@@ -1556,6 +1573,7 @@ fn draw_settings_row(
             title_col,
         );
     } else {
+        let t_lay = text.layout_line(&t_elided, 12.6, scale, FontRole::UiBold);
         let d_elided = text.elide_right(desc, avail_w, 11.4, scale, FontRole::UiRegular);
         let d_lay = text.layout_line(&d_elided, 11.4, scale, FontRole::UiRegular);
         let gap = sc(2.0, scale);
@@ -1759,8 +1777,7 @@ fn render_main(
         } else {
             pal.text_dim
         };
-        let lay = text.layout_line(label, 12.4, scale, role);
-        let baseline = r.y + (row_h + lay.ascent_phys - lay.descent_phys) / 2;
+        let baseline = text.optical_baseline_y(r.y, row_h, 12.4, scale, role);
         surf.draw_text(
             text,
             r.x + sc(41.0, scale),
@@ -1896,7 +1913,7 @@ fn render_main(
 
     let sb_rect = Rect::new(w - sb_w, top_y, sb_w, st.viewport_h);
     let sb_hov = st.scroll_dragging || is_hovered(st, sb_rect);
-    if let Some(thumb) = draw::draw_scrollbar(
+    if let Some(sb) = draw::draw_scrollbar(
         surf,
         sb_rect.x,
         sb_rect.y,
@@ -1909,7 +1926,8 @@ fn render_main(
         pal,
     ) {
         st.scroll_track = sb_rect;
-        st.scroll_thumb = Some(thumb);
+        st.scroll_thumb = Some(Rect::new(sb.track_x, sb.thumb_y, sb.track_w, sb.thumb_h));
+        st.vscroll = Some(sb);
     }
 
     // Optional floating toast pill at bottom-right
@@ -1935,10 +1953,11 @@ fn render_main(
             pal.accent,
         );
         let t_elided = text.elide_right(&toast_tr, tw - sc(23.0, scale), 11.5, scale, FontRole::UiBold);
+        let toast_base = text.optical_baseline_y(ty, th, 11.5, scale, FontRole::UiBold);
         surf.draw_text(
             text,
             tx + sc(13.0, scale),
-            ty + (th + lay.ascent_phys - lay.descent_phys) / 2,
+            toast_base,
             tx + tw - sc(10.0, scale),
             &t_elided,
             11.5,
@@ -2972,12 +2991,12 @@ fn render_page_status(
 
             if !st.ip_copied_note.is_empty() {
                 let copied_tr = tr_text(&st.ip_copied_note);
-                let lay = text.layout_line(&copied_tr, 11.5, scale, FontRole::UiBold);
+                let copied_base = text.optical_baseline_y(hy, btn_h, 11.5, scale, FontRole::UiBold);
                 draw::draw_text_clipped(
                     surf,
                     text,
                     c_rect.x + c_rect.w + sc(12.0, scale),
-                    hy + (btn_h + lay.ascent_phys - lay.descent_phys) / 2,
+                    copied_base,
                     x + w - pad,
                     clip_top,
                     clip_bot,
@@ -4939,12 +4958,12 @@ fn render_page_airplane(
     let mut cy = y;
     if has_wifi {
         let wifi_lbl = i18n::tr("Wi-Fi");
-        let lay = text.layout_line(wifi_lbl, 13.0, scale, FontRole::UiBold);
+        let wifi_base = text.optical_baseline_y(cy, row_h, 13.0, scale, FontRole::UiBold);
         draw::draw_text_clipped(
             surf,
             text,
             x + pad,
-            cy + (row_h + lay.ascent_phys - lay.descent_phys) / 2,
+            wifi_base,
             sw_x - sc(12.0, scale),
             clip_top,
             clip_bot,
@@ -4994,12 +5013,12 @@ fn render_page_airplane(
     }
     if has_wwan {
         let mb_lbl = i18n::tr("Mobile broadband");
-        let lay = text.layout_line(mb_lbl, 13.0, scale, FontRole::UiBold);
+        let mb_base = text.optical_baseline_y(cy, row_h, 13.0, scale, FontRole::UiBold);
         draw::draw_text_clipped(
             surf,
             text,
             x + pad,
-            cy + (row_h + lay.ascent_phys - lay.descent_phys) / 2,
+            mb_base,
             sw_x - sc(12.0, scale),
             clip_top,
             clip_bot,
@@ -6445,10 +6464,11 @@ fn render_adapters(
             let rr = ModernTokens::radius_px(6, r.w, r.h, scale);
             draw::fill_rounded_rect_clipped(surf, r.x, r.y, r.w, r.h, rr, 0, mb_h, pal.tok.hover);
         }
+        let menu_base = text.optical_baseline_y(r.y, r.h, 12.0, scale, FontRole::UiRegular);
         surf.draw_text(
             text,
             r.x + sc(9.0, scale),
-            r.y + (r.h + lay.ascent_phys - lay.descent_phys) / 2,
+            menu_base,
             r.x + r.w,
             label,
             12.0,
@@ -6473,10 +6493,11 @@ fn render_adapters(
                 surf, br.x, br.y, br.w, br.h, rr, 0, mb_h, pal.tok.accent_soft,
             );
         }
+        let back_base = text.optical_baseline_y(br.y, br.h, 11.8, scale, FontRole::UiBold);
         surf.draw_text(
             text,
             br.x + sc(9.0, scale),
-            br.y + (br.h + lay.ascent_phys - lay.descent_phys) / 2,
+            back_base,
             w,
             &back_lbl,
             11.8,
@@ -6560,7 +6581,7 @@ fn render_adapters(
     surf.fill_rect(0, tb_y + tb_h - line_t, w, line_t, pal.border);
 
     let tic = sc(15.0, scale) as u32;
-    for ((slot, label, enabled, act), (rx, ridx, tw, lay)) in tools.iter().zip(tool_rects) {
+    for ((slot, label, enabled, act), (rx, ridx, tw, _lay)) in tools.iter().zip(tool_rects) {
         let ry = tb_y + sc(5.0, scale) + ridx * row_step;
         let r = Rect::new(rx, ry, tw, tool_btn_h);
         let rr = ModernTokens::radius_px(pal.tok.r_tile, r.w, r.h, scale);
@@ -6580,10 +6601,11 @@ fn render_adapters(
         if let Some(pix) = icons_cache.get(slot, tic, ic_col) {
             surf.blit_icon(r.x + sc(8.0, scale), r.y + (r.h - pix.h as i32) / 2, pix);
         }
+        let tool_base = text.optical_baseline_y(r.y, r.h, 11.8, scale, FontRole::UiRegular);
         surf.draw_text(
             text,
             r.x + sc(28.0, scale),
-            r.y + (r.h + lay.ascent_phys - lay.descent_phys) / 2,
+            tool_base,
             r.x + r.w - sc(6.0, scale),
             label,
             11.8,
@@ -6750,7 +6772,7 @@ fn render_adapters(
         }
         st.content_h = (devs.len() as i32) * row_h + sc(8.0, scale);
         let sb_rect = Rect::new(w - sb_w, rows_top, sb_w, st.viewport_h);
-        if let Some(thumb) = draw::draw_scrollbar(
+        if let Some(sb) = draw::draw_scrollbar(
             surf,
             sb_rect.x,
             sb_rect.y,
@@ -6763,7 +6785,8 @@ fn render_adapters(
             pal,
         ) {
             st.scroll_track = sb_rect;
-            st.scroll_thumb = Some(thumb);
+            st.scroll_thumb = Some(Rect::new(sb.track_x, sb.thumb_y, sb.track_w, sb.thumb_h));
+            st.vscroll = Some(sb);
         }
     } else {
         // Elevated 12 lpx adapter cards grid
@@ -6944,7 +6967,7 @@ fn render_adapters(
         let rows_n = ((devs.len() as i32) + cols_n - 1) / cols_n;
         st.content_h = pad * 2 + rows_n * (tile_h + gap_y);
         let sb_rect = Rect::new(w - sb_w, body_y, sb_w, st.viewport_h);
-        if let Some(thumb) = draw::draw_scrollbar(
+        if let Some(sb) = draw::draw_scrollbar(
             surf,
             sb_rect.x,
             sb_rect.y,
@@ -6957,7 +6980,8 @@ fn render_adapters(
             pal,
         ) {
             st.scroll_track = sb_rect;
-            st.scroll_thumb = Some(thumb);
+            st.scroll_thumb = Some(Rect::new(sb.track_x, sb.thumb_y, sb.track_w, sb.thumb_h));
+            st.vscroll = Some(sb);
         }
     }
 }
@@ -7387,7 +7411,7 @@ fn render_details_dialog(
     }
 
     let sb_rect = Rect::new(pad + list_w - sb_w - sc(2.0, scale), clip_top, sb_w, st.viewport_h);
-    if let Some(thumb) = draw::draw_scrollbar(
+    if let Some(sb) = draw::draw_scrollbar(
         surf,
         sb_rect.x,
         sb_rect.y,
@@ -7400,7 +7424,8 @@ fn render_details_dialog(
         pal,
     ) {
         st.scroll_track = sb_rect;
-        st.scroll_thumb = Some(thumb);
+        st.scroll_thumb = Some(Rect::new(sb.track_x, sb.thumb_y, sb.track_w, sb.thumb_h));
+        st.vscroll = Some(sb);
     }
 
     let btn_h = sc(30.0, scale);
@@ -8575,7 +8600,7 @@ fn render_overview_dialog(
     );
     st.content_h = (end_y - (pad + sc(14.0, scale) - st.scroll_y)) + sc(24.0, scale);
     let sb_rect = Rect::new(pad + box_w - sb_w - sc(2.0, scale), clip_top, sb_w, st.viewport_h);
-    if let Some(thumb) = draw::draw_scrollbar(
+    if let Some(sb) = draw::draw_scrollbar(
         surf,
         sb_rect.x,
         sb_rect.y,
@@ -8588,7 +8613,8 @@ fn render_overview_dialog(
         pal,
     ) {
         st.scroll_track = sb_rect;
-        st.scroll_thumb = Some(thumb);
+        st.scroll_thumb = Some(Rect::new(sb.track_x, sb.thumb_y, sb.track_w, sb.thumb_h));
+        st.vscroll = Some(sb);
     }
 
     let btn_h = sc(30.0, scale);

@@ -22,7 +22,7 @@ from PIL import Image, ImageDraw, ImageFont
 
 ROOT = Path(__file__).resolve().parent.parent
 RUST_BIN = ROOT / "target/release/nfua-sound-rs"
-PY_DIR = Path.home() / "src/nfua-sound"
+PY_DIR = Path.home() / "Claude/nfua-sound"
 PY_RUN = PY_DIR / "run.py"
 FAKE_PACTL = PY_DIR / "tests/fakepactl.py"
 DATA_SOUNDS = PY_DIR / "data/sounds"

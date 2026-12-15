@@ -173,7 +173,7 @@ impl GlyphKind {
             // Picture frame placeholder (image_20_regular)
             Self::Picture => {
                 r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20">
-                  <rect x="2.8" y="3.5" width="14.4" height="13.0" rx="1.8" fill="none" stroke="#fff" stroke-width="1.35"/>
+                  <rect x="2.8" y="3.5" width="14.4" height="13.0" fill="none" stroke="#fff" stroke-width="1.35"/>
                   <circle cx="13.0" cy="7.5" r="1.4" fill="none" stroke="#fff" stroke-width="1.2"/>
                   <polyline points="3.4,14.8 7.8,10.2 11.4,13.6 13.4,11.8 16.6,14.8" fill="none" stroke="#fff" stroke-width="1.3" stroke-linejoin="round"/>
                 </svg>"##

@@ -10933,11 +10933,24 @@ impl TaskbarDaemon {
                                         self.ui_style,
                                     );
                                 }
-                            } else if bp.detail == 1 || bp.detail == 2 {
-                                self.preview_popup.handle_press(
+                            } else if (bp.detail == 1 || bp.detail == 2)
+                                && self.preview_popup.handle_press(
                                     bp.event_x as i32,
                                     bp.event_y as i32,
                                     bp.detail,
+                                )
+                            {
+                                let pal = self.current_palette();
+                                self.preview_popup.paint(
+                                    &self.conn,
+                                    self.depth,
+                                    &mut self.text_engine,
+                                    self.scale,
+                                    self.theme_mode,
+                                    pal.flyout_bg,
+                                    pal.effective_accent,
+                                    self.cfg.previews,
+                                    self.ui_style,
                                 );
                             }
                         } else if Some(bp.event) == self.overflow_popup.window() {

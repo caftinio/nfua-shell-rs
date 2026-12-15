@@ -169,8 +169,25 @@ pub fn draw_clipped_text(
     if max_w <= 4 || s.is_empty() {
         return;
     }
+    let (asc, _, _) = text.line_metrics(lpx, scale, role);
+    draw_clipped_text_baseline(surf, text, s, (x, y + asc, max_w), (role, lpx, scale), rgb);
+}
+
+pub fn draw_clipped_text_baseline(
+    surf: &mut ShmSurface,
+    text: &mut TextEngine,
+    s: &str,
+    span: (i32, i32, i32),
+    font: (FontRole, f32, f32),
+    rgb: Rgb,
+) {
+    let (x, baseline_y, max_w) = span;
+    let (role, lpx, scale) = font;
+    if max_w <= 4 || s.is_empty() {
+        return;
+    }
     if theme_ts::measure_text(text, s, role, lpx, scale) <= max_w {
-        theme_ts::draw_text_top(surf, text, s, x, y, role, lpx, scale, rgb);
+        theme_ts::draw_text_baseline(surf, text, s, (x, baseline_y), font, rgb);
         return;
     }
     let ell = "...";
@@ -185,7 +202,7 @@ pub fn draw_clipped_text(
         }
     }
     cut.push_str(ell);
-    theme_ts::draw_text_top(surf, text, &cut, x, y, role, lpx, scale, rgb);
+    theme_ts::draw_text_baseline(surf, text, &cut, (x, baseline_y), font, rgb);
 }
 
 // ---------------------------------------------------------------------------
@@ -396,13 +413,12 @@ pub fn draw_pill_button(
     let hpad = theme_ts::px(10, scale);
     let max_tw = (r.w - hpad).max(8);
     let raw_tw = theme_ts::measure_text(text, label, role, UI_LPX, scale);
-    let lh = theme_ts::text_line_h(text, role, UI_LPX, scale);
-    let ty = r.y + (r.h - lh) / 2;
+    let by = text.optical_baseline_y(r.y, r.h, UI_LPX, scale, role);
     if raw_tw <= max_tw {
         let tx = r.x + ((r.w - raw_tw) / 2).max(hpad / 2);
-        theme_ts::draw_text_top(surf, text, label, tx, ty, role, UI_LPX, scale, fg);
+        theme_ts::draw_text_baseline(surf, text, label, (tx, by), (role, UI_LPX, scale), fg);
     } else {
-        draw_clipped_text(surf, text, label, r.x + hpad / 2, ty, max_tw, role, UI_LPX, scale, fg);
+        draw_clipped_text_baseline(surf, text, label, (r.x + hpad / 2, by, max_tw), (role, UI_LPX, scale), fg);
     }
 }
 
@@ -459,25 +475,36 @@ fn draw_text_field_ph(
     let fg = if enabled { pal.text } else { pal.text_muted };
 
     if field.value.is_empty() && !placeholder.is_empty() {
-        let ty = if field.multiline {
-            r.y + pad_y
+        if field.multiline {
+            let ty = r.y + pad_y;
+            draw_clipped_text(
+                surf,
+                text,
+                placeholder,
+                r.x + pad_x,
+                ty,
+                r.w - pad_x * 2,
+                FontRole::UiRegular,
+                UI_LPX,
+                scale,
+                pal.text_muted,
+            );
+            if focused && enabled {
+                surf.fill_rect(r.x + pad_x, ty, theme_ts::px(1, scale).max(1), lh, pal.accent);
+            }
         } else {
-            r.y + (r.h - lh) / 2
-        };
-        draw_clipped_text(
-            surf,
-            text,
-            placeholder,
-            r.x + pad_x,
-            ty,
-            r.w - pad_x * 2,
-            FontRole::UiRegular,
-            UI_LPX,
-            scale,
-            pal.text_muted,
-        );
-        if focused && enabled {
-            surf.fill_rect(r.x + pad_x, ty, theme_ts::px(1, scale).max(1), lh, pal.accent);
+            let by = text.optical_baseline_y(r.y, r.h, UI_LPX, scale, FontRole::UiRegular);
+            draw_clipped_text_baseline(
+                surf,
+                text,
+                placeholder,
+                (r.x + pad_x, by, r.w - pad_x * 2),
+                (FontRole::UiRegular, UI_LPX, scale),
+                pal.text_muted,
+            );
+            if focused && enabled {
+                surf.fill_rect(r.x + pad_x, r.y + (r.h - lh) / 2, theme_ts::px(1, scale).max(1), lh, pal.accent);
+            }
         }
         return;
     }
@@ -517,16 +544,13 @@ fn draw_text_field_ph(
         }
     } else {
         let ty = r.y + (r.h - lh) / 2;
-        draw_clipped_text(
+        let by = text.optical_baseline_y(r.y, r.h, UI_LPX, scale, FontRole::UiRegular);
+        draw_clipped_text_baseline(
             surf,
             text,
             &field.value,
-            r.x + pad_x,
-            ty,
-            r.w - pad_x * 2,
-            FontRole::UiRegular,
-            UI_LPX,
-            scale,
+            (r.x + pad_x, by, r.w - pad_x * 2),
+            (FontRole::UiRegular, UI_LPX, scale),
             fg,
         );
         if focused && enabled {
@@ -577,18 +601,14 @@ fn draw_combo(
     theme_ts::fill_rounded_rect(surf, r.x, r.y, r.w, r.h, rad, bg);
     theme_ts::stroke_rounded_rect(surf, r.x, r.y, r.w, r.h, rad, bdr, bc);
     let pad_x = theme_ts::px(10, scale);
-    let lh = theme_ts::text_line_h(text, FontRole::UiRegular, UI_LPX, scale);
     let fg = if enabled { pal.text } else { pal.text_muted };
-    draw_clipped_text(
+    let by = text.optical_baseline_y(r.y, r.h, UI_LPX, scale, FontRole::UiRegular);
+    draw_clipped_text_baseline(
         surf,
         text,
         label,
-        r.x + pad_x,
-        r.y + (r.h - lh) / 2,
-        r.w - theme_ts::px(24, scale),
-        FontRole::UiRegular,
-        UI_LPX,
-        scale,
+        (r.x + pad_x, by, r.w - theme_ts::px(24, scale)),
+        (FontRole::UiRegular, UI_LPX, scale),
         fg,
     );
     theme_ts::draw_down_chevron(
@@ -660,22 +680,18 @@ fn draw_chip(
     let hpad = theme_ts::px(10, scale);
     let max_tw = (r.w - hpad).max(8);
     let raw_tw = theme_ts::measure_text(text, label, role, 11.5, scale);
-    let lh = theme_ts::text_line_h(text, role, 11.5, scale);
-    let ty = r.y + (r.h - lh) / 2;
+    let by = text.optical_baseline_y(r.y, r.h, 11.5, scale, role);
     if raw_tw <= max_tw {
-        theme_ts::draw_text_top(
+        theme_ts::draw_text_baseline(
             surf,
             text,
             label,
-            r.x + ((r.w - raw_tw) / 2).max(hpad / 2),
-            ty,
-            role,
-            11.5,
-            scale,
+            (r.x + ((r.w - raw_tw) / 2).max(hpad / 2), by),
+            (role, 11.5, scale),
             fg,
         );
     } else {
-        draw_clipped_text(surf, text, label, r.x + hpad / 2, ty, max_tw, role, 11.5, scale, fg);
+        draw_clipped_text_baseline(surf, text, label, (r.x + hpad / 2, by, max_tw), (role, 11.5, scale), fg);
     }
 }
 
@@ -1952,16 +1968,13 @@ fn render_create_single_page(
         let err_tr = crate::i18n::translate_error(&st.error);
         theme_ts::fill_rounded_rect(surf, pad, y, iw, prev_h, prev_r, pal.crimson_bg);
         theme_ts::stroke_rounded_rect(surf, pad, y, iw, prev_h, prev_r, bdr, pal.crimson);
-        draw_clipped_text(
+        let err_by = text.optical_baseline_y(y, prev_h, 11.5, scale, FontRole::UiBold);
+        draw_clipped_text_baseline(
             surf,
             text,
             &err_tr,
-            pad + theme_ts::px(10, scale),
-            y + (prev_h - lh) / 2,
-            iw - theme_ts::px(20, scale),
-            FontRole::UiBold,
-            11.5,
-            scale,
+            (pad + theme_ts::px(10, scale), err_by, iw - theme_ts::px(20, scale)),
+            (FontRole::UiBold, 11.5, scale),
             pal.crimson_fg,
         );
     } else {
@@ -1969,16 +1982,13 @@ fn render_create_single_page(
         let trig_tr = crate::i18n::translate_sched_text(&units::trigger_spec_text(&preview_trig));
         let preview = crate::i18n::format_schedule_preview(&trig_tr);
         theme_ts::fill_rounded_rect(surf, pad, y, iw, prev_h, prev_r, pal.accent_soft);
-        draw_clipped_text(
+        let prev_by = text.optical_baseline_y(y, prev_h, 11.5, scale, FontRole::UiRegular);
+        draw_clipped_text_baseline(
             surf,
             text,
             &preview,
-            pad + theme_ts::px(12, scale),
-            y + (prev_h - lh) / 2,
-            iw - theme_ts::px(24, scale),
-            FontRole::UiRegular,
-            11.5,
-            scale,
+            (pad + theme_ts::px(12, scale), prev_by, iw - theme_ts::px(24, scale)),
+            (FontRole::UiRegular, 11.5, scale),
             pal.text,
         );
     }
@@ -2478,8 +2488,9 @@ fn render_properties_tabbed(
                 ];
                 surf.fill_rect(lr.x + bdr, lr.y + hdr_h, lr.w - bdr * 2, bdr, pal.hairline);
                 let mut cx = lr.x;
+                let hdr_by = text.optical_baseline_y(lr.y, hdr_h, 11.0, scale, FontRole::UiBold);
                 for (name, cw) in cols {
-                    draw_clipped_text(surf, text, name, cx + theme_ts::px(6, scale), lr.y + (hdr_h - lh) / 2, cw - theme_ts::px(10, scale), FontRole::UiBold, 11.0, scale, pal.text_dim);
+                    draw_clipped_text_baseline(surf, text, name, (cx + theme_ts::px(6, scale), hdr_by, cw - theme_ts::px(10, scale)), (FontRole::UiBold, 11.0, scale), pal.text_dim);
                     cx += cw;
                 }
                 let row_h = theme_ts::px(22, scale);
@@ -5341,8 +5352,8 @@ fn history_scrollbar_geom(
     let track_h = (lr.y + lr.h - body_top - theme_ts::px(4, scale)).max(1);
     let tw = theme_ts::px(4, scale).max(2);
     let track_x = lr.x + lr.w - tw - theme_ts::px(3, scale);
-    let min_thumb = theme_ts::px(18, scale).max(8);
-    let min_hit = theme_ts::px(14, scale).max(tw);
+    let min_thumb = nfua_common_rs::scrollbar::VScrollbar::min_thumb_px(tw, track_h);
+    let min_hit = theme_ts::px(16, scale).max(tw);
     nfua_common_rs::scrollbar::VScrollbar::from_counts(
         track_x,
         body_top,

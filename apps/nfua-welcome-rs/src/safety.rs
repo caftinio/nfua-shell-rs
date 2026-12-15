@@ -19,7 +19,6 @@ pub const APP: &str = "nfua-welcome";
 pub const CFG_APP: &str = "welcome";
 pub const DISPLAY_NAME: &str = "Welcome";
 pub const VERSION: &str = "0.1.0";
-pub const OS_NAME: &str = "NFUA OS";
 
 pub const AGENT_GATE: &str = "Started from an automation session: Welcome only shows what it would do. Nothing is changed. To set things up, open Welcome yourself.";
 

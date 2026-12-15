@@ -406,8 +406,7 @@ fn button_w_log(text: &mut TextEngine, label: &str, min: f32, s: f32) -> f32 {
 /// One line of text centred vertically in `r`, starting at `x`. Returns where the text ends.
 #[allow(clippy::too_many_arguments)]
 fn text_mid(surf: &mut ShmSurface, text: &mut TextEngine, x: i32, r: R, max_x: i32, s: &str, px: f32, scale: f32, role: FontRole, col: Rgb) -> i32 {
-    let (asc, desc, _) = text.line_metrics(px, scale, role);
-    let by = r.1 + (r.3 + asc - desc) / 2;
+    let by = text.optical_baseline_y(r.1, r.3, px, scale, role);
     x + surf.draw_text(text, x, by, max_x, s, px, scale, role, col)
 }
 

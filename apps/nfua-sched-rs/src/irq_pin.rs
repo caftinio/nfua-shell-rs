@@ -188,6 +188,23 @@ pub fn find_usb_lines(sys_root: &Path) -> Vec<IrqLine> {
     find_lines_of(sys_root, |k| k == IrqKind::Usb)
 }
 
+fn normalize_sysfs_pci_addr(addr: &str) -> Option<String> {
+    let mut parts = addr.split(':');
+    let (Some(dom), Some(bus), Some(devfn), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return None;
+    };
+    if dom.len() > 4 && dom.starts_with("0000") {
+        let trimmed = &dom[dom.len() - 4..];
+        let cand = format!("{trimmed}:{bus}:{devfn}");
+        if valid_pci_addr(&cand) {
+            return Some(cand);
+        }
+    }
+    None
+}
+
 /// GPU MSI/MSI-X (or exclusive legacy) lines. When `silicon_link_irqs` provides `(bdf, irq_vecs)`
 /// from `nvidia_rs`, verifies each vector against sysfs (`device_owns`); falls back to scanning
 /// PCI class `0x0300xx` / `0x0302xx` on stock drivers, AMD, or Intel GPUs.
@@ -197,14 +214,24 @@ pub fn find_gpu_lines(
 ) -> Vec<IrqLine> {
     if let Some((bdf, vecs)) = silicon_link_irqs {
         if valid_pci_addr(bdf) && !vecs.is_empty() {
-            let dev = pci_dir(sys_root).join(bdf);
+            let mut dev = pci_dir(sys_root).join(bdf);
+            let mut eff_bdf = bdf.to_string();
+            if !dev.exists() {
+                if let Some(norm) = normalize_sysfs_pci_addr(bdf) {
+                    let norm_dev = pci_dir(sys_root).join(&norm);
+                    if norm_dev.exists() {
+                        dev = norm_dev;
+                        eff_bdf = norm;
+                    }
+                }
+            }
             if device_class_kind(&dev) == Some(IrqKind::Gpu) {
                 let mut verified = BTreeSet::new();
                 for &irq in vecs {
-                    if irq > 0 && device_owns(sys_root, bdf, irq) {
+                    if irq > 0 && device_owns(sys_root, &eff_bdf, irq) {
                         verified.insert(IrqLine {
                             irq,
-                            device: bdf.to_string(),
+                            device: eff_bdf.clone(),
                             kind: IrqKind::Gpu,
                         });
                     }
@@ -216,6 +243,20 @@ pub fn find_gpu_lines(
         }
     }
     find_lines_of(sys_root, |k| k == IrqKind::Gpu)
+}
+
+/// Read-only lookup of `/proc/irq/<irq>/smp_affinity_list` as a CPU set.
+pub fn read_irq_affinity(proc_root: &Path, irq: u32) -> Option<BTreeSet<u32>> {
+    read_trim(&proc_root.join(format!("irq/{irq}/smp_affinity_list")))
+        .map(|t| affinity::parse_cpus_bounded(&t))
+        .filter(|set| !set.is_empty())
+}
+
+/// Read-only lookup of `/proc/irq/<irq>/effective_affinity_list` as a CPU set.
+pub fn read_effective_affinity(proc_root: &Path, irq: u32) -> Option<BTreeSet<u32>> {
+    read_trim(&proc_root.join(format!("irq/{irq}/effective_affinity_list")))
+        .map(|t| affinity::parse_cpus_bounded(&t))
+        .filter(|set| !set.is_empty())
 }
 
 fn find_lines_of(sys_root: &Path, match_kind: impl Fn(IrqKind) -> bool) -> Vec<IrqLine> {

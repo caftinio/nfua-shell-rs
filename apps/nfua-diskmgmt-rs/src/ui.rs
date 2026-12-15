@@ -684,9 +684,8 @@ pub(crate) fn draw_pane_card_frame(
     fill_rounded_rect(surf, bar_r, (bar_w / 2).max(1), bar_col);
 
     let title_lpx = 12.5f32;
-    let lm = text.layout_line(title, title_lpx, scale, FontRole::UiBold);
     let tx = bar_r.right() + px(8, scale);
-    let ty = r.y + pad_top + (head_h - lm.line_height_phys) / 2 + lm.ascent_phys;
+    let ty = text.optical_baseline_y(r.y + pad_top, head_h, title_lpx, scale, FontRole::UiBold);
 
     let sum_w = if !summary_pill.is_empty() {
         let sm_lm = text.layout_line(summary_pill, 10.5, scale, FontRole::UiBold);
@@ -833,10 +832,11 @@ fn draw_badge_pill_pad(
     let rad = px(5, scale).min(h / 2);
     fill_rounded_rect(surf, r, rad, bg);
     stroke_rounded_rect(surf, r, rad, one, mix_rgb(bg, fg, 0.24));
-    let ty = r.y + (r.h - lm.line_height_phys) / 2 + lm.ascent_phys;
+    let tx = r.x + ((r.w - lm.width_phys) / 2).max(pad_x);
+    let ty = text.optical_baseline_y(r.y, r.h, font_lpx, scale, FontRole::UiBold);
     surf.draw_text(
         text,
-        r.x + pad_x,
+        tx,
         ty,
         r.right() - pad_x + 1,
         &shown,
@@ -1459,9 +1459,8 @@ fn draw_toolbar_pill(
     }
 
     let role = if primary { FontRole::UiBold } else { FontRole::UiRegular };
-    let lm = text.layout_line(label, font_lpx, scale, role);
     let tx = r.x + pad_l + ic + gap;
-    let ty = r.y + (r.h - lm.line_height_phys) / 2 + lm.ascent_phys;
+    let ty = text.optical_baseline_y(r.y, r.h, font_lpx, scale, role);
     surf.draw_text(
         text,
         tx,
@@ -1891,7 +1890,7 @@ fn render_floating_tooltip(
     } else {
         br.x + pad_x
     };
-    let ty = br.y + (br.h - lm.line_height_phys) / 2 + lm.ascent_phys;
+    let ty = text.optical_baseline_y(br.y, br.h, lpx, scale, FontRole::UiRegular);
     surf.draw_text(
         text,
         tx,

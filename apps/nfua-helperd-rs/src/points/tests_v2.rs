@@ -352,3 +352,145 @@ fn f8_settings_defaults_and_the_btrfs_install_file() {
         assert!(check_settings(&bad).is_err(), "{bad}");
     }
 }
+
+struct V1SafeSubvols(Arc<MockSubvols>);
+
+impl V1SafeSubvols {
+    fn copy_no_store(from: &Path, to: &Path) {
+        fs::create_dir_all(to).unwrap();
+        for e in fs::read_dir(from).into_iter().flatten().flatten() {
+            let (a, b) = (e.path(), to.join(e.file_name()));
+            let t = e.file_type().unwrap();
+            if t.is_dir() && !to.starts_with(&a) && !matches!(e.file_name().to_str(), Some(".snapshots" | "run" | "proc")) {
+                Self::copy_no_store(&a, &b);
+            } else if t.is_file() {
+                fs::copy(&a, &b).unwrap();
+            }
+        }
+    }
+}
+
+impl SubvolOps for V1SafeSubvols {
+    fn snapshot_ro(&self, src: &Path, dst_parent: &Path, name: &str) -> Result<SubvolMeta> {
+        let dst = dst_parent.join(name);
+        Self::copy_no_store(src, &dst);
+        Ok(SubvolMeta { treeid: 301, uuid: "uuid-301".into(), readonly: true, ..Default::default() })
+    }
+    fn snapshot_rw(&self, src: &Path, dst_parent: &Path, name: &str) -> Result<()> {
+        Self::copy_no_store(src, &dst_parent.join(name));
+        Ok(())
+    }
+    fn info(&self, path: &Path) -> Result<SubvolMeta> {
+        self.0.info(path)
+    }
+    fn delete(&self, path: &Path, expect: Option<&SubvolMeta>) -> Result<()> {
+        self.0.delete(path, expect)
+    }
+    fn set_readonly(&self, path: &Path, ro: bool) -> Result<()> {
+        self.0.set_readonly(path, ro)
+    }
+    fn sync(&self, store: &Path) -> Result<()> {
+        self.0.sync(store)
+    }
+    fn space(&self, store: &Path) -> Result<nfua_btrfs::Space> {
+        self.0.space(store)
+    }
+}
+
+#[test]
+fn v1_upgrade_keeps_flat_snapshots_and_cleans_stranded_v2_orphans() {
+    let r = system("v1-compat", V1, r#"{"enabled": true}"#);
+    let mock = MockSubvols::new(100 * GB);
+    let p = Points::new(&r.config(), MockRunner::new(|_, _| ok("")), Arc::new(|| Ok((200 * GB, 100 * GB))))
+        .with_subvols(Arc::new(V1SafeSubvols(mock.clone())));
+    assert_eq!(p.layout, Layout::V1);
+
+    // Existing Beta 8.1 flat snapshot at /var/lib/nfua-restore/snapshots/<old_id>
+    let old_id = "20261201-120000";
+    let flat = r.path(&format!("/var/lib/nfua-restore/snapshots/{old_id}"));
+    fs::create_dir_all(flat.join("etc")).unwrap();
+    fs::write(flat.join("etc/fstab"), "UUID=aa / btrfs defaults,subvol=@ 0 0\n").unwrap();
+    fs::write(flat.join("var_marker"), "v1").unwrap();
+    let old_meta = json!({
+        "id": old_id, "time": 1000.0, "created": "2026-12-01T12:00:00",
+        "description": "Beta 8.1 flat", "type": "Manual", "pinned": false,
+        "engine": "btrfs", "complete": true,
+    });
+    r.write(&format!("/var/lib/nfua-restore/points/{old_id}/point.json"), &old_meta.to_string());
+
+    // Stranded half-made Beta 9.0/10 snapshot (<id>/snapshot) left behind after ENOENT failure
+    let orphan_id = "20261210-203553";
+    let orphan_dir = r.path(&format!("/var/lib/nfua-restore/snapshots/{orphan_id}"));
+    mock.snapshot_ro(&r.path("/etc"), &orphan_dir, "snapshot").unwrap();
+    let stale = std::time::SystemTime::now() - ORPHAN_AGE - Duration::from_secs(60);
+    fs::File::open(&orphan_dir).unwrap().set_modified(stale).unwrap();
+
+    // Creating a new snapshot on layout v1 sweeps the stranded orphan, keeps the Beta 8.1 flat
+    // snapshot untouched, and stores the new Beta 9.0/10 nested snapshot at @restore/<id>/snapshot.
+    let new_id = make(&p, "Manual");
+    assert!(!orphan_dir.exists(), "stranded orphan {orphan_id}/snapshot was swept");
+    assert!(flat.is_dir(), "existing Beta 8.1 flat snapshot is never swept");
+    assert_eq!(Points::entry_in(&r.path("/var/lib/nfua-restore/snapshots"), old_id), Some(Entry::Flat));
+    assert_eq!(Points::entry_in(&r.path("/var/lib/nfua-restore/snapshots"), &new_id), Some(Entry::Nested));
+    assert_eq!(&*p.tree(old_id).unwrap(), flat);
+    assert_eq!(&*p.tree(&new_id).unwrap(), r.path(&format!("/var/lib/nfua-restore/snapshots/{new_id}/snapshot")));
+    let new_info = p.info(&new_id).unwrap();
+    assert_eq!(new_info["layout"], "v1");
+    assert_eq!(new_info["subvol"]["path"], format!("@restore/{new_id}/snapshot"));
+
+    let ids: Vec<String> = p.all().iter().map(|m| m["id"].as_str().unwrap().to_string()).collect();
+    assert_eq!(ids, vec![old_id.to_string(), new_id.clone()]);
+}
+
+/// Simulates `GET_SUBVOL_INFO` returning `ENOENT` right after `SNAP_CREATE_V2`, verifying that
+/// `create_snapshot` removes the half-made tree and leaves zero orphan directories behind.
+struct FailsEnoentAfterCreate(Arc<MockSubvols>);
+
+impl SubvolOps for FailsEnoentAfterCreate {
+    fn snapshot_ro(&self, src: &Path, dst_parent: &Path, name: &str) -> Result<SubvolMeta> {
+        let dst = dst_parent.join(name);
+        V1SafeSubvols::copy_no_store(src, &dst);
+        fs::write(dst.join(".mock-tree"), "302").unwrap();
+        Err(HelperError::failed(format!(
+            "cannot read the new snapshot in {}: No such file or directory (os error 2)",
+            dst_parent.display()
+        )))
+    }
+    fn snapshot_rw(&self, src: &Path, dst_parent: &Path, name: &str) -> Result<()> {
+        V1SafeSubvols::copy_no_store(src, &dst_parent.join(name));
+        Ok(())
+    }
+    fn info(&self, path: &Path) -> Result<SubvolMeta> {
+        self.0.info(path)
+    }
+    fn delete(&self, path: &Path, expect: Option<&SubvolMeta>) -> Result<()> {
+        self.0.delete(path, expect)
+    }
+    fn set_readonly(&self, path: &Path, ro: bool) -> Result<()> {
+        self.0.set_readonly(path, ro)
+    }
+    fn sync(&self, store: &Path) -> Result<()> {
+        self.0.sync(store)
+    }
+    fn space(&self, store: &Path) -> Result<nfua_btrfs::Space> {
+        self.0.space(store)
+    }
+}
+
+#[test]
+fn enoent_on_subvol_info_cleans_up_without_leaving_orphans() {
+    let r = system("v1-enoent-clean", V1, r#"{"enabled": true}"#);
+    let mock = MockSubvols::new(100 * GB);
+    let run = MockRunner::new(|_, _| ok(""));
+    let p = Points::new(&r.config(), run, Arc::new(|| Ok((200 * GB, 100 * GB))))
+        .with_subvols(Arc::new(FailsEnoentAfterCreate(mock.clone())));
+    let err = p.create("Test", "Manual", false, &|_, _, _| {}, &|| false).unwrap_err();
+    assert!(err.message.contains("os error 2"), "{}", err.message);
+    assert!(!err.message.contains("could not be removed"), "{}", err.message);
+    assert_eq!(mock.deleted.lock().unwrap().len(), 1);
+    let entries: Vec<String> = safety::list(&r.path("/var/lib/nfua-restore/snapshots"))
+        .iter()
+        .filter_map(|e| e.file_name()?.to_str().filter(|n| is_id(n)).map(str::to_string))
+        .collect();
+    assert!(entries.is_empty(), "leftover entries: {entries:?}");
+}

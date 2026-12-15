@@ -27,6 +27,7 @@ pub mod frame;
 pub mod framesync;
 pub mod geom;
 pub mod glx_present;
+pub mod halo;
 pub mod hung;
 pub mod icon;
 pub mod keys;
@@ -53,6 +54,7 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::path::PathBuf;
 use std::time::Instant;
 use wm::Wm;
+use x11rb::connection::Connection;
 
 pub const APP: &str = "nfua-wm";
 
@@ -294,6 +296,7 @@ fn serve(replace: bool, keys: &KeyTable) -> Result<(), String> {
         }
         // Pacing sub-2 ms frames (fast outputs) wakes on time; idle keeps the 50 us default slack.
         nfua_common_rs::display_hz::set_frame_timerslack(wm.pacing_period());
+        let _ = wm.x.conn.flush();
         let watcher_ready;
         let server_ready;
         match wait_readable(&fds, timeout, &mut poll_buf) {
@@ -456,6 +459,11 @@ fn status(wm: &Wm) -> Map<String, Value> {
     m.insert("current_desktop".into(), json!(wm.desktop));
     m.insert("active".into(), json!(wm.focus));
     m.insert("fullscreen_active".into(), json!(wm.fullscreen_active()));
+    m.insert("halo_epoch".into(), json!(wm.halo.epoch()));
+    m.insert("halo_redirects".into(), json!(wm.halo.active_redirect_count()));
+    m.insert("halo_underlays".into(), json!(wm.halo.underlay_count()));
+    m.insert("halo_damage_watches".into(), json!(wm.halo.damage_watch_count()));
+    m.insert("halo_flush_pending".into(), json!(wm.halo.next_flush_due().is_some()));
     m.insert("key_conflicts".into(), json!(wm.keys.conflicts));
     m.insert("keys_left_to_hotkeys".into(), json!(wm.keys.yielded));
     m.insert("raw_input".into(), json!(wm.raw.is_some()));
@@ -491,6 +499,8 @@ fn status(wm: &Wm) -> Map<String, Value> {
                     "responding": c.life != client::Life::Hung,
                     "rounded": c.rounding.applied.map(|(_, _, r)| r),
                     "corner_phase": c.rounding.phase.as_str(),
+                    "shadow_strips": c.shadows.strips.iter().filter(|&&w| w != x11rb::NONE).count(),
+                    "shadows_shown": c.shadows.shown,
                     "gliding": wm.physics.contains(c.win),
                     "scale": c.dpi.scale,
                     "home": c.dpi.home,

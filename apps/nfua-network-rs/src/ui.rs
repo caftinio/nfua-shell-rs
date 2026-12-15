@@ -342,7 +342,7 @@ pub fn run_gui(
     let mut surf = ShmSurface::new(&conn);
     surf.ensure_size(&conn, ww, wh);
     // Paint initial frame BEFORE mapping (zero flash on uncomposited X11!)
-    render::render(&mut surf, &mut text, &mut icons_cache, &mut st, &pal, scale);
+    render::render_and_clamp(&mut surf, &mut text, &mut icons_cache, &mut st, &pal, scale);
 
     if let Some(ref shot_path) = req.shot {
         if let Some(parent) = shot_path.parent() {
@@ -618,23 +618,13 @@ pub fn run_gui(
                     // Left click
                     if bp.detail == 1 {
                         // Smooth scrollbar thumb drag / track jump
-                        if let Some(thumb) = st.scroll_thumb {
-                            if thumb.contains(bx, by) {
+                        if let Some(sb) = st.vscroll {
+                            if let Some((grab, jumped)) = sb.on_press(bx, by) {
                                 st.scroll_dragging = true;
-                                st.scroll_drag_start_y = by;
-                                st.scroll_drag_start_scroll = st.scroll_y;
-                                dirty = true;
-                                continue;
-                            }
-                            if st.scroll_track.contains(bx, by) {
-                                let max_scroll = (st.content_h - st.viewport_h).max(0);
-                                let travel = (st.scroll_track.h - thumb.h).max(1);
-                                let rel = (by - st.scroll_track.y - thumb.h / 2).clamp(0, travel);
-                                st.scroll_y = ((rel as f32 / travel as f32) * max_scroll as f32)
-                                    .round() as i32;
-                                st.scroll_dragging = true;
-                                st.scroll_drag_start_y = by;
-                                st.scroll_drag_start_scroll = st.scroll_y;
+                                st.scroll_grab_offset = grab;
+                                if let Some(ns) = jumped {
+                                    st.scroll_y = ns;
+                                }
                                 dirty = true;
                                 continue;
                             }
@@ -674,7 +664,7 @@ pub fn run_gui(
                             st.hit_at(bx, by).map(|h| h.action.clone())
                         {
                             st.adapter_selected_iface = Some(iface.clone());
-                            render::render(&mut surf, &mut text, &mut icons_cache, &mut st, &pal, scale);
+                            render::render_and_clamp(&mut surf, &mut text, &mut icons_cache, &mut st, &pal, scale);
                             let _ = surf.present(&conn, win.window, win.gc, win.depth);
                             open_adapter_context_menu(
                                 &conn,
@@ -730,12 +720,8 @@ pub fn run_gui(
                 st.mouse_x = mx;
                 st.mouse_y = my;
                 if st.scroll_dragging {
-                    if let Some(thumb) = st.scroll_thumb {
-                        let max_scroll = (st.content_h - st.viewport_h).max(0);
-                        let travel = (st.scroll_track.h - thumb.h).max(1);
-                        let dy = my - st.scroll_drag_start_y;
-                        let delta = ((dy as f32 / travel as f32) * max_scroll as f32).round() as i32;
-                        st.scroll_y = (st.scroll_drag_start_scroll + delta).clamp(0, max_scroll);
+                    if let Some(sb) = st.vscroll {
+                        st.scroll_y = sb.drag_scroll(my, st.scroll_grab_offset);
                     }
                     cursors.set(&conn, win.window, CursorKind::Arrow);
                 } else {
@@ -812,7 +798,7 @@ pub fn run_gui(
                 window_geom::set_window_title(&conn, win.window, &new_title);
                 last_title = new_title;
             }
-            render::render(&mut surf, &mut text, &mut icons_cache, &mut st, &pal, scale);
+            render::render_and_clamp(&mut surf, &mut text, &mut icons_cache, &mut st, &pal, scale);
             let _ = surf.present(&conn, win.window, win.gc, win.depth);
             dirty = false;
         }
@@ -2888,5 +2874,63 @@ mod tests {
             400
         );
         assert_eq!(poll_timeout_ms(false, Duration::ZERO, true, Duration::ZERO), 500);
+    }
+
+    #[test]
+    fn w4_network_optical_baseline_vscrollbar_and_resize_clamp() {
+        let Some(mut text) = TextEngine::new(None) else {
+            return;
+        };
+        let mut st = UiState::new(
+            crate::model::NetworkSnapshot::default(),
+            Some("isolated".into()),
+            ViewMode::Main { page: "ethernet".into() },
+            "status".into(),
+            "tiles".into(),
+            false,
+        );
+        st.scroll_y = 240;
+        let pal = NetPalette::resolve(Some("dark"));
+        let mut icons = NetIconCache::new();
+
+        // Overflowing viewport produces interactive VScrollbar with hit_w >= 16 and thumb >= 24
+        let mut surf_small = ShmSurface::new_offscreen(760, 260);
+        render::render_and_clamp(&mut surf_small, &mut text, &mut icons, &mut st, &pal, 1.0);
+        if let Some(sb) = st.vscroll {
+            assert!(sb.hit_w >= 16, "hit width {} < 16", sb.hit_w);
+            assert!(sb.thumb_h >= nfua_common_rs::scrollbar::VScrollbar::min_thumb_px(sb.track_w, sb.track_h));
+            let (grab, jumped) = sb.on_press(sb.hit_x + 1, sb.thumb_y + sb.thumb_h / 2).expect("thumb press");
+            assert!(jumped.is_none());
+            assert_eq!(sb.drag_scroll(sb.track_y + sb.track_h + 300, grab), sb.max_scroll);
+        }
+
+        // Tall viewport: resize-grow clamps scroll_y to 0 and re-renders non-stale frame
+        let mut surf_tall = ShmSurface::new_offscreen(1000, 2000);
+        render::render_and_clamp(&mut surf_tall, &mut text, &mut icons, &mut st, &pal, 1.0);
+        assert!(st.vscroll.is_none());
+        assert_eq!(st.scroll_y, 0);
+
+        let by = text.optical_baseline_y(20, 30, 12.0, 1.0, nfua_common_rs::text::FontRole::UiRegular);
+        assert!(by > 20 && by < 50);
+    }
+
+    #[test]
+    fn w4_network_narrow_width_renders_cleanly() {
+        let Some(mut text) = TextEngine::new(None) else {
+            return;
+        };
+        let mut st = UiState::new(
+            crate::model::NetworkSnapshot::default(),
+            Some("isolated".into()),
+            ViewMode::Adapters,
+            "status".into(),
+            "details".into(),
+            false,
+        );
+        let pal = NetPalette::resolve(Some("dark"));
+        let mut icons = NetIconCache::new();
+        let mut surf = ShmSurface::new_offscreen(380, 420);
+        render::render_and_clamp(&mut surf, &mut text, &mut icons, &mut st, &pal, 1.0);
+        assert!(surf.pixels().iter().any(|&b| b != 0));
     }
 }

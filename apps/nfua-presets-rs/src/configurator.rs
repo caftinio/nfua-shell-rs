@@ -4261,7 +4261,7 @@ impl Configurator {
         let track_x = pane.x + pane.w - sb_w;
         let track_y = pane.y + self.px(2.0);
         let track_h = pane.h - self.px(4.0);
-        let min_hit_w = (14.0 * self.scale).round() as i32;
+        let min_hit_w = (16.0 * self.scale).round().max(16.0) as i32;
         let sb = VScrollbar::compute(
             track_x,
             track_y,
@@ -4270,7 +4270,7 @@ impl Configurator {
             pane.h,
             need_h,
             self.wheel_sr.pos,
-            self.px(28.0),
+            VScrollbar::min_thumb_px(sb_w, track_h),
             min_hit_w,
         );
         self.wheel_sr.sb = sb;
@@ -6472,7 +6472,7 @@ impl Configurator {
         let track_x = pane.x + pane.w - sb_w - self.px(2.0);
         let track_y = pane.y + self.px(2.0);
         let track_h = pane.h - self.px(4.0);
-        let min_hit_w = (14.0 * self.scale).round() as i32;
+        let min_hit_w = (16.0 * self.scale).round().max(16.0) as i32;
         self.start_sb = VScrollbar::compute(
             track_x,
             track_y,
@@ -6481,7 +6481,7 @@ impl Configurator {
             view_h,
             total_h,
             self.start_scroll_y,
-            self.px(28.0),
+            VScrollbar::min_thumb_px(sb_w, track_h),
             min_hit_w,
         );
         if let Some(sb) = self.start_sb {
@@ -6503,15 +6503,16 @@ impl Configurator {
     fn paint_list_scrollbar(&mut self, pal: Palette, id: ScrollId, list_r: Rect, total_rows: i32) {
         let sb_w = self.px(10.0);
         let inset = self.px(2.0);
-        let min_thumb = self.px(18.0);
-        let min_hit = (14.0 * self.scale).round() as i32;
+        let track_h = list_r.h - 2 * inset;
+        let min_thumb = VScrollbar::min_thumb_px(sb_w, track_h);
+        let min_hit = (16.0 * self.scale).round().max(16.0) as i32;
         let r = *self.sr_mut(id);
         let sb = if r.max > 0 {
             VScrollbar::from_counts(
                 list_r.x + list_r.w - sb_w - inset,
                 list_r.y + inset,
                 sb_w,
-                list_r.h - 2 * inset,
+                track_h,
                 r.page,
                 total_rows,
                 r.pos,
@@ -6997,9 +6998,8 @@ impl Configurator {
         rgb: (u8, u8, u8),
     ) {
         if let Some(eng) = text.as_mut() {
-            let (asc, _desc, lh) = eng.line_metrics(lpx, self.scale, role);
             let elided = eng.elide_right(s, r.w.max(8), lpx, self.scale, role);
-            let by = r.y + (r.h - lh) / 2 + asc;
+            let by = eng.optical_baseline_y(r.y, r.h, lpx, self.scale, role);
             self.surface
                 .draw_text(eng, r.x, by, r.x + r.w, &elided, lpx, self.scale, role, rgb);
         }
@@ -7025,9 +7025,8 @@ impl Configurator {
                     use_lpx = lpx * 0.78;
                 }
             }
-            let (asc, _desc, lh) = eng.line_metrics(use_lpx, self.scale, role);
             let elided = eng.elide_right(s, max_w, use_lpx, self.scale, role);
-            let by = r.y + (r.h - lh) / 2 + asc;
+            let by = eng.optical_baseline_y(r.y, r.h, use_lpx, self.scale, role);
             self.surface
                 .draw_text(eng, r.x, by, r.x + r.w, &elided, use_lpx, self.scale, role, rgb);
         }
@@ -7053,11 +7052,10 @@ impl Configurator {
                     use_lpx = lpx * 0.78;
                 }
             }
-            let (asc, _desc, lh) = eng.line_metrics(use_lpx, self.scale, role);
             let elided = eng.elide_right(s, max_w, use_lpx, self.scale, role);
             let tw = eng.measure_width(&elided, use_lpx, self.scale, role);
             let bx = r.x + (r.w - tw) / 2;
-            let by = r.y + (r.h - lh) / 2 + asc;
+            let by = eng.optical_baseline_y(r.y, r.h, use_lpx, self.scale, role);
             self.surface
                 .draw_text(eng, bx, by, r.x + r.w, &elided, use_lpx, self.scale, role, rgb);
         }
@@ -7998,5 +7996,33 @@ mod polish_tests {
         }
         let _g = crate::test_locale_guard("en");
         assert_eq!(crate::l10n::ts("Reset all presets to defaults?"), "Reset all presets to defaults?");
+    }
+
+    #[test]
+    fn w4_optical_baseline_and_scrollbar_floors() {
+        let Some(mut text) = TextEngine::new(None) else {
+            return;
+        };
+        for scale in [1.0f32, 1.25, 1.5, 1.75, 2.0] {
+            let box_h = (28.0 * scale).round() as i32;
+            let by = text.optical_baseline_y(40, box_h, UI_LPX, scale, FontRole::UiRegular);
+            assert!(by > 40 && by < 40 + box_h);
+            let sb_w = (10.0 * scale).round() as i32;
+            let min_hit = (16.0 * scale).round().max(16.0) as i32;
+            let sb = VScrollbar::from_counts(
+                200,
+                20,
+                sb_w,
+                200,
+                5,
+                40,
+                0,
+                VScrollbar::min_thumb_px(sb_w, 200),
+                min_hit,
+            )
+            .expect("list scrollbar");
+            assert!(sb.hit_w >= 16, "hit width {} < 16", sb.hit_w);
+            assert!(sb.thumb_h >= VScrollbar::min_thumb_px(sb_w, 200));
+        }
     }
 }

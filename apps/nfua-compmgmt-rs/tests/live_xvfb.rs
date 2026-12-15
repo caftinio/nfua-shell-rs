@@ -266,14 +266,14 @@ for raw in sys.stdin:
 
     let sock = run_dir.join(format!("nfua-compmgmt-{}.sock", paths::real_uid()));
 
-    let proc = Command::new(&bin)
+    let mut proc_cmd = Command::new(&bin);
+    nfua_common_rs::test_env::command_with_scale(&mut proc_cmd, "2")
         .env("DISPLAY", &xvfb.disp)
         .env("HOME", &home)
         .env("XDG_CONFIG_HOME", home.join(".config"))
         .env("XDG_CACHE_HOME", home.join(".cache"))
         .env("XDG_RUNTIME_DIR", &run_dir)
         .env("QT_NO_XDG_DESKTOP_PORTAL", "1")
-        .env("NFUA_SCALE_FACTOR", "2")
         .env("NFUA_SHELL_THEME", "dark")
         .env("NFUA_COMPMGMT_APPS", &apps_dir)
         .env("NFUA_COMPMGMT_BIN", tmp.join("nobin"))
@@ -281,9 +281,8 @@ for raw in sys.stdin:
         .env("CLAUDE_SAFETY_TEST", "keep_me")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .expect("spawn nfua-compmgmt-rs");
+        .stderr(Stdio::null());
+    let proc = proc_cmd.spawn().expect("spawn nfua-compmgmt-rs");
     let mut guard = ChildGuard(Some(proc));
 
     let dl = Instant::now() + Duration::from_secs(8);

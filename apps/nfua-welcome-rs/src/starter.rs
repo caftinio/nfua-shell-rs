@@ -81,7 +81,7 @@ pub struct BrowserChoice {
     pub pin: bool,
 }
 
-fn default_browsers() -> Vec<BrowserRow> {
+pub fn default_browsers() -> Vec<BrowserRow> {
     vec![
         BrowserRow {
             id: "firefox".into(),
@@ -526,6 +526,22 @@ fn safe_program(cmd: Option<PathBuf>) -> Option<PathBuf> {
     let p = cmd?;
     safety::check_program(&p).ok()?;
     Some(p)
+}
+
+/// Probe `.desktop` entries for the featured browser trio (`chrome`, `firefox`, `brave`)
+/// without requiring `nfua-install` to be present.
+pub fn detect_featured_browsers() -> Vec<BrowserRow> {
+    let defaults = default_browsers();
+    let mut rows = Vec::with_capacity(3);
+    for id in ["chrome", "firefox", "brave"] {
+        if let Some(mut b) = defaults.iter().find(|r| r.id == id).cloned() {
+            let desktop = find_desktop(&b.desktops);
+            b.installed = desktop.is_some();
+            b.desktop = desktop;
+            rows.push(b);
+        }
+    }
+    rows
 }
 
 pub fn now() -> StarterState {

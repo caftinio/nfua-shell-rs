@@ -82,7 +82,8 @@ fn hidpi_captures_keep_scale_and_pixel_exact_logo() {
 
     for scale in [1.0f32, 1.5, 2.0] {
         let shot = home.join(format!("clock-{scale}.png"));
-        let out = Command::new("prlimit")
+        let mut out_cmd = Command::new("prlimit");
+        out_cmd
             .arg("--core=1:1")
             .arg(&bin)
             .args(["--demo", "clock", "--time", "2026-12-09 10:24", "--shot"])
@@ -92,12 +93,11 @@ fn hidpi_captures_keep_scale_and_pixel_exact_logo() {
             .env("HOME", &home)
             .env("XDG_CONFIG_HOME", home.join("cfg"))
             .env("XDG_CACHE_HOME", home.join("cache"))
-            .env("PATH", "/usr/bin:/bin")
-            .env("NFUA_SCALE_FACTOR", scale.to_string())
+            .env("PATH", "/usr/bin:/bin");
+        nfua_common_rs::test_env::command_with_scale(&mut out_cmd, &scale.to_string())
             .stdin(Stdio::null())
-            .stderr(Stdio::null())
-            .output()
-            .expect("run greeter --demo");
+            .stderr(Stdio::null());
+        let out = out_cmd.output().expect("run greeter --demo");
         assert!(out.status.success(), "scale {scale}: greeter --demo failed");
         let rep: serde_json::Value = serde_json::from_slice(&out.stdout).expect("shot JSON");
         let got = rep["scale"].as_f64().unwrap_or(0.0) as f32;

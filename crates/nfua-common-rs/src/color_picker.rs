@@ -2036,7 +2036,7 @@ mod tests {
 
             let mut out_surf = ShmSurface::new_offscreen(w, h);
             out_surf.pixels_mut().copy_from_slice(&img.data);
-            for px in out_surf.pixels_mut().chunks_exact_mut(4) {
+            for px in out_surf.pixels_mut().as_chunks_mut::<4>().0 {
                 px[3] = 255;
             }
             out_surf.save_png(&out_dir.join(fname)).expect("save_png");

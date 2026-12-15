@@ -10,6 +10,7 @@ use nfua_common_rs::i18n::{self, LocaleMeta, MsgKey, LOCALES};
 use std::path::Path;
 
 /// Quick top-language pills shown directly in Welcome.
+#[cfg(test)]
 pub const QUICK_LOCALE_CODES: [&str; 7] = ["en", "uk", "de", "fr", "es", "pl", "ja"];
 
 /// Return all supported global locales from `nfua_common_rs::i18n::LOCALES`.
@@ -18,6 +19,7 @@ pub fn all_locales() -> &'static [LocaleMeta] {
 }
 
 /// Return the 7 quick top-language entries in display order.
+#[cfg(test)]
 pub fn quick_locales() -> Vec<&'static LocaleMeta> {
     QUICK_LOCALE_CODES
         .iter()

@@ -680,6 +680,13 @@ impl GuiState {
 
     /// Re-read the Overview's system cards (governor, compositor, GPU power, MangoHud).
     pub fn probe_telemetry(&mut self) {
+        if should_isolate_probes() {
+            self.telemetry.cpu_governor = "Fixed (isolated)".into();
+            self.telemetry.compositor = "Disabled (low latency)".into();
+            self.telemetry.gpu_power = "N/A".into();
+            self.telemetry.mangohud = "Unknown".into();
+            return;
+        }
         self.telemetry.cpu_governor = read_cpu_governor();
         self.telemetry.compositor = read_compositor_state();
         self.telemetry.gpu_power = read_gpu_power();
@@ -1012,6 +1019,9 @@ impl GuiState {
                 }
                 if self.may_act {
                     core::write_settings(&self.settings);
+                    if key == "cgroup_freeze" && cur {
+                        let _ = crate::freezer::thaw_default_ledger();
+                    }
                     self.set_toast(i18n::tr("Setting saved"));
                 } else {
                     self.set_toast(i18n::tr("Read-only inside agent session"));
@@ -1218,11 +1228,11 @@ fn draw_button(
         scale,
         FontRole::UiBold,
     );
-    let (a, d, _) = text.line_metrics(pt, scale, FontRole::UiBold);
+    let base_y = text.optical_baseline_y(rect.y, rect.h, pt, scale, FontRole::UiBold);
     surf.draw_text(
         text,
         rect.x + ((rect.w - tw) / 2).max(2),
-        rect.y + (rect.h + a - d) / 2,
+        base_y,
         rect.x + rect.w - 3,
         &fitted,
         pt,
@@ -1230,6 +1240,29 @@ fn draw_button(
         FontRole::UiBold,
         fg,
     );
+}
+
+fn should_isolate_probes() -> bool {
+    cfg!(test)
+        || nfua_common_rs::paths::in_test()
+        || std::env::var_os("NFUA_GAMEMODE_ISOLATED").is_some()
+}
+
+/// Render the active page and re-render before presenting if resize/content change clamped scroll.
+pub fn render_gui_and_clamp(
+    surf: &mut ShmSurface,
+    text: &mut TextEngine,
+    st: &mut GuiState,
+    tok: &ModernTokens,
+    scale: f32,
+) {
+    let idx = st.page as usize;
+    let prev = st.scroll_y[idx];
+    render_gui(surf, text, st, tok, scale);
+    VScrollbar::clamp_to_optional(&mut st.scroll_y[idx], st.vscroll.as_ref());
+    if st.scroll_y[idx] != prev {
+        render_gui(surf, text, st, tok, scale);
+    }
 }
 
 /// Pure offscreen-safe C6 Titanium Neon renderer for all 5 Game Mode pages.
@@ -1346,11 +1379,11 @@ pub fn render_gui(
             scale,
             nav_role,
         );
-        let (a_nav, d_nav, _) = text.line_metrics(lbl_pt, scale, nav_role);
+        let nav_base = text.optical_baseline_y(rect.y, rect.h, lbl_pt, scale, nav_role);
         surf.draw_text(
             text,
             rect.x + s(14.0),
-            rect.y + (rect.h + a_nav - d_nav) / 2,
+            nav_base,
             rect.x + rect.w - s(8.0),
             &lbl_fit,
             lbl_pt,
@@ -1385,7 +1418,7 @@ pub fn render_gui(
 
     // Main Content Area
     let cx = sb_w + s(24.0);
-    let cw = (w - sb_w - s(48.0)).max(s(200.0));
+    let cw = (w - sb_w - s(48.0)).max(1);
     let scroll = st.scroll_y[st.page as usize];
     let mut cy = s(22.0) - scroll;
 
@@ -1450,7 +1483,7 @@ pub fn render_gui(
     }
 
     let (a_h2, _, lh_h2) = text.line_metrics(14.5, scale, FontRole::UiBold);
-    let (a_body, d_body, lh_body) = text.line_metrics(12.5, scale, FontRole::UiRegular);
+    let (a_body, _, lh_body) = text.line_metrics(12.5, scale, FontRole::UiRegular);
     let (a_dim, _, lh_dim) = text.line_metrics(11.0, scale, FontRole::UiRegular);
 
     match st.page {
@@ -1756,8 +1789,8 @@ pub fn render_gui(
             let copy_tw = text
                 .layout_line(copy_lbl, 12.5, scale, FontRole::UiBold)
                 .width_phys;
-            let copy_w = (copy_tw + s(24.0)).max(s(124.0)).min((cw / 2).max(s(124.0)));
-            let code_w = (cw - s(42.0) - copy_w).max(s(80.0));
+            let copy_w = (copy_tw + s(24.0)).max(s(80.0)).min((cw / 2).max(s(40.0)));
+            let code_w = (cw - s(42.0) - copy_w).max(1);
             let code_h = s(32.0);
             let code_x = cx + s(16.0);
             let code_y = cy + s(62.0) + extra_sub_h;
@@ -1771,10 +1804,11 @@ pub fn render_gui(
                 scale,
                 FontRole::Mono,
             );
+            let code_base = text.optical_baseline_y(code_y, code_h, 11.0, scale, FontRole::Mono);
             surf.draw_text(
                 text,
                 code_x + s(10.0),
-                code_y + (code_h + a_dim - d_body / 2) / 2,
+                code_base,
                 code_x + code_w - s(8.0),
                 &opt_elided,
                 11.0,
@@ -1859,7 +1893,7 @@ pub fn render_gui(
                     };
                     let name = text.elide_right(
                         gname_raw,
-                        cw - s(16.0) - s(120.0),
+                        (cw - s(16.0) - s(120.0)).max(1),
                         13.0,
                         scale,
                         FontRole::UiBold,
@@ -1868,7 +1902,7 @@ pub fn render_gui(
                         text,
                         cx + s(16.0),
                         cy + s(10.0) + a_body,
-                        cx + cw - s(120.0),
+                        (cx + cw - s(120.0)).max(cx + s(16.0)),
                         &name,
                         13.0,
                         scale,
@@ -1884,7 +1918,7 @@ pub fn render_gui(
                         text,
                         cx + s(16.0),
                         cy + s(30.0) + a_dim,
-                        cx + cw - s(120.0),
+                        (cx + cw - s(120.0)).max(cx + s(16.0)),
                         &sub,
                         11.0,
                         scale,
@@ -1945,7 +1979,8 @@ pub fn render_gui(
                 let lw = text
                     .layout_line(label, 12.5, scale, FontRole::UiBold)
                     .width_phys;
-                let bw_btn = (lw + s(24.0)).max(s(94.0)).min((cw - s(32.0)).max(s(94.0)));
+                let max_bw = (cw - s(32.0)).max(1);
+                let bw_btn = (lw + s(24.0)).max(s(94.0)).min(max_bw);
                 if bx > cx + s(16.0) && bx + bw_btn > max_bx {
                     bx = cx + s(16.0);
                     by += bh + s(8.0);
@@ -2338,6 +2373,7 @@ pub fn render_gui(
                         "game" => i18n::tr("Game Mode").to_string(),
                         other => i18n::tr_dyn(other).into_owned(),
                     };
+                    let run_role = if is_sel { FontRole::UiBold } else { FontRole::UiRegular };
                     let line = text.elide_right(
                         &format!(
                             "{}  [{}]   •   {}: {:.1}   •   {}: {:.1}   •   {}: {:.1}",
@@ -2350,20 +2386,21 @@ pub fn render_gui(
                             i18n::tr("0.1% Low"),
                             r.low01_fps
                         ),
-                        cw - s(28.0),
+                        (cw - s(28.0)).max(1),
                         12.5,
                         scale,
-                        if is_sel { FontRole::UiBold } else { FontRole::UiRegular },
+                        run_role,
                     );
+                    let run_base = text.optical_baseline_y(cy, row_h, 12.5, scale, run_role);
                     surf.draw_text(
                         text,
                         cx + s(14.0),
-                        cy + (row_h + a_body - d_body) / 2,
+                        run_base,
                         cx + cw - s(14.0),
                         &line,
                         12.5,
                         scale,
-                        if is_sel { FontRole::UiBold } else { FontRole::UiRegular },
+                        run_role,
                         tok.text,
                     );
                     st.hits.push((
@@ -2381,7 +2418,7 @@ pub fn render_gui(
         }
 
         Page::Settings => {
-            let toggles: [(&str, &str, &str); 9] = [
+            let toggles: [(&str, &str, &str); 10] = [
                 (
                     "disable_compositor",
                     "Disable desktop compositor while gaming",
@@ -2426,6 +2463,11 @@ pub fn render_gui(
                     "auto_pause_wallpaper",
                     "Auto-pause live wallpaper in Focus Mode",
                     "Pauses animated desktop wallpapers while Focus Mode is active.",
+                ),
+                (
+                    "cgroup_freeze",
+                    "Freeze",
+                    "Frees CPU cores for the active game and freezes selected background apps (Win+G).",
                 ),
             ];
             let toggle_text_max_w = (cw - s(94.0)).max(s(80.0));
@@ -2521,8 +2563,8 @@ pub fn render_gui(
                     .width_phys;
                 let btn_w = (val_tw + s(26.0))
                     .max(s(110.0))
-                    .min((cw / 2).max(s(110.0)));
-                let text_max_w = (cw - btn_w - s(46.0)).max(s(80.0));
+                    .min((cw / 2).max(s(60.0)));
+                let text_max_w = (cw - btn_w - s(46.0)).max(1);
                 let (t_fit, t_pt, _) = fit_font_and_elide(
                     text,
                     title,
@@ -2598,16 +2640,19 @@ pub fn render_gui(
     let cur_sy = *sy_cur;
     let sb_w = s(6.0).max(4);
     let sb_pad = s(6.0);
+    let track_h = (h - sb_pad * 2).max(1);
+    let min_thumb = VScrollbar::min_thumb_px(sb_w, track_h).max(s(28.0).min(track_h));
+    let min_hit_w = (16.0 * scale).round().max(16.0) as i32;
     st.vscroll = VScrollbar::compute(
         w - sb_w - s(4.0),
         sb_pad,
         sb_w,
-        (h - sb_pad * 2).max(1),
+        track_h,
         h,
         content_end,
         cur_sy,
-        s(28.0).max(16),
-        (14.0 * scale).round() as i32,
+        min_thumb,
+        min_hit_w,
     );
     if let Some(sb) = st.vscroll {
         let dragging = st.sb_drag_grab.is_some();
@@ -2644,11 +2689,11 @@ pub fn render_gui(
             let tr = ModernTokens::radius_px(tok.r_input, bw_t, bh_t, scale);
             fill_rounded_rect(surf, tx, ty, bw_t, bh_t, tr, tok.card2);
             stroke_rounded_rect(surf, tx, ty, bw_t, bh_t, tr, bw, tok.accent);
-            let (ta, td, _) = text.line_metrics(toast_pt, scale, FontRole::UiBold);
+            let toast_base = text.optical_baseline_y(ty, bh_t, toast_pt, scale, FontRole::UiBold);
             surf.draw_text(
                 text,
                 tx + s(14.0),
-                ty + (bh_t + ta - td) / 2,
+                toast_base,
                 tx + bw_t - s(8.0),
                 &toast_fit,
                 toast_pt,
@@ -2800,7 +2845,7 @@ pub fn run_gui() -> i32 {
     let mut cursors = CursorManager::new(&conn, screen_num, scale);
     let pkeys = PhysicalKeys::from_connection(&conn);
 
-    render_gui(&mut surf, &mut text_eng, &mut state, &tok, scale);
+    render_gui_and_clamp(&mut surf, &mut text_eng, &mut state, &tok, scale);
     let _ = conn.map_window(win.window);
     let _ = surf.present(&conn, win.window, win.gc, win.depth);
     let _ = conn.flush();
@@ -2986,7 +3031,7 @@ pub fn run_gui() -> i32 {
         }
 
         if dirty {
-            render_gui(&mut surf, &mut text_eng, &mut state, &tok, scale);
+            render_gui_and_clamp(&mut surf, &mut text_eng, &mut state, &tok, scale);
             if let Some((mx, my)) = rehover_at.take() {
                 let nh = if state.sb_hovered { None } else { state.hit_test(mx, my) };
                 if nh != state.hovered {
@@ -3000,7 +3045,7 @@ pub fn run_gui() -> i32 {
                             CursorKind::Arrow
                         },
                     );
-                    render_gui(&mut surf, &mut text_eng, &mut state, &tok, scale);
+                    render_gui_and_clamp(&mut surf, &mut text_eng, &mut state, &tok, scale);
                 }
             }
             let _ = surf.present(&conn, win.window, win.gc, win.depth);
@@ -3237,5 +3282,50 @@ mod tests {
         assert!(!g.enabled, "a blocklisted custom entry must show as off");
         let o = games.iter().find(|g| g.key == "other custom").unwrap();
         assert!(o.enabled);
+    }
+
+    #[test]
+    fn w4_gamemode_optical_baseline_vscrollbar_and_resize_clamp() {
+        assert!(should_isolate_probes(), "unit tests must isolate live telemetry probes");
+        let Some(mut text) = TextEngine::new(None) else {
+            return;
+        };
+        text.set_mode(TextMode::HardPixel);
+
+        // 1. Optical baseline centers glyphs across 100%-200% scales.
+        for &scale in &[1.0_f32, 1.25, 1.5, 1.75, 2.0] {
+            let bh = (32.0 * scale).round() as i32;
+            let base = text.optical_baseline_y(40, bh, 12.5, scale, FontRole::UiBold);
+            assert!(base > 40 && base < 40 + bh);
+        }
+
+        // 2. Interactive VScrollbar thumb drag, >=16px hit target, >=24px thumb floor, & resize-grow clamp.
+        let mut st = GuiState::load();
+        st.page = Page::Settings;
+        let tok = ModernTokens::from_mode_accent(false, "#3399ff");
+        let mut surf = ShmSurface::new_offscreen(760, 420);
+
+        // Small viewport forces Settings scrollbar.
+        render_gui_and_clamp(&mut surf, &mut text, &mut st, &tok, 1.0);
+        let sb = st.vscroll.expect("small viewport must produce active scrollbar");
+        assert!(sb.hit_w >= 16, "scrollbar hit_w={} < 16", sb.hit_w);
+        assert!(sb.thumb_h >= VScrollbar::MIN_THUMB_PX);
+        let (grab, _) = sb.on_press(sb.track_x, sb.thumb_y + sb.thumb_h / 2).expect("thumb press");
+        st.scroll_y[Page::Settings as usize] = sb.drag_scroll(sb.track_y + sb.track_h, grab);
+        assert!(st.scroll_y[Page::Settings as usize] > 0);
+
+        // Grow height so content fits cleanly: pre-present render_gui_and_clamp resets stale scroll before presenting.
+        let mut surf_tall = ShmSurface::new_offscreen(760, 1600);
+        render_gui_and_clamp(&mut surf_tall, &mut text, &mut st, &tok, 1.0);
+        assert_eq!(st.scroll_y[Page::Settings as usize], 0);
+        assert!(st.vscroll.is_none());
+
+        // Narrow window width does not overflow hits beyond surface width.
+        st.page = Page::CpuAffinity;
+        let mut surf_narrow = ShmSurface::new_offscreen(420, 600);
+        render_gui_and_clamp(&mut surf_narrow, &mut text, &mut st, &tok, 1.0);
+        for (hr, _) in &st.hits {
+            assert!(hr.x >= 0 && hr.x + hr.w <= 420, "hit overflow at x={} w={}", hr.x, hr.w);
+        }
     }
 }

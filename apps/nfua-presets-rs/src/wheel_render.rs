@@ -1652,8 +1652,7 @@ pub fn render_wheel_into_surface(
                             avail = sav;
                         }
                     }
-                    let (t_asc, _t_desc, t_lh) = eng.line_metrics(use_lpx, eff_scale, row.role);
-                    let t_baseline = by + (bh - t_lh) / 2 + t_asc;
+                    let t_baseline = eng.optical_baseline_y(by, bh, use_lpx, eff_scale, row.role);
                     let nm = eng.elide_right(&row.text, avail, use_lpx, eff_scale, row.role);
                     let tw = nw + dw + eng.measure_width(&nm, use_lpx, eff_scale, row.role);
                     // Prefer the unified column centerline (icon_cx), gently clamped inside [bx, bx + bw - tw].
@@ -1745,10 +1744,15 @@ pub fn render_wheel_into_surface(
                         for ln in &shown_lines {
                             let ltw = eng.measure_width(ln, use_lpx, eff_scale, row.role);
                             let tx = px0 + (pw - ltw) / 2;
+                            let base_y = if shown_lines.len() == 1 {
+                                eng.optical_baseline_y(py0_px, ph, use_lpx, eff_scale, row.role)
+                            } else {
+                                cur_y + p_asc
+                            };
                             surface.draw_text(
                                 eng,
                                 tx,
-                                cur_y + p_asc,
+                                base_y,
                                 px0 + pw,
                                 ln,
                                 use_lpx,
@@ -1765,8 +1769,7 @@ pub fn render_wheel_into_surface(
                     } else {
                         row.lpx
                     };
-                    let (r_asc, _r_desc, r_lh) = eng.line_metrics(use_lpx, eff_scale, row.role);
-                    let r_baseline = by + (bh - r_lh) / 2 + r_asc;
+                    let r_baseline = eng.optical_baseline_y(by, bh, use_lpx, eff_scale, row.role);
                     let elided = eng.elide_right(&row.text, bw, use_lpx, eff_scale, row.role);
                     let tw = eng.measure_width(&elided, use_lpx, eff_scale, row.role);
                     let x0 = bx + (bw - tw) / 2;
@@ -1812,11 +1815,11 @@ pub fn render_wheel_into_surface(
             let dcx = px0 as f32 + pad + dot_r;
             let dcy = py0 as f32 + ph as f32 * 0.5;
             draw_glow_dot(surface, dcx, dcy, dot_r, ACTIVE_DOT);
-            let (asc, _desc, lh) = eng.line_metrics(plpx, eff_scale, FontRole::UiBold);
+            let active_base = eng.optical_baseline_y(py0, ph, plpx, eff_scale, FontRole::UiBold);
             surface.draw_text(
                 eng,
                 (dcx + dot_r + gap).round() as i32,
-                py0 + (ph - lh) / 2 + asc,
+                active_base,
                 px0 + pw + 4,
                 label,
                 plpx,
@@ -1845,7 +1848,7 @@ pub fn render_wheel_into_surface(
         if let Some(pr) = status {
             let tint = mix_rgb(effective_rim_rgb(pr), (255, 255, 255), 0.42);
             let st_lpx = 7.0 * PT_TO_PX;
-            let (sasc, _sd, slh) = eng.line_metrics(st_lpx, eff_scale, FontRole::UiBold);
+            let (_, _, slh) = eng.line_metrics(st_lpx, eff_scale, FontRole::UiBold);
             let max_w = s(2.0 * (R_IN - 12.0)).round() as i32;
             let dot_r = s(2.1);
             let dw = (dot_r * 2.0 + s(3.2)).round() as i32;
@@ -1861,10 +1864,11 @@ pub fn render_wheel_into_surface(
                 dot_r,
                 ACTIVE_DOT,
             );
+            let st_base = eng.optical_baseline_y(top, slh, st_lpx, eff_scale, FontRole::UiBold);
             surface.draw_text(
                 eng,
                 x0 + dw,
-                top + sasc,
+                st_base,
                 dst_x + side as i32,
                 &nm,
                 st_lpx,
@@ -1895,13 +1899,13 @@ pub fn render_wheel_into_surface(
                 elpx = 5.4 * PT_TO_PX;
             }
             let shown = eng.elide_right(edit_lbl, avail, elpx, eff_scale, FontRole::UiBold);
-            let (easc, _ed, elh) = eng.line_metrics(elpx, eff_scale, FontRole::UiBold);
             let ey0 = dst_y + (ctr + s(EDIT_PILL_CY) - s(EDIT_PILL_H) * 0.5).round() as i32;
             let eph = s(EDIT_PILL_H).round() as i32;
+            let edit_base = eng.optical_baseline_y(ey0, eph, elpx, eff_scale, FontRole::UiBold);
             surface.draw_text(
                 eng,
                 ex0,
-                ey0 + (eph - elh) / 2 + easc,
+                edit_base,
                 clip_r + 2,
                 &shown,
                 elpx,

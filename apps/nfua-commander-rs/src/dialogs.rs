@@ -16,6 +16,7 @@ use std::time::{Duration, Instant};
 
 use nfua_common_rs::dialogs::{self, AboutInfo, ConfirmOpts};
 use nfua_common_rs::i18n;
+use nfua_common_rs::scrollbar::VScrollbar;
 use nfua_common_rs::shm_surface::{
     PhysicalKeys, ShmSurface, XK_DOWN, XK_END, XK_ESCAPE, XK_HOME, XK_LEFT, XK_RETURN, XK_RIGHT,
     XK_TAB, XK_UP,
@@ -324,8 +325,7 @@ pub(crate) fn draw_line(
         return;
     }
     let clipped = text.elide_right(s, max_w, lpx, scale, role);
-    let (asc, desc, _) = text.line_metrics(lpx, scale, role);
-    let baseline = y_center + (asc - desc) / 2;
+    let baseline = text.optical_baseline_y(y_center, 0, lpx, scale, role);
     let w = surf.width();
     let h = surf.height();
     text.draw_line_bgra(
@@ -360,8 +360,7 @@ pub(crate) fn draw_line_cf(
         return;
     }
     let clipped = fonts.elide_right(s, max_w, lpx, scale, role);
-    let (asc, desc, _) = fonts.line_metrics(lpx, scale, role);
-    let baseline = y_center + (asc - desc) / 2;
+    let baseline = fonts.optical_baseline_y(y_center, 0, lpx, scale, role);
     let w = surf.width();
     let h = surf.height();
     fonts.draw_line_bgra(
@@ -1486,8 +1485,8 @@ enum FontHover {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum FontDrag {
     None,
-    FamSb,
-    SizeSb,
+    FamSb(i32),
+    SizeSb(i32),
 }
 
 const FONT_PICKER_SIZES: [u32; 17] = [
@@ -1504,13 +1503,26 @@ fn ensure_row_visible(idx: usize, scroll: &mut usize, vis_rows: usize, total: us
     *scroll = (*scroll).min(max_s);
 }
 
-fn scroll_from_y(py: i32, track: Rect, vis_rows: usize, total: usize) -> usize {
-    let max_s = total.saturating_sub(vis_rows);
-    if max_s == 0 {
-        return 0;
-    }
-    let frac = ((py - track.y) as f32 / track.h.max(1) as f32).clamp(0.0, 1.0);
-    (max_s as f32 * frac).round() as usize
+fn font_list_vscroll(
+    list_r: Rect,
+    sb_w: i32,
+    vis_rows: usize,
+    total: usize,
+    scroll: usize,
+    scale: f32,
+) -> Option<VScrollbar> {
+    let track_h = (list_r.h - 2).max(0);
+    VScrollbar::from_counts(
+        list_r.x + list_r.w - sb_w - 1,
+        list_r.y + 1,
+        sb_w,
+        track_h,
+        vis_rows as i32,
+        total as i32,
+        scroll as i32,
+        VScrollbar::min_thumb_px(sb_w, track_h),
+        sc(16.0, scale).max(16),
+    )
 }
 
 /// Modern searchable Font Picker dialog (`Configuration -> Options -> Font…` / `Show -> Font…`).
@@ -2023,19 +2035,9 @@ pub fn show_font_dialog(
                 );
             }
         }
-        if need_fam_sb {
-            let sb = Rect::new(
-                fam_list_r.x + fam_list_r.w - sb_w - 1,
-                fam_list_r.y + 1,
-                sb_w,
-                fam_list_r.h - 2,
-            );
-            surf.fill_rect(sb.x, sb.y, sb.w, sb.h, pal.sb_track);
-            let frac_vis = (fam_vis_rows as f32 / shown.len().max(1) as f32).clamp(0.08, 1.0);
-            let th = ((sb.h as f32 * frac_vis).round() as i32).max(sc(18.0, scale));
-            let max_s = shown.len().saturating_sub(fam_vis_rows).max(1) as f32;
-            let ty = sb.y + ((sb.h - th) as f32 * (fam_scroll as f32 / max_s).clamp(0.0, 1.0)).round() as i32;
-            surf.fill_rect(sb.x + 1, ty, sb.w - 2, th, pal.sb_thumb);
+        if let Some(sb) = font_list_vscroll(fam_list_r, sb_w, fam_vis_rows, shown.len(), fam_scroll, scale) {
+            surf.fill_rect(sb.track_x, sb.track_y, sb.track_w, sb.track_h, pal.sb_track);
+            surf.fill_rect(sb.track_x + 1, sb.thumb_y, (sb.track_w - 2).max(1), sb.thumb_h, pal.sb_thumb);
         }
 
         // 6. Scrollable size list (8..=24 pt)
@@ -2089,20 +2091,9 @@ pub fn show_font_dialog(
                 fg,
             );
         }
-        if need_sz_sb {
-            let sb = Rect::new(
-                size_list_r.x + size_list_r.w - sb_w - 1,
-                size_list_r.y + 1,
-                sb_w,
-                size_list_r.h - 2,
-            );
-            surf.fill_rect(sb.x, sb.y, sb.w, sb.h, pal.sb_track);
-            let frac_vis =
-                (size_vis_rows as f32 / FONT_PICKER_SIZES.len() as f32).clamp(0.15, 1.0);
-            let th = ((sb.h as f32 * frac_vis).round() as i32).max(sc(18.0, scale));
-            let max_s = FONT_PICKER_SIZES.len().saturating_sub(size_vis_rows).max(1) as f32;
-            let ty = sb.y + ((sb.h - th) as f32 * (size_scroll as f32 / max_s).clamp(0.0, 1.0)).round() as i32;
-            surf.fill_rect(sb.x + 1, ty, sb.w - 2, th, pal.sb_thumb);
+        if let Some(sb) = font_list_vscroll(size_list_r, sb_w, size_vis_rows, FONT_PICKER_SIZES.len(), size_scroll, scale) {
+            surf.fill_rect(sb.track_x, sb.track_y, sb.track_w, sb.track_h, pal.sb_track);
+            surf.fill_rect(sb.track_x + 1, sb.thumb_y, (sb.track_w - 2).max(1), sb.thumb_h, pal.sb_thumb);
         }
 
         // 7. Bold toggle checkbox (Panels tab) / Viewer weight info (Viewer tab)
@@ -2457,19 +2448,22 @@ pub fn show_font_dialog(
                 let py = m.event_y as i32;
                 let mut changed = false;
                 match drag {
-                    FontDrag::FamSb => {
-                        let ns = scroll_from_y(py, fam_list_r, fam_vis_rows, shown.len());
-                        if ns != fam_scroll {
-                            fam_scroll = ns;
-                            changed = true;
+                    FontDrag::FamSb(grab) => {
+                        if let Some(sb) = font_list_vscroll(fam_list_r, sb_w, fam_vis_rows, shown.len(), fam_scroll, scale) {
+                            let ns = sb.drag_scroll(py, grab).max(0) as usize;
+                            if ns != fam_scroll {
+                                fam_scroll = ns;
+                                changed = true;
+                            }
                         }
                     }
-                    FontDrag::SizeSb => {
-                        let ns =
-                            scroll_from_y(py, size_list_r, size_vis_rows, FONT_PICKER_SIZES.len());
-                        if ns != size_scroll {
-                            size_scroll = ns;
-                            changed = true;
+                    FontDrag::SizeSb(grab) => {
+                        if let Some(sb) = font_list_vscroll(size_list_r, sb_w, size_vis_rows, FONT_PICKER_SIZES.len(), size_scroll, scale) {
+                            let ns = sb.drag_scroll(py, grab).max(0) as usize;
+                            if ns != size_scroll {
+                                size_scroll = ns;
+                                changed = true;
+                            }
                         }
                     }
                     FontDrag::None => {
@@ -2643,11 +2637,13 @@ pub fn show_font_dialog(
                 } else if tab == FontTab::Panels && bold_chk_r.contains(px, py) {
                     sel.font_bold = !sel.font_bold;
                 } else if fam_list_r.contains(px, py) {
-                    let need_fam_sb = shown.len() > fam_vis_rows;
-                    let sb_x = fam_list_r.x + fam_list_r.w - sb_w - 1;
-                    if need_fam_sb && px >= sb_x {
-                        drag = FontDrag::FamSb;
-                        fam_scroll = scroll_from_y(py, fam_list_r, fam_vis_rows, shown.len());
+                    if let Some((grab, jumped)) = font_list_vscroll(fam_list_r, sb_w, fam_vis_rows, shown.len(), fam_scroll, scale)
+                        .and_then(|sb| sb.on_press(px, py))
+                    {
+                        drag = FontDrag::FamSb(grab);
+                        if let Some(ns) = jumped {
+                            fam_scroll = ns.max(0) as usize;
+                        }
                     } else {
                         let row = fam_scroll + ((py - (fam_list_r.y + 1)) / row_h.max(1)) as usize;
                         if let Some(fam) = shown.get(row).cloned() {
@@ -2671,12 +2667,13 @@ pub fn show_font_dialog(
                         }
                     }
                 } else if size_list_r.contains(px, py) {
-                    let need_sz_sb = FONT_PICKER_SIZES.len() > size_vis_rows;
-                    let sb_x = size_list_r.x + size_list_r.w - sb_w - 1;
-                    if need_sz_sb && px >= sb_x {
-                        drag = FontDrag::SizeSb;
-                        size_scroll =
-                            scroll_from_y(py, size_list_r, size_vis_rows, FONT_PICKER_SIZES.len());
+                    if let Some((grab, jumped)) = font_list_vscroll(size_list_r, sb_w, size_vis_rows, FONT_PICKER_SIZES.len(), size_scroll, scale)
+                        .and_then(|sb| sb.on_press(px, py))
+                    {
+                        drag = FontDrag::SizeSb(grab);
+                        if let Some(ns) = jumped {
+                            size_scroll = ns.max(0) as usize;
+                        }
                     } else {
                         let row =
                             size_scroll + ((py - (size_list_r.y + 1)) / row_h.max(1)) as usize;

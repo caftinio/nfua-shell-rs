@@ -159,8 +159,8 @@ impl Sandbox {
 
     fn launch(&self, display: &str, scale: &str) -> Proc {
         let path = format!("{}:/usr/local/bin:/usr/bin:/bin", self.root.join("bin").display());
-        let ch = Command::new("prlimit")
-            .args(["--core=1:1", "--", "unshare", "--user", "--map-current-user", "--net", "--", BIN])
+        let mut cmd = Command::new("prlimit");
+        cmd.args(["--core=1:1", "--", "unshare", "--user", "--map-current-user", "--net", "--", BIN])
             .env_clear()
             .env("PATH", path)
             .env("DISPLAY", display)
@@ -172,15 +172,14 @@ impl Sandbox {
             .env("XDG_RUNTIME_DIR", self.root.join("run"))
             .env("DBUS_SESSION_BUS_ADDRESS", "unix:path=/nonexistent")
             .env("LANG", "en_US.UTF-8")
-            .env("LANGUAGE", "en")
-            .env("NFUA_SCALE_FACTOR", scale)
+            .env("LANGUAGE", "en");
+        nfua_common_rs::test_env::command_with_scale(&mut cmd, scale)
             .env("GPUI_X11_SCALE_FACTOR", scale)
             .env("NFUA_SHELL_FONT_SMOOTHING", "off")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .expect("launch nfua-hud-settings");
+            .stderr(Stdio::null());
+        let ch = cmd.spawn().expect("launch nfua-hud-settings");
         Proc(Some(ch))
     }
 }

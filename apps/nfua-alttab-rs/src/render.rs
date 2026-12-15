@@ -285,10 +285,15 @@ fn paint_tile(
 
     if let Some(ref mut eng) = text {
         let elided = eng.elide_right(&clean_title, text_w, font_px, scale, FontRole::UiRegular);
-        let m = eng.layout_line(&elided, font_px, scale, FontRole::UiRegular);
         let title_box_top = ty + scale_px(PAD, scale);
         let title_box_h = scale_px(TITLE_H, scale);
-        let baseline = title_box_top + (title_box_h + m.ascent_phys - m.descent_phys) / 2;
+        let baseline = eng.optical_baseline_y(
+            title_box_top,
+            title_box_h,
+            font_px,
+            scale,
+            FontRole::UiRegular,
+        );
         surface.draw_text(
             eng,
             text_x,
@@ -488,8 +493,7 @@ pub fn render_taskview(
         let new_desk_lbl = i18n::tr("New desktop");
         let label_x = nx + scale_px(40, scale);
         let label_w = (nw - scale_px(48, scale)).max(1);
-        let m = eng.layout_line(new_desk_lbl, font_px, scale, FontRole::UiRegular);
-        let baseline = ny + (nh + m.ascent_phys - m.descent_phys) / 2;
+        let baseline = eng.optical_baseline_y(ny, nh, font_px, scale, FontRole::UiRegular);
         surface.draw_text(
             eng,
             label_x,
@@ -543,8 +547,7 @@ pub fn render_taskview(
                 let shown = format!("{buf}|");
                 let pad_i = scale_px(4, scale);
                 let elided = eng.elide_right(&shown, (dnw - 2 * pad_i).max(8), font_px, scale, FontRole::UiRegular);
-                let m = eng.layout_line(&elided, font_px, scale, FontRole::UiRegular);
-                let baseline = dny + (dnh + m.ascent_phys - m.descent_phys) / 2;
+                let baseline = eng.optical_baseline_y(dny, dnh, font_px, scale, FontRole::UiRegular);
                 surface.draw_text(
                     eng,
                     dnx + pad_i,
@@ -563,8 +566,7 @@ pub fn render_taskview(
                 .map(String::as_str)
                 .unwrap_or_else(|| i18n::t(MsgKey::Desktop));
             let elided = eng.elide_right(lbl, dnw, font_px, scale, FontRole::UiRegular);
-            let m = eng.layout_line(&elided, font_px, scale, FontRole::UiRegular);
-            let baseline = dny + (dnh + m.ascent_phys - m.descent_phys) / 2;
+            let baseline = eng.optical_baseline_y(dny, dnh, font_px, scale, FontRole::UiRegular);
             surface.draw_text(
                 eng,
                 dnx,

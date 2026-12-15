@@ -159,8 +159,12 @@ impl Ctx {
             };
             let f: Vec<&str> = a.split_whitespace().collect();
             let g: Vec<&str> = b.split_whitespace().collect();
-            if f.len() >= 5 && f[4] == "/" && g.len() >= 2 {
-                return (g[0].to_string(), f[3].to_string(), g[1].to_string());
+            if f.len() >= 5 && decode_octal_escapes(f[4]) == "/" && g.len() >= 2 {
+                return (
+                    g[0].to_string(),
+                    decode_octal_escapes(f[3]),
+                    g[1].to_string(),
+                );
             }
         }
         (String::new(), String::new(), String::new())
@@ -177,7 +181,7 @@ impl Ctx {
     }
 }
 
-fn decode_octal_escapes(s: &str) -> String {
+pub(crate) fn decode_octal_escapes(s: &str) -> String {
     let bytes = s.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;

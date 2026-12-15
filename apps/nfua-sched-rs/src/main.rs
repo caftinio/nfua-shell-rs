@@ -5,9 +5,11 @@ mod bpf_ffi;
 mod cpufreq;
 mod exit_event;
 mod fence;
+mod gpu_clock_guard;
 mod gpu_prio;
 mod irq_pin;
 mod safe_write;
+mod silicon_doctor;
 mod silicon_link;
 #[cfg(test)]
 mod testfs;
@@ -26,10 +28,12 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use bpf_ffi::{BpfLink, BpfMap, BpfObject};
+use gpu_clock_guard::{EsportsGpuClockGuard, GPU_CLOCKS_CONFIG_PATH};
+#[cfg(test)]
+use gpu_clock_guard::{parse_gpu_clocks_json, GpuClocksConfig};
 use topo::TopoKind;
 
 static BPF_OBJECT_BYTES: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/nfua_sched.bpf.o"));
@@ -62,9 +66,6 @@ const O_NONBLOCK_FLAG: c_int = 0x00800;
 const SOL_SOCKET: c_int = 1;
 const SO_PEERCRED: c_int = 17;
 const POLLIN: i16 = 0x0001;
-const SYS_PIDFD_OPEN: c_long = 434;
-const RTLD_LAZY: c_int = 0x0001;
-const RTLD_LOCAL: c_int = 0x0000;
 const IN_NONBLOCK: c_int = 0x0000_0800;
 const IN_CLOEXEC: c_int = 0x0008_0000;
 const IN_CLOSE_WRITE: u32 = 0x0000_0008;
@@ -189,13 +190,9 @@ extern "C" {
     fn poll(fds: *mut PollFd, nfds: usize, timeout: c_int) -> c_int;
     fn read(fd: c_int, buf: *mut c_void, count: usize) -> isize;
     fn close(fd: c_int) -> c_int;
-    fn syscall(number: c_long, ...) -> c_long;
     fn inotify_init1(flags: c_int) -> c_int;
     fn inotify_add_watch(fd: c_int, pathname: *const c_char, mask: u32) -> c_int;
     fn inotify_rm_watch(fd: c_int, wd: c_int) -> c_int;
-    fn dlopen(filename: *const c_char, flags: c_int) -> *mut c_void;
-    fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
-    fn dlclose(handle: *mut c_void) -> c_int;
 }
 
 extern "C" fn on_signal(_sig: c_int) {
@@ -476,7 +473,7 @@ fn is_on_ac_power_at(dir: &Path) -> bool {
 /// Returns `true` if the target NVIDIA display PCI device is currently runtime-suspended (D3cold)
 /// on a hybrid Optimus laptop — avoids waking a sleeping dGPU with `nvidia-smi`.
 /// Accepts either a PCI Bus ID (`"00000000:2B:00.0"` or `"0000:2b:00.0"`) or an index (`"0"`).
-fn is_nvidia_gpu_runtime_suspended(card_id: &str) -> bool {
+pub(crate) fn is_nvidia_gpu_runtime_suspended(card_id: &str) -> bool {
     is_nvidia_gpu_runtime_suspended_at(Path::new("/sys/bus/pci/devices"), card_id)
 }
 
@@ -684,194 +681,7 @@ impl AdaptiveCcdIsolator {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum GpuClockProfile {
-    Unset,
-    Adaptive,
-    DesktopCrisp,
-    EsportsMax,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct GpuClocksConfig {
-    card: String,
-    core_cap_mhz: Option<u32>,
-    /// The user's desktop memory clock floor (`vram_floor_mhz`); `None` = the smart ~47 % floor.
-    vram_floor_mhz: Option<u32>,
-    user_adaptive_only: bool,
-}
-
-impl Default for GpuClocksConfig {
-    fn default() -> Self {
-        Self {
-            card: "0".into(),
-            core_cap_mhz: None,
-            vram_floor_mhz: None,
-            user_adaptive_only: false,
-        }
-    }
-}
-
-/// System GPU clock policy file (shared with `nfua-helperd`'s `io.github.nfuaos.Gpu1`).
-const GPU_CLOCKS_CONFIG_PATH: &str = "/etc/nfua/gpu-clocks.json";
-
-fn parse_top_level_json_u32(text: &str, key: &str, min: u32, max: u32) -> Result<Option<u32>, String> {
-    let Some(val) = find_top_level_json_field(text, key) else {
-        return Ok(None);
-    };
-    let end = val
-        .bytes()
-        .position(|b| matches!(b, b',' | b'}' | b' ' | b'\t' | b'\r' | b'\n'))
-        .unwrap_or(val.len());
-    let token = &val[..end];
-    if token == "null" {
-        return Ok(None);
-    }
-    if token.is_empty() || !token.bytes().all(|b| b.is_ascii_digit()) {
-        return Err(format!("invalid integer for '{key}': '{token}'"));
-    }
-    let parsed: u32 = token
-        .parse()
-        .map_err(|_| format!("overflow for '{key}': '{token}'"))?;
-    if !(min..=max).contains(&parsed) {
-        return Err(format!("out-of-range '{key}'={parsed} (expected {min}..={max})"));
-    }
-    Ok(Some(parsed))
-}
-
-fn parse_gpu_card_selector(text: &str) -> String {
-    let Some(val) = find_top_level_json_field(text, "card") else {
-        return "0".into();
-    };
-    if let Some(rest) = val.strip_prefix('"') {
-        if let Some(end) = rest.find('"') {
-            let s = &rest[..end];
-            if !s.is_empty()
-                && s.len() <= 64
-                && s.bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b':' | b'.' | b'-'))
-            {
-                return s.to_string();
-            }
-        }
-        return "0".into();
-    }
-    match parse_top_level_json_u32(text, "card", 0, 15) {
-        Ok(Some(c)) => c.to_string(),
-        _ => "0".into(),
-    }
-}
-
-fn parse_gpu_clocks_json(text: &str) -> GpuClocksConfig {
-    let card = parse_gpu_card_selector(text);
-    let core_cap_mhz = match parse_top_level_json_u32(text, "core_cap_mhz", 900, 6000) {
-        Ok(v) => v,
-        Err(e) => {
-            eprintln!("nfua-sched: warning: /etc/nfua/gpu-clocks.json {e}; ignoring cap");
-            None
-        }
-    };
-    let vram_floor_mhz = match parse_top_level_json_u32(text, "vram_floor_mhz", 100, 30_000) {
-        Ok(v) => v,
-        Err(e) => {
-            eprintln!("nfua-sched: warning: /etc/nfua/gpu-clocks.json {e}; using the smart memory floor");
-            None
-        }
-    };
-    let mode = find_top_level_json_field(text, "mode")
-        .and_then(|v| v.strip_prefix('"'))
-        .and_then(|v| v.split('"').next())
-        .unwrap_or("");
-    // `stock` is how the Settings app (`nfua-helperd`) spells adaptive. A stock policy a power plan
-    // wrote (`"plan": "power-saver"`) is not the user's own choice and keeps the anti-jelly floor.
-    let set_by_plan = find_top_level_json_field(text, "plan").is_some_and(|v| v.starts_with('"') && !v.starts_with("\"\""));
-    let user_adaptive_only =
-        mode.eq_ignore_ascii_case("adaptive") || (mode.eq_ignore_ascii_case("stock") && !set_by_plan);
-    GpuClocksConfig {
-        card,
-        core_cap_mhz,
-        vram_floor_mhz,
-        user_adaptive_only,
-    }
-}
-
-/// The DesktopCrisp memory floor: the user's `vram_floor_mhz` (never above the card's highest
-/// memory clock), else the smart ~47 % floor (at least 2000 MHz, never above the highest).
-fn desktop_mem_floor(max_mem: u32, user_floor: Option<u32>) -> u32 {
-    match user_floor {
-        Some(f) => f.min(max_mem),
-        None => ((max_mem as u64 * 47) / 100).max(2000).min(max_mem as u64) as u32,
-    }
-}
-
-/// How often the anti-jelly watchdog reads the live memory clock while a floor is locked.
-const GPU_DRIFT_CHECK_EVERY: Duration = Duration::from_secs(60);
-/// Base wait between two re-lock attempts when the driver keeps refusing the floor.
-const GPU_RELOCK_BACKOFF_BASE: Duration = Duration::from_secs(15);
-/// Longest wait between two re-lock attempts when the driver keeps refusing the floor.
-const GPU_RELOCK_BACKOFF_MAX: Duration = Duration::from_secs(300);
-
-/// What one anti-jelly drift check decided.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum GpuDriftAction {
-    /// Nothing to check: no locked floor, battery power, or a sleeping (D3) card.
-    Skip,
-    /// The memory clock is at or above the locked floor.
-    Healthy,
-    /// The memory clock fell below the floor: lock it again.
-    Relock,
-}
-
-/// Pure decision of one drift check. `floor` is the locked memory floor (MHz); `live_mem` and
-/// `pstate` the card's current memory clock and performance state. A floor counts as lost when the
-/// memory clock sits clearly below it (more than 10 % or 100 MHz under: reported clocks wobble a
-/// little around the locked one) or the card dropped to its deepest idle state P8 while the floor
-/// is above the idle clocks.
-fn gpu_drift_action(
-    profile: GpuClockProfile,
-    on_ac: bool,
-    suspended: bool,
-    floor: Option<u32>,
-    live_mem: Option<u32>,
-    pstate: Option<&str>,
-) -> GpuDriftAction {
-    let locked = matches!(profile, GpuClockProfile::DesktopCrisp | GpuClockProfile::EsportsMax);
-    let (Some(floor), true, true, false) = (floor, locked, on_ac, suspended) else {
-        return GpuDriftAction::Skip;
-    };
-    let Some(mem) = live_mem else {
-        return GpuDriftAction::Skip;
-    };
-    let slack = (floor / 10).max(100);
-    let idle_p8 = pstate.is_some_and(|p| p.eq_ignore_ascii_case("P8")) && floor > 1000 && mem < floor;
-    if mem.saturating_add(slack) < floor || idle_p8 {
-        GpuDriftAction::Relock
-    } else {
-        GpuDriftAction::Healthy
-    }
-}
-
-/// Wait before the next re-lock after `failed_streak` re-locks that did not hold: 15 s, 30 s, 60 s,
-/// ... up to 5 min, so a driver that refuses the floor is never hammered.
-fn gpu_relock_backoff(failed_streak: u32) -> Duration {
-    GPU_RELOCK_BACKOFF_BASE
-        .saturating_mul(1u32 << failed_streak.min(8))
-        .min(GPU_RELOCK_BACKOFF_MAX)
-}
-
-/// `clocks.mem,pstate` of `nvidia-smi --format=csv,noheader,nounits`: `"405, P8"`.
-fn parse_live_mem_clock(text: &str) -> Option<(u32, Option<String>)> {
-    let line = text.lines().next()?.trim();
-    let mut parts = line.split(',').map(str::trim);
-    let mem: u32 = parts.next()?.parse().ok().filter(|m| (1..=100_000).contains(m))?;
-    let pstate = parts
-        .next()
-        .filter(|p| p.len() > 1 && p.len() <= 3 && p.starts_with('P') && p[1..].bytes().all(|b| b.is_ascii_digit()))
-        .map(str::to_string);
-    Some((mem, pstate))
-}
-
-fn read_bounded_regular_file(path: &Path, expected_uid: Option<u32>, max_bytes: u64) -> Result<Option<String>, std::io::ErrorKind> {
+pub(crate) fn read_bounded_regular_file(path: &Path, expected_uid: Option<u32>, max_bytes: u64) -> Result<Option<String>, std::io::ErrorKind> {
     let file = match fs::OpenOptions::new()
         .read(true)
         .custom_flags(O_NOFOLLOW_FLAG | O_CLOEXEC_FLAG | O_NONBLOCK_FLAG)
@@ -903,727 +713,20 @@ fn read_bounded_regular_file(path: &Path, expected_uid: Option<u32>, max_bytes: 
     Ok(Some(buf))
 }
 
-/// One `nvidia-smi` clock job: profile, max graphics / memory clocks, card, user core cap.
-#[derive(Clone, PartialEq, Eq)]
-struct GpuJob {
-    profile: GpuClockProfile,
-    gr: u32,
-    mem: u32,
-    card: String,
-    cap: Option<u32>,
-    /// The user's DesktopCrisp memory floor (`vram_floor_mhz`), if set.
-    mem_floor: Option<u32>,
-}
-
-type GpuJobKey = (GpuClockProfile, String, Option<u32>, Option<u32>);
-
-impl GpuJob {
-    fn key(&self) -> GpuJobKey {
-        (self.profile, self.card.clone(), self.cap, self.mem_floor)
-    }
-
-    /// The memory clock floor this job locks; `None` for a reset.
-    fn locked_mem_floor(&self) -> Option<u32> {
-        match self.profile {
-            GpuClockProfile::EsportsMax => Some(self.mem),
-            GpuClockProfile::DesktopCrisp => Some(desktop_mem_floor(self.mem, self.mem_floor)),
-            GpuClockProfile::Adaptive | GpuClockProfile::Unset => None,
-        }
-    }
-}
-
-struct GpuWorkerState {
-    desired: Option<GpuJob>,
-    /// The job being run right now.
-    running: Option<GpuJob>,
-    /// What the card is confirmed to run (every command of the job exited 0).
-    acked: Option<GpuJobKey>,
-    /// The confirmed job itself, which the anti-jelly watchdog re-applies when the floor drifts.
-    acked_job: Option<GpuJob>,
-    /// The daemon wants the floor watched now (AC power and a locking profile).
-    watch: bool,
-    last_fail: Option<Instant>,
-    shutdown: bool,
-    exited: bool,
-}
-
-/// Per-command deadline for `nvidia-smi`: a wedged driver must never wedge the daemon.
-const NVIDIA_SMI_TIMEOUT: Duration = Duration::from_secs(5);
-/// A failed clock job is retried at most this often.
-const GPU_RETRY_AFTER: Duration = Duration::from_secs(15);
-/// Card whose clocks this daemon locked; a restart resets it (crash recovery).
-const GPU_SAVED_STATE_PATH: &str = "/run/nfua-sched/gpu-locked";
-
-/// Run a command with a deadline; `Some(stdout)` only when it exited 0 in time.
-/// Uses `pidfd_open` + `poll(2)` so waiting generates 0 polling wakeups.
-fn run_bounded(bin: &str, args: &[&str], timeout: Duration, capture: bool) -> Option<Vec<u8>> {
-    let mut child = process::Command::new(bin)
-        .args(args)
-        .stdin(process::Stdio::null())
-        .stdout(if capture { process::Stdio::piped() } else { process::Stdio::null() })
-        .stderr(process::Stdio::null())
-        .spawn()
-        .ok()?;
-    let deadline = Instant::now() + timeout;
-    let pid = child.id() as c_int;
-    let pidfd = if pid > 0 {
-        unsafe { syscall(SYS_PIDFD_OPEN, pid, 0 as c_uint) as c_int }
-    } else {
-        -1
-    };
-    let collect = |child: &mut process::Child, status: process::ExitStatus| -> Option<Vec<u8>> {
-        let mut out = Vec::new();
-        if let Some(mut so) = child.stdout.take() {
-            let _ = so.read_to_end(&mut out);
-        }
-        status.success().then_some(out)
-    };
-    if pidfd >= 0 {
-        let mut exited = false;
-        loop {
-            let rem = deadline.saturating_duration_since(Instant::now());
-            if rem.is_zero() {
-                break;
-            }
-            let wait_ms = rem.as_micros().div_ceil(1000).min(i32::MAX as u128) as c_int;
-            let mut pfd = PollFd { fd: pidfd, events: POLLIN, revents: 0 };
-            let rc = unsafe { poll(&mut pfd, 1, wait_ms) };
-            if rc > 0 {
-                exited = true;
-                break;
-            }
-            if rc == 0 {
-                break;
-            }
-            // Interrupted by signal (EINTR): re-check deadline.
-        }
-        unsafe { close(pidfd) };
-        if exited {
-            if let Ok(status) = child.wait() {
-                return collect(&mut child, status);
-            }
-        } else if let Ok(Some(status)) = child.try_wait() {
-            return collect(&mut child, status);
-        }
-        let _ = child.kill();
-        let _ = child.wait();
-        eprintln!("nfua-sched: warning: {bin} {} timed out after {}s", args.join(" "), timeout.as_secs());
-        return None;
-    }
-    // Fallback if pidfd_open returned ESRCH (already exited) or ENOSYS (sandboxed kernel).
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) => return collect(&mut child, status),
-            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(10)),
-            _ => {
-                let _ = child.kill();
-                let _ = child.wait();
-                eprintln!("nfua-sched: warning: {bin} {} timed out after {}s", args.join(" "), timeout.as_secs());
-                return None;
-            }
-        }
-    }
-}
-
-/// Zero-fork NVML live clock reader loaded lazily via `dlopen("libnvidia-ml.so.1")`.
-/// Falls back cleanly to `nvidia-smi` if the library is absent or rejects the query.
-const NVML_SUCCESS: c_int = 0;
-const NVML_CLOCK_MEM: c_uint = 2;
-
-type NvmlInitFn = unsafe extern "C" fn() -> c_int;
-type NvmlShutdownFn = unsafe extern "C" fn() -> c_int;
-type NvmlHandleByIndexFn = unsafe extern "C" fn(c_uint, *mut *mut c_void) -> c_int;
-type NvmlHandleByPciFn = unsafe extern "C" fn(*const c_char, *mut *mut c_void) -> c_int;
-type NvmlGetClockFn = unsafe extern "C" fn(*mut c_void, c_uint, *mut c_uint) -> c_int;
-type NvmlGetPstateFn = unsafe extern "C" fn(*mut c_void, *mut c_uint) -> c_int;
-
-struct NvmlProbe {
-    lib: *mut c_void,
-    shutdown: NvmlShutdownFn,
-    by_index: NvmlHandleByIndexFn,
-    by_pci: NvmlHandleByPciFn,
-    get_clock: NvmlGetClockFn,
-    get_pstate: NvmlGetPstateFn,
-}
-
-impl NvmlProbe {
-    fn open() -> Option<Self> {
-        Self::open_lib(b"libnvidia-ml.so.1\0")
-    }
-
-    fn open_lib(soname_nul: &[u8]) -> Option<Self> {
-        if soname_nul.last() != Some(&0) {
-            return None;
-        }
-        unsafe {
-            let lib = dlopen(soname_nul.as_ptr().cast(), RTLD_LAZY | RTLD_LOCAL);
-            if lib.is_null() {
-                return None;
-            }
-            let sym = |name: &[u8]| -> *mut c_void { dlsym(lib, name.as_ptr().cast()) };
-            let p_init = sym(b"nvmlInit_v2\0");
-            let p_shut = sym(b"nvmlShutdown\0");
-            let p_idx = sym(b"nvmlDeviceGetHandleByIndex_v2\0");
-            let p_pci = sym(b"nvmlDeviceGetHandleByPciBusId_v2\0");
-            let p_clk = sym(b"nvmlDeviceGetClockInfo\0");
-            let p_ps = sym(b"nvmlDeviceGetPerformanceState\0");
-            if p_init.is_null()
-                || p_shut.is_null()
-                || p_idx.is_null()
-                || p_pci.is_null()
-                || p_clk.is_null()
-                || p_ps.is_null()
-            {
-                dlclose(lib);
-                return None;
-            }
-            let init = std::mem::transmute::<*mut c_void, NvmlInitFn>(p_init);
-            if init() != NVML_SUCCESS {
-                dlclose(lib);
-                return None;
-            }
-            Some(Self {
-                lib,
-                shutdown: std::mem::transmute::<*mut c_void, NvmlShutdownFn>(p_shut),
-                by_index: std::mem::transmute::<*mut c_void, NvmlHandleByIndexFn>(p_idx),
-                by_pci: std::mem::transmute::<*mut c_void, NvmlHandleByPciFn>(p_pci),
-                get_clock: std::mem::transmute::<*mut c_void, NvmlGetClockFn>(p_clk),
-                get_pstate: std::mem::transmute::<*mut c_void, NvmlGetPstateFn>(p_ps),
-            })
-        }
-    }
-
-    fn query_mem_clock(&self, card: &str) -> Option<(u32, Option<String>)> {
-        let mut dev: *mut c_void = std::ptr::null_mut();
-        let rc = if let Ok(idx) = card.parse::<u32>() {
-            unsafe { (self.by_index)(idx as c_uint, &mut dev) }
-        } else {
-            let c_bus = CString::new(card).ok()?;
-            unsafe { (self.by_pci)(c_bus.as_ptr(), &mut dev) }
-        };
-        if rc != NVML_SUCCESS || dev.is_null() {
-            return None;
-        }
-        let mut mem_mhz: c_uint = 0;
-        if unsafe { (self.get_clock)(dev, NVML_CLOCK_MEM, &mut mem_mhz) } != NVML_SUCCESS {
-            return None;
-        }
-        if !(1..=100_000).contains(&mem_mhz) {
-            return None;
-        }
-        let mut pstate: c_uint = 32;
-        let ps_str = if unsafe { (self.get_pstate)(dev, &mut pstate) } == NVML_SUCCESS {
-            format_nvml_pstate(pstate)
-        } else {
-            None
-        };
-        Some((mem_mhz, ps_str))
-    }
-}
-
-impl Drop for NvmlProbe {
-    fn drop(&mut self) {
-        unsafe {
-            let _ = (self.shutdown)();
-            let _ = dlclose(self.lib);
-        }
-    }
-}
-
-fn format_nvml_pstate(pstate: u32) -> Option<String> {
-    (pstate <= 15).then(|| format!("P{pstate}"))
-}
-
-/// Manages NVIDIA GPU & memory clock floors in sync with `nfua-sched` mode on ONE serialized
-/// background worker thread (eliminating out-of-order `nvidia-smi` races and combining `-lgc/-lmc`):
-/// - `MODE_ESPORTS` (AC power): smart ~84% floor up to user `core_cap_mhz` (or full max) + max GDDR (`P0`).
-/// - `MODE_BALANCED` / `MODE_CREATOR` (AC power, unless the user set `"mode": "adaptive"` / `"stock"`):
-///   silent desktop floor (the user's `vram_floor_mhz`, else ~47 % of the highest memory clock)
-///   eliminating 210/405 MHz P8 wake-up "jelly" on 4K 144 Hz desktops.
-/// - `MODE_BATTERY`, battery power, or shutdown: resets cleanly (`-rgc` / `-rmc`) to full adaptive P8.
-/// - Hybrid Optimus laptops with D3-suspended dGPU: never wakes the sleeping dGPU with `nvidia-smi`.
-/// - Anti-jelly watchdog: every 15 s on AC with a locked floor, the worker reads the live memory
-///   clock; a floor something else dropped (e.g. back to 405 MHz P8) is locked again at once and
-///   logged, with a back-off when the driver keeps refusing. A sleeping card is never queried.
-///
-/// Every command has a deadline and its exit status counts: a profile is only acknowledged
-/// once all its commands exited 0, failures are retried with a back-off, and the locked card is
-/// journaled before the lock so a restart after a crash resets it.
-struct EsportsGpuClockGuard {
-    profile: GpuClockProfile,
-    applied_card: String,
-    ever_locked: bool,
-    nvidia_smi: Option<&'static str>,
-    cached_cfg: GpuClocksConfig,
-    max_clocks: Option<(u32, u32)>,
-    last_probe: Option<Instant>,
-    probe_attempts: u8,
-    shared_link: silicon_link::SharedLinkPage,
-    worker_state: Option<Arc<(Mutex<GpuWorkerState>, Condvar)>>,
-    worker_handle: Option<std::thread::JoinHandle<()>>,
-}
-
-impl EsportsGpuClockGuard {
-    fn read_gpu_config() -> GpuClocksConfig {
-        Self::read_gpu_config_at(Path::new(GPU_CLOCKS_CONFIG_PATH))
-    }
-
-    fn read_gpu_config_at(path: &Path) -> GpuClocksConfig {
-        match read_bounded_regular_file(path, None, MAX_GPU_CLOCKS_CONFIG_BYTES) {
-            Ok(Some(raw)) => parse_gpu_clocks_json(&raw),
-            _ => GpuClocksConfig::default(),
-        }
-    }
-
-    /// Refresh the cached `/etc/nfua/gpu-clocks.json` configuration (called on inotify change
-    /// or periodic fallback, avoiding per-second file reads on idle).
-    fn reload_config(&mut self) {
-        self.cached_cfg = Self::read_gpu_config();
-    }
-
-    /// Zero-syscall Cache Line 1 live clock read when Silicon Link v1 is active.
-    /// Returns:
-    /// - `Some(Err(()))`: GPU is D3 runtime-suspended (never wake!)
-    /// - `Some(Ok((mem_mhz, pstate)))`: live reading straight from shared RAM (~10 ns, 0 syscalls)
-    /// - `None`: Silicon Link absent/unloaded or clock unknown -> fall back to `NvmlProbe`/`nvidia-smi`.
-    fn live_mem_clock_from_link(
-        link: &silicon_link::SharedLinkPage,
-    ) -> Option<Result<(u32, Option<String>), ()>> {
-        let tel = link.read_gpu_telemetry()?;
-        if tel.d3_suspended {
-            return Some(Err(()));
-        }
-        if (1..=100_000).contains(&tel.mem_clk_mhz) {
-            return Some(Ok((tel.mem_clk_mhz, format_nvml_pstate(u32::from(tel.pstate)))));
-        }
-        None
-    }
-
-    /// The card's live memory clock and performance state: uses in-process NVML
-    /// (`libnvidia-ml.so.1`, ~50 us, zero fork/exec) when available, falling back to `nvidia-smi`.
-    /// The caller has already made sure the card is awake.
-    fn live_mem_clock(bin: &str, card: &str, nvml: &mut Option<NvmlProbe>, nvml_tried: &mut bool) -> Option<(u32, Option<String>)> {
-        if !*nvml_tried {
-            *nvml_tried = true;
-            *nvml = NvmlProbe::open();
-        }
-        if let Some(ref probe) = nvml {
-            if let Some(reading) = probe.query_mem_clock(card) {
-                return Some(reading);
-            }
-        }
-        let out = run_bounded(
-            bin,
-            &["-i", card, "--query-gpu=clocks.mem,pstate", "--format=csv,noheader,nounits"],
-            NVIDIA_SMI_TIMEOUT,
-            true,
-        )?;
-        parse_live_mem_clock(&String::from_utf8_lossy(&out))
-    }
-
-    /// One anti-jelly drift check of the confirmed job, run on the worker thread. Re-locks the
-    /// floor when it was lost (another tool reset the clocks, a driver reload, a power plan) and
-    /// logs the recovery. `failed_streak` counts re-locks in a row that did not hold.
-    #[allow(clippy::too_many_arguments)]
-    fn drift_check(
-        bin: &str,
-        job: &GpuJob,
-        journal: &Path,
-        link: &silicon_link::SharedLinkPage,
-        nvml: &mut Option<NvmlProbe>,
-        nvml_tried: &mut bool,
-        failed_streak: &mut u32,
-        last_relock: &mut Option<Instant>,
-    ) {
-        // Priority 1: Silicon Link Cache Line 1 (zero syscalls, zero NVML dlopen, checks D3 flag).
-        let live = match Self::live_mem_clock_from_link(link) {
-            Some(Err(())) => return,
-            Some(Ok(reading)) => Some(reading),
-            None => {
-                // Never wake a sleeping (D3) hybrid dGPU: no NVML / nvidia-smi at all while it sleeps.
-                if is_nvidia_gpu_runtime_suspended(&job.card) {
-                    return;
-                }
-                Self::live_mem_clock(bin, &job.card, nvml, nvml_tried)
-            }
-        };
-        let floor = job.locked_mem_floor();
-        let (mem, pstate) = match &live {
-            Some((m, p)) => (Some(*m), p.as_deref()),
-            None => (None, None),
-        };
-        match gpu_drift_action(job.profile, true, false, floor, mem, pstate) {
-            GpuDriftAction::Skip => {}
-            GpuDriftAction::Healthy => *failed_streak = 0,
-            GpuDriftAction::Relock => {
-                if last_relock.is_some_and(|t| t.elapsed() < gpu_relock_backoff(*failed_streak)) {
-                    return;
-                }
-                *last_relock = Some(Instant::now());
-                println!(
-                    "nfua-sched: gpu anti-jelly: card {} memory clock fell to {} MHz ({}) below the {} MHz floor; locking it again",
-                    job.card,
-                    mem.unwrap_or(0),
-                    pstate.unwrap_or("P?"),
-                    floor.unwrap_or(0)
-                );
-                // A floor that keeps getting lost backs off too; the next healthy check resets the streak.
-                *failed_streak = failed_streak.saturating_add(1);
-                if Self::run_job(bin, job, journal) {
-                    println!("nfua-sched: gpu anti-jelly: card {} floor restored", job.card);
-                } else {
-                    eprintln!(
-                        "nfua-sched: warning: gpu anti-jelly: re-lock failed on card {} (next try in {}s)",
-                        job.card,
-                        gpu_relock_backoff(*failed_streak).as_secs()
-                    );
-                }
-            }
-        }
-    }
-
-    fn probe_clocks_with_link(
-        bin: &str,
-        card: &str,
-        link: &silicon_link::SharedLinkPage,
-    ) -> Option<(u32, u32)> {
-        if let Some(tel) = link.read_gpu_telemetry() {
-            if tel.d3_suspended {
-                return None;
-            }
-            if (500..=6000).contains(&tel.max_gr_clk_mhz)
-                && (500..=30000).contains(&tel.max_mem_clk_mhz)
-            {
-                return Some((tel.max_gr_clk_mhz, tel.max_mem_clk_mhz));
-            }
-        }
-        Self::probe_clocks(bin, card)
-    }
-
-    fn probe_clocks(bin: &str, card: &str) -> Option<(u32, u32)> {
-        if is_nvidia_gpu_runtime_suspended(card) {
-            return None;
-        }
-        let out = run_bounded(
-            bin,
-            &[
-                "-i",
-                card,
-                "--query-gpu=clocks.max.graphics,clocks.max.memory",
-                "--format=csv,noheader,nounits",
-            ],
-            NVIDIA_SMI_TIMEOUT,
-            true,
-        )?;
-        let text = String::from_utf8_lossy(&out);
-        let line = text.lines().next()?.trim();
-        let mut parts = line.split(',');
-        let gr: u32 = parts.next()?.trim().parse().ok()?;
-        let mem: u32 = parts.next()?.trim().parse().ok()?;
-        if (500..=6000).contains(&gr) && (500..=30000).contains(&mem) {
-            Some((gr, mem))
-        } else {
-            None
-        }
-    }
-
-    /// `-lgc` / `-lmc` arguments of a lock profile; `None` for a reset.
-    fn lock_args(job: &GpuJob) -> Option<(String, String)> {
-        let gr_cap = job.cap.map(|c| c.min(job.gr)).unwrap_or(job.gr);
-        match job.profile {
-            GpuClockProfile::EsportsMax => {
-                let gr_floor = ((job.gr as u64 * 84) / 100).max(1500).min(gr_cap as u64) as u32;
-                Some((format!("{gr_floor},{gr_cap}"), format!("{0},{0}", job.mem)))
-            }
-            GpuClockProfile::DesktopCrisp => {
-                let gr_floor = (job.gr / 2).max(1200).min(gr_cap);
-                let mem_floor = desktop_mem_floor(job.mem, job.mem_floor);
-                Some((format!("{gr_floor},{gr_cap}"), format!("{mem_floor},{}", job.mem)))
-            }
-            GpuClockProfile::Adaptive | GpuClockProfile::Unset => None,
-        }
-    }
-
-    /// Run one job; true only when every command exited 0 in time.
-    fn run_job(bin: &str, job: &GpuJob, journal: &Path) -> bool {
-        let card = job.card.as_str();
-        match Self::lock_args(job) {
-            Some((gr_arg, mem_arg)) => {
-                // No journal, no lock: a crash must leave a record of the card to reset.
-                if safe_write::write_atomic(journal, format!("{card}\n").as_bytes(), 0o600).is_err() {
-                    eprintln!("nfua-sched: warning: gpu clock journal write failed; clocks left adaptive");
-                    return false;
-                }
-                let g = run_bounded(bin, &["-i", card, "-lgc", &gr_arg], NVIDIA_SMI_TIMEOUT, false).is_some();
-                let m = run_bounded(bin, &["-i", card, "-lmc", &mem_arg], NVIDIA_SMI_TIMEOUT, false).is_some();
-                g && m
-            }
-            None => {
-                let g = run_bounded(bin, &["-i", card, "-rgc"], NVIDIA_SMI_TIMEOUT, false).is_some();
-                let m = run_bounded(bin, &["-i", card, "-rmc"], NVIDIA_SMI_TIMEOUT, false).is_some();
-                if g && m {
-                    let _ = safe_write::remove(journal);
-                }
-                g && m
-            }
-        }
-    }
-
-    /// The card a crashed run left locked (journal), if any.
-    fn journaled_card(journal: &Path) -> Option<String> {
-        let text = safe_write::read_bounded(journal, 128).ok()?;
-        let card = text.trim();
-        (!card.is_empty()
-            && card.len() <= 64
-            && card.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b':' | b'.' | b'-')))
-        .then(|| card.to_string())
-    }
-
-    fn new(shared_link: silicon_link::SharedLinkPage) -> Self {
-        let cfg = Self::read_gpu_config();
-        let smi = ["/usr/bin/nvidia-smi", "/usr/local/bin/nvidia-smi"]
-            .into_iter()
-            .find(|p| Path::new(p).is_file());
-        // On battery or D3-suspended hybrid dGPU, defer probing so we never wake a sleeping dGPU.
-        let max_clocks = if is_on_ac_power() {
-            smi.and_then(|bin| Self::probe_clocks_with_link(bin, &cfg.card, &shared_link))
-        } else {
-            None
-        };
-        let journal = PathBuf::from(GPU_SAVED_STATE_PATH);
-        let leftover = Self::journaled_card(&journal);
-        let (worker_state, worker_handle) = if let Some(bin) = smi {
-            let pair = Arc::new((
-                Mutex::new(GpuWorkerState {
-                    // A card an interrupted run locked goes back to adaptive first.
-                    desired: leftover.clone().map(|card| GpuJob {
-                        profile: GpuClockProfile::Adaptive,
-                        gr: 0,
-                        mem: 0,
-                        card,
-                        cap: None,
-                        mem_floor: None,
-                    }),
-                    running: None,
-                    acked: None,
-                    acked_job: None,
-                    watch: false,
-                    last_fail: None,
-                    shutdown: false,
-                    exited: false,
-                }),
-                Condvar::new(),
-            ));
-            let pair_bg = Arc::clone(&pair);
-            let journal_bg = journal.clone();
-            let link_bg = shared_link.clone();
-            let handle = std::thread::Builder::new()
-                .name("gpu-clock-guard".into())
-                .spawn(move || {
-                    let (lock, cvar) = &*pair_bg;
-                    let mut last_check = Instant::now();
-                    let mut failed_streak = 0u32;
-                    let mut last_relock: Option<Instant> = None;
-                    let mut nvml: Option<NvmlProbe> = None;
-                    let mut nvml_tried = false;
-                    loop {
-                        let job = {
-                            let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
-                            // Sleep until a job arrives, the daemon stops, or the next drift check is due.
-                            while st.desired.is_none() && !st.shutdown {
-                                let left = GPU_DRIFT_CHECK_EVERY.saturating_sub(last_check.elapsed());
-                                if left.is_zero() {
-                                    break;
-                                }
-                                st = cvar.wait_timeout(st, left).map(|r| r.0).unwrap_or_else(|e| e.into_inner().0);
-                            }
-                            match st.desired.take() {
-                                Some(job) => {
-                                    st.running = Some(job.clone());
-                                    job
-                                }
-                                None if st.shutdown => break,
-                                None => {
-                                    last_check = Instant::now();
-                                    let watched = st.acked_job.clone().filter(|_| st.watch && st.last_fail.is_none());
-                                    drop(st);
-                                    if let Some(job) = watched {
-                                        Self::drift_check(
-                                            bin,
-                                            &job,
-                                            &journal_bg,
-                                            &link_bg,
-                                            &mut nvml,
-                                            &mut nvml_tried,
-                                            &mut failed_streak,
-                                            &mut last_relock,
-                                        );
-                                    }
-                                    continue;
-                                }
-                            }
-                        };
-                        let ok = Self::run_job(bin, &job, &journal_bg);
-                        let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
-                        st.running = None;
-                        if ok {
-                            st.acked = Some(job.key());
-                            st.acked_job = Some(job).filter(|j| j.locked_mem_floor().is_some());
-                            st.last_fail = None;
-                            failed_streak = 0;
-                            last_relock = None;
-                            last_check = Instant::now();
-                        } else {
-                            st.acked = None;
-                            st.acked_job = None;
-                            st.last_fail = Some(Instant::now());
-                            eprintln!(
-                                "nfua-sched: warning: nvidia-smi clock profile failed on card {} (retrying)",
-                                job.card
-                            );
-                        }
-                    }
-                    let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
-                    st.exited = true;
-                    cvar.notify_all();
-                })
-                .ok();
-            (Some(pair), handle)
-        } else {
-            (None, None)
-        };
-        Self {
-            profile: GpuClockProfile::Unset,
-            applied_card: leftover.unwrap_or_else(|| cfg.card.clone()),
-            ever_locked: false,
-            nvidia_smi: smi,
-            cached_cfg: cfg,
-            max_clocks,
-            last_probe: Some(Instant::now()),
-            probe_attempts: u8::from(smi.is_some() && max_clocks.is_some()),
-            shared_link,
-            worker_state,
-            worker_handle,
-        }
-    }
-
-    fn sync_mode(&mut self, mode: u32, on_ac: bool) {
-        let cfg = self.cached_cfg.clone();
-        let target = if !on_ac || mode == MODE_BATTERY {
-            GpuClockProfile::Adaptive
-        } else if mode == MODE_ESPORTS {
-            GpuClockProfile::EsportsMax
-        } else if cfg.user_adaptive_only {
-            GpuClockProfile::Adaptive
-        } else {
-            GpuClockProfile::DesktopCrisp
-        };
-        self.profile = target;
-        // The anti-jelly watchdog runs only on AC power with a locked floor (DesktopCrisp / EsportsMax).
-        if let Some(ref pair) = self.worker_state {
-            let (lock, _) = &**pair;
-            let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
-            st.watch = on_ac && matches!(target, GpuClockProfile::EsportsMax | GpuClockProfile::DesktopCrisp);
-        }
-        let Some(bin) = self.nvidia_smi else {
-            return;
-        };
-        // If we haven't locked clocks yet and want Adaptive (e.g. battery / user adaptive),
-        // avoid invoking nvidia-smi or waking a sleeping hybrid dGPU!
-        if !self.ever_locked && matches!(target, GpuClockProfile::Adaptive | GpuClockProfile::Unset) {
-            return;
-        }
-        if cfg.card != self.applied_card {
-            self.applied_card = cfg.card.clone();
-            self.max_clocks = None;
-            self.probe_attempts = 0;
-        }
-        let locking = matches!(target, GpuClockProfile::EsportsMax | GpuClockProfile::DesktopCrisp);
-        if locking && self.max_clocks.is_none() {
-            let due = self
-                .last_probe
-                .map(|t| t.elapsed() >= Duration::from_secs(5))
-                .unwrap_or(true);
-            if self.probe_attempts < 12 && due {
-                self.last_probe = Some(Instant::now());
-                self.probe_attempts += 1;
-                self.max_clocks = Self::probe_clocks_with_link(bin, &cfg.card, &self.shared_link);
-            }
-            if self.max_clocks.is_none() {
-                return;
-            }
-        }
-        let (gr, mem) = self.max_clocks.unwrap_or((0, 0));
-        let cap = if locking { cfg.core_cap_mhz } else { None };
-        let mem_floor = if target == GpuClockProfile::DesktopCrisp { cfg.vram_floor_mhz } else { None };
-        let job = GpuJob { profile: target, gr, mem, card: cfg.card, cap, mem_floor };
-        let Some(ref pair) = self.worker_state else {
-            return;
-        };
-        let (lock, cvar) = &**pair;
-        let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
-        let key = Some(job.key());
-        if st.acked == key
-            || st.running.as_ref().map(GpuJob::key) == key
-            || st.desired.as_ref().map(GpuJob::key) == key
-        {
-            return;
-        }
-        if st.last_fail.is_some_and(|t| t.elapsed() < GPU_RETRY_AFTER) {
-            return;
-        }
-        if locking {
-            self.ever_locked = true;
-        }
-        st.desired = Some(job);
-        cvar.notify_one();
-    }
-
-    /// Reset the clocks (if this run ever locked them) and stop the worker, waiting a bounded
-    /// time: a wedged `nvidia-smi` is killed by its own deadline, never waited on forever.
-    fn restore_sync(&mut self) {
-        let need_reset = self.ever_locked;
-        self.profile = GpuClockProfile::Adaptive;
-        self.ever_locked = false;
-        if let Some(ref pair) = self.worker_state {
-            let (lock, cvar) = &**pair;
-            let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
-            if need_reset {
-                st.desired = Some(GpuJob {
-                    profile: GpuClockProfile::Adaptive,
-                    gr: 0,
-                    mem: 0,
-                    card: self.applied_card.clone(),
-                    cap: None,
-                    mem_floor: None,
-                });
-            }
-            st.watch = false;
-            st.shutdown = true;
-            cvar.notify_all();
-            let deadline = Instant::now() + NVIDIA_SMI_TIMEOUT * 5;
-            while !st.exited {
-                let left = deadline.saturating_duration_since(Instant::now());
-                if left.is_zero() {
-                    break;
-                }
-                st = cvar.wait_timeout(st, left).map(|r| r.0).unwrap_or_else(|e| e.into_inner().0);
-            }
-            if !st.exited {
-                eprintln!("nfua-sched: warning: gpu clock worker still busy at exit; not waiting");
-                self.worker_handle = None;
-            }
-        }
-        if let Some(handle) = self.worker_handle.take() {
-            let _ = handle.join();
-        }
-    }
-}
-
-impl Drop for EsportsGpuClockGuard {
-    fn drop(&mut self) {
-        self.restore_sync();
-    }
+/// Compute `(has_games, gpu_demand)` from active auto-detected games, explicit manual `--game-pid` /
+/// `GAME_PID` entries, Game Mode demand, and manual Esports mode override.
+/// Note: non-game protected TGIDs (`self_pid`, `WM_PID`, `AUDIO_PID`, `BG_PID`, `INTER_PID`) are
+/// intentionally excluded so idle desktops never hold Solid-P0 or `PERF_BOOST`.
+fn compute_gpu_demand(
+    auto_games: &BTreeMap<u32, String>,
+    manual_game_tgids: &HashSet<u32>,
+    last_gm_on: bool,
+    manual_mode_override: bool,
+    current_mode: u32,
+) -> (bool, bool) {
+    let has_games = !auto_games.is_empty() || !manual_game_tgids.is_empty() || last_gm_on;
+    let gpu_demand = has_games || (manual_mode_override && current_mode == MODE_ESPORTS);
+    (has_games, gpu_demand)
 }
 
 /// Power side of the current mode. Esports on system battery (a laptop unplugged) keeps the
@@ -1632,6 +735,8 @@ impl Drop for EsportsGpuClockGuard {
 fn sync_power_guards(
     mode: u32,
     on_ac: bool,
+    gpu_active: bool,
+    now: Instant,
     cpu: &mut cpufreq::EsportsCpuFreqGuard,
     gpu: &mut EsportsGpuClockGuard,
     battery_noted: &mut bool,
@@ -1647,7 +752,8 @@ fn sync_power_guards(
         }
     }
     cpu.sync_with(esports && on_ac);
-    gpu.sync_mode(mode, on_ac);
+    let immediate_reset = !on_ac || mode == MODE_BATTERY;
+    gpu.sync_active(gpu_active && on_ac && mode != MODE_BATTERY, immediate_reset, now);
 }
 
 fn build_cfg(topo: &topo::SystemTopo, mode: u32) -> SchedCfgVal {
@@ -2145,7 +1251,7 @@ fn read_bounded_ipc_line(stream: &UnixStream) -> Result<String, String> {
 
 /// Locate a top-level field `"<target_key>": <value...>` inside a JSON object without matching
 /// nested keys of the same name. Zero external dependencies and zero panics.
-fn find_top_level_json_field<'a>(text: &'a str, target_key: &str) -> Option<&'a str> {
+pub(crate) fn find_top_level_json_field<'a>(text: &'a str, target_key: &str) -> Option<&'a str> {
     let b = text.as_bytes();
     let n = b.len();
     let mut i = 0usize;
@@ -2673,6 +1779,49 @@ fn sync_irq_pins(
         }
     }
     pinned_gpu_mask
+}
+
+#[allow(clippy::too_many_arguments)]
+fn refresh_irq_pins_and_cfg(
+    irq_pinner: &mut irq_pin::IrqPinner,
+    topo: &topo::SystemTopo,
+    pin_usb_irq: bool,
+    silicon_link: &silicon_link::SiliconLink,
+    sched: &LoadedScheduler,
+    current_mode: u32,
+    tune: &mut TuneOverrides,
+    adaptive_ccd: &AdaptiveCcdIsolator,
+    verbose: bool,
+    why: &str,
+) -> (u64, Option<(String, Vec<u32>)>) {
+    let gpu_tel = silicon_link.gpu_telemetry();
+    let gpu_hint = gpu_tel
+        .as_ref()
+        .filter(|t| !t.pci_bdf.is_empty() && !t.irq_vecs.is_empty())
+        .map(|t| (t.pci_bdf.as_str(), t.irq_vecs.as_slice()));
+    let pinned_gpu = sync_irq_pins(irq_pinner, topo, pin_usb_irq, gpu_hint, verbose, why);
+    let new_irq = detect_gpu_irq_mask(topo) | pinned_gpu;
+    let new_pref = detect_prefcore_top_mask(topo, new_irq);
+    if new_irq != tune.gpu_irq_mask || new_pref != tune.prefcore_top_mask {
+        let mut next_tune = *tune;
+        next_tune.gpu_irq_mask = new_irq;
+        next_tune.prefcore_top_mask = new_pref;
+        let cfg = build_cfg_tuned(topo, current_mode, adaptive_ccd.effective_tune(next_tune));
+        if update_map(sched.cfg_map, &0u32, &cfg).is_ok() {
+            tune.gpu_irq_mask = new_irq;
+            tune.prefcore_top_mask = new_pref;
+            if verbose {
+                println!(
+                    "nfua-sched: refreshed masks gpu_irq=0x{:x} prefcore=0x{:x}",
+                    tune.gpu_irq_mask, tune.prefcore_top_mask
+                );
+            }
+        }
+    }
+    let irqs_key = gpu_tel
+        .filter(|t| !t.pci_bdf.is_empty() && !t.irq_vecs.is_empty())
+        .map(|t| (t.pci_bdf, t.irq_vecs));
+    (pinned_gpu, irqs_key)
 }
 
 /// With `panic = "abort"` no destructor runs on a panic, so the hook undoes the CCD fence and the
@@ -3542,6 +2691,7 @@ fn handle_ipc_line(
     mode_source: &mut &'static str,
     active_games: &BTreeMap<u32, String>,
     manual_tgids: &mut HashSet<u32>,
+    manual_game_tgids: &mut HashSet<u32>,
     manual_tids: &mut HashSet<u32>,
     gpu_prio_status: &str,
     silicon_link_status: &str,
@@ -3628,6 +2778,11 @@ fn handle_ipc_line(
                 Ok(pid) => match update_map(sched.tgid_map, &pid, &cls) {
                     Ok(()) => {
                         manual_tgids.insert(pid);
+                        if cls == CLASS_GAME_FG {
+                            manual_game_tgids.insert(pid);
+                        } else {
+                            manual_game_tgids.remove(&pid);
+                        }
                         format!("OK pid={pid} class={cls}\n")
                     }
                     Err(e) => format!("ERR {e}\n"),
@@ -3657,6 +2812,7 @@ fn handle_ipc_line(
         "CLEAR_PID" if parts.len() >= 2 => match parts[1].parse::<u32>() {
             Ok(pid) => {
                 manual_tgids.remove(&pid);
+                manual_game_tgids.remove(&pid);
                 match delete_map(sched.tgid_map, &pid) {
                     Ok(()) => format!("OK cleared={pid}\n"),
                     Err(e) => format!("ERR {e}\n"),
@@ -4060,6 +3216,9 @@ fn main() {
     let mut mode_str = String::from("balanced");
     let mut topo_override: Option<String> = None;
     let mut dry_run_topo = false;
+    let mut silicon_check = false;
+    let mut json_output = false;
+    let mut test_root: Option<PathBuf> = None;
     let mut query_status = false;
     let mut watch_status = false;
     let mut verbose = false;
@@ -4079,6 +3238,12 @@ fn main() {
     while i < args.len() {
         match args[i].as_str() {
             "--dry-run-topo" => dry_run_topo = true,
+            "--silicon-check" => silicon_check = true,
+            "--json" => json_output = true,
+            "--test-root" if i + 1 < args.len() => {
+                i += 1;
+                test_root = Some(PathBuf::from(&args[i]));
+            }
             "--status" => query_status = true,
             "--watch" => watch_status = true,
             "--verbose" | "-v" => verbose = true,
@@ -4212,6 +3377,7 @@ fn main() {
             "--help" | "-h" => {
                 println!(
                     "nfua-sched [--mode balanced|esports|creator|battery] [--topo-override dual-ccd|hybrid-pe|uniform]\n\
+                     \t[--silicon-check [--json] [--test-root PATH]]\n\
                      \t[--status] [--watch] [--duration SECS] [--socket PATH | --sock PATH | --no-sock] [--ready-file PATH]\n\
                      \t[--game-pid PID] [--bg-pid PID] [--wm-pid PID] [--audio-pid PID] [--pin-usb-irq] [--no-gpu-prio] [--dry-run-topo] [--verbose]"
                 );
@@ -4242,6 +3408,18 @@ fn main() {
     if watch_status {
         let p = sock_path.unwrap_or_else(|| PathBuf::from(DEFAULT_SOCK_PATH));
         process::exit(run_watch_client(&p, duration_secs));
+    }
+
+    if silicon_check {
+        let root = test_root.unwrap_or_else(|| PathBuf::from("/"));
+        let report =
+            silicon_doctor::run_silicon_check(&root, BPF_OBJECT_BYTES, root == Path::new("/"));
+        if json_output {
+            print!("{}", report.format_json());
+        } else {
+            print!("{}", report.format_human());
+        }
+        process::exit(if report.verdict == "GREEN" { 0 } else { 1 });
     }
 
     let mut topo = topo::detect(topo_override.as_deref());
@@ -4370,11 +3548,15 @@ fn main() {
     ccd_fence.restore_on_drop(Box::new(affinity::SyscallAffinity));
     install_panic_restore();
     let init_gpu_tel = silicon_link.gpu_telemetry();
+    let mut last_link_gpu_irqs: Option<(String, Vec<u32>)> = init_gpu_tel
+        .as_ref()
+        .filter(|t| !t.pci_bdf.is_empty() && !t.irq_vecs.is_empty())
+        .map(|t| (t.pci_bdf.clone(), t.irq_vecs.clone()));
     let init_gpu_hint = init_gpu_tel
         .as_ref()
         .filter(|t| !t.pci_bdf.is_empty() && !t.irq_vecs.is_empty())
         .map(|t| (t.pci_bdf.as_str(), t.irq_vecs.as_slice()));
-    let pinned_gpu_mask = sync_irq_pins(
+    let mut last_pinned_gpu_mask = sync_irq_pins(
         &mut irq_pinner,
         &topo,
         pin_usb_irq,
@@ -4382,7 +3564,7 @@ fn main() {
         verbose,
         "start",
     );
-    let refreshed_irq = detect_gpu_irq_mask(&topo) | pinned_gpu_mask;
+    let refreshed_irq = detect_gpu_irq_mask(&topo) | last_pinned_gpu_mask;
     let refreshed_pref = detect_prefcore_top_mask(&topo, refreshed_irq);
     if refreshed_irq != tune.gpu_irq_mask || refreshed_pref != tune.prefcore_top_mask {
         tune.gpu_irq_mask = refreshed_irq;
@@ -4441,6 +3623,7 @@ fn main() {
         .chain(bg_pids.iter())
         .copied()
         .collect();
+    let mut manual_game_tgids: HashSet<u32> = game_pids.iter().copied().collect();
     let mut manual_tids: HashSet<u32> = HashSet::new();
     if self_tagged {
         manual_tgids.insert(self_pid);
@@ -4472,8 +3655,27 @@ fn main() {
     let mut battery_esports_noted = false;
     let mut adaptive_ccd = AdaptiveCcdIsolator::new(&topo, tune);
     let mut gpu_prio = gpu_prio::GpuPrioBooster::new(gpu_prio_enabled);
-    sync_power_guards(current_mode, on_ac, &mut cpufreq_guard, &mut gpufreq_guard, &mut battery_esports_noted);
-    gpu_prio.set_perf_boost(current_mode == MODE_ESPORTS && on_ac);
+    let mut last_gm_on = false;
+    let (init_has_games, init_gpu_demand) = compute_gpu_demand(
+        &auto_games,
+        &manual_game_tgids,
+        last_gm_on,
+        manual_mode_override,
+        current_mode,
+    );
+    let init_now = Instant::now();
+    sync_power_guards(
+        current_mode,
+        on_ac,
+        init_gpu_demand,
+        init_now,
+        &mut cpufreq_guard,
+        &mut gpufreq_guard,
+        &mut battery_esports_noted,
+    );
+    let init_gpu_boost = on_ac && current_mode != MODE_BATTERY && init_gpu_demand;
+    let _ = gpu_prio.sync(current_mode == MODE_ESPORTS || init_has_games, &auto_games);
+    gpu_prio.sync_perf_boost_at(init_gpu_boost, init_now);
 
     while !STOP_REQUESTED.load(Ordering::SeqCst) {
         let loop_now = Instant::now();
@@ -4539,6 +3741,30 @@ fn main() {
                             link_active_3d_pids = mem.active_3d_pids;
                             link_membership_changed = true;
                         }
+                        if let Some(tel) = silicon_link.gpu_telemetry() {
+                            if !tel.pci_bdf.is_empty() && !tel.irq_vecs.is_empty() {
+                                let key = (tel.pci_bdf, tel.irq_vecs);
+                                if last_link_gpu_irqs.as_ref() != Some(&key) {
+                                    let (pinned, new_key) = refresh_irq_pins_and_cfg(
+                                        &mut irq_pinner,
+                                        &topo,
+                                        pin_usb_irq,
+                                        &silicon_link,
+                                        &sched,
+                                        current_mode,
+                                        &mut tune,
+                                        &adaptive_ccd,
+                                        verbose,
+                                        "silicon-link",
+                                    );
+                                    last_pinned_gpu_mask = pinned;
+                                    last_link_gpu_irqs = new_key.or(Some(key));
+                                }
+                            }
+                        }
+                        if !auto_games.is_empty() || !manual_game_tgids.is_empty() || last_gm_on {
+                            gpufreq_guard.notify_telemetry_event();
+                        }
                     }
                 }
                 silicon_link::LinkPollAction::NoChange => {}
@@ -4547,14 +3773,6 @@ fn main() {
         if watch_hits.gpu_cfg {
             gpufreq_guard.reload_config();
             on_ac = is_on_ac_power();
-            sync_power_guards(
-                current_mode,
-                on_ac,
-                &mut cpufreq_guard,
-                &mut gpufreq_guard,
-                &mut battery_esports_noted,
-            );
-            gpu_prio.set_perf_boost(current_mode == MODE_ESPORTS && on_ac);
         }
 
         // Live CPU hotplug refresh: if /sys/devices/system/cpu/online changed, reload topology & masks.
@@ -4671,36 +3889,21 @@ fn main() {
                 }
             }
             gpufreq_guard.reload_config();
-            let ref_gpu_tel = silicon_link.gpu_telemetry();
-            let ref_gpu_hint = ref_gpu_tel
-                .as_ref()
-                .filter(|t| !t.pci_bdf.is_empty() && !t.irq_vecs.is_empty())
-                .map(|t| (t.pci_bdf.as_str(), t.irq_vecs.as_slice()));
-            let pinned_gpu = sync_irq_pins(
+            let (pinned, new_key) = refresh_irq_pins_and_cfg(
                 &mut irq_pinner,
                 &topo,
                 pin_usb_irq,
-                ref_gpu_hint,
+                &silicon_link,
+                &sched,
+                current_mode,
+                &mut tune,
+                &adaptive_ccd,
                 verbose,
                 "refresh",
             );
-            let new_irq = detect_gpu_irq_mask(&topo) | pinned_gpu;
-            let new_pref = detect_prefcore_top_mask(&topo, new_irq);
-            if new_irq != tune.gpu_irq_mask || new_pref != tune.prefcore_top_mask {
-                let mut next_tune = tune;
-                next_tune.gpu_irq_mask = new_irq;
-                next_tune.prefcore_top_mask = new_pref;
-                let cfg = build_cfg_tuned(&topo, current_mode, adaptive_ccd.effective_tune(next_tune));
-                if update_map(sched.cfg_map, &0u32, &cfg).is_ok() {
-                    tune.gpu_irq_mask = new_irq;
-                    tune.prefcore_top_mask = new_pref;
-                    if verbose {
-                        println!(
-                            "nfua-sched: refreshed masks gpu_irq=0x{:x} prefcore=0x{:x}",
-                            tune.gpu_irq_mask, tune.prefcore_top_mask
-                        );
-                    }
-                }
+            last_pinned_gpu_mask = pinned;
+            if new_key.is_some() {
+                last_link_gpu_irqs = new_key;
             }
         }
 
@@ -4729,6 +3932,7 @@ fn main() {
                                     &mut mode_source,
                                     &auto_games,
                                     &mut manual_tgids,
+                                    &mut manual_game_tgids,
                                     &mut manual_tids,
                                     gpu_prio.status(),
                                     silicon_link.status(),
@@ -4747,14 +3951,6 @@ fn main() {
                                     }
                                 }
                                 public_state.sync(current_mode, &auto_games);
-                                sync_power_guards(
-                                    current_mode,
-                                    on_ac,
-                                    &mut cpufreq_guard,
-                                    &mut gpufreq_guard,
-                                    &mut battery_esports_noted,
-                                );
-                                gpu_prio.set_perf_boost(current_mode == MODE_ESPORTS && on_ac);
                                 let _ = stream.write_all(resp.as_bytes());
                             }
                             Err(e) => {
@@ -4778,6 +3974,7 @@ fn main() {
             snapshot_fresh = true;
             let gm_poll = poll_gamemode_sessions();
             let gm_on = gm_demand.update(loop_now, &gm_poll);
+            last_gm_on = gm_on;
             let gm_pids = gm_poll.pids;
             let candidates = game_scanner.scan();
             let (hint_add, hint_remove) = service_hint_changes(&game_scanner.live, &service_hints, &manual_tgids);
@@ -4805,6 +4002,14 @@ fn main() {
             // non-3D fullscreen windows (browsers/terminals) never false-trigger Esports.
             if silicon_link.is_live() {
                 if let Some(mem) = silicon_link.snapshot_membership(CLASS_GAME_FG, CLASS_SHELL_WM) {
+                    let (upsert, del) =
+                        silicon_link.diff_stamped_tids(&mem.strict_vip_tids, &manual_tids);
+                    for tid in del {
+                        let _ = delete_map(sched.tid_map, &tid);
+                    }
+                    for (tid, val) in upsert {
+                        let _ = update_map(sched.tid_map, &tid, &val);
+                    }
                     link_active_3d_pids = mem.active_3d_pids;
                 }
             }
@@ -4822,7 +4027,11 @@ fn main() {
                         .or_insert_with(|| read_proc_comm(pid));
                 }
             }
+            if !manual_game_tgids.is_empty() {
+                manual_game_tgids.retain(|pid| Path::new("/proc").join(pid.to_string()).exists());
+            }
 
+            let prev_games_empty = auto_games.is_empty();
             let games_changed = merged_games.len() != auto_games.len()
                 || merged_games.keys().any(|k| !auto_games.contains_key(k));
 
@@ -4905,12 +4114,62 @@ fn main() {
             }
             public_state.sync(current_mode, &auto_games);
             on_ac = is_on_ac_power();
-            sync_power_guards(current_mode, on_ac, &mut cpufreq_guard, &mut gpufreq_guard, &mut battery_esports_noted);
+            if prev_games_empty
+                && (!auto_games.is_empty() || !manual_game_tgids.is_empty())
+                && last_pinned_gpu_mask == 0
+                && affinity::ccd_split(&topo).is_some()
+            {
+                let (pinned, new_key) = refresh_irq_pins_and_cfg(
+                    &mut irq_pinner,
+                    &topo,
+                    pin_usb_irq,
+                    &silicon_link,
+                    &sched,
+                    current_mode,
+                    &mut tune,
+                    &adaptive_ccd,
+                    verbose,
+                    "game-enter",
+                );
+                last_pinned_gpu_mask = pinned;
+                if new_key.is_some() {
+                    last_link_gpu_irqs = new_key;
+                }
+            }
         }
 
-        // Hardware GPU priority & GSP-RM PERF_BOOST for games (NFUA NVIDIA driver only).
-        let gp = gpu_prio.sync(current_mode == MODE_ESPORTS, &auto_games);
-        gpu_prio.set_perf_boost(current_mode == MODE_ESPORTS && on_ac);
+        // Coherent single-pass handover for CPU governors, Solid-P0 NVML clock floor,
+        // GPU hardware priority, and auto-renewing GSP-RM PERF_BOOST lease.
+        let (has_games, gpu_demand) = compute_gpu_demand(
+            &auto_games,
+            &manual_game_tgids,
+            last_gm_on,
+            manual_mode_override,
+            current_mode,
+        );
+        let gpu_boost_on = on_ac && current_mode != MODE_BATTERY && gpu_demand;
+        sync_power_guards(
+            current_mode,
+            on_ac,
+            gpu_demand,
+            loop_now,
+            &mut cpufreq_guard,
+            &mut gpufreq_guard,
+            &mut battery_esports_noted,
+        );
+        let prio_games_owned;
+        let prio_games_ref = if manual_game_tgids.is_empty() {
+            &auto_games
+        } else {
+            let mut combined = auto_games.clone();
+            for &pid in &manual_game_tgids {
+                combined.entry(pid).or_insert_with(|| read_proc_comm(pid));
+            }
+            prio_games_owned = combined;
+            &prio_games_owned
+        };
+        let gp = gpu_prio.sync(current_mode == MODE_ESPORTS || has_games, prio_games_ref);
+        gpu_prio.sync_perf_boost_at(gpu_boost_on, loop_now);
         if !gp.is_empty() {
             println!(
                 "nfua-sched: gpu-prio high={} reset={} failed={}",
@@ -4976,6 +4235,9 @@ fn main() {
         if prune_due {
             let pruned_tgid = prune_dead_map_entries(sched.tgid_map);
             let pruned_tid = prune_dead_map_entries(sched.tid_map);
+            if !manual_game_tgids.is_empty() {
+                manual_game_tgids.retain(|pid| Path::new("/proc").join(pid.to_string()).exists());
+            }
             if verbose && (pruned_tgid > 0 || pruned_tid > 0) {
                 println!("prune removed tgid={pruned_tgid} tid={pruned_tid}");
             }
@@ -4998,10 +4260,12 @@ fn main() {
         // Win+G or gpu-clocks.json edits), active/esports scans at 1 s; prune & IRQ refresh snap
         // onto the scan grid so zero extra phase-drift wakeups occur.
         let idle_desktop = auto_games.is_empty()
+            && manual_game_tgids.is_empty()
             && !game_gate.is_busy()
             && current_mode != MODE_ESPORTS
             && !ccd_fence.is_active()
             && !ccd_fence.has_owed()
+            && !gpu_prio.perf_boost_active()
             && !verbose;
         let scan_step = Duration::from_secs(if idle_desktop {
             GAMEMODE_POLL_IDLE_SECS
@@ -5032,7 +4296,10 @@ fn main() {
         let fence_needed = ccd_fence.is_active()
             || ccd_fence.has_owed()
             || (current_mode == MODE_ESPORTS && affinity::ccd_split(&topo).is_some());
-        let due = timers.next_due(watch_gamemode, fence_needed, verbose);
+        let mut due = timers.next_due(watch_gamemode, fence_needed, verbose);
+        if let Some(pb_due) = gpu_prio.next_perf_boost_deadline() {
+            due = due.min(pb_due);
+        }
         let base_timeout_ms = compute_poll_timeout_ms(due, now_i, Duration::from_secs(GAMEMODE_POLL_IDLE_SECS));
         let timeout_ms = if let Some(max_s) = duration_secs {
             let max_dur = Duration::from_secs(max_s);
@@ -5792,16 +5059,6 @@ mod tests {
     }
 
     #[test]
-    fn bounded_commands_report_exit_status_and_deadline() {
-        assert_eq!(run_bounded("/bin/echo", &["42"], Duration::from_secs(5), true), Some(b"42\n".to_vec()));
-        assert_eq!(run_bounded("/bin/false", &[], Duration::from_secs(5), false), None);
-        assert_eq!(run_bounded("/nonexistent/nvidia-smi", &[], Duration::from_secs(5), false), None);
-        let t = Instant::now();
-        assert_eq!(run_bounded("/bin/sleep", &["10"], Duration::from_millis(200), false), None);
-        assert!(t.elapsed() < Duration::from_secs(3), "killed at the deadline");
-    }
-
-    #[test]
     fn capture_daemon_gets_an_interactive_tgid_hint_that_follows_its_pid() {
         let mut snap = fence::ProcSnapshot::new();
         snap.insert(500, ("nfua-capture-d".into(), 1, 9000));
@@ -5999,65 +5256,13 @@ mod tests {
     }
 
     #[test]
-    fn desktop_crisp_honors_the_user_vram_floor() {
-        let job = |mem_floor| GpuJob {
-            profile: GpuClockProfile::DesktopCrisp,
-            gr: 3105,
-            mem: 10501,
-            card: "0".into(),
-            cap: None,
-            mem_floor,
-        };
-        assert_eq!(EsportsGpuClockGuard::lock_args(&job(Some(5001))).unwrap().1, "5001,10501");
-        assert_eq!(job(Some(5001)).locked_mem_floor(), Some(5001));
-        // Unset: the smart ~47 % floor.
-        assert_eq!(EsportsGpuClockGuard::lock_args(&job(None)).unwrap().1, "4935,10501");
-        // Never above the card's highest memory clock.
-        assert_eq!(EsportsGpuClockGuard::lock_args(&job(Some(20000))).unwrap().1, "10501,10501");
-        // A changed floor is a different job (re-applied, not deduplicated).
-        assert_ne!(job(Some(5001)).key(), job(None).key());
-        let esports = GpuJob { profile: GpuClockProfile::EsportsMax, ..job(Some(5001)) };
-        assert_eq!(esports.locked_mem_floor(), Some(10501));
-        assert_eq!(EsportsGpuClockGuard::lock_args(&esports).unwrap().1, "10501,10501");
-        assert_eq!(GpuJob { profile: GpuClockProfile::Adaptive, ..job(None) }.locked_mem_floor(), None);
-    }
-
-    #[test]
-    fn gpu_drift_check_relocks_only_a_lost_floor_on_ac_and_awake() {
-        use GpuClockProfile::*;
-        use GpuDriftAction::*;
-        let f = Some(5001);
-        // The classic loss: P8 at 405 MHz under a 5001 MHz floor.
-        assert_eq!(gpu_drift_action(DesktopCrisp, true, false, f, Some(405), Some("P8")), Relock);
-        assert_eq!(gpu_drift_action(EsportsMax, true, false, Some(10501), Some(5001), Some("P2")), Relock);
-        // Held floors (with the small reporting wobble) are healthy.
-        assert_eq!(gpu_drift_action(DesktopCrisp, true, false, f, Some(5001), Some("P5")), Healthy);
-        assert_eq!(gpu_drift_action(DesktopCrisp, true, false, f, Some(4950), Some("P5")), Healthy);
-        assert_eq!(gpu_drift_action(DesktopCrisp, true, false, f, Some(10501), Some("P0")), Healthy);
-        assert_eq!(gpu_drift_action(EsportsMax, true, false, Some(10501), Some(10251), Some("P0")), Healthy);
-        // P8 below the floor is a loss even when the clock reads close.
-        assert_eq!(gpu_drift_action(DesktopCrisp, true, false, f, Some(4990), Some("P8")), Relock);
-        // Never on battery, never with a sleeping card, never without a locked floor or a reading.
-        assert_eq!(gpu_drift_action(DesktopCrisp, false, false, f, Some(405), Some("P8")), Skip);
-        assert_eq!(gpu_drift_action(DesktopCrisp, true, true, f, Some(405), Some("P8")), Skip);
-        assert_eq!(gpu_drift_action(Adaptive, true, false, f, Some(405), Some("P8")), Skip);
-        assert_eq!(gpu_drift_action(Unset, true, false, f, Some(405), Some("P8")), Skip);
-        assert_eq!(gpu_drift_action(DesktopCrisp, true, false, None, Some(405), Some("P8")), Skip);
-        assert_eq!(gpu_drift_action(DesktopCrisp, true, false, f, None, None), Skip);
-    }
-
-    #[test]
-    fn gpu_relock_backs_off_and_live_clock_parses() {
+    fn gpu_relock_backs_off_exponentially_up_to_max() {
+        use gpu_clock_guard::{gpu_relock_backoff, GPU_RELOCK_BACKOFF_MAX};
         assert_eq!(gpu_relock_backoff(0), Duration::from_secs(15));
         assert_eq!(gpu_relock_backoff(1), Duration::from_secs(30));
         assert_eq!(gpu_relock_backoff(3), Duration::from_secs(120));
         assert_eq!(gpu_relock_backoff(5), GPU_RELOCK_BACKOFF_MAX);
         assert_eq!(gpu_relock_backoff(u32::MAX), GPU_RELOCK_BACKOFF_MAX);
-        assert_eq!(parse_live_mem_clock("405, P8\n"), Some((405, Some("P8".into()))));
-        assert_eq!(parse_live_mem_clock("10501, P0"), Some((10501, Some("P0".into()))));
-        assert_eq!(parse_live_mem_clock("5001, [N/A]"), Some((5001, None)));
-        assert_eq!(parse_live_mem_clock("[N/A], P8"), None);
-        assert_eq!(parse_live_mem_clock(""), None);
     }
 
     #[test]
@@ -6274,8 +5479,12 @@ mod tests {
         assert!(link.try_open());
         let shared = link.shared_handle();
         assert_eq!(
-            EsportsGpuClockGuard::live_mem_clock_from_link(&shared),
-            Some(Ok((10501, Some("P0".into()))))
+            EsportsGpuClockGuard::live_clocks_from_link(&shared),
+            Some(Ok(gpu_clock_guard::LinkClockReading {
+                gr: Some(2600),
+                mem: Some(10501),
+                pstate: Some(0),
+            }))
         );
 
         // Mark GPU D3-suspended: returns Some(Err(())) so drift check never wakes the GPU.
@@ -6288,21 +5497,173 @@ mod tests {
         };
         fs::write(&path, bytes2).unwrap();
         assert_eq!(
-            EsportsGpuClockGuard::live_mem_clock_from_link(&shared),
+            EsportsGpuClockGuard::live_clocks_from_link(&shared),
             Some(Err(()))
         );
 
-        // Detach -> falls back cleanly to None (triggers NvmlProbe/nvidia-smi fallback).
+        // Detach -> falls back cleanly to None (triggers NvmlClient fallback).
         link.detach();
-        assert_eq!(EsportsGpuClockGuard::live_mem_clock_from_link(&shared), None);
+        assert_eq!(EsportsGpuClockGuard::live_clocks_from_link(&shared), None);
     }
 
     #[test]
-    fn nvml_probe_handles_missing_library_and_formats_pstates() {
-        assert!(NvmlProbe::open_lib(b"libnfua-nonexistent-nvml.so.99\0").is_none());
-        assert_eq!(format_nvml_pstate(0), Some("P0".into()));
-        assert_eq!(format_nvml_pstate(8), Some("P8".into()));
-        assert_eq!(format_nvml_pstate(15), Some("P15".into()));
-        assert_eq!(format_nvml_pstate(32), None);
+    fn non_game_manual_tgids_never_trigger_gpu_demand_while_manual_games_do() {
+        let auto = BTreeMap::new();
+        let mut manual_games = HashSet::new();
+
+        // Idle desktop (`self_pid` in manual_tgids, nothing in manual_game_tgids): zero demand!
+        assert_eq!(
+            compute_gpu_demand(&auto, &manual_games, false, false, MODE_BALANCED),
+            (false, false)
+        );
+        // Explicit `--game-pid` / `GAME_PID` engages immediately; `MODE_BATTERY` suppresses boost downstream.
+        manual_games.insert(4242);
+        assert_eq!(
+            compute_gpu_demand(&auto, &manual_games, false, false, MODE_BALANCED),
+            (true, true)
+        );
+        manual_games.clear();
+        assert_eq!(
+            compute_gpu_demand(&auto, &manual_games, false, true, MODE_ESPORTS),
+            (false, true)
+        );
+    }
+
+    #[test]
+    fn coherent_game_enter_arms_solid_p0_perf_boost_vip_irq_and_crash_releases_cleanly() {
+        let root = testfs::FakeRoot::new("coherent-handover");
+        let gpu_prio_rel = "proc/driver/nvidia/gpu-prio";
+        let slink_rel = "proc/driver/nvidia/rs_sched_link";
+        let run_user = root.path("run/user");
+        let my_uid = unsafe { crate::geteuid() };
+
+        // Mock dual-CCD topology + GPU PCI device + IRQ 83 initially drifted to 0-15.
+        root.write("sys/devices/system/cpu/online", "0-15\n");
+        for c in 0..16 {
+            let shared = if c < 8 { "0-7" } else { "8-15" };
+            root.write(&format!("sys/devices/system/cpu/cpu{c}/cache/index3/shared_cpu_list"), &format!("{shared}\n"));
+            root.write(&format!("sys/devices/system/cpu/cpu{c}/cache/index3/size"), "32768K\n");
+            root.write(&format!("sys/devices/system/cpu/cpu{c}/topology/thread_siblings_list"), &format!("{c}\n"));
+        }
+        root.write("sys/bus/pci/devices/0000:2b:00.0/vendor", "0x10de\n");
+        root.write("sys/bus/pci/devices/0000:2b:00.0/class", "0x030000\n");
+        root.write("sys/bus/pci/devices/0000:2b:00.0/msi_irqs/83", "msi\n");
+        root.write("proc/irq/83/smp_affinity_list", "0-15\n");
+        root.write("proc/irq/83/effective_affinity_list", "7\n");
+        root.write("run/nfua-sched/.keep", "");
+        root.write(gpu_prio_rel, "");
+
+        // Write Silicon Link page with game PID 7777 & strict-VIP render TID 7778.
+        let mut page: Box<silicon_link::NvRsSchedLinkPage> = unsafe { Box::new(std::mem::zeroed()) };
+        page.hot.magic = silicon_link::NV_RS_SCHED_LINK_MAGIC;
+        page.hot.abi_version = silicon_link::NV_RS_SCHED_LINK_ABI_VER;
+        page.hot.state_seq = 1;
+        page.gpu.irq_vec_count = 1;
+        page.gpu.irq_vecs[0] = 83;
+        page.gpu.max_gr_clk_mhz = 3105;
+        page.gpu.max_mem_clk_mhz = 10501;
+        page.gpu.gr_clk_mhz = 210;
+        page.gpu.mem_clk_mhz = 405;
+        page.gpu.pstate = 8;
+        let bdf = b"0000:2b:00.0\0";
+        page.gpu.pci_bdf[..bdf.len()].copy_from_slice(bdf);
+        root.write(slink_rel, "");
+        let write_slink = |p: &silicon_link::NvRsSchedLinkPage| {
+            let bytes = unsafe {
+                std::slice::from_raw_parts(
+                    (p as *const silicon_link::NvRsSchedLinkPage).cast::<u8>(),
+                    silicon_link::NV_RS_SCHED_LINK_PAGE_SIZE,
+                )
+            };
+            fs::write(root.path(slink_rel), bytes).unwrap();
+        };
+        write_slink(&page);
+
+        let mut slink = silicon_link::SiliconLink::with_path(&root.path(slink_rel), false);
+        assert!(slink.try_open());
+        let mut prio = gpu_prio::GpuPrioBooster::with_path(&root.path(gpu_prio_rel), true);
+        let mut irqs = irq_pin::IrqPinner::new(root.proc(), root.sys(), Some(root.path("run/nfua-sched/irq-saved.tsv")));
+        let topo_info = topo::detect_at(&root.sys(), None);
+        let (ccd0, _) = affinity::ccd_split(&topo_info).unwrap();
+
+        // Game 7777 launches & goes fullscreen (`wm-fullscreen.json` + Silicon Link 3D slot + strict-VIP TID 7778).
+        root.write("proc/7777/status", &format!("Uid:\t{my_uid}\t{my_uid}\t{my_uid}\t{my_uid}\n"));
+        root.write("proc/7777/stat", "7777 (cs2) S 1 7777 7777 0 -1 0\n");
+        root.write(&format!("run/user/{my_uid}/nfua/wm-fullscreen.json"), r#"{"active":true,"pid":7777,"seq":1}"#);
+        page.hot.state_seq = 2;
+        page.pids[0] = silicon_link::NvRsSchedPidSlot {
+            seq: 2,
+            pid: 7777,
+            start_time_ns: 100,
+            tsgs_gr: 1,
+            tsgs_ce: 0,
+            tsgs_oth: 0,
+            flags: silicon_link::NV_RS_PID_FLAG_3D,
+            last_active_ns: 200,
+        };
+        page.tids[0] = silicon_link::NvRsSchedTidSlot {
+            seq: 2,
+            tid: 7778,
+            tgid: 7777,
+            role: silicon_link::NV_RS_TID_ROLE_RENDER_SUBMIT,
+            strict_vip: 1,
+            gpu_id_lo: 0,
+            last_active_ns: 200,
+            start_time_ns: 100,
+        };
+        write_slink(&page);
+
+        assert_eq!(slink.handle_poll_event(0x0001), silicon_link::LinkPollAction::Updated);
+        let mem = slink.snapshot_membership(CLASS_GAME_FG, CLASS_SHELL_WM).unwrap();
+        let (vip_upsert, _) = slink.diff_stamped_tids(&mem.strict_vip_tids, &HashSet::new());
+        assert_eq!(vip_upsert, vec![(7778, CLASS_GAME_FG | silicon_link::TID_FLAG_STRICT_VIP)]);
+
+        let wm_pids = read_wm_fullscreen_pids_at(&run_user, &root.proc());
+        let games_set = corroborate_wm_fullscreen_3d_pids(&wm_pids, &mem.active_3d_pids, &root.proc());
+        assert_eq!(games_set, BTreeSet::from([7777u32]));
+
+        let tel = slink.gpu_telemetry().unwrap();
+        let gpu_lines = irq_pin::find_gpu_lines(&root.sys(), Some((&tel.pci_bdf, &tel.irq_vecs)));
+        let gpu_plan = irq_pin::plan_gpu_targets(&gpu_lines, &ccd0, &BTreeSet::new());
+        assert_eq!(irqs.apply_plan(&gpu_plan).moved, 1);
+        assert!(ccd0.contains(&7));
+        assert_eq!(root.read("proc/irq/83/smp_affinity_list"), "7\n");
+
+        let games_map: BTreeMap<u32, String> = [(7777u32, "cs2".into())].into_iter().collect();
+        let t0 = Instant::now();
+        let st = prio.sync(true, &games_map);
+        assert_eq!(st.boosted, vec![7777]);
+        assert_eq!(root.read(gpu_prio_rel), "pid 7777 -10\n");
+        root.write(gpu_prio_rel, "");
+        assert!(prio.sync_perf_boost_at(true, t0));
+        assert!(prio.perf_boost_active());
+        assert_eq!(root.read(gpu_prio_rel), "perf_boost 1 60\n");
+
+        // Simulate abrupt game crash (SIGKILL): /proc/7777 vanishes + Silicon Link clears slot.
+        root.remove("proc/7777");
+        page.hot.state_seq = 3;
+        page.pids[0].pid = 0;
+        page.tids[0].tid = 0;
+        write_slink(&page);
+        root.write(gpu_prio_rel, "");
+
+        assert_eq!(slink.handle_poll_event(0x0001), silicon_link::LinkPollAction::Updated);
+        let mem2 = slink.snapshot_membership(CLASS_GAME_FG, CLASS_SHELL_WM).unwrap();
+        let (_, vip_del) = slink.diff_stamped_tids(&mem2.strict_vip_tids, &HashSet::new());
+        assert_eq!(vip_del, vec![7778]);
+        assert!(corroborate_wm_fullscreen_3d_pids(&wm_pids, &mem2.active_3d_pids, &root.proc()).is_empty());
+
+        // Grace completes -> PERF_BOOST and PID boost released cleanly, IRQ restored on teardown.
+        let empty = BTreeMap::new();
+        let st_clear = prio.sync(false, &empty);
+        assert_eq!(st_clear.cleared, vec![7777]);
+        assert_eq!(root.read(gpu_prio_rel), "pid 7777 auto\n");
+        root.write(gpu_prio_rel, "");
+        assert!(!prio.sync_perf_boost_at(false, t0 + Duration::from_millis(500)));
+        assert!(prio.sync_perf_boost_at(false, t0 + Duration::from_millis(2100)));
+        assert!(!prio.perf_boost_active());
+        assert_eq!(root.read(gpu_prio_rel), "perf_boost 0 0\n");
+        assert_eq!(irqs.restore().moved, 1);
+        assert_eq!(root.read("proc/irq/83/smp_affinity_list"), "0-15\n");
     }
 }

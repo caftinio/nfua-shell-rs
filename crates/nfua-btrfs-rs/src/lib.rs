@@ -108,7 +108,87 @@ pub fn is_subvolume_root(dir: &File) -> io::Result<bool> {
     Ok(dir.metadata()?.ino() == SUBVOLUME_INODE && is_btrfs(dir)?)
 }
 
-/// `GET_SUBVOL_INFO` of the subvolume whose root folder `dir` is.
+/// `INO_LOOKUP` (`treeid = 0, objectid = 256`) returns the subvolume tree id of `dir` directly
+/// from `btrfs_root_id(root)` without searching `tree_root` for `BTRFS_ROOT_BACKREF_KEY`.
+pub fn ino_lookup_treeid(dir: &File) -> io::Result<u64> {
+    if !is_btrfs(dir)? {
+        return Err(invalid("not on btrfs"));
+    }
+    let mut args = ioctl::InoLookupArgs::for_treeid_query(SUBVOLUME_INODE);
+    // SAFETY: `args` is a 4096-byte `btrfs_ioctl_ino_lookup_args`; `dir` is open for the call.
+    let rc = unsafe { libc::ioctl(dir.as_raw_fd(), ioctl::INO_LOOKUP, &mut *args as *mut ioctl::InoLookupArgs) };
+    if rc != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(args.treeid)
+}
+
+/// Fallback subvolume info via `INO_LOOKUP` + `TREE_SEARCH` (the same path `libbtrfsutil` uses as
+/// root), recovering cleanly when `GET_SUBVOL_INFO` returns `ENOENT` (missing/unmatched
+/// `BTRFS_ROOT_BACKREF_KEY` or `btrfs_get_fs_root` check).
+pub fn subvol_info_via_tree_search(dir: &File) -> io::Result<SubvolId> {
+    let treeid = ino_lookup_treeid(dir)?;
+    if treeid < SUBVOLUME_INODE && treeid != 5 {
+        return Err(io::Error::from_raw_os_error(libc::ENOENT));
+    }
+    let mut acc = ioctl::TreeSearchRootAccum::default();
+    let mut min_type = ioctl::ROOT_ITEM_KEY;
+    let mut min_offset = 0u64;
+    for _ in 0..8 {
+        let key = ioctl::SearchKey {
+            tree_id: ioctl::ROOT_TREE_OBJECTID,
+            min_objectid: treeid,
+            max_objectid: treeid,
+            min_offset,
+            max_offset: u64::MAX,
+            min_transid: 0,
+            max_transid: u64::MAX,
+            min_type,
+            max_type: ioctl::ROOT_BACKREF_KEY,
+            nr_items: 16,
+            ..Default::default()
+        };
+        let mut args = ioctl::SearchArgs::zeroed(key);
+        // SAFETY: `args` is a 4096-byte `btrfs_ioctl_search_args`; `dir` is open for the call.
+        let rc = unsafe { libc::ioctl(dir.as_raw_fd(), ioctl::TREE_SEARCH, &mut *args as *mut ioctl::SearchArgs) };
+        if rc != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let n = args.key.nr_items;
+        if n == 0 {
+            break;
+        }
+        let parsed = ioctl::parse_tree_search_root_page(treeid, n, &args.buf, &mut acc);
+        if parsed == 0 || (acc.found_root_item && acc.parent_id != 0) {
+            break;
+        }
+        if acc.last_offset == u64::MAX {
+            if acc.last_type >= ioctl::ROOT_BACKREF_KEY {
+                break;
+            }
+            min_type = acc.last_type + 1;
+            min_offset = 0;
+        } else {
+            min_type = acc.last_type;
+            min_offset = acc.last_offset + 1;
+        }
+    }
+    if !acc.found_root_item {
+        return Err(io::Error::from_raw_os_error(libc::ENOENT));
+    }
+    let ro_flag = get_flags(dir).ok().is_some_and(|f| f & ioctl::SUBVOL_RDONLY != 0);
+    Ok(SubvolId {
+        treeid,
+        parent_id: acc.parent_id,
+        uuid: acc.uuid,
+        parent_uuid: acc.parent_uuid,
+        generation: acc.generation,
+        readonly: root_item_readonly(acc.flags) || ro_flag,
+    })
+}
+
+/// `GET_SUBVOL_INFO` of the subvolume whose root folder `dir` is, with `INO_LOOKUP` +
+/// `TREE_SEARCH` fallback if `GET_SUBVOL_INFO` returns `ENOENT` or `ENOTTY`.
 pub fn subvol_info(dir: &File) -> io::Result<SubvolId> {
     if !is_subvolume_root(dir)? {
         return Err(invalid("not the root folder of a btrfs subvolume"));
@@ -116,17 +196,23 @@ pub fn subvol_info(dir: &File) -> io::Result<SubvolId> {
     let mut info = Box::<ioctl::SubvolInfo>::default();
     // SAFETY: GET_SUBVOL_INFO writes exactly one `SubvolInfo` (504 bytes, size asserted) into the box.
     let rc = unsafe { libc::ioctl(dir.as_raw_fd(), ioctl::GET_SUBVOL_INFO, &mut *info as *mut ioctl::SubvolInfo) };
-    if rc != 0 {
-        return Err(io::Error::last_os_error());
+    if rc == 0 {
+        return Ok(SubvolId {
+            treeid: info.treeid,
+            parent_id: info.parent_id,
+            uuid: info.uuid,
+            parent_uuid: info.parent_uuid,
+            generation: info.generation,
+            readonly: root_item_readonly(info.flags),
+        });
     }
-    Ok(SubvolId {
-        treeid: info.treeid,
-        parent_id: info.parent_id,
-        uuid: info.uuid,
-        parent_uuid: info.parent_uuid,
-        generation: info.generation,
-        readonly: root_item_readonly(info.flags),
-    })
+    let err = io::Error::last_os_error();
+    if matches!(err.raw_os_error(), Some(libc::ENOENT | libc::ENOTTY | libc::EOPNOTSUPP)) {
+        if let Ok(fb) = subvol_info_via_tree_search(dir) {
+            return Ok(fb);
+        }
+    }
+    Err(err)
 }
 
 /// Read-only state from the root-item flags `GET_SUBVOL_INFO` returns (`BTRFS_ROOT_SUBVOL_RDONLY`,
@@ -136,18 +222,22 @@ pub fn root_item_readonly(root_flags: u64) -> bool {
 }
 
 /// Tree id of the subvolume that holds `dir` (any folder on btrfs, not only a subvolume root).
+/// Uses `INO_LOOKUP` directly (`btrfs_root_id`), falling back to `GET_SUBVOL_INFO` on `ENOTTY`.
 pub fn containing_subvol(dir: &File) -> io::Result<u64> {
-    if !is_btrfs(dir)? {
-        return Err(invalid("not on btrfs"));
+    match ino_lookup_treeid(dir) {
+        Ok(id) => Ok(id),
+        Err(e) if matches!(e.raw_os_error(), Some(libc::ENOTTY | libc::EOPNOTSUPP)) => {
+            let mut info = Box::<ioctl::SubvolInfo>::default();
+            // SAFETY: GET_SUBVOL_INFO writes exactly one `SubvolInfo` (504 bytes, size asserted) into the box;
+            // it describes the subvolume of the inode `dir` is open on.
+            let rc = unsafe { libc::ioctl(dir.as_raw_fd(), ioctl::GET_SUBVOL_INFO, &mut *info as *mut ioctl::SubvolInfo) };
+            if rc != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(info.treeid)
+        }
+        Err(e) => Err(e),
     }
-    let mut info = Box::<ioctl::SubvolInfo>::default();
-    // SAFETY: GET_SUBVOL_INFO writes exactly one `SubvolInfo` (504 bytes, size asserted) into the box;
-    // it describes the subvolume of the inode `dir` is open on.
-    let rc = unsafe { libc::ioctl(dir.as_raw_fd(), ioctl::GET_SUBVOL_INFO, &mut *info as *mut ioctl::SubvolInfo) };
-    if rc != 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(info.treeid)
 }
 
 /// The filesystem id (`FS_INFO` fsid) of the btrfs that holds `dir`.
@@ -233,6 +323,40 @@ pub fn destroy_by_id(any_dir_on_fs: &File, treeid: u64) -> io::Result<()> {
     args.set_subvolid(treeid);
     // SAFETY: `args` is a valid 4096-byte `vol_args_v2` with SPEC_BY_ID and the id in the union.
     let rc = unsafe { libc::ioctl(any_dir_on_fs.as_raw_fd(), ioctl::SNAP_DESTROY_V2, &mut *args as *mut ioctl::VolArgsV2) };
+    if rc != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Delete a subvolume directly below an open `parent` folder **by plain name** (`SNAP_DESTROY_V2`
+/// without `SUBVOL_SPEC_BY_ID`). Used as a safe fallback inside an owned directory when
+/// `GET_SUBVOL_INFO` / `destroy_by_id` cannot resolve `ROOT_BACKREF_KEY` (returns `ENOENT`).
+pub fn destroy_by_name(parent: &File, name: &str) -> io::Result<()> {
+    if !valid_name(name) {
+        return Err(invalid("not a valid subvolume name"));
+    }
+    if !is_btrfs(parent)? {
+        return Err(invalid("not on btrfs"));
+    }
+    let child = open_below(parent, name)?;
+    if !is_subvolume_root(&child)? {
+        return Err(invalid("not the root folder of a btrfs subvolume"));
+    }
+    if fsid(parent)? != fsid(&child)? {
+        return Err(invalid("not on the same btrfs as its folder"));
+    }
+    if let (Ok(pt), Ok(ct)) = (containing_subvol(parent), containing_subvol(&child)) {
+        if pt == ct {
+            return Err(invalid("refusing to delete the parent's own subvolume"));
+        }
+    }
+    drop(child);
+    let mut args = ioctl::VolArgsV2::zeroed();
+    args.name[..name.len()].copy_from_slice(name.as_bytes());
+    // SAFETY: `args` is a zeroed 4096-byte `vol_args_v2` with NUL-terminated plain `name`;
+    // `parent` is open for the call.
+    let rc = unsafe { libc::ioctl(parent.as_raw_fd(), ioctl::SNAP_DESTROY_V2, &mut *args as *mut ioctl::VolArgsV2) };
     if rc != 0 {
         return Err(io::Error::last_os_error());
     }
@@ -401,9 +525,11 @@ mod tests {
         // The test folder is never the root of a btrfs subvolume (inode 256 + btrfs magic together).
         assert!(!is_subvolume_root(&f).unwrap());
         assert!(subvol_info(&f).is_err());
+        assert!(ino_lookup_treeid(&f).is_err());
         assert!(snapshot_ro(&f, &f, "x").is_err());
         assert!(set_readonly(&f, true).is_err());
         assert!(destroy_by_id(&f, 5).is_err());
+        assert!(destroy_by_name(&f, "sub").is_err());
         std::fs::create_dir(d.join("sub")).unwrap();
         std::os::unix::fs::symlink(d.join("sub"), d.join("link")).unwrap();
         assert!(open_below(&f, "sub").is_ok());

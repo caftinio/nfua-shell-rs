@@ -320,8 +320,7 @@ impl FileDragGhost {
                 let py = (h - pill_h) / 2;
                 let clamped_pw = pill_w.min((clip_x - content_x).max(1));
                 surf.fill_rect(content_x, py, clamped_pw, pill_h, pal.accent);
-                let (asc, desc, _) = text.line_metrics(pill_font, scale, FontRole::UiBold);
-                let baseline = py + (pill_h + asc - desc) / 2;
+                let baseline = text.optical_baseline_y(py, pill_h, pill_font, scale, FontRole::UiBold);
                 surf.draw_text(
                     text,
                     content_x + pill_pad_x,
@@ -334,8 +333,7 @@ impl FileDragGhost {
                     pal.on_accent,
                 );
             } else {
-                let (asc, desc, _) = text.line_metrics(label_font, scale, FontRole::UiRegular);
-                let baseline = (h + asc - desc) / 2;
+                let baseline = text.optical_baseline_y(0, h, label_font, scale, FontRole::UiRegular);
                 surf.draw_text(
                     text,
                     content_x,
@@ -359,8 +357,7 @@ impl FileDragGhost {
                 };
                 surf.fill_rect(bx, by, badge_w, badge_h, bg_col);
                 surf.stroke_rect(bx, by, badge_w, badge_h, border_t, pal.border);
-                let (asc, desc, _) = text.line_metrics(badge_font, scale, FontRole::UiBold);
-                let baseline = by + (badge_h + asc - desc) / 2;
+                let baseline = text.optical_baseline_y(by, badge_h, badge_font, scale, FontRole::UiBold);
                 surf.draw_text(
                     text,
                     bx + badge_pad_x,

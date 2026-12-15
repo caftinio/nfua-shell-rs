@@ -56,6 +56,7 @@ use crate::data::{self, Ctx, PointMeta, ScanReport};
 use crate::dbus_client::{self, RestoreClient, ServiceError};
 use crate::icons::{self, RestoreIcon};
 use crate::names;
+use crate::sandbox_boot::{self, SandboxStatus};
 use crate::strings;
 use crate::widgets::{
     self, ButtonStyle, Palette, Rect, HEADING_LPX, SMALL_LPX, UI_LPX,
@@ -135,6 +136,9 @@ pub(crate) enum HitId {
     RadioChoose,
     CancelPending,
     OpenConfigure,
+    SandboxBoot,
+    SandboxDiscard,
+    SandboxPromote,
     ShowMore,
     ScanBtn,
     WizardRow(usize),
@@ -197,6 +201,9 @@ pub(crate) enum WorkerOp {
     Configure { close: bool },
     Pin,
     Delete,
+    SandboxBoot,
+    SandboxDiscard,
+    SandboxPromote,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -204,6 +211,7 @@ pub(crate) enum SbTarget {
     Wizard,
     Config,
     Scan(usize),
+    OverlayMsg,
 }
 
 #[derive(Debug, Clone)]
@@ -245,6 +253,7 @@ pub struct AppState {
     pub disk_free: u64,
     pub disk_floor: u64,
     pub tz_name: String,
+    pub sandbox: SandboxStatus,
 
     // Wizard state
     pub undo_selected: bool,
@@ -295,6 +304,10 @@ pub struct AppState {
     pub pointer_y: i32,
     pub last_click_row: Option<(usize, Instant)>,
     pub(crate) overlay: OverlayModal,
+    pub overlay_msg_scroll: i32,
+    pub overlay_msg_max_scroll: i32,
+    pub overlay_msg_step: i32,
+    pub overlay_msg_rect: Option<Rect>,
     pub(crate) worker_rx: Option<Receiver<WorkerEvent>>,
     pub worker_busy: bool,
     /// AltGr modifier mask of the live server (for `ґ` on AltGr+г).
@@ -328,6 +341,14 @@ impl AppState {
             disk_free: 0,
             disk_floor: 0,
             tz_name: names::local_tz_name(),
+            sandbox: SandboxStatus {
+                in_sandbox: false,
+                active_sandbox: None,
+                can_launch: false,
+                engine: "rsync".into(),
+                pending_sandbox: None,
+                pending_reap: Vec::new(),
+            },
             undo_selected: false,
             show_more: false,
             wizard_selected: None,
@@ -364,6 +385,10 @@ impl AppState {
             pointer_y: 0,
             last_click_row: None,
             overlay: OverlayModal::None,
+            overlay_msg_scroll: 0,
+            overlay_msg_max_scroll: 0,
+            overlay_msg_step: 24,
+            overlay_msg_rect: None,
             worker_rx: None,
             worker_busy: false,
             level3_mask: nfua_common_rs::xkb::DEFAULT_LEVEL3_MASK,
@@ -379,6 +404,7 @@ impl AppState {
         self.points = data::points_newest_first(&self.ctx);
         self.pending = data::boot_pending(&self.ctx);
         self.last_result = data::boot_last_result(&self.ctx);
+        self.sandbox = SandboxStatus::inspect(&self.ctx);
         let (total, free) = self.ctx.disk();
         self.disk_total = total;
         self.disk_free = free;
@@ -556,6 +582,26 @@ impl AppState {
         }
     }
 
+    pub(crate) fn show_message(
+        &mut self,
+        title: String,
+        body: String,
+        detail: Option<String>,
+        icon: RestoreIcon,
+        is_error: bool,
+    ) {
+        self.overlay = OverlayModal::Message {
+            title,
+            body,
+            detail,
+            icon,
+            is_error,
+        };
+        self.overlay_msg_scroll = 0;
+        self.overlay_msg_max_scroll = 0;
+        self.overlay_msg_rect = None;
+    }
+
     pub fn open_scan_for_current(&mut self) {
         let target = match self.view {
             ActiveView::WizardList => self.selected_wizard_point(),
@@ -576,13 +622,13 @@ impl AppState {
                 self.view = ActiveView::Scan;
             }
             Err(e) => {
-                self.overlay = OverlayModal::Message {
-                    title: names::WIZARD.into(),
-                    body: e.message,
-                    detail: None,
-                    icon: RestoreIcon::ErrorCircle,
-                    is_error: true,
-                };
+                self.show_message(
+                    names::WIZARD.into(),
+                    e.message,
+                    None,
+                    RestoreIcon::ErrorCircle,
+                    true,
+                );
             }
         }
     }
@@ -1049,6 +1095,160 @@ fn render_wizard(
                 );
                 cy += bh;
             }
+
+            // Disposable Sandbox Boot card (Btrfs 1-click ephemeral session)
+            cy += widgets::spx(12, scale);
+            let loc = i18n::current_locale();
+            let sb_title = strings::tr_locale(loc, "Disposable Sandbox Boot");
+            let pad = widgets::spx(10, scale);
+            let inner_x = col_x + pad;
+            let inner_w = (col_w - pad * 2).max(widgets::spx(160, scale));
+            let title_h = text
+                .layout_line(sb_title, UI_LPX, scale, FontRole::UiBold)
+                .line_height_phys;
+            let sb_body: String = if let Some(ref active) = state.sandbox.active_sandbox {
+                format!(
+                    "{active} — {}",
+                    strings::tr_locale(
+                        loc,
+                        "Running inside a disposable sandbox session. Changes made here are discarded on the next restart unless promoted."
+                    )
+                )
+            } else if state.sandbox.can_launch || state.standalone {
+                strings::tr_locale(
+                    loc,
+                    "Boot into a writable throwaway Btrfs copy of your system. The next restart returns cleanly to your untouched real system.",
+                )
+                .to_string()
+            } else {
+                strings::tr_locale(
+                    loc,
+                    "Requires a Btrfs @ root subvolume to create a disposable sandbox session.",
+                )
+                .to_string()
+            };
+            let body_h =
+                widgets::measure_wrapped_height(text, inner_w, &sb_body, UI_LPX, scale, FontRole::UiRegular);
+            let bh = widgets::spx(24, scale);
+            let card_h = pad + title_h + widgets::spx(4, scale) + body_h + widgets::spx(8, scale) + bh + pad;
+            let card_rect = Rect::new(col_x, cy, col_w, card_h);
+            let card_bg = if state.sandbox.in_sandbox {
+                if pal.light { (0xff, 0xf4, 0xe5) } else { (0x33, 0x24, 0x16) }
+            } else {
+                pal.list
+            };
+            let card_bdr = if state.sandbox.in_sandbox {
+                pal.critical
+            } else {
+                pal.list_border
+            };
+            surf.fill_rect(card_rect.x, card_rect.y, card_rect.w, card_rect.h, card_bg);
+            surf.stroke_rect(
+                card_rect.x,
+                card_rect.y,
+                card_rect.w,
+                card_rect.h,
+                widgets::spx_min1(1, scale),
+                card_bdr,
+            );
+            let mut scy = card_rect.y + pad;
+            let tl = text.layout_line(sb_title, UI_LPX, scale, FontRole::UiBold);
+            surf.draw_text(
+                text,
+                inner_x,
+                scy + tl.ascent_phys,
+                inner_x + inner_w,
+                sb_title,
+                UI_LPX,
+                scale,
+                FontRole::UiBold,
+                if state.sandbox.in_sandbox {
+                    pal.warn_text
+                } else {
+                    pal.accent
+                },
+            );
+            scy += title_h + widgets::spx(4, scale);
+            scy = widgets::draw_wrapped(
+                surf,
+                text,
+                inner_x,
+                scy,
+                inner_w,
+                &sb_body,
+                UI_LPX,
+                scale,
+                FontRole::UiRegular,
+                pal.text,
+            );
+            scy += widgets::spx(8, scale);
+            if state.sandbox.in_sandbox {
+                let disc_lbl = strings::tr_locale(loc, "Discard & Reboot");
+                let prom_lbl = strings::tr_locale(loc, "Keep / Promote...");
+                let gap = widgets::spx(8, scale);
+                let bw1 = measure_btn_w(text, disc_lbl, false, 130, scale).min((inner_w - gap) / 2);
+                let bw2 = measure_btn_w(text, prom_lbl, false, 130, scale).min(inner_w - bw1 - gap);
+                let enabled = state.gate.is_none() && !state.worker_busy;
+                push_btn(
+                    surf,
+                    text,
+                    icons,
+                    state,
+                    pal,
+                    scale,
+                    BtnSpec {
+                        id: HitId::SandboxDiscard,
+                        rect: Rect::new(inner_x, scy, bw1, bh),
+                        label: disc_lbl,
+                        enabled,
+                        default: false,
+                        icon: None,
+                        tooltip: tr_opt(state.gate),
+                    },
+                );
+                push_btn(
+                    surf,
+                    text,
+                    icons,
+                    state,
+                    pal,
+                    scale,
+                    BtnSpec {
+                        id: HitId::SandboxPromote,
+                        rect: Rect::new(inner_x + bw1 + gap, scy, bw2, bh),
+                        label: prom_lbl,
+                        enabled,
+                        default: false,
+                        icon: Some(RestoreIcon::Shield),
+                        tooltip: tr_opt(state.gate),
+                    },
+                );
+            } else {
+                let boot_lbl = strings::tr_locale(loc, "Boot into Sandbox...");
+                let bw = measure_btn_w(text, boot_lbl, true, 168, scale).min(inner_w);
+                let enabled = (state.sandbox.can_launch || state.standalone)
+                    && state.gate.is_none()
+                    && !state.worker_busy;
+                push_btn(
+                    surf,
+                    text,
+                    icons,
+                    state,
+                    pal,
+                    scale,
+                    BtnSpec {
+                        id: HitId::SandboxBoot,
+                        rect: Rect::new(inner_x, scy, bw, bh),
+                        label: boot_lbl,
+                        enabled,
+                        default: false,
+                        icon: Some(RestoreIcon::Shield),
+                        tooltip: tr_opt(state.gate),
+                    },
+                );
+            }
+            cy = card_rect.y + card_rect.h;
+
             if cy + widgets::spx(8, scale) > div_y {
                 state.content_min_h = cy + widgets::spx(8, scale) + strip_h;
             }
@@ -3128,6 +3328,9 @@ fn render_overlay_modal(
     scale: f32,
 ) {
     surf.dim_all(120);
+    // While a modal is active, background scrollbars must not accept hits or wheel drags.
+    state.sbs.clear();
+    state.overlay_msg_rect = None;
     let bw = surf.width() as i32;
     let bh = surf.height() as i32;
     let modal = state.overlay.clone();
@@ -3141,11 +3344,27 @@ fn render_overlay_modal(
             percent,
             ..
         } => {
-            let mw = widgets::spx(380, scale).min(bw - widgets::spx(32, scale));
-            let mh = widgets::spx(140, scale);
+            let mw = widgets::spx(380, scale)
+                .min(bw - widgets::spx(24, scale))
+                .max(widgets::spx(200, scale).min(bw));
+            let pad = widgets::spx(14, scale);
+            let inner_w = (mw - pad * 2).max(20);
+            let title_h = widgets::measure_wrapped_height(text, inner_w, &title, UI_LPX, scale, FontRole::UiBold);
+            let words_h = widgets::measure_wrapped_height(text, inner_w, &words, UI_LPX, scale, FontRole::UiRegular);
+            let bar_h = widgets::spx(14, scale);
+            let note_h = if note.is_empty() {
+                0
+            } else {
+                widgets::spx(6, scale)
+                    + widgets::measure_wrapped_height(text, inner_w, &note, SMALL_LPX, scale, FontRole::UiRegular)
+            };
+            let btn_h = widgets::spx(24, scale);
+            let btn_gap = widgets::spx(14, scale);
+            let needed_mh = pad + title_h + widgets::spx(6, scale) + words_h + widgets::spx(8, scale) + bar_h + note_h + btn_gap + btn_h + pad;
+            let max_mh = (bh - widgets::spx(20, scale)).max(widgets::spx(140, scale).min(bh)).min(bh);
+            let mh = clamp_len(needed_mh, widgets::spx(140, scale).min(max_mh), max_mh);
             let mx = (bw - mw) / 2;
             let my = (bh - mh) / 2;
-            let pad = widgets::spx(14, scale);
             surf.fill_rect(mx, my, mw, mh, pal.dialog);
             surf.stroke_rect(mx, my, mw, mh, widgets::spx_min1(1, scale), pal.list_border);
 
@@ -3155,7 +3374,7 @@ fn render_overlay_modal(
                 text,
                 mx + pad,
                 cy,
-                mw - pad * 2,
+                inner_w,
                 &title,
                 UI_LPX,
                 scale,
@@ -3168,7 +3387,7 @@ fn render_overlay_modal(
                 text,
                 mx + pad,
                 cy,
-                mw - pad * 2,
+                inner_w,
                 &words,
                 UI_LPX,
                 scale,
@@ -3177,8 +3396,7 @@ fn render_overlay_modal(
             );
             cy += widgets::spx(8, scale);
 
-            let bar_h = widgets::spx(14, scale);
-            let bar_rect = Rect::new(mx + pad, cy, mw - pad * 2, bar_h);
+            let bar_rect = Rect::new(mx + pad, cy, inner_w, bar_h);
             surf.fill_rect(bar_rect.x, bar_rect.y, bar_rect.w, bar_rect.h, pal.field);
             surf.stroke_rect(
                 bar_rect.x,
@@ -3202,25 +3420,35 @@ fn render_overlay_modal(
                 );
             }
             cy += bar_h + widgets::spx(6, scale);
-            if !note.is_empty() {
-                widgets::draw_wrapped(
-                    surf,
+
+            let cancel_lbl = i18n::tr("Cancel");
+            let btn_w = measure_btn_w(text, cancel_lbl, false, 84, scale);
+            let cr = Rect::new(mx + mw - pad - btn_w, my + mh - pad - btn_h, btn_w, btn_h);
+            if !note.is_empty() && cy < cr.y - btn_gap {
+                let avail_note = (cr.y - btn_gap - cy).max(1);
+                let mut nbuf = vec![0u8; (inner_w as usize) * (avail_note as usize) * 4];
+                for px in nbuf.as_chunks_mut::<4>().0 {
+                    px[0] = pal.dialog.2;
+                    px[1] = pal.dialog.1;
+                    px[2] = pal.dialog.0;
+                    px[3] = 255;
+                }
+                widgets::draw_wrapped_in_buf(
+                    &mut nbuf,
+                    inner_w as u32,
+                    avail_note as u32,
                     text,
-                    mx + pad,
-                    cy,
-                    mw - pad * 2,
+                    0,
+                    0,
+                    inner_w,
                     &note,
                     SMALL_LPX,
                     scale,
                     FontRole::UiRegular,
                     pal.text_dim,
                 );
+                widgets::blit_bgra_rect(surf, mx + pad, cy, inner_w, avail_note, &nbuf);
             }
-
-            let cancel_lbl = i18n::tr("Cancel");
-            let btn_w = measure_btn_w(text, cancel_lbl, false, 84, scale);
-            let btn_h = widgets::spx(24, scale);
-            let cr = Rect::new(mx + mw - pad - btn_w, my + mh - pad - btn_h, btn_w, btn_h);
             widgets::draw_button(
                 surf,
                 text,
@@ -3252,36 +3480,83 @@ fn render_overlay_modal(
             icon,
             is_error,
         } => {
-            let mw = widgets::spx(400, scale).min(bw - widgets::spx(32, scale));
+            let mw = widgets::spx(420, scale)
+                .min(bw - widgets::spx(24, scale))
+                .max(widgets::spx(200, scale).min(bw));
             let pad = widgets::spx(14, scale);
             let ic_sz = widgets::spx(32, scale);
-            let col_w = mw - pad * 2 - ic_sz - widgets::spx(10, scale);
-            let body_h = widgets::measure_wrapped_height(
+            let ic_gap = widgets::spx(10, scale);
+            let title_gap = widgets::spx(8, scale);
+            let btn_gap = widgets::spx(14, scale);
+            let btn_h = widgets::spx(24, scale);
+            let title_w = (mw - pad * 2).max(20);
+            let title_h = widgets::measure_wrapped_height(
                 text,
-                col_w,
-                &body,
+                title_w,
+                &title,
                 UI_LPX,
                 scale,
-                FontRole::UiRegular,
+                FontRole::UiBold,
             );
-            let det_h = detail.as_deref().map_or(0, |d| {
+            let chrome_h = pad + title_h + title_gap + btn_gap + btn_h + pad;
+            let col_w_full = (mw - pad * 2 - ic_sz - ic_gap).max(widgets::spx(40, scale));
+            let det_gap = if detail.is_some() {
                 widgets::spx(6, scale)
-                    + widgets::measure_wrapped_height(
-                        text,
-                        col_w,
-                        d,
-                        SMALL_LPX,
-                        scale,
-                        FontRole::UiRegular,
-                    )
-            });
-            // clamp_len: a window shorter than the 130 px minimum (tiny WM resize) must
-            // never panic with `min > max`.
-            let mh = clamp_len(
-                pad * 3 + widgets::spx(48, scale) + body_h.max(ic_sz) + det_h,
-                widgets::spx(130, scale),
-                bh - widgets::spx(32, scale),
-            );
+            } else {
+                0
+            };
+            let measure_content = |t: &mut TextEngine, w: i32| -> i32 {
+                let bh_txt = widgets::measure_wrapped_height(
+                    t,
+                    w,
+                    &body,
+                    UI_LPX,
+                    scale,
+                    FontRole::UiRegular,
+                );
+                let dh_txt = detail.as_deref().map_or(0, |d| {
+                    det_gap
+                        + widgets::measure_wrapped_height(
+                            t,
+                            w,
+                            d,
+                            SMALL_LPX,
+                            scale,
+                            FontRole::UiRegular,
+                        )
+                });
+                bh_txt + dh_txt
+            };
+            let content_h_full = measure_content(text, col_w_full);
+            let max_mh = (bh - widgets::spx(20, scale))
+                .min(widgets::spx(460, scale))
+                .max((chrome_h + widgets::spx(24, scale)).min(bh))
+                .min(bh);
+            let min_mh = widgets::spx(130, scale).min(max_mh);
+            let needed_mh = chrome_h + content_h_full.max(ic_sz);
+            let mut mh = clamp_len(needed_mh, min_mh, max_mh);
+            let mut vp_h = (mh - chrome_h).max(widgets::spx(16, scale));
+            let line_h = text
+                .layout_line("Ag", UI_LPX, scale, FontRole::UiRegular)
+                .line_height_phys
+                .max(widgets::spx(16, scale));
+            let sb_w = widgets::spx(12, scale);
+            let sb_gap = widgets::spx(6, scale);
+            let needs_sb =
+                content_h_full > vp_h && col_w_full > sb_w + sb_gap + widgets::spx(40, scale);
+            let (col_w, content_h) = if needs_sb {
+                let cw = (col_w_full - sb_w - sb_gap).max(widgets::spx(40, scale));
+                let ch = measure_content(text, cw);
+                mh = clamp_len(chrome_h + ch.max(ic_sz), min_mh, max_mh);
+                vp_h = (mh - chrome_h).max(widgets::spx(16, scale));
+                if ch > vp_h && vp_h >= line_h {
+                    vp_h = (vp_h / line_h) * line_h;
+                }
+                (cw, ch)
+            } else {
+                (col_w_full, content_h_full)
+            };
+
             let mx = (bw - mw) / 2;
             let my = (bh - mh) / 2;
 
@@ -3289,28 +3564,45 @@ fn render_overlay_modal(
             surf.stroke_rect(mx, my, mw, mh, widgets::spx_min1(1, scale), pal.list_border);
 
             let mut cy = my + pad;
-            cy = widgets::draw_wrapped(
+            widgets::draw_wrapped(
                 surf,
                 text,
                 mx + pad,
                 cy,
-                mw - pad * 2,
+                title_w,
                 &title,
                 UI_LPX,
                 scale,
                 FontRole::UiBold,
                 pal.text,
             );
-            cy += widgets::spx(8, scale);
+            cy += title_h + title_gap;
             let ic_col = if is_error { pal.critical } else { pal.accent };
             icons::draw_icon(surf, icons, icon, None, (mx + pad, cy), ic_sz, ic_col);
-            let tx = mx + pad + ic_sz + widgets::spx(10, scale);
-            let by_end = widgets::draw_wrapped(
-                surf,
+
+            let tx = mx + pad + ic_sz + ic_gap;
+            let max_scroll = (content_h - vp_h).max(0);
+            state.overlay_msg_max_scroll = max_scroll;
+            state.overlay_msg_scroll = state.overlay_msg_scroll.clamp(0, max_scroll);
+            state.overlay_msg_step = line_h;
+
+            let vp_w = col_w.max(1);
+            let vp_h_px = vp_h.max(1);
+            let mut vp_buf = vec![0u8; (vp_w as usize) * (vp_h_px as usize) * 4];
+            for px in vp_buf.as_chunks_mut::<4>().0 {
+                px[0] = pal.dialog.2;
+                px[1] = pal.dialog.1;
+                px[2] = pal.dialog.0;
+                px[3] = 255;
+            }
+            let by_end = widgets::draw_wrapped_in_buf(
+                &mut vp_buf,
+                vp_w as u32,
+                vp_h_px as u32,
                 text,
-                tx,
-                cy,
-                col_w,
+                0,
+                -state.overlay_msg_scroll,
+                vp_w,
                 &body,
                 UI_LPX,
                 scale,
@@ -3318,12 +3610,14 @@ fn render_overlay_modal(
                 pal.text,
             );
             if let Some(ref d) = detail {
-                widgets::draw_wrapped(
-                    surf,
+                widgets::draw_wrapped_in_buf(
+                    &mut vp_buf,
+                    vp_w as u32,
+                    vp_h_px as u32,
                     text,
-                    tx,
-                    by_end + widgets::spx(4, scale),
-                    col_w,
+                    0,
+                    by_end + det_gap,
+                    vp_w,
                     d,
                     SMALL_LPX,
                     scale,
@@ -3331,10 +3625,45 @@ fn render_overlay_modal(
                     pal.text_dim,
                 );
             }
+            widgets::blit_bgra_rect(surf, tx, cy, vp_w, vp_h_px, &vp_buf);
+            state.overlay_msg_rect = Some(Rect::new(tx, cy, vp_w, vp_h_px));
+
+            if max_scroll > 0 {
+                let track_x = tx + vp_w + sb_gap;
+                let min_hit_w = widgets::spx(14, scale);
+                if let Some(sb) = VScrollbar::compute(
+                    track_x,
+                    cy,
+                    sb_w,
+                    vp_h_px,
+                    vp_h_px,
+                    content_h,
+                    state.overlay_msg_scroll,
+                    widgets::spx(18, scale),
+                    min_hit_w,
+                ) {
+                    surf.fill_rect(sb.track_x, sb.track_y, sb.track_w, sb.track_h, pal.scroll_track);
+                    let pad_sb = widgets::spx_min1(2, scale);
+                    let thumb_col = if matches!(state.sb_drag, Some((SbTarget::OverlayMsg, _))) {
+                        pal.scroll_handle_active
+                    } else if state.sb_hover == Some(SbTarget::OverlayMsg) {
+                        pal.scroll_handle_hover
+                    } else {
+                        pal.scroll_handle
+                    };
+                    surf.fill_rect(
+                        sb.track_x + pad_sb,
+                        sb.thumb_y,
+                        (sb.track_w - pad_sb * 2).max(2),
+                        sb.thumb_h,
+                        thumb_col,
+                    );
+                    state.sbs.push((SbTarget::OverlayMsg, sb));
+                }
+            }
 
             let ok_lbl = i18n::tr("OK");
             let btn_w = measure_btn_w(text, ok_lbl, false, 84, scale);
-            let btn_h = widgets::spx(24, scale);
             let ok_r = Rect::new(mx + mw - pad - btn_w, my + mh - pad - btn_h, btn_w, btn_h);
             widgets::draw_button(
                 surf,
@@ -3579,6 +3908,7 @@ pub fn run_gui(parsed: &ParsedArgs) -> i32 {
         Some("create") => ActiveView::Create,
         Some("scan") => ActiveView::Scan,
         Some("result") => ActiveView::Result,
+        Some("error-modal") if parsed.shot.is_some() => ActiveView::Create,
         _ => match win_mode {
             WindowMode::Wizard => ActiveView::WizardWelcome,
             WindowMode::CreateDialog => ActiveView::Create,
@@ -3633,6 +3963,18 @@ pub fn run_gui(parsed: &ParsedArgs) -> i32 {
         if let Some(p) = state.points.last().cloned().or_else(|| state.points.first().cloned()) {
             state.scan_report = state.compute_scan(&p).ok();
         }
+    }
+    if parsed.shot.is_some() && parsed.shot_page.as_deref() == Some("error-modal") {
+        let msg = env::var("NFUA_RESTORE_SHOT_MSG").unwrap_or_else(|_| {
+            "It did not finish: cannot read the new snapshot in /var/lib/nfua-restore/snapshots/20261210-203553: No such file or directory (os error 2); the unusable snapshot could not be removed: No such file or directory (os error 2); the half-made snapshot /var/lib/nfua-restore/snapshots/20261210-203553/snapshot could not be removed".into()
+        });
+        state.show_message(
+            i18n::tr(names::WIZARD).into(),
+            msg,
+            None,
+            RestoreIcon::ErrorCircle,
+            true,
+        );
     }
 
     let mut theme_cache = ThemeCache::new();
@@ -4020,22 +4362,28 @@ pub fn run_gui(parsed: &ParsedArgs) -> i32 {
                                 }
                             } else if bp.detail == 1 {
                                 let mut hit_sb = false;
-                                if !state.is_overlay_active() {
-                                    for &(tgt, sb) in &state.sbs {
-                                        if let Some((grab, jump)) = sb.on_press(px, py) {
-                                            state.sb_drag = Some((tgt, grab));
-                                            state.sb_hover = Some(tgt);
-                                            if let Some(ns) = jump {
-                                                let ns = ns.max(0) as usize;
-                                                match tgt {
-                                                    SbTarget::Wizard => state.wizard_scroll = ns,
-                                                    SbTarget::Config => state.cfg_scroll = ns,
-                                                    SbTarget::Scan(si) => state.scan_scroll[si] = ns,
+                                for &(tgt, sb) in &state.sbs {
+                                    if state.is_overlay_active() && tgt != SbTarget::OverlayMsg {
+                                        continue;
+                                    }
+                                    if let Some((grab, jump)) = sb.on_press(px, py) {
+                                        state.sb_drag = Some((tgt, grab));
+                                        state.sb_hover = Some(tgt);
+                                        if let Some(ns) = jump {
+                                            let ns_i = ns.max(0);
+                                            let ns = ns_i as usize;
+                                            match tgt {
+                                                SbTarget::Wizard => state.wizard_scroll = ns,
+                                                SbTarget::Config => state.cfg_scroll = ns,
+                                                SbTarget::Scan(si) => state.scan_scroll[si] = ns,
+                                                SbTarget::OverlayMsg => {
+                                                    state.overlay_msg_scroll =
+                                                        ns_i.clamp(0, state.overlay_msg_max_scroll);
                                                 }
                                             }
-                                            hit_sb = true;
-                                            break;
                                         }
+                                        hit_sb = true;
+                                        break;
                                     }
                                 }
                                 if !hit_sb {
@@ -4191,7 +4539,8 @@ fn handle_motion(
     state.pointer_y = py;
     if let Some((tgt, grab)) = state.sb_drag {
         if let Some((_, sb)) = state.sbs.iter().find(|(t, _)| *t == tgt).copied() {
-            let ns = sb.drag_scroll(py, grab).max(0) as usize;
+            let ns_i = sb.drag_scroll(py, grab).max(0);
+            let ns = ns_i as usize;
             let changed = match tgt {
                 SbTarget::Wizard => {
                     let c = state.wizard_scroll != ns;
@@ -4208,20 +4557,23 @@ fn handle_motion(
                     state.scan_scroll[si] = ns;
                     c
                 }
+                SbTarget::OverlayMsg => {
+                    let clamped = ns_i.clamp(0, state.overlay_msg_max_scroll);
+                    let c = state.overlay_msg_scroll != clamped;
+                    state.overlay_msg_scroll = clamped;
+                    c
+                }
             };
             return changed;
         }
         return false;
     }
-    let next_sb_hover = if state.is_overlay_active() {
-        None
-    } else {
-        state
-            .sbs
-            .iter()
-            .find(|(_, sb)| sb.hit_track(px, py))
-            .map(|(t, _)| *t)
-    };
+    let next_sb_hover = state
+        .sbs
+        .iter()
+        .filter(|(t, _)| !state.is_overlay_active() || *t == SbTarget::OverlayMsg)
+        .find(|(_, sb)| sb.hit_track(px, py))
+        .map(|(t, _)| *t);
     let sb_changed = next_sb_hover != state.sb_hover;
     state.sb_hover = next_sb_hover;
     let next = if next_sb_hover.is_some() {
@@ -4271,6 +4623,25 @@ fn wheel_is_discrete(state: &AppState, px: i32, py: i32) -> bool {
 
 fn handle_wheel(state: &mut AppState, px: i32, py: i32, dir: i32) -> bool {
     if state.is_overlay_active() {
+        if matches!(state.overlay, OverlayModal::Message { .. }) && state.overlay_msg_max_scroll > 0 {
+            let over_sb = state
+                .sbs
+                .iter()
+                .any(|(t, sb)| *t == SbTarget::OverlayMsg && sb.hit_track(px, py));
+            let over_vp = state.overlay_msg_rect.is_some_and(|r| r.contains(px, py));
+            if over_sb || over_vp {
+                let step = state.overlay_msg_step.max(12);
+                let next = if dir > 0 {
+                    (state.overlay_msg_scroll - step).max(0)
+                } else {
+                    (state.overlay_msg_scroll + step).min(state.overlay_msg_max_scroll)
+                };
+                if next != state.overlay_msg_scroll {
+                    state.overlay_msg_scroll = next;
+                    return true;
+                }
+            }
+        }
         return false;
     }
     let hit = hit_test(state, px, py);
@@ -4427,6 +4798,18 @@ fn handle_click(
         HitId::OpenConfigure | HitId::CreateConfigureBtn => {
             state.return_view = Some(state.view);
             state.view = ActiveView::Configure;
+        }
+        HitId::SandboxBoot => {
+            let mut dctx = SandboxDialogCtx { conn, screen_num, win, gc, depth, surf, text, pal, scale };
+            trigger_sandbox_boot(&mut dctx, state);
+        }
+        HitId::SandboxDiscard => {
+            let mut dctx = SandboxDialogCtx { conn, screen_num, win, gc, depth, surf, text, pal, scale };
+            trigger_sandbox_discard(&mut dctx, state);
+        }
+        HitId::SandboxPromote => {
+            let mut dctx = SandboxDialogCtx { conn, screen_num, win, gc, depth, surf, text, pal, scale };
+            trigger_sandbox_promote(&mut dctx, state);
         }
         HitId::WizardRow(idx) => {
             let now = Instant::now();
@@ -4585,6 +4968,317 @@ fn handle_click(
     }
 }
 
+struct SandboxDialogCtx<'a> {
+    conn: &'a RustConnection,
+    screen_num: usize,
+    win: u32,
+    gc: u32,
+    depth: u8,
+    surf: &'a mut ShmSurface,
+    text: &'a mut TextEngine,
+    pal: &'a Palette,
+    scale: f32,
+}
+
+fn sandbox_helper_preflight(state: &mut AppState) -> bool {
+    let loc = i18n::current_locale();
+    let title: String = strings::tr_locale(loc, "Disposable Sandbox Boot").into();
+    if let Some(why) = state.gate {
+        state.show_message(title, why.into(), None, RestoreIcon::ErrorCircle, true);
+        return false;
+    }
+    if let Err(err) = sandbox_boot::live_mutation_guard() {
+        state.show_message(title, err.to_string(), None, RestoreIcon::ErrorCircle, true);
+        return false;
+    }
+    state.helper = !state.standalone && dbus_client::installed(None);
+    if !state.helper {
+        state.show_message(
+            title,
+            dbus_client::words_not_installed().into(),
+            None,
+            RestoreIcon::WarningTriangle,
+            false,
+        );
+        return false;
+    }
+    true
+}
+
+pub(crate) fn check_restore1_sandbox_boot_readiness(
+    info: &Map<String, Value>,
+) -> Result<(), ServiceError> {
+    let engine = info.get("engine").and_then(Value::as_str).unwrap_or("unknown");
+    if engine != "btrfs" {
+        let why = info
+            .get("engine_why")
+            .and_then(Value::as_str)
+            .unwrap_or("disposable sandbox boot requires a Btrfs root");
+        return Err(ServiceError::new("Failed", why));
+    }
+    let has_method = |name: &str| {
+        info.get("methods")
+            .and_then(Value::as_array)
+            .is_some_and(|arr| arr.iter().any(|v| v.as_str() == Some(name)))
+    };
+    if !has_method("Create") || !has_method("BootOnce") {
+        return Err(ServiceError::new(
+            "Failed",
+            "the installed Restore1 helper is ready, but does not advertise Create and BootOnce",
+        ));
+    }
+    let boot = info.get("boot").and_then(Value::as_object);
+    if boot.and_then(|b| b.get("trial_entries")).and_then(Value::as_bool) != Some(true) {
+        let why = boot
+            .and_then(|b| b.get("trial_why_not"))
+            .and_then(Value::as_str)
+            .unwrap_or("GRUB trial/sandbox boot entries are not supported on this layout");
+        return Err(ServiceError::new("Failed", why));
+    }
+    if boot.and_then(|b| b.get("esp_env")).and_then(Value::as_bool) != Some(true) {
+        return Err(ServiceError::new(
+            "Failed",
+            "one-shot sandbox boot requires an EFI system partition (ESP) for GRUB next-boot state",
+        ));
+    }
+    Ok(())
+}
+
+fn trigger_sandbox_boot(d: &mut SandboxDialogCtx<'_>, state: &mut AppState) {
+    if state.gate.is_some() || state.worker_busy || (!state.sandbox.can_launch && !state.standalone) {
+        return;
+    }
+    let loc = i18n::current_locale();
+    let heading = strings::tr_locale(loc, "Start a 1-click disposable Btrfs sandbox?");
+    let body = strings::tr_locale(
+        loc,
+        "Creates a writable @sandbox snapshot and arms a one-shot next-boot entry without changing your default boot entry. Rebooting again returns to your untouched system and cleans up the sandbox.",
+    );
+    let (conn, win, gc, depth) = (d.conn, d.win, d.gc, d.depth);
+    let surf = &mut *d.surf;
+    let mut repaint = || {
+        let _ = surf.present(conn, win, gc, depth);
+    };
+    let ok = dialogs::show_confirm_dialog(
+        conn,
+        d.screen_num,
+        win,
+        d.text,
+        d.scale,
+        d.pal.light,
+        &ConfirmOpts {
+            title: strings::tr_locale(loc, "Disposable Sandbox Boot"),
+            heading,
+            body,
+            confirm_label: strings::tr_locale(loc, "Boot into Sandbox..."),
+            cancel_label: i18n::tr("No"),
+            danger: false,
+        },
+        &mut repaint,
+    );
+    if !ok {
+        return;
+    }
+    if state.standalone {
+        let preview_name = sandbox_boot::generate_sandbox_name(sandbox_boot::now_unix_secs(), None);
+        state.sandbox.in_sandbox = true;
+        state.sandbox.active_sandbox = Some(preview_name.clone());
+        state.sandbox.can_launch = false;
+        state.show_message(
+            strings::tr_locale(loc, "Disposable Sandbox Boot").into(),
+            format!("Standalone preview: armed one-shot disposable sandbox {preview_name}. No system changes were made."),
+            None,
+            RestoreIcon::OkCircle,
+            false,
+        );
+        return;
+    }
+    if !sandbox_helper_preflight(state) {
+        return;
+    }
+    let tok = names::new_token();
+    state.overlay = OverlayModal::Progress {
+        title: strings::tr_locale(loc, "Disposable Sandbox Boot").into(),
+        words: "Preparing disposable sandbox snapshot...".into(),
+        note: String::new(),
+        percent: None,
+        token: Some(tok.clone()),
+        stopping: false,
+    };
+    state.spawn_worker(WorkerOp::SandboxBoot, move |tx| {
+        let c = RestoreClient::connect(None)?;
+        let info = c.get_info()?;
+        check_restore1_sandbox_boot_readiness(&info)?;
+        let created = c.create(
+            "Disposable sandbox session",
+            "Manual",
+            Some(&tok),
+            Some(move |ph: &str, pc: f64, tx_s: &str| {
+                let _ = tx.send(WorkerEvent::Progress {
+                    phase: ph.into(),
+                    percent: pc,
+                    text: tx_s.into(),
+                });
+            }),
+        )?;
+        let snap_id = created
+            .get("id")
+            .and_then(Value::as_str)
+            .ok_or_else(|| {
+                ServiceError::new("Failed", "helper did not return a snapshot id for BootOnce")
+            })?
+            .to_string();
+        let mut res = c.boot_once(&snap_id)?;
+        res.insert("snapshot_id".into(), json!(snap_id));
+        Ok(res)
+    });
+}
+
+fn trigger_sandbox_discard(d: &mut SandboxDialogCtx<'_>, state: &mut AppState) {
+    if state.gate.is_some() || state.worker_busy || !state.sandbox.in_sandbox {
+        return;
+    }
+    let loc = i18n::current_locale();
+    let heading = strings::tr_locale(loc, "Discard all sandbox changes and reboot to your real system?");
+    let body = strings::tr_locale(
+        loc,
+        "All system changes made in this disposable sandbox will be discarded and the temporary snapshot will be cleaned up automatically on your next normal boot.",
+    );
+    let (conn, win, gc, depth) = (d.conn, d.win, d.gc, d.depth);
+    let surf = &mut *d.surf;
+    let mut repaint = || {
+        let _ = surf.present(conn, win, gc, depth);
+    };
+    let ok = dialogs::show_confirm_dialog(
+        conn,
+        d.screen_num,
+        win,
+        d.text,
+        d.scale,
+        d.pal.light,
+        &ConfirmOpts {
+            title: strings::tr_locale(loc, "Disposable Sandbox Boot"),
+            heading,
+            body,
+            confirm_label: strings::tr_locale(loc, "Discard & Reboot"),
+            cancel_label: i18n::tr("No"),
+            danger: true,
+        },
+        &mut repaint,
+    );
+    if !ok {
+        return;
+    }
+    if state.standalone {
+        state.sandbox.in_sandbox = false;
+        state.sandbox.active_sandbox = None;
+        state.sandbox.can_launch = true;
+        return;
+    }
+    if !sandbox_helper_preflight(state) {
+        return;
+    }
+    state.spawn_worker(WorkerOp::SandboxDiscard, move |_tx| {
+        let c = RestoreClient::connect(None)?;
+        let info = c.get_info()?;
+        let has_boot_once = info
+            .get("methods")
+            .and_then(Value::as_array)
+            .is_some_and(|arr| arr.iter().any(|v| v.as_str() == Some("BootOnce")));
+        let esp_env = info
+            .get("boot")
+            .and_then(|b| b.get("esp_env"))
+            .and_then(Value::as_bool)
+            == Some(true);
+        if !has_boot_once || !esp_env {
+            return Err(ServiceError::new(
+                "Failed",
+                "Restore1 helper is ready, but clearing the one-shot entry requires BootOnce with an EFI system partition",
+            ));
+        }
+        c.boot_once("current")
+    });
+}
+
+fn trigger_sandbox_promote(d: &mut SandboxDialogCtx<'_>, state: &mut AppState) {
+    if state.gate.is_some() || state.worker_busy || !state.sandbox.in_sandbox {
+        return;
+    }
+    let loc = i18n::current_locale();
+    let heading = strings::tr_locale(loc, "Promote disposable sandbox to replace your real system?");
+    let body = strings::tr_locale(
+        loc,
+        "WARNING: Promoting this sandbox replaces your live @ root subvolume. Back up important files first. Your previous @ root will be archived as a @pre-sandbox backup so you can still roll back.",
+    );
+    let (conn, win, gc, depth) = (d.conn, d.win, d.gc, d.depth);
+    let surf = &mut *d.surf;
+    let mut repaint = || {
+        let _ = surf.present(conn, win, gc, depth);
+    };
+    let ok = dialogs::show_confirm_dialog(
+        conn,
+        d.screen_num,
+        win,
+        d.text,
+        d.scale,
+        d.pal.light,
+        &ConfirmOpts {
+            title: strings::tr_locale(loc, "Disposable Sandbox Boot"),
+            heading,
+            body,
+            confirm_label: strings::tr_locale(loc, "Yes, promote sandbox"),
+            cancel_label: i18n::tr("No"),
+            danger: true,
+        },
+        &mut repaint,
+    );
+    if !ok {
+        return;
+    }
+    if state.standalone {
+        state.sandbox.in_sandbox = false;
+        state.sandbox.active_sandbox = None;
+        state.sandbox.can_launch = true;
+        return;
+    }
+    if !sandbox_helper_preflight(state) {
+        return;
+    }
+    state.overlay = OverlayModal::Progress {
+        title: strings::tr_locale(loc, "Disposable Sandbox Boot").into(),
+        words: "Promoting sandbox session...".into(),
+        note: String::new(),
+        percent: None,
+        token: None,
+        stopping: false,
+    };
+    state.spawn_worker(WorkerOp::SandboxPromote, move |tx| {
+        let c = RestoreClient::connect(None)?;
+        let info = c.get_info()?;
+        if let Some(trial_id) = info
+            .get("trial")
+            .and_then(|t| t.get("id"))
+            .and_then(Value::as_str)
+        {
+            return c.restore_when(
+                trial_id,
+                true,
+                Some(move |ph: &str, pc: f64, tx_s: &str| {
+                    let _ = tx.send(WorkerEvent::Progress {
+                        phase: ph.into(),
+                        percent: pc,
+                        text: tx_s.into(),
+                    });
+                }),
+            );
+        }
+        Err(ServiceError::new(
+            "Failed",
+            "Restore1 helper is connected and ready, but live promotion of writable @sandbox-* subvolumes is not supported by this helper version",
+        ))
+    });
+}
+
 #[allow(clippy::too_many_arguments)]
 fn trigger_finish(
     conn: &RustConnection,
@@ -4646,9 +5340,9 @@ fn trigger_finish(
         return;
     }
     if state.standalone {
-        state.overlay = OverlayModal::Message {
-            title: i18n::tr(names::WIZARD).into(),
-            body: if i18n::current_locale() == "en" {
+        state.show_message(
+            i18n::tr(names::WIZARD).into(),
+            if i18n::current_locale() == "en" {
                 format!(
                     "Standalone preview: would schedule restore to {} ({}). No system changes were made.",
                     m.when_ui(),
@@ -4661,10 +5355,10 @@ fn trigger_finish(
                     m.when_ui()
                 )
             },
-            detail: None,
-            icon: RestoreIcon::OkCircle,
-            is_error: false,
-        };
+            None,
+            RestoreIcon::OkCircle,
+            false,
+        );
         return;
     }
     let pid = m.id.clone();
@@ -4715,13 +5409,13 @@ fn trigger_create(state: &mut AppState) {
         };
         let detail = format!("{}, {}", pt.description, pt.when_ui());
         state.points.insert(0, pt);
-        state.overlay = OverlayModal::Message {
-            title: i18n::tr("System Protection").into(),
-            body: i18n::tr("The restore point was created successfully.").into(),
-            detail: Some(detail),
-            icon: RestoreIcon::OkCircle,
-            is_error: false,
-        };
+        state.show_message(
+            i18n::tr("System Protection").into(),
+            i18n::tr("The restore point was created successfully.").into(),
+            Some(detail),
+            RestoreIcon::OkCircle,
+            false,
+        );
         return;
     }
 
@@ -4994,22 +5688,22 @@ fn handle_worker_done(
                         r.get("created").and_then(Value::as_str),
                     );
                     state.reload_data();
-                    state.overlay = OverlayModal::Message {
-                        title: i18n::tr("System Protection").into(),
-                        body: i18n::tr("The restore point was created successfully.").into(),
-                        detail: Some(format!("{desc}, {when_s}")),
-                        icon: RestoreIcon::OkCircle,
-                        is_error: false,
-                    };
+                    state.show_message(
+                        i18n::tr("System Protection").into(),
+                        i18n::tr("The restore point was created successfully.").into(),
+                        Some(format!("{desc}, {when_s}")),
+                        RestoreIcon::OkCircle,
+                        false,
+                    );
                 }
                 Err(e) => {
-                    state.overlay = OverlayModal::Message {
-                        title: i18n::tr(names::WIZARD).into(),
-                        body: i18n::tr_dyn(&e.words()).into_owned(),
-                        detail: None,
-                        icon: RestoreIcon::ErrorCircle,
-                        is_error: true,
-                    };
+                    state.show_message(
+                        i18n::tr(names::WIZARD).into(),
+                        i18n::tr_dyn(&e.words()).into_owned(),
+                        None,
+                        RestoreIcon::ErrorCircle,
+                        true,
+                    );
                 }
             }
         }
@@ -5054,23 +5748,23 @@ fn handle_worker_done(
                     state.quit = true;
                 } else {
                     state.reload_data();
-                    state.overlay = OverlayModal::Message {
-                        title: i18n::tr(names::WIZARD).into(),
-                        body: i18n::tr("The restore runs at the next start of the computer. To cancel it, open System Restore again.").into(),
-                        detail: None,
-                        icon: RestoreIcon::History,
-                        is_error: false,
-                    };
+                    state.show_message(
+                        i18n::tr(names::WIZARD).into(),
+                        i18n::tr("The restore runs at the next start of the computer. To cancel it, open System Restore again.").into(),
+                        None,
+                        RestoreIcon::History,
+                        false,
+                    );
                 }
             }
             Err(e) => {
-                state.overlay = OverlayModal::Message {
-                    title: i18n::tr(names::WIZARD).into(),
-                    body: i18n::tr_dyn(&e.words()).into_owned(),
-                    detail: None,
-                    icon: RestoreIcon::ErrorCircle,
-                    is_error: true,
-                };
+                state.show_message(
+                    i18n::tr(names::WIZARD).into(),
+                    i18n::tr_dyn(&e.words()).into_owned(),
+                    None,
+                    RestoreIcon::ErrorCircle,
+                    true,
+                );
             }
         },
         WorkerOp::CancelPending => match res {
@@ -5079,13 +5773,13 @@ fn handle_worker_done(
                 state.reload_data();
             }
             Err(e) => {
-                state.overlay = OverlayModal::Message {
-                    title: i18n::tr(names::WIZARD).into(),
-                    body: i18n::tr_dyn(&e.words()).into_owned(),
-                    detail: None,
-                    icon: RestoreIcon::ErrorCircle,
-                    is_error: true,
-                };
+                state.show_message(
+                    i18n::tr(names::WIZARD).into(),
+                    i18n::tr_dyn(&e.words()).into_owned(),
+                    None,
+                    RestoreIcon::ErrorCircle,
+                    true,
+                );
             }
         },
         WorkerOp::Configure { close } => match res {
@@ -5105,27 +5799,93 @@ fn handle_worker_done(
                 }
             }
             Err(e) => {
-                state.overlay = OverlayModal::Message {
-                    title: i18n::tr(names::WIZARD).into(),
-                    body: i18n::tr_dyn(&e.words()).into_owned(),
-                    detail: None,
-                    icon: RestoreIcon::ErrorCircle,
-                    is_error: true,
-                };
+                state.show_message(
+                    i18n::tr(names::WIZARD).into(),
+                    i18n::tr_dyn(&e.words()).into_owned(),
+                    None,
+                    RestoreIcon::ErrorCircle,
+                    true,
+                );
             }
         },
         WorkerOp::Pin | WorkerOp::Delete => match res {
             Ok(_) => state.reload_data(),
             Err(e) => {
-                state.overlay = OverlayModal::Message {
-                    title: i18n::tr(names::WIZARD).into(),
-                    body: i18n::tr_dyn(&e.words()).into_owned(),
-                    detail: None,
-                    icon: RestoreIcon::ErrorCircle,
-                    is_error: true,
-                };
+                state.show_message(
+                    i18n::tr(names::WIZARD).into(),
+                    i18n::tr_dyn(&e.words()).into_owned(),
+                    None,
+                    RestoreIcon::ErrorCircle,
+                    true,
+                );
             }
         },
+        WorkerOp::SandboxBoot | WorkerOp::SandboxDiscard | WorkerOp::SandboxPromote => {
+            state.overlay = OverlayModal::None;
+            let loc = i18n::current_locale();
+            let title: String = strings::tr_locale(loc, "Disposable Sandbox Boot").into();
+            match res {
+                Ok(r) => {
+                    let heading = match op {
+                        WorkerOp::SandboxBoot => {
+                            let sid = r.get("snapshot_id").and_then(Value::as_str).unwrap_or("");
+                            format!("One-shot sandbox {sid} is armed for the next start. Restart now?")
+                        }
+                        WorkerOp::SandboxDiscard => {
+                            "One-shot sandbox cleared; the next start returns to your real system. Restart now?".into()
+                        }
+                        WorkerOp::SandboxPromote => {
+                            "Sandbox promoted to replace the system root. Restart now?".into()
+                        }
+                        _ => unreachable!(),
+                    };
+                    let mut repaint = || {
+                        let _ = surf.present(conn, win, gc, depth);
+                    };
+                    let reboot = dialogs::show_confirm_dialog(
+                        conn,
+                        screen_num,
+                        win,
+                        text,
+                        scale,
+                        pal.light,
+                        &ConfirmOpts {
+                            title: &title,
+                            heading: &heading,
+                            body: i18n::tr("Save your files and close your programs first."),
+                            confirm_label: i18n::tr("Restart now"),
+                            cancel_label: i18n::tr("Restart later"),
+                            danger: matches!(op, WorkerOp::SandboxPromote),
+                        },
+                        &mut repaint,
+                    );
+                    if reboot {
+                        if names::gate_refusal().is_none() {
+                            let _ = session::leave_session(session::Leave::Reboot);
+                        }
+                        state.quit = true;
+                    } else {
+                        state.reload_data();
+                        state.show_message(
+                            title,
+                            heading,
+                            None,
+                            RestoreIcon::OkCircle,
+                            false,
+                        );
+                    }
+                }
+                Err(e) => {
+                    state.show_message(
+                        title,
+                        i18n::tr_dyn(&e.words()).into_owned(),
+                        None,
+                        RestoreIcon::ErrorCircle,
+                        true,
+                    );
+                }
+            }
+        }
     }
 }
 
@@ -5377,6 +6137,21 @@ fn handle_key(
             && matches!(state.overlay, OverlayModal::Message { .. })
         {
             state.overlay = OverlayModal::None;
+        } else if matches!(state.overlay, OverlayModal::Message { .. }) && state.overlay_msg_max_scroll > 0 {
+            let step = state.overlay_msg_step.max(12);
+            let page = state.overlay_msg_rect.map_or(step * 2, |r| (r.h - step / 3).max(step));
+            let next = match sym {
+                XK_UP => Some((state.overlay_msg_scroll - step).max(0)),
+                XK_DOWN => Some((state.overlay_msg_scroll + step).min(state.overlay_msg_max_scroll)),
+                XK_PAGE_UP => Some((state.overlay_msg_scroll - page).max(0)),
+                XK_PAGE_DOWN => Some((state.overlay_msg_scroll + page).min(state.overlay_msg_max_scroll)),
+                XK_HOME => Some(0),
+                XK_END => Some(state.overlay_msg_max_scroll),
+                _ => None,
+            };
+            if let Some(ns) = next {
+                state.overlay_msg_scroll = ns;
+            }
         }
         return;
     }
@@ -5880,5 +6655,137 @@ mod tests {
         let code = src.split("#[cfg(test)]").next().unwrap();
         assert!(code.contains("WindowScale::attach(&conn, win.root, win.window, scale)"));
         assert!(code.contains("win_scale.on_event(&conn, &ev)"));
+    }
+
+    #[test]
+    fn error_modal_never_overlaps_ok_and_scrolls_across_scales() {
+        let Some(mut text) = TextEngine::new(None) else {
+            return;
+        };
+        let mut icons = IconLoader::new();
+        let pal = Palette::from_snapshot(&theme::current_theme(), Some(false));
+        let luffy_err = "It did not finish: cannot read the new snapshot in /var/lib/nfua-restore/snapshots/20261210-203553: No such file or directory (os error 2); the unusable snapshot could not be removed: No such file or directory (os error 2); the half-made snapshot /var/lib/nfua-restore/snapshots/20261210-203553/snapshot could not be removed";
+
+        for scale in [1.0f32, 1.25, 1.5, 1.75, 2.0] {
+            // 1. Short Create window -> error modal uses clipped viewport + interactive scrollbar.
+            let mut st = demo_state(ActiveView::Create);
+            st.show_message("System Restore".into(), luffy_err.into(), None, RestoreIcon::ErrorCircle, true);
+            let (dw, dh) = ActiveView::Create.default_logical_size();
+            let mut surf = ShmSurface::new_offscreen(((dw as f32) * scale).round() as u32, ((dh as f32) * scale).round() as u32);
+            render_app(&mut surf, &mut text, &mut icons, &mut st, &pal, scale, true);
+
+            let vp = st.overlay_msg_rect.expect("viewport rect set");
+            let line_h = text
+                .layout_line("Ag", UI_LPX, scale, FontRole::UiRegular)
+                .line_height_phys
+                .max(widgets::spx(16, scale));
+            assert_eq!(vp.h % line_h, 0, "scale={scale}: vp.h={} not aligned to line_h={line_h}", vp.h);
+            let ok_r = st.hits.iter().find(|h| h.id == HitId::OverlayOk).expect("OK hit").rect;
+            let min_gap = widgets::spx(14, scale);
+            assert!(
+                vp.y + vp.h + min_gap <= ok_r.y,
+                "scale={scale}: vp bottom {} + gap {min_gap} > ok_r.y {}",
+                vp.y + vp.h,
+                ok_r.y
+            );
+            assert!(st.overlay_msg_max_scroll > 0, "scale={scale}: short window must scroll");
+            let (_, sb) = st.sbs.iter().find(|(t, _)| *t == SbTarget::OverlayMsg).copied().expect("overlay scrollbar");
+            assert!(vp.x + vp.w < sb.track_x, "text viewport must not collide with scrollbar");
+
+            // Test wheel + track click + thumb drag on the overlay scrollbar.
+            assert!(handle_wheel(&mut st, vp.x + 10, vp.y + 10, -1));
+            assert!(st.overlay_msg_scroll > 0);
+            let (grab, jump) = sb.on_press(sb.track_x + 2, sb.track_y + sb.track_h - 2).expect("track press");
+            assert!(jump.is_some());
+            let dragged = sb.drag_scroll(sb.track_y + sb.track_h, grab);
+            assert_eq!(dragged, sb.max_scroll);
+
+            // Wrapped lines must never exceed vp.w.
+            for line in widgets::wrap_text(&mut text, luffy_err, vp.w, UI_LPX, scale, FontRole::UiRegular) {
+                let lw = text.layout_line(&line, UI_LPX, scale, FontRole::UiRegular).width_phys;
+                assert!(lw <= vp.w, "scale={scale}: line {line:?} width {lw} > vp.w {}", vp.w);
+            }
+
+            // 2. Taller Wizard window -> modal grows dynamically to show full text without scrollbar.
+            let mut st_big = demo_state(ActiveView::WizardList);
+            st_big.show_message("System Restore".into(), luffy_err.into(), None, RestoreIcon::ErrorCircle, true);
+            let (bw, bh) = ActiveView::WizardList.default_logical_size();
+            let mut surf_big = ShmSurface::new_offscreen(((bw as f32) * scale).round() as u32, ((bh as f32) * scale).round() as u32);
+            render_app(&mut surf_big, &mut text, &mut icons, &mut st_big, &pal, scale, true);
+            let vp_big = st_big.overlay_msg_rect.expect("big viewport rect");
+            let ok_big = st_big.hits.iter().find(|h| h.id == HitId::OverlayOk).expect("big OK hit").rect;
+            assert!(vp_big.y + vp_big.h + min_gap <= ok_big.y);
+            assert_eq!(st_big.overlay_msg_max_scroll, 0, "scale={scale}: full error fits in wizard modal");
+        }
+    }
+
+    #[test]
+    fn sandbox_boot_card_renders_normal_and_active_modes_across_scales() {
+        let Some(mut text) = TextEngine::new(None) else {
+            return;
+        };
+        let mut icons = IconLoader::new();
+        let pal = Palette::from_snapshot(&theme::current_theme(), Some(false));
+
+        for scale in [1.0f32, 1.5f32, 2.0f32] {
+            let (lw, lh) = ActiveView::WizardWelcome.default_logical_size();
+            let mut surf = ShmSurface::new_offscreen(
+                ((lw as f32) * scale).round() as u32,
+                ((lh as f32) * scale).round() as u32,
+            );
+
+            // 1. Normal @ session shows Boot into Sandbox button.
+            let mut st = demo_state(ActiveView::WizardWelcome);
+            st.sandbox.in_sandbox = false;
+            st.sandbox.active_sandbox = None;
+            st.sandbox.can_launch = true;
+            render_app(&mut surf, &mut text, &mut icons, &mut st, &pal, scale, true);
+            assert!(
+                st.hits.iter().any(|h| h.id == HitId::SandboxBoot),
+                "scale={scale}: missing SandboxBoot hit"
+            );
+
+            // 2. Active @sandbox-* session shows Discard & Reboot + Keep / Promote buttons.
+            let mut st_sb = demo_state(ActiveView::WizardWelcome);
+            st_sb.sandbox.in_sandbox = true;
+            st_sb.sandbox.active_sandbox = Some("@sandbox-20261215-112000".into());
+            st_sb.sandbox.can_launch = false;
+            render_app(&mut surf, &mut text, &mut icons, &mut st_sb, &pal, scale, true);
+            assert!(
+                st_sb.hits.iter().any(|h| h.id == HitId::SandboxDiscard),
+                "scale={scale}: missing SandboxDiscard hit"
+            );
+            assert!(
+                st_sb.hits.iter().any(|h| h.id == HitId::SandboxPromote),
+                "scale={scale}: missing SandboxPromote hit"
+            );
+        }
+    }
+
+    #[test]
+    fn sb02_sandbox_helper_readiness_and_gate_refusal_are_honest() {
+        let ready = serde_json::json!({
+            "engine": "btrfs",
+            "methods": ["Create", "BootOnce", "Restore"],
+            "boot": { "trial_entries": true, "esp_env": true }
+        });
+        assert!(check_restore1_sandbox_boot_readiness(ready.as_object().unwrap()).is_ok());
+
+        let sep_boot = serde_json::json!({
+            "engine": "btrfs",
+            "methods": ["Create", "BootOnce"],
+            "boot": { "trial_entries": false, "trial_why_not": "separate /boot partition", "esp_env": true }
+        });
+        let err = check_restore1_sandbox_boot_readiness(sep_boot.as_object().unwrap()).unwrap_err();
+        assert_eq!(err.message, "separate /boot partition");
+
+        let mut st = demo_state(ActiveView::WizardWelcome);
+        st.standalone = false;
+        st.gate = Some(names::GATE_WORDS);
+        assert!(!sandbox_helper_preflight(&mut st));
+        assert!(matches!(
+            st.overlay,
+            OverlayModal::Message { is_error: true, .. }
+        ));
     }
 }

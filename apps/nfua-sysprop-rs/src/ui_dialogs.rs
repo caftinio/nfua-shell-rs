@@ -489,21 +489,24 @@ pub fn show_diff_dialog(
         fill_rounded_rect(&mut dlg.surf, box_r.x, box_r.y, box_r.w, box_r.h, rad, pal.field);
         stroke_rounded_rect(&mut dlg.surf, box_r.x, box_r.y, box_r.w, box_r.h, rad, b, pal.field_border);
 
-        let (asc, _desc, lh) = ctx.text.line_metrics(MONO_FONT_LPX, s, FontRole::Mono);
+        let (_, _, lh) = ctx.text.line_metrics(MONO_FONT_LPX, s, FontRole::Mono);
         let step = (lh + spx(3, s)).max(1);
         let inner_h = (box_r.h - spx(12, s)).max(step);
         let vis_lines = (inner_h / step).max(1) as usize;
+        let max_scroll = lines.len().saturating_sub(vis_lines);
+        let eff_scroll = scroll.min(max_scroll);
         let sb_w = spx(12, s);
+        let track_h = (box_r.h - spx(8, s)).max(1);
         *sb_geom = VScrollbar::from_counts(
             box_r.x + box_r.w - b - sb_w - spx(3, s),
             box_r.y + spx(4, s),
             sb_w,
-            (box_r.h - spx(8, s)).max(1),
+            track_h,
             vis_lines as i32,
             lines.len() as i32,
-            scroll as i32,
-            spx(20, s),
-            sb_w,
+            eff_scroll as i32,
+            VScrollbar::min_thumb_px(sb_w, track_h),
+            sb_w.max(spx(16, s)).max(16),
         );
         let text_right = if sb_geom.is_some() {
             box_r.x + box_r.w - b - sb_w - spx(10, s)
@@ -511,7 +514,7 @@ pub fn show_diff_dialog(
             box_r.x + box_r.w - spx(10, s)
         };
         let mut ly = box_r.y + spx(7, s);
-        for ln in lines.iter().skip(scroll) {
+        for ln in lines.iter().skip(eff_scroll) {
             if ly + step > box_r.y + box_r.h - spx(5, s) {
                 break;
             }
@@ -522,10 +525,11 @@ pub fn show_diff_dialog(
             } else {
                 pal.mono
             };
+            let base = ctx.text.optical_baseline_y(ly, step, MONO_FONT_LPX, s, FontRole::Mono);
             dlg.surf.draw_text(
                 ctx.text,
                 box_r.x + spx(10, s),
-                ly + asc,
+                base,
                 text_right,
                 ln,
                 MONO_FONT_LPX,
@@ -731,11 +735,11 @@ pub fn show_red_warning_dialog(
 
         let isz = spx(24, s);
         palette::draw_warning_icon(&mut dlg.surf, pad + spx(2, s), (head_h - isz) / 2, isz);
-        let (asc_t, desc_t, _) = ctx.text.line_metrics(TITLE_FONT_LPX, s, FontRole::UiBold);
+        let head_base = ctx.text.optical_baseline_y(0, head_h, TITLE_FONT_LPX, s, FontRole::UiBold);
         dlg.surf.draw_text(
             ctx.text,
             pad + isz + spx(12, s),
-            (head_h - (asc_t + desc_t)) / 2 + asc_t,
+            head_base,
             w - pad,
             heading,
             TITLE_FONT_LPX,
@@ -1088,14 +1092,14 @@ fn show_edit_var_dialog(
             .max(spx(102, s))
             .min(inner.w / 2);
         let fld_h = spx(28, s);
-        let (asc, desc, _) = ctx.text.line_metrics(UI_FONT_LPX, s, FontRole::UiRegular);
         let mut cy = inner.y;
 
         *name_r = Rect::new(inner.x + lbl_w, cy, inner.w - lbl_w, fld_h);
+        let name_base = ctx.text.optical_baseline_y(cy, fld_h, UI_FONT_LPX, s, FontRole::UiRegular);
         dlg.surf.draw_text(
             ctx.text,
             inner.x,
-            cy + (fld_h - (asc + desc)) / 2 + asc,
+            name_base,
             name_r.x - spx(6, s),
             n_lbl,
             UI_FONT_LPX,
@@ -1107,10 +1111,11 @@ fn show_edit_var_dialog(
 
         cy += fld_h + spx(10, s);
         *val_r = Rect::new(inner.x + lbl_w, cy, inner.w - lbl_w, fld_h);
+        let val_base = ctx.text.optical_baseline_y(cy, fld_h, UI_FONT_LPX, s, FontRole::UiRegular);
         dlg.surf.draw_text(
             ctx.text,
             inner.x,
-            cy + (fld_h - (asc + desc)) / 2 + asc,
+            val_base,
             val_r.x - spx(6, s),
             v_lbl,
             UI_FONT_LPX,
@@ -2763,13 +2768,13 @@ pub fn show_startup_dialog(
             .max(spx(30, s));
         let spin_w = spx(64, s);
         let chk_w = giw - spin_w - sec_w - spx(14, s);
-        let (asc, desc, _) = ctx.text.line_metrics(UI_FONT_LPX, s, FontRole::UiRegular);
         hits.chk_list = draw_checkbox(&mut dlg.surf, ctx.text, gx, y1 + spx(4, s), chk_w, i18n::tr("Time to display list of OSes:"), list_on, boot_en, hover_tag == Some("chk_list"), s, pal);
         let spin1_r = Rect::new(gx + chk_w + spx(6, s), y1, spin_w, row_h);
         let (u1, d1) = draw_spinbox(&mut dlg.surf, ctx.text, spin1_r, list_time, boot_en && list_on, hover_tag == Some("s1u"), hover_tag == Some("s1d"), false, s, pal);
         hits.spin_list_up = u1;
         hits.spin_list_dn = d1;
-        dlg.surf.draw_text(ctx.text, spin1_r.x + spin_w + spx(6, s), y1 + (row_h - (asc + desc)) / 2 + asc, gx + giw, sec_lbl, UI_FONT_LPX, s, FontRole::UiRegular, pal.text_dim);
+        let sec1_base = ctx.text.optical_baseline_y(y1, row_h, UI_FONT_LPX, s, FontRole::UiRegular);
+        dlg.surf.draw_text(ctx.text, spin1_r.x + spin_w + spx(6, s), sec1_base, gx + giw, sec_lbl, UI_FONT_LPX, s, FontRole::UiRegular, pal.text_dim);
 
         y1 += row_h + spx(8, s);
         hits.chk_rec = draw_checkbox(&mut dlg.surf, ctx.text, gx, y1 + spx(4, s), chk_w, i18n::tr("Time for recovery options:"), rec_on, boot_en, hover_tag == Some("chk_rec"), s, pal);
@@ -2777,7 +2782,8 @@ pub fn show_startup_dialog(
         let (u2, d2) = draw_spinbox(&mut dlg.surf, ctx.text, spin2_r, rec_time, boot_en && rec_on, hover_tag == Some("s2u"), hover_tag == Some("s2d"), false, s, pal);
         hits.spin_rec_up = u2;
         hits.spin_rec_dn = d2;
-        dlg.surf.draw_text(ctx.text, spin2_r.x + spin_w + spx(6, s), y1 + (row_h - (asc + desc)) / 2 + asc, gx + giw, sec_lbl, UI_FONT_LPX, s, FontRole::UiRegular, pal.text_dim);
+        let sec2_base = ctx.text.optical_baseline_y(y1, row_h, UI_FONT_LPX, s, FontRole::UiRegular);
+        dlg.surf.draw_text(ctx.text, spin2_r.x + spin_w + spx(6, s), sec2_base, gx + giw, sec_lbl, UI_FONT_LPX, s, FontRole::UiRegular, pal.text_dim);
 
         y1 += row_h + spx(8, s);
         if !forced_note.is_empty() {
@@ -2876,16 +2882,17 @@ pub fn show_startup_dialog(
         let content_h = (cy + scroll_y + spx(12, s)).max(body_h);
         let sb_w = spx(12, s);
         let sbx = w - sb_w - spx(4, s);
+        let track_h = (body_h - spx(8, s)).max(1);
         hits.sb = VScrollbar::compute(
             sbx,
             spx(4, s),
             sb_w,
-            (body_h - spx(8, s)).max(1),
+            track_h,
             body_h,
             content_h,
             scroll_y,
-            spx(24, s),
-            sb_w,
+            VScrollbar::min_thumb_px(sb_w, track_h),
+            sb_w.max(spx(16, s)).max(16),
         );
         if let Some(sb) = hits.sb {
             draw_pill_scrollbar(&mut dlg.surf, &sb, hits.sb_drag.is_some(), hits.sb_hover, s, pal);
@@ -2951,6 +2958,12 @@ pub fn show_startup_dialog(
                     dlg.h = nh;
                     dlg.surf.ensure_size(ctx.conn, nw, nh);
                     paint(&mut dlg, ctx, &entries, selected_idx, list_on, list_time, rec_on, rec_time, osp_on, local_rtc, &rtc_now_text, &status_text, scroll_y, hover_tag, &mut hits);
+                    let mut next_sy = scroll_y;
+                    VScrollbar::clamp_to_optional(&mut next_sy, hits.sb.as_ref());
+                    if next_sy != scroll_y {
+                        scroll_y = next_sy;
+                        paint(&mut dlg, ctx, &entries, selected_idx, list_on, list_time, rec_on, rec_time, osp_on, local_rtc, &rtc_now_text, &status_text, scroll_y, hover_tag, &mut hits);
+                    }
                 }
             }
             Event::MotionNotify(m) if m.event == dlg.win => {
@@ -3630,7 +3643,18 @@ pub fn show_performance_dialog(
                 fill_rounded_rect(&mut dlg.surf, lr.x, lr.y, lr.w, lr.h, lrad, pal.table);
 
                 let sb_w = spx(12, s);
-                let sb = VScrollbar::from_counts(lr.x + lr.w - b - sb_w - spx(3, s), lr.y + spx(3, s), sb_w, (lr.h - spx(6, s)).max(1), vis as i32, total as i32, first as i32, spx(20, s), sb_w.max(spx(14, s)));
+                let track_h = (lr.h - spx(6, s)).max(1);
+                let sb = VScrollbar::from_counts(
+                    lr.x + lr.w - b - sb_w - spx(3, s),
+                    lr.y + spx(3, s),
+                    sb_w,
+                    track_h,
+                    vis as i32,
+                    total as i32,
+                    first as i32,
+                    VScrollbar::min_thumb_px(sb_w, track_h),
+                    sb_w.max(spx(16, s)).max(16),
+                );
                 eff_sb.sb = sb;
                 let row_w = lr.w - b * 2 - if sb.is_some() { sb_w + spx(6, s) } else { spx(4, s) };
                 let avail = gate.is_none();
@@ -3647,7 +3671,7 @@ pub fn show_performance_dialog(
                     ey += row_h;
                 }
                 if let Some(sb) = sb {
-                    draw_pill_scrollbar(&mut dlg.surf, &sb, eff_sb.hover, eff_sb.drag.is_some(), s, pal);
+                    draw_pill_scrollbar(&mut dlg.surf, &sb, eff_sb.drag.is_some(), eff_sb.hover, s, pal);
                 }
                 stroke_rounded_rect(&mut dlg.surf, lr.x, lr.y, lr.w, lr.h, lrad, b, pal.field_border);
                 iy += lr.h + spx(8, s);

@@ -159,7 +159,7 @@ pub enum AdvCursor {
 }
 
 #[derive(Debug, Clone, Copy)]
-enum AdvDrag {
+pub(crate) enum AdvDrag {
     VScroll { grab_off: i32 },
     HScroll { grab_off: i32 },
     ColResize { col: usize, start_x: i32, start_w: i32 },
@@ -186,7 +186,7 @@ pub struct AdvView {
     pub hover_x: i32,
     pub hover_y: i32,
     pub dragging_splitter: Option<usize>,
-    drag: Option<AdvDrag>,
+    pub(crate) drag: Option<AdvDrag>,
     pub col_widths: Vec<i32>,
     pub monitor_col_widths: Vec<i32>,
     pub menubar_rects: Vec<(i32, i32, i32, i32)>,

@@ -303,6 +303,129 @@ fn msgkey_for(en: &str) -> Option<MsgKey> {
 /// Complete Ukrainian dictionary for every UI label and string introduced after `phrases.rs` generation.
 fn extra_uk(en: &str) -> Option<&'static str> {
     Some(match en {
+        // System → Graphics Drivers
+        "Graphics Drivers" => "Графічні драйвери",
+        "1-Click Graphics Drivers" => "Графічні драйвери в 1 клік",
+        "Install, switch, test one-shot boot tracks, or roll back your GPU driver without a terminal." => {
+            "Установлюйте, перемикайте, тестуйте одноразові профілі завантаження або відкочуйте драйвер GPU без термінала."
+        }
+        "Hardware-aware NVIDIA Open, Legacy Proprietary, Rust driver track, Mesa cleanup, and 1-click Undo." => {
+            "Визначення відеокарти, гілки NVIDIA Open і Legacy Proprietary, трек Rust-драйвера, очищення до Mesa та відкіт в 1 клік."
+        }
+        "Graphics Drivers (NVIDIA / Mesa / Rollback)" => "Графічні драйвери (NVIDIA / Mesa / Відкіт)",
+        "Switch NVIDIA Open / Proprietary branches, test Rust nvidia_rs boot track, clean to Mesa, or roll back." => {
+            "Перемикання гілок NVIDIA Open / Proprietary, тест завантаження Rust nvidia_rs, перехід на Mesa та відкіт."
+        }
+        "Modern NVIDIA Open-Kernel (RTX 20–50 & GTX 16xx)" => {
+            "Сучасний NVIDIA Open-Kernel (RTX 20–50 і GTX 16xx)"
+        }
+        "Open-Kernel NVIDIA (RTX 20–50 & GTX 16xx)" => {
+            "Відкрите ядро NVIDIA (RTX 20–50 і GTX 16xx)"
+        }
+        "Open-kernel driver branch for Turing GTX 16xx and RTX 20–50 series" => {
+            "Гілка драйвера з відкритим ядром для Turing GTX 16xx і серій RTX 20–50"
+        }
+        "Pre-1600 GTX (900/10xx) & Stable Proprietary NVIDIA" => {
+            "Pre-1600 GTX (900/10xx) та стабільний пропрієтарний NVIDIA"
+        }
+        "Proprietary NVIDIA (Pre-1600 GTX & Legacy)" => {
+            "Пропрієтарний NVIDIA (Pre-1600 GTX і старіші)"
+        }
+        "Closed-kernel driver branch for GTX 900/10xx or stable fallback" => {
+            "Гілка із закритим ядром для GTX 900/10xx або стабільний резерв"
+        }
+        "Not compatible with GTX 900/10xx — use Pre-1600 Proprietary below (open kernel modules require Turing GTX 16xx or RTX 20-series+)." => {
+            "Несумісно з GTX 900/10xx — скористайтеся пропрієтарним драйвером нижче (відкриті модулі ядра потребують Turing GTX 16xx або RTX 20+)."
+        }
+        "Available" => "Доступно",
+        "Not in APT Cache" => "Немає в кеші APT",
+        "Incompatible" => "Несумісно",
+        "Switch" => "Перемкнути",
+        "Incompatible (Override)" => "Несумісно (Примусово)",
+        "Confirm Incompatible Install" => "Підтвердити несумісне встановлення",
+        "NFUA Recommended" => "Рекомендовано NFUA",
+        // Network & Internet subpages
+        "Wired LAN adapters, IP assignment, and connection profile." => "Дротові адаптери LAN, призначення IP і профіль мережі.",
+        "Ethernet adapters" => "Адаптери Ethernet",
+        "Wireless radio, available networks, and known profiles." => "Бездротовий модуль, доступні мережі та відомі профілі.",
+        "Wi-Fi networks" => "Мережі Wi-Fi",
+        "Stop all wireless communication or toggle individual radios." => "Вимкнути весь бездротовий зв’язок або окремі модулі.",
+        "Wireless radios" => "Бездротові модулі",
+        "Share your Internet connection with other devices over Wi-Fi." => "Надати спільний доступ до Інтернету іншим пристроям через Wi-Fi.",
+        "Hotspot settings" => "Параметри точки доступу",
+        "Configured WireGuard and OpenVPN connections." => "Налаштовані підключення WireGuard та OpenVPN.",
+        "Automatic and manual proxy server settings." => "Автоматичне та ручне налаштування проксі-сервера.",
+        "Proxy configuration" => "Конфігурація проксі",
+        "Reading Ethernet adapters (nmcli / sysfs)…" => "Зчитування адаптерів Ethernet (nmcli / sysfs)…",
+        "No Ethernet adapters detected." => "Адаптери Ethernet не виявлено.",
+        "Adapter" => "Адаптер",
+        "Driver" => "Драйвер",
+        "IPv6 address" => "Адреса IPv6",
+        "Disconnect" => "Від’єднати",
+        "Connect" => "Під’єднати",
+        "Copy properties" => "Копіювати властивості",
+        "IP assignment" => "Призначення IP",
+        "Metered connection" => "Лімітне з’єднання",
+        "Set as metered connection to limit background data usage." => "Установити як лімітне з’єднання для обмеження фонового трафіку.",
+        "Private network profile" => "Приватний профіль мережі",
+        "Allow this device to be discoverable on your local network (Private vs Public)." => "Дозволити виявлення цього пристрою в локальній мережі (Приватна / Загальнодоступна).",
+        "Manual (Static IPv4)" => "Вручну (статична IPv4)",
+        "Automatic (DHCP)" => "Автоматично (DHCP)",
+        "Scanning Wi-Fi adapters and networks…" => "Пошук адаптерів і мереж Wi-Fi…",
+        "Turn Wi-Fi wireless radio on or off." => "Увімкнути або вимкнути бездротовий модуль Wi-Fi.",
+        "No Wi-Fi adapter detected on this PC." => "На цьому ПК не виявлено адаптер Wi-Fi.",
+        "Wi-Fi hardware" => "Обладнання Wi-Fi",
+        "No Wi-Fi adapter detected" => "Адаптер Wi-Fi не виявлено",
+        "Refresh / Scan" => "Оновити / Сканувати",
+        "Manage known networks" => "Керування відомими мережами",
+        "Known networks" => "Відомі мережі",
+        "Saved profiles" => "Збережені профілі",
+        "No saved Wi-Fi networks" => "Немає збережених мереж Wi-Fi",
+        "Forget" => "Забути",
+        "Available networks" => "Доступні мережі",
+        "Turn on Wi-Fi to see available networks." => "Увімкніть Wi-Fi, щоб переглянути доступні мережі.",
+        "No Wi-Fi networks found nearby." => "Поблизу не знайдено мереж Wi-Fi.",
+        "Open" => "Відкрита",
+        "Enter network security key" => "Введіть ключ безпеки мережі",
+        "Reading wireless radio states (rfkill / nmcli)…" => "Зчитування стану бездротових модулів (rfkill / nmcli)…",
+        "Turn off all wireless communication (Wi-Fi, Bluetooth, mobile broadband)." => "Вимкнути весь бездротовий зв’язок (Wi-Fi, Bluetooth, стільниковий).",
+        "Wireless devices" => "Бездротові пристрої",
+        "No wireless radios detected on this PC." => "На цьому ПК не виявлено бездротових модулів.",
+        "Blocked by hardware switch." => "Заблоковано апаратним перемикачем.",
+        "Toggle Wi-Fi wireless radio independently." => "Окремо перемкнути бездротовий модуль Wi-Fi.",
+        "Toggle Bluetooth wireless radio independently." => "Окремо перемкнути бездротовий модуль Bluetooth.",
+        "Cellular / WWAN" => "Стільниковий зв’язок / WWAN",
+        "Toggle mobile broadband radio independently." => "Окремо перемкнути мобільний широкосмуговий модуль.",
+        "Checking Wi-Fi AP / hotspot capability…" => "Перевірка підтримки точки доступу Wi-Fi…",
+        "Share my Internet connection with other devices" => "Надати спільний доступ до Інтернету іншим пристроям",
+        "Turn your PC into a Wi-Fi mobile hotspot." => "Перетворити ПК на мобільну точку доступу Wi-Fi.",
+        "No Wi-Fi adapter with AP/Hotspot support detected on this PC." => "На цьому ПК не виявлено адаптер Wi-Fi з підтримкою точки доступу.",
+        "Unavailable: a Wi-Fi adapter supporting AP mode is required." => "Недоступно: потрібен адаптер Wi-Fi з підтримкою режиму точки доступу (AP).",
+        "Share my Internet connection from" => "Спільний доступ до Інтернету з",
+        "Network name (SSID)" => "Ім’я мережі (SSID)",
+        "Network password (min 8 chars)" => "Пароль мережі (мін. 8 символів)",
+        "Save & Apply" => "Зберегти та застосувати",
+        "Reading VPN connections (nmcli)…" => "Зчитування підключень VPN (nmcli)…",
+        "Add a VPN connection" => "Додати підключення VPN",
+        "Path to .ovpn or WireGuard .conf file" => "Шлях до файлу .ovpn або WireGuard .conf",
+        "Import" => "Імпортувати",
+        "VPN connections" => "Підключення VPN",
+        "No VPN connections configured. Import an .ovpn or WireGuard .conf profile above." => "Підключення VPN не налаштовано. Імпортуйте профіль .ovpn або WireGuard .conf вище.",
+        "Remove" => "Видалити",
+        "Loading proxy settings…" => "Завантаження параметрів проксі…",
+        "Automatic proxy setup" => "Автоматичне налаштування проксі",
+        "Automatically detect settings" => "Автоматично визначати параметри",
+        "Use Web Proxy Auto-Discovery (WPAD) when available." => "Використовувати автоматичне виявлення проксі (WPAD), якщо доступно.",
+        "Use setup script" => "Використовувати сценарій налаштування",
+        "Use an automatic configuration script (.pac) URL." => "Використовувати URL сценарію автоматичного налаштування (.pac).",
+        "Manual proxy setup" => "Налаштування проксі вручну",
+        "Use a proxy server" => "Використовувати проксі-сервер",
+        "Route HTTP/HTTPS traffic through a specific proxy server." => "Направляти трафік HTTP/HTTPS через вказаний проксі-сервер.",
+        "Address (e.g. 127.0.0.1)" => "Адреса (напр. 127.0.0.1)",
+        "Port" => "Порт",
+        "Don't use the proxy server for addresses beginning with:" => "Не використовувати проксі-сервер для адрес, що починаються з:",
+        "Applies to org.gnome.system.proxy and ~/.config/environment.d/60-nfua-proxy.conf." => "Застосовується до org.gnome.system.proxy та ~/.config/environment.d/60-nfua-proxy.conf.",
+
         // Common UI / controls
         "Applied" => "Застосовано",
         "Auto" => "Авто",
@@ -360,6 +483,20 @@ fn extra_uk(en: &str) -> Option<&'static str> {
         }
         "Switch between Classic sharp 90° menus and Modern (Soft) rounded floating surfaces. Applies live across the shell." => {
             "Перемикання між класичними меню під 90° та сучасними (м'якими) округлими панелями. Застосовується миттєво в усій оболонці."
+        }
+        "Window corner roundness" => "Округлення кутів вікон",
+        "Live G² corner radius for floating windows (0 px = razor-sharp 90°, up to 24 px = lush rounding). Applies instantly." => {
+            "Живий радіус G²-кутів для плаваючих вікон (0 px = гострі 90°, до 24 px = м'яке округлення). Застосовується миттєво."
+        }
+        "Adjust floating window corners live from sharp 90° (0 px) to lush G² curves (24 px). Maximized and tiled windows stay square." => {
+            "Налаштовуйте кути плаваючих вікон наживо: від гострих 90° (0 px) до плавних G²-кривих (24 px). Розгорнуті та закріплені вікна залишаються прямокутними."
+        }
+        "Sharp 90°" => "Гострі 90°",
+        "Balanced G²" => "Збалансовані G²",
+        "Lush G²" => "Плавні G²",
+        "nfua-wm --reload updates open windows live" => "nfua-wm --reload миттєво оновлює відкриті вікна",
+        "Stored in: ~/.config/nfua/frames/config.json → corner_radius_lpx   ·   Applied by: nfua-wm --reload updates open windows live" => {
+            "Зберігається у: ~/.config/nfua/frames/config.json → corner_radius_lpx   ·   Застосовується через: nfua-wm --reload миттєво оновлює відкриті вікна"
         }
         "How fast Aurora Silk, Polyhedra and animated scenes move. Same setting as Personalise." => {
             "Швидкість руху «Аврора Шовк», «Багатогранників» та анімованих сцен. Той самий параметр, що й у «Персоналізації»."
@@ -5054,6 +5191,7 @@ mod tests {
             ("a11y_page.rs", include_str!("a11y_page.rs")),
             ("hdr_page.rs", include_str!("hdr_page.rs")),
             ("pkg_install.rs", include_str!("pkg_install.rs")),
+            ("gpu_drivers.rs", include_str!("gpu_drivers.rs")),
             ("display_layout.rs", include_str!("display_layout.rs")),
             ("display_scales.rs", include_str!("display_scales.rs")),
             ("adv_display.rs", include_str!("adv_display.rs")),

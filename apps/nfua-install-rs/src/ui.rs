@@ -7019,7 +7019,7 @@ fn render_all(
     let row_h = s(36);
     let row_inset = s(8);
     let row_w = sb_w - row_inset * 2 - s(1);
-    let ic_sz = s(20);
+    let ic_sz = s(16);
     for (pid, label, ic_kind) in nav_items {
         let selected = st.page == *pid;
         let hovered = st.is_hovered(row_inset, ny, row_w, row_h);
@@ -7033,12 +7033,12 @@ fn render_all(
         let vis_accent = theme::ensure_visible_on_bg(pal.accent, row_bg, 3.5);
         if selected {
             fill_rounded_rect(surf, row_inset, ny, row_w, row_h, s(6), pal.nav_active);
-            // Crisp 3px rounded left accent indicator bar
+            // Crisp 3px rounded left accent indicator bar, inset 3 lpx from pill edge
             let bar_w = s(3).max(2);
             let bar_h = s(18);
             fill_rounded_rect(
                 surf,
-                row_inset,
+                row_inset + s(3),
                 ny + (row_h - bar_h) / 2,
                 bar_w,
                 bar_h,
@@ -7048,7 +7048,7 @@ fn render_all(
         } else if hovered {
             fill_rounded_rect(surf, row_inset, ny, row_w, row_h, s(6), pal.nav_hover);
         }
-        let ix = row_inset + s(11);
+        let ix = row_inset + s(13);
         let iy = ny + (row_h - ic_sz) / 2;
         let icon_ink = if selected {
             vis_accent
@@ -7063,8 +7063,7 @@ fn render_all(
         } else {
             FontRole::UiRegular
         };
-        let (na, nd, _) = text.line_metrics(pt(9.5), scale, role);
-        let baseline = ny + (row_h + na - nd) / 2;
+        let baseline = text.optical_baseline_y(ny, row_h, pt(9.5), scale, role);
         let badge_reserve = if *pid == PageId::Updates && pending_updates > 0 {
             s(32)
         } else {

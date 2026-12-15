@@ -562,7 +562,7 @@ fn draw_status_pill(
     let dot_r = (3.0 * scale).max(2.5);
     let pad_l = s(9, scale);
     let dot_gap = s(6, scale);
-    let pad_r = s(10, scale);
+    let pad_r = s(9, scale);
     let role = if bold {
         FontRole::UiBold
     } else {
@@ -580,7 +580,7 @@ fn draw_status_pill(
     let dcy = y as f32 + h as f32 * 0.5;
     fill_circle(surf, dcx, dcy, dot_r, dot_col);
     let tx = x + pad_l + (dot_r * 2.0).round() as i32 + dot_gap;
-    let baseline = y + (h + s(8, scale)) / 2;
+    let baseline = text.optical_baseline_y(y, h, 11.0, scale, role);
     draw_ellipsized(
         surf,
         text,
@@ -618,10 +618,11 @@ fn draw_badge_pill(
     if let Some(bc) = bdr {
         stroke_round_rect(surf, x, y, pw, h, radius, s(1, scale).max(1), bc);
     }
-    let baseline = y + (h + s(8, scale)) / 2;
+    let baseline = text.optical_baseline_y(y, h, lpx, scale, role);
+    let tx = x + (pw - tw) / 2;
     surf.draw_text(
         text,
-        x + s(8, scale),
+        tx,
         baseline,
         x + pw - s(4, scale),
         label,
@@ -767,10 +768,11 @@ pub fn render_main_window(
             pal,
             true,
         );
+        let ref_base = text.optical_baseline_y(r_ref.y, r_ref.h, 12.0, scale, FontRole::UiRegular);
         surf.draw_text(
             text,
             r_ref.x + s(10, scale) + ico14 + s(6, scale),
-            r_ref.y + (r_ref.h + s(9, scale)) / 2,
+            ref_base,
             r_ref.x + r_ref.w - s(6, scale),
             ref_lbl,
             12.0,
@@ -837,10 +839,12 @@ pub fn render_main_window(
             let hrad = pal.rad(5, hw, hh, scale);
             fill_round_rect(surf, hx, hy, hw, hh, hrad, pal.card_elevated);
             stroke_round_rect(surf, hx, hy, hw, hh, hrad, b1, pal.hairline);
+            let h_tw = text.measure_width("Ctrl+F", 9.5, scale, FontRole::UiBold);
+            let h_base = text.optical_baseline_y(hy, hh, 9.5, scale, FontRole::UiBold);
             surf.draw_text(
                 text,
-                hx + s(6, scale),
-                hy + (hh + s(7, scale)) / 2,
+                hx + (hw - h_tw) / 2,
+                h_base,
                 hx + hw - s(4, scale),
                 "Ctrl+F",
                 9.5,
@@ -853,7 +857,7 @@ pub fn render_main_window(
             0
         };
         let stw = (r_search.w - (stx - r_search.x) - clear_w - kbd_hint - s(8, scale)).max(20);
-        let s_base = r_search.y + (r_search.h + s(9, scale)) / 2;
+        let s_base = text.optical_baseline_y(r_search.y, r_search.h, 12.0, scale, FontRole::UiRegular);
         if ui.search_query.is_empty() {
             let ph = if stw >= s(190, scale) {
                 i18n::tr("Search services or descriptions...")
@@ -945,10 +949,11 @@ pub fn render_main_window(
         let ico20 = s(20, scale);
         icons.draw(surf, Glyph::Service, lx, (r1_h - ico20) / 2, ico20, pal, true);
         lx += ico20 + s(9, scale);
+        let title_base = text.optical_baseline_y(0, r1_h, 17.0, scale, FontRole::UiBold);
         let title_w = surf.draw_text(
             text,
             lx,
-            r1_h / 2 + s(6, scale),
+            title_base,
             rx - s(10, scale),
             i18n::tr("Services"),
             17.0,
@@ -1217,15 +1222,17 @@ pub fn render_main_window(
             pal,
             true,
         );
+        let insp_role = if ui.show_inspector { FontRole::UiBold } else { FontRole::UiRegular };
+        let insp_base = text.optical_baseline_y(r_insp.y, r_insp.h, 11.5, scale, insp_role);
         surf.draw_text(
             text,
             r_insp.x + s(9, scale) + ico14 + s(5, scale),
-            r_insp.y + (r_insp.h + s(8, scale)) / 2,
+            insp_base,
             r_insp.x + r_insp.w - s(6, scale),
             insp_lbl,
             11.5,
             scale,
-            if ui.show_inspector { FontRole::UiBold } else { FontRole::UiRegular },
+            insp_role,
             if ui.show_inspector { pal.accent } else { pal.text_secondary },
         );
 
@@ -1255,11 +1262,12 @@ pub fn render_main_window(
             };
             let itw = text.measure_width(&info_txt, 11.5, scale, FontRole::UiRegular);
             let ix = (info_right - itw).max(fx + s(8, scale));
+            let info_base = text.optical_baseline_y(fp_y, fp_h, 11.5, scale, FontRole::UiRegular);
             draw_ellipsized(
                 surf,
                 text,
                 ix,
-                fp_y + (fp_h + s(8, scale)) / 2,
+                info_base,
                 info_right - ix,
                 &info_txt,
                 11.5,
@@ -1392,11 +1400,12 @@ pub fn render_main_window(
             } else {
                 &ui.search_query
             };
+            let sr_base = text.optical_baseline_y(sr.y, sr.h, 11.5, scale, FontRole::UiRegular);
             draw_ellipsized(
                 surf,
                 text,
                 sr.x + s(9, scale),
-                sr.y + (sr.h + s(8, scale)) / 2,
+                sr_base,
                 sr.w - s(18, scale),
                 txt,
                 11.5,
@@ -1468,7 +1477,8 @@ pub fn render_main_window(
         .measure_width(i18n::tr("System"), 10.5, scale, FontRole::UiBold)
         .max(text.measure_width(i18n::tr("User"), 10.5, scale, FontRole::UiBold))
         .max(text.measure_width(i18n::tr("Scope"), 11.0, scale, FontRole::UiBold));
-    let c_scope_w = if show_scope {
+    let min_service_w = s(120, scale);
+    let mut c_scope_w = if show_scope {
         (max_scope_tw + s(32, scale)).max(s(76, scale))
     } else {
         0
@@ -1479,13 +1489,21 @@ pub fn render_main_window(
         .map(|k| text.measure_width(i18n::tr(k), 11.0, scale, FontRole::UiBold))
         .max()
         .unwrap_or(0);
-    let c_startup_w = if show_startup {
+    let mut c_startup_w = if show_startup {
         (max_startup_tw + s(32, scale)).max(s(106, scale))
     } else {
         0
     };
 
-    let c_service_w = (vp_w - c_status_w - c_scope_w - c_startup_w).max(s(120, scale));
+    // Clamp columns strictly inside vp_w so table cells never bleed under the scrollbar at any DPI.
+    if c_status_w + min_service_w + c_scope_w + c_startup_w > vp_w {
+        c_startup_w = 0;
+    }
+    if c_status_w + min_service_w + c_scope_w + c_startup_w > vp_w {
+        c_scope_w = 0;
+    }
+    let c_status_w = c_status_w.min((vp_w - s(60, scale)).max(0));
+    let c_service_w = (vp_w - c_status_w - c_scope_w - c_startup_w).max(0);
 
     let cols: &[(usize, &str, i32)] = &[
         (0, i18n::tr("Status"), c_status_w),
@@ -1533,11 +1551,12 @@ pub fn render_main_window(
             );
         }
         let tx = cx + s(12, scale);
+        let hdr_base = text.optical_baseline_y(ws_y, hdr_h, 11.0, scale, FontRole::UiBold);
         let tw = draw_ellipsized(
             surf,
             text,
             tx,
-            ws_y + (hdr_h + s(8, scale)) / 2,
+            hdr_base,
             (cw - s(24, scale)).max(12),
             cname,
             11.0,
@@ -1547,10 +1566,11 @@ pub fn render_main_window(
         );
         if ui.sort_col == ci {
             let tri = if ui.sort_asc { "▾" } else { "▴" };
+            let tri_base = text.optical_baseline_y(ws_y, hdr_h, 10.0, scale, FontRole::UiRegular);
             surf.draw_text(
                 text,
                 tx + tw + s(4, scale),
-                ws_y + (hdr_h + s(7, scale)) / 2,
+                tri_base,
                 cx + cw - s(4, scale),
                 tri,
                 10.0,
@@ -1600,10 +1620,12 @@ pub fn render_main_window(
             if hov { pal.accent } else { pal.accent_soft },
         );
         stroke_round_rect(surf, rr.x, rr.y, rr.w, rr.h, rrad, b1, pal.accent_border);
+        let rst_tw = text.measure_width(reset_lbl, 11.5, scale, FontRole::UiBold);
+        let rst_base = text.optical_baseline_y(rr.y, rr.h, 11.5, scale, FontRole::UiBold);
         surf.draw_text(
             text,
-            rr.x + s(13, scale),
-            rr.y + (rr.h + s(8, scale)) / 2,
+            rr.x + ((rr.w - rst_tw) / 2).max(s(6, scale)),
+            rst_base,
             rr.x + rr.w - s(6, scale),
             reset_lbl,
             11.5,
@@ -1737,7 +1759,7 @@ pub fn render_main_window(
             }
 
             // Col 2: Scope pill (`System` / `User`)
-            if show_scope {
+            if c_scope_w > 0 {
                 let ph = s(20, scale);
                 let py = ry + (row_h - ph) / 2;
                 let (lbl, fg, bg, bdr) = match sv.scope {
@@ -1763,7 +1785,7 @@ pub fn render_main_window(
             }
 
             // Col 3: Startup type badge (`Automatic` / `Manual` / `Disabled`)
-            if show_startup {
+            if c_startup_w > 0 {
                 let ph = s(20, scale);
                 let py = ry + (row_h - ph) / 2;
                 let base = sv.startup_base();
@@ -1930,11 +1952,12 @@ pub fn render_main_window(
                     pal.hairline
                 },
             );
+            let unit_base = text.optical_baseline_y(r_unit.y, r_unit.h, 10.5, scale, FontRole::Mono);
             draw_ellipsized(
                 surf,
                 text,
                 r_unit.x + s(7, scale),
-                r_unit.y + (r_unit.h + s(7, scale)) / 2,
+                unit_base,
                 r_unit.w - ico12 - s(16, scale),
                 &unit_lbl,
                 10.5,
@@ -2240,11 +2263,12 @@ pub fn render_main_window(
                 let content_w = ico13 + s(6, scale) + tw;
                 let cx = br.x + ((br.w - content_w) / 2).max(s(8, scale));
                 icons.draw(surf, glyph, cx, br.y + (br.h - ico13) / 2, ico13, pal, enabled);
+                let btn_base = text.optical_baseline_y(br.y, br.h, 11.5, scale, FontRole::UiBold);
                 draw_ellipsized(
                     surf,
                     text,
                     cx + ico13 + s(6, scale),
-                    br.y + (br.h + s(8, scale)) / 2,
+                    btn_base,
                     (br.x + br.w - s(8, scale) - (cx + ico13 + s(6, scale))).max(10),
                     lbl,
                     11.5,
@@ -2339,16 +2363,18 @@ pub fn render_main_window(
                         scale,
                         if active { FontRole::UiBold } else { FontRole::UiRegular },
                     );
+                    let seg_role = if active { FontRole::UiBold } else { FontRole::UiRegular };
+                    let seg_base = text.optical_baseline_y(sr.y, sr.h, 11.0, scale, seg_role);
                     draw_ellipsized(
                         surf,
                         text,
                         sr.x + ((sr.w - tw) / 2).max(s(4, scale)),
-                        sr.y + (sr.h + s(8, scale)) / 2,
+                        seg_base,
                         sr.w - s(6, scale),
                         seg_lbl,
                         11.0,
                         scale,
-                        if active { FontRole::UiBold } else { FontRole::UiRegular },
+                        seg_role,
                         fg,
                     );
                 }
@@ -2423,10 +2449,11 @@ pub fn render_main_window(
                     },
                 );
                 icons.draw(surf, Glyph::Copy, cp_r.x + s(5, scale), cp_r.y + (cp_r.h - ico12) / 2, ico12, pal, true);
+                let cp_base = text.optical_baseline_y(cp_r.y, cp_r.h, 10.0, scale, FontRole::UiRegular);
                 surf.draw_text(
                     text,
                     cp_r.x + s(5, scale) + ico12 + s(4, scale),
-                    cp_r.y + (cp_r.h + s(7, scale)) / 2,
+                    cp_base,
                     cp_r.x + cp_r.w - s(3, scale),
                     cp_lbl,
                     10.0,
@@ -2879,5 +2906,76 @@ mod qa_regression_tests {
             let lay_empty = render_main_window(&mut surf, &mut text, &mut icons, &pal, scale, &mut ui, &all, None);
             assert!(lay_empty.reset_filters_rect.w > 0);
         }
+    }
+
+    #[test]
+    fn narrow_pane_never_draws_zeroed_scope_or_startup_pills_over_scrollbar_or_inspector() {
+        struct LocaleReset(String);
+        impl Drop for LocaleReset {
+            fn drop(&mut self) {
+                let _ = i18n::set_active_locale(&self.0);
+            }
+        }
+        let _guard = LocaleReset(i18n::active_locale());
+        i18n::set_active_locale("uk").unwrap();
+
+        let Some(mut text) = TextEngine::new(Some("DejaVu Sans Mono"))
+            .or_else(|| TextEngine::new(Some("DejaVu Sans")))
+            .or_else(|| TextEngine::new(None))
+        else {
+            return;
+        };
+        let mut icons = IconCache::new();
+        let pal = Palette::for_mode_style(false, "#3898ff", true);
+        let all: Vec<Service> = (0..30)
+            .map(|i| {
+                let mut sv = svc(Scope::System, &format!("svc{i}.service"), &format!("Service {i}"), true);
+                sv.file_state = "enabled".into();
+                sv
+            })
+            .collect();
+
+        // Exercise wide glyph metrics + uk/de locales on narrow table panes where
+        // vp_w >= 440 (show_startup was initially true) yet c_startup_w is clamped to 0,
+        // and verify no Scope/Startup pill pixels ever bleed over the scrollbar or splitter gap.
+        let mut hit_startup_zeroed = false;
+        for locale in ["de", "uk"] {
+            i18n::set_active_locale(locale).unwrap();
+            for win_w in [804u32, 815u32, 692u32, 700u32] {
+                let mut ui = UiState::new(ViewMode::Extended, true, false);
+                ui.inspector_w_logical = 310;
+                ui.selected_id = Some(all[0].id());
+                let mut surf = ShmSurface::new_offscreen(win_w, 520);
+                let lay = render_main_window(&mut surf, &mut text, &mut icons, &pal, 1.0, &mut ui, &all, None);
+                let vp = lay.table_body_rect;
+                let sp = lay.splitter_rect;
+                assert!(sp.w >= 4, "expected visible splitter gap");
+                assert!(lay.vscroll.is_some(), "expected vertical scrollbar");
+
+                if vp.w >= 440 && lay.col_headers.len() < 4 {
+                    hit_startup_zeroed = true;
+                }
+
+                // Every pixel in the splitter gap alongside visible rows must remain pure pal.canvas
+                // (zeroed Scope/Startup pills must never bleed across the scrollbar into the gap).
+                let st = surf.width() as usize * 4;
+                let px_buf = surf.pixels();
+                for &(_, rr) in lay.row_rects.iter().take(5) {
+                    for y in rr.y..(rr.y + rr.h) {
+                        for x in (sp.x + 1)..(sp.x + sp.w - 1) {
+                            let o = y as usize * st + x as usize * 4;
+                            let rgb = (px_buf[o + 2], px_buf[o + 1], px_buf[o]);
+                            assert_eq!(
+                                rgb, pal.canvas,
+                                "pill bled into splitter gap at ({x},{y}) for locale={locale}, win_w={win_w}, vp_w={}, cols={}",
+                                vp.w,
+                                lay.col_headers.len(),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        assert!(hit_startup_zeroed, "test must exercise vp_w >= 440 with Startup column zeroed");
     }
 }

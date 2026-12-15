@@ -514,14 +514,14 @@ fn test_live_x11_xtest_tabs_setdefault_props_volume_mute_wheel_and_geom() {
     let ready_file = tmp.join("ready.txt");
 
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let mut proc = Command::new(&bin_path)
+        let mut proc_cmd = Command::new(&bin_path);
+        nfua_common_rs::test_env::command_with_scale(&mut proc_cmd, "2")
             .env("DISPLAY", &disp)
             .env("HOME", &home)
             .env("XDG_CONFIG_HOME", &cfg_dir)
             .env("XDG_CACHE_HOME", home.join(".cache"))
             .env("XDG_RUNTIME_DIR", &rt)
             .env("QT_SCREEN_SCALE_FACTORS", "2")
-            .env("NFUA_SCALE_FACTOR", "2")
             .env("W", &tmp)
             .env("NFUA_SOUND_SANDBOX", &tmp)
             .env("NFUA_SOUND_PACTL", mock_bin.join("pactl"))
@@ -529,9 +529,8 @@ fn test_live_x11_xtest_tabs_setdefault_props_volume_mute_wheel_and_geom() {
             .env("NFUA_SOUND_SERVER", &sock)
             .env("NFUA_SOUND_READY_FILE", &ready_file)
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .expect("spawn nfua-sound-rs");
+            .stderr(Stdio::null());
+        let mut proc = proc_cmd.spawn().expect("spawn nfua-sound-rs");
 
         let dl = Instant::now() + Duration::from_secs(6);
         while Instant::now() < dl && (!ready_file.exists() || !sock.exists()) {
@@ -727,14 +726,14 @@ fn test_live_x11_xtest_tabs_setdefault_props_volume_mute_wheel_and_geom() {
         fs::write(&win_json_path, serde_json::to_string(&custom).unwrap()).unwrap();
         let _ = fs::remove_file(&ready_file);
 
-        let mut proc2 = Command::new(&bin_path)
+        let mut proc2_cmd = Command::new(&bin_path);
+        nfua_common_rs::test_env::command_with_scale(&mut proc2_cmd, "2")
             .env("DISPLAY", &disp)
             .env("HOME", &home)
             .env("XDG_CONFIG_HOME", &cfg_dir)
             .env("XDG_CACHE_HOME", home.join(".cache"))
             .env("XDG_RUNTIME_DIR", &rt)
             .env("QT_SCREEN_SCALE_FACTORS", "2")
-            .env("NFUA_SCALE_FACTOR", "2")
             .env("W", &tmp)
             .env("NFUA_SOUND_SANDBOX", &tmp)
             .env("NFUA_SOUND_PACTL", mock_bin.join("pactl"))
@@ -742,9 +741,8 @@ fn test_live_x11_xtest_tabs_setdefault_props_volume_mute_wheel_and_geom() {
             .env("NFUA_SOUND_SERVER", &sock)
             .env("NFUA_SOUND_READY_FILE", &ready_file)
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .expect("respawn nfua-sound-rs");
+            .stderr(Stdio::null());
+        let mut proc2 = proc2_cmd.spawn().expect("respawn nfua-sound-rs");
 
         let dl2 = Instant::now() + Duration::from_secs(5);
         while Instant::now() < dl2 && (!ready_file.exists() || !sock.exists()) {
@@ -792,7 +790,8 @@ fn test_live_mixer_remembers_changes_and_forgets_app_outputs() {
     )
     .unwrap();
     let sock = rt.join("nfua-sound.sock");
-    let mut proc = Command::new(env!("CARGO_BIN_EXE_nfua-sound-rs"))
+    let mut proc_cmd = Command::new(env!("CARGO_BIN_EXE_nfua-sound-rs"));
+    nfua_common_rs::test_env::command_with_scale(&mut proc_cmd, "2")
         .args(["--tab", "mixer"])
         .env("DISPLAY", &disp)
         .env("HOME", tmp.join("home"))
@@ -800,16 +799,14 @@ fn test_live_mixer_remembers_changes_and_forgets_app_outputs() {
         .env("XDG_CACHE_HOME", tmp.join("home/.cache"))
         .env("XDG_RUNTIME_DIR", &rt)
         .env("QT_SCREEN_SCALE_FACTORS", "2")
-        .env("NFUA_SCALE_FACTOR", "2")
         .env("W", &tmp)
         .env("NFUA_SOUND_SANDBOX", &tmp)
         .env("NFUA_SOUND_PACTL", mock_bin.join("pactl"))
         .env("PULSE_SERVER", "/nonexistent-test-pulse")
         .env("NFUA_SOUND_SERVER", &sock)
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .expect("spawn nfua-sound-rs");
+        .stderr(Stdio::null());
+    let mut proc = proc_cmd.spawn().expect("spawn nfua-sound-rs");
 
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let wait_for = |what: &str, ok: &dyn Fn() -> bool| {

@@ -160,7 +160,7 @@ impl Env {
             daemon: None,
             case,
         };
-        // Stale server resources, like a desktop launch on nfua-host.
+        // Stale server resources, like a desktop launch on nfua-pc.
         let (conn, snum) = RustConnection::connect(Some(&env.display)).unwrap();
         let r = conn.setup().roots[snum].root;
         conn.change_property8(
@@ -196,7 +196,7 @@ impl Env {
             .env("NFUA_PRESETS_TEST", "1")
             .env("QT_NO_XDG_DESKTOP_PORTAL", "1");
         if let ScaleCase::Env(s) = self.case {
-            c.env("NFUA_SCALE_FACTOR", format!("{s}"));
+            nfua_common_rs::test_env::command_with_scale(&mut c, &format!("{s}"));
         }
         let child = c
             .args(["--daemon", "--force"])

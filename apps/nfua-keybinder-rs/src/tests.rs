@@ -638,7 +638,8 @@ fn test_x11_hidpi_render_and_live_input_on_xvfb_527() {
         )
         .unwrap();
         let warm_shot = tmp.path.join("warm_4layouts.png");
-        let warm_out = Command::new("prlimit")
+        let mut warm_cmd = Command::new("prlimit");
+        warm_cmd
             .args(["--core=1:1"])
             .arg(&bin)
             .args(["--standalone", "--group", "1", "--shot"])
@@ -651,17 +652,16 @@ fn test_x11_hidpi_render_and_live_input_on_xvfb_527() {
             .env("XDG_DATA_HOME", tmp.path.join("share"))
             .env("XDG_DATA_DIRS", tmp.path.join("empty_share"))
             .env("XDG_RUNTIME_DIR", &run_dir)
-            .env("DISPLAY", &disp_str)
-            .env("NFUA_SCALE_FACTOR", "2")
+            .env("DISPLAY", &disp_str);
+        nfua_common_rs::test_env::command_with_scale(&mut warm_cmd, "2")
             .env("QT_NO_XDG_DESKTOP_PORTAL", "1")
             .env("NFUA_KEYBINDER_XFCONF", "files")
             .env("NFUA_KEYBINDER_APPS_TOML", tmp.path.join("apps.toml"))
             .env(
                 "NFUA_KEYBINDER_XKB",
                 "rules=evdev;model=pc105;layout=de,fr,pl,ua;variant=;options=caps:menu",
-            )
-            .output()
-            .unwrap();
+            );
+        let warm_out = warm_cmd.output().unwrap();
         assert!(
             warm_out.status.success(),
             "Cozy Warm 4-layout shot failed: {}",
@@ -669,7 +669,8 @@ fn test_x11_hidpi_render_and_live_input_on_xvfb_527() {
         );
         assert!(fs::metadata(&warm_shot).unwrap().len() > 20_000);
         // Verify live Warm Cream top-left pixel (#faf5eb) in mapped window
-        let mut warm_win = Command::new("prlimit")
+        let mut warm_win_cmd = Command::new("prlimit");
+        warm_win_cmd
             .args(["--core=1:1"])
             .arg(&bin)
             .args(["--standalone", "--group", "0"])
@@ -681,8 +682,8 @@ fn test_x11_hidpi_render_and_live_input_on_xvfb_527() {
             .env("XDG_DATA_HOME", tmp.path.join("share"))
             .env("XDG_DATA_DIRS", tmp.path.join("empty_share"))
             .env("XDG_RUNTIME_DIR", &run_dir)
-            .env("DISPLAY", &disp_str)
-            .env("NFUA_SCALE_FACTOR", "2")
+            .env("DISPLAY", &disp_str);
+        nfua_common_rs::test_env::command_with_scale(&mut warm_win_cmd, "2")
             .env("QT_NO_XDG_DESKTOP_PORTAL", "1")
             .env("NFUA_KEYBINDER_XFCONF", "files")
             .env("NFUA_KEYBINDER_APPS_TOML", tmp.path.join("apps.toml"))
@@ -691,9 +692,8 @@ fn test_x11_hidpi_render_and_live_input_on_xvfb_527() {
                 "rules=evdev;model=pc105;layout=de,fr,pl,ua;variant=;options=caps:menu",
             )
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap();
+            .stderr(Stdio::null());
+        let mut warm_win = warm_win_cmd.spawn().unwrap();
         {
             use x11rb::connection::Connection;
             use x11rb::protocol::xproto::{ConnectionExt, ImageFormat};
@@ -755,8 +755,8 @@ fn test_x11_hidpi_render_and_live_input_on_xvfb_527() {
                 .env("XDG_DATA_HOME", tmp.path.join("share"))
                 .env("XDG_DATA_DIRS", tmp.path.join("empty_share"))
                 .env("XDG_RUNTIME_DIR", &run_dir)
-                .env("DISPLAY", &disp_str)
-                .env("NFUA_SCALE_FACTOR", "2")
+                .env("DISPLAY", &disp_str);
+            nfua_common_rs::test_env::command_with_scale(&mut c, "2")
                 .env("QT_NO_XDG_DESKTOP_PORTAL", "1")
                 .env("NFUA_KEYBINDER_XFCONF", "files")
                 .env("NFUA_KEYBINDER_APPS_TOML", tmp.path.join("apps.toml"))
@@ -801,7 +801,8 @@ fn test_x11_hidpi_render_and_live_input_on_xvfb_527() {
             assert!(sv["bindings"].as_u64().unwrap() > 5);
 
             // Live interactive X11 test: launch window, send real XTest clicks & keys, close cleanly
-            let mut app = Command::new("prlimit")
+            let mut app_cmd = Command::new("prlimit");
+            app_cmd
                 .args(["--core=1:1"])
                 .arg(&bin)
                 .args(["--standalone", "--layer", "alt", "--theme", "dark"])
@@ -813,8 +814,8 @@ fn test_x11_hidpi_render_and_live_input_on_xvfb_527() {
                 .env("XDG_DATA_HOME", tmp.path.join("share"))
                 .env("XDG_DATA_DIRS", tmp.path.join("empty_share"))
                 .env("XDG_RUNTIME_DIR", &run_dir)
-                .env("DISPLAY", &disp_str)
-                .env("NFUA_SCALE_FACTOR", "2")
+                .env("DISPLAY", &disp_str);
+            nfua_common_rs::test_env::command_with_scale(&mut app_cmd, "2")
                 .env("QT_NO_XDG_DESKTOP_PORTAL", "1")
                 .env("NFUA_KEYBINDER_XFCONF", "files")
                 .env("NFUA_KEYBINDER_APPS_TOML", tmp.path.join("apps.toml"))
@@ -823,9 +824,8 @@ fn test_x11_hidpi_render_and_live_input_on_xvfb_527() {
                     "rules=evdev;model=pc105;layout=us,ua;variant=;options=caps:menu,compose:menu",
                 )
                 .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn()
-                .unwrap();
+                .stderr(Stdio::null());
+            let mut app = app_cmd.spawn().unwrap();
 
             use x11rb::connection::Connection;
             use x11rb::protocol::xproto::{ConnectionExt, ImageFormat};
@@ -878,7 +878,8 @@ fn test_x11_hidpi_render_and_live_input_on_xvfb_527() {
             let _ = app.wait();
 
             // Live Overlay toggle + STATUS + close test on private Xvfb
-            let ov = Command::new("prlimit")
+            let mut ov_cmd = Command::new("prlimit");
+            ov_cmd
                 .args(["--core=1:1"])
                 .arg(&bin)
                 .arg("--overlay")
@@ -890,15 +891,14 @@ fn test_x11_hidpi_render_and_live_input_on_xvfb_527() {
                 .env("XDG_DATA_HOME", tmp.path.join("share"))
                 .env("XDG_DATA_DIRS", tmp.path.join("empty_share"))
                 .env("XDG_RUNTIME_DIR", &run_dir)
-                .env("DISPLAY", &disp_str)
-                .env("NFUA_SCALE_FACTOR", "2")
+                .env("DISPLAY", &disp_str);
+            nfua_common_rs::test_env::command_with_scale(&mut ov_cmd, "2")
                 .env("NFUA_KEYBINDER_XFCONF", "files")
                 .env("NFUA_KEYBINDER_APPS_TOML", tmp.path.join("apps.toml"))
                 .env("NFUA_KEYBINDER_XKB", "rules=evdev;model=pc105;layout=us,ua;variant=;options=caps:menu")
                 .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .spawn()
-                .unwrap();
+                .stderr(Stdio::piped());
+            let ov = ov_cmd.spawn().unwrap();
 
             let mut ov_visible = false;
             let ov_dl = Instant::now() + Duration::from_secs(5);

@@ -40,6 +40,7 @@ use nfua_common_rs::icon_loader::IconLoader;
 use nfua_common_rs::ipc::{self, AskResult, InstanceLock, LineServer};
 use nfua_common_rs::monitor_scale::WindowScale;
 use nfua_common_rs::paths::{self, XdgKind};
+use nfua_common_rs::scrollbar::VScrollbar;
 use nfua_common_rs::shm_surface::{
     configure_glibc_allocator, detect_scale_strict, PhysicalKeys, ShmSurface, XK_DOWN, XK_END,
     XK_ESCAPE, XK_HOME, XK_LEFT, XK_RETURN, XK_RIGHT, XK_TAB, XK_UP,
@@ -679,6 +680,20 @@ impl App {
             &self.ui,
             &mut self.text,
         );
+        let tree_sb = self.layout.scrollbar_rects(
+            self.layout.tree_rect,
+            0,
+            self.layout.tree_content_h(self.ui.tree_rows.len()),
+            self.ui.tree_scroll_y,
+        );
+        VScrollbar::clamp_to_optional(&mut self.ui.tree_scroll_y, tree_sb.as_ref());
+        let vals_sb = self.layout.scrollbar_rects(
+            self.layout.vals_rect,
+            self.layout.vals_header_h,
+            self.layout.vals_content_h(self.ui.value_rows.len()),
+            self.ui.vals_scroll_y,
+        );
+        VScrollbar::clamp_to_optional(&mut self.ui.vals_scroll_y, vals_sb.as_ref());
         self.surf.ensure_size(&self.conn, self.width, self.height);
         render_main_window(
             &mut self.surf,
@@ -2495,15 +2510,25 @@ impl App {
         // Value header column divider drags
         let (vx, vy, _vw, _vh) = self.layout.vals_rect;
         let px1 = self.scale.round().max(1.0) as i32;
-        let c1_x = vx + px1 + self.layout.col0_w;
-        let c2_x = c1_x + self.layout.col1_w;
+        let has_vals_sb = self
+            .layout
+            .scrollbar_rects(
+                self.layout.vals_rect,
+                self.layout.vals_header_h,
+                self.layout.vals_content_h(self.ui.value_rows.len()),
+                self.ui.vals_scroll_y,
+            )
+            .is_some();
+        let (c0_w, c1_w, _c2_w) = self.layout.table_col_widths(has_vals_sb);
+        let c1_x = vx + px1 + c0_w;
+        let c2_x = c1_x + c1_w;
         let hit_tol = (4.0 * self.scale).round() as i32;
         if detail == 1 && y >= vy && y <= vy + self.layout.vals_header_h {
-            if (x - c1_x).abs() <= hit_tol {
+            if c0_w > 0 && (x - c1_x).abs() <= hit_tol {
                 self.ui.drag = DragMode::Col0;
                 return;
             }
-            if (x - c2_x).abs() <= hit_tol {
+            if c1_w > 0 && (x - c2_x).abs() <= hit_tol {
                 self.ui.drag = DragMode::Col1;
                 return;
             }
@@ -2514,29 +2539,22 @@ impl App {
             self.ui.focus = PaneFocus::Tree;
             // Scrollbar check
             if detail == 1 {
-                if let Some((track, thumb)) = self.layout.scrollbar_rects(
-                    self.layout.tree_rect,
-                    0,
-                    self.layout.tree_content_h(self.ui.tree_rows.len()),
-                    self.ui.tree_scroll_y,
-                ) {
-                    if pt_in(track, x, y) {
-                        if pt_in(thumb, x, y) {
-                            self.ui.drag = DragMode::TreeScroll {
-                                grab_offset: y - thumb.1,
-                            };
-                        } else {
-                            let max_s = (self.layout.tree_content_h(self.ui.tree_rows.len())
-                                - self.layout.tree_viewport_h())
-                            .max(1);
-                            let ratio = ((y - track.1 - thumb.3 / 2) as f64
-                                / (track.3 - thumb.3).max(1) as f64)
-                                .clamp(0.0, 1.0);
-                            self.ui.tree_scroll_y = (ratio * max_s as f64).round() as i32;
-                            self.repaint();
-                        }
-                        return;
+                if let Some((grab_offset, jumped)) = self
+                    .layout
+                    .scrollbar_rects(
+                        self.layout.tree_rect,
+                        0,
+                        self.layout.tree_content_h(self.ui.tree_rows.len()),
+                        self.ui.tree_scroll_y,
+                    )
+                    .and_then(|sb| sb.on_press(x, y))
+                {
+                    if let Some(j) = jumped {
+                        self.ui.tree_scroll_y = j;
+                        self.repaint();
                     }
+                    self.ui.drag = DragMode::TreeScroll { grab_offset };
+                    return;
                 }
             }
 
@@ -2598,29 +2616,22 @@ impl App {
         if pt_in(self.layout.vals_rect, x, y) {
             self.ui.focus = PaneFocus::Values;
             if detail == 1 {
-                if let Some((track, thumb)) = self.layout.scrollbar_rects(
-                    self.layout.vals_rect,
-                    self.layout.vals_header_h,
-                    self.layout.vals_content_h(self.ui.value_rows.len()),
-                    self.ui.vals_scroll_y,
-                ) {
-                    if pt_in(track, x, y) {
-                        if pt_in(thumb, x, y) {
-                            self.ui.drag = DragMode::ValsScroll {
-                                grab_offset: y - thumb.1,
-                            };
-                        } else {
-                            let max_s = (self.layout.vals_content_h(self.ui.value_rows.len())
-                                - self.layout.vals_viewport_h())
-                            .max(1);
-                            let ratio = ((y - track.1 - thumb.3 / 2) as f64
-                                / (track.3 - thumb.3).max(1) as f64)
-                                .clamp(0.0, 1.0);
-                            self.ui.vals_scroll_y = (ratio * max_s as f64).round() as i32;
-                            self.repaint();
-                        }
-                        return;
+                if let Some((grab_offset, jumped)) = self
+                    .layout
+                    .scrollbar_rects(
+                        self.layout.vals_rect,
+                        self.layout.vals_header_h,
+                        self.layout.vals_content_h(self.ui.value_rows.len()),
+                        self.ui.vals_scroll_y,
+                    )
+                    .and_then(|sb| sb.on_press(x, y))
+                {
+                    if let Some(j) = jumped {
+                        self.ui.vals_scroll_y = j;
+                        self.repaint();
                     }
+                    self.ui.drag = DragMode::ValsScroll { grab_offset };
+                    return;
                 }
             }
 
@@ -2709,37 +2720,25 @@ impl App {
                 return;
             }
             DragMode::TreeScroll { grab_offset } => {
-                if let Some((track, thumb)) = self.layout.scrollbar_rects(
+                if let Some(sb) = self.layout.scrollbar_rects(
                     self.layout.tree_rect,
                     0,
                     self.layout.tree_content_h(self.ui.tree_rows.len()),
                     self.ui.tree_scroll_y,
                 ) {
-                    let max_s = (self.layout.tree_content_h(self.ui.tree_rows.len())
-                        - self.layout.tree_viewport_h())
-                    .max(1);
-                    let ratio = ((y - grab_offset - track.1) as f64
-                        / (track.3 - thumb.3).max(1) as f64)
-                        .clamp(0.0, 1.0);
-                    self.ui.tree_scroll_y = (ratio * max_s as f64).round() as i32;
+                    self.ui.tree_scroll_y = sb.drag_scroll(y, grab_offset);
                     self.repaint();
                 }
                 return;
             }
             DragMode::ValsScroll { grab_offset } => {
-                if let Some((track, thumb)) = self.layout.scrollbar_rects(
+                if let Some(sb) = self.layout.scrollbar_rects(
                     self.layout.vals_rect,
                     self.layout.vals_header_h,
                     self.layout.vals_content_h(self.ui.value_rows.len()),
                     self.ui.vals_scroll_y,
                 ) {
-                    let max_s = (self.layout.vals_content_h(self.ui.value_rows.len())
-                        - self.layout.vals_viewport_h())
-                    .max(1);
-                    let ratio = ((y - grab_offset - track.1) as f64
-                        / (track.3 - thumb.3).max(1) as f64)
-                        .clamp(0.0, 1.0);
-                    self.ui.vals_scroll_y = (ratio * max_s as f64).round() as i32;
+                    self.ui.vals_scroll_y = sb.drag_scroll(y, grab_offset);
                     self.repaint();
                 }
                 return;
@@ -2750,12 +2749,22 @@ impl App {
         // Update themed HiDPI cursor
         let px1 = self.scale.round().max(1.0) as i32;
         let (vx, vy, _, _) = self.layout.vals_rect;
-        let c1_x = vx + px1 + self.layout.col0_w;
-        let c2_x = c1_x + self.layout.col1_w;
+        let has_vals_sb = self
+            .layout
+            .scrollbar_rects(
+                self.layout.vals_rect,
+                self.layout.vals_header_h,
+                self.layout.vals_content_h(self.ui.value_rows.len()),
+                self.ui.vals_scroll_y,
+            )
+            .is_some();
+        let (c0_w, c1_w, _c2_w) = self.layout.table_col_widths(has_vals_sb);
+        let c1_x = vx + px1 + c0_w;
+        let c2_x = c1_x + c1_w;
         let tol = (4.0 * self.scale).round() as i32;
         let on_col_div = y >= vy
             && y <= vy + self.layout.vals_header_h
-            && ((x - c1_x).abs() <= tol || (x - c2_x).abs() <= tol);
+            && ((c0_w > 0 && (x - c1_x).abs() <= tol) || (c1_w > 0 && (x - c2_x).abs() <= tol));
         if pt_in(self.layout.splitter_rect, x, y) || on_col_div {
             self.cursors.set(&self.conn, self.win, CursorKind::ResizeEW);
         } else if self.layout.address_rect.map(|r| pt_in(r, x, y)).unwrap_or(false) {

@@ -112,7 +112,6 @@ pub struct HeaderLayout {
     pub skip: Option<Rect>,
     pub pills: Vec<Rect>,
     pub labels: Vec<PillLabel>,
-    pub pad_x: i32,
 }
 
 /// Lay the header out from left to right: logo + title, step pills, "Skip setup". When the full
@@ -178,7 +177,7 @@ pub fn header_layout(spec: &HeaderSpec, s: f32) -> HeaderLayout {
             }
         }
     }
-    let (show_title, pad_x, gap, labels, widths, total, left_bound, avail) = chosen.expect("at least one try");
+    let (show_title, _pad_x, gap, labels, widths, total, left_bound, avail) = chosen.expect("at least one try");
     // Centred on the header when that stays clear of the title and the link, else centred in
     // the free space between them.
     let ideal_x = h.x + (h.w - total) / 2;
@@ -199,7 +198,6 @@ pub fn header_layout(spec: &HeaderSpec, s: f32) -> HeaderLayout {
         skip,
         pills,
         labels,
-        pad_x,
     }
 }
 
@@ -357,7 +355,7 @@ mod tests {
     }
 
     fn header_spec(card_w: i32, s: f32, active: Option<usize>, skip: bool) -> HeaderSpec {
-        let steps = ["Display & Power", "Look & Style", "Apps & Updates"];
+        let steps = ["Display & Power", "Look & Style", "Apps"];
         HeaderSpec {
             header: Rect::new(100, 40, card_w, px(54.0, s)),
             logo_w: px(18.0, s),

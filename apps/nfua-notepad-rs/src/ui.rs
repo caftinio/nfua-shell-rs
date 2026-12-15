@@ -891,7 +891,6 @@ pub fn render_frame(
     let h = surf.height() as i32;
     let pal = Palette::current(dark, accent);
 
-    let (ui_asc, ui_desc, _ui_lh) = text.line_metrics(UI_LOGICAL_PX, scale, FontRole::UiRegular);
     let (ed_asc, row_h) = editor_row_height(ed_font, st, scale);
     let ed_lpx = editor_logical_px(st);
     let bdr_px = s(1).max(1);
@@ -905,7 +904,7 @@ pub fn render_frame(
     let mut menu_rects = [Rect::new(0, 0, 0, 0); 5];
     let mut mx = s(3);
     let pad_x = s(12);
-    let menu_text_y = ((menu_h - bdr_px) - (ui_asc + ui_desc)) / 2 + ui_asc;
+    let menu_text_y = text.optical_baseline_y(0, menu_h - bdr_px, UI_LOGICAL_PX, scale, FontRole::UiRegular);
     for (i, label) in TOP_MENUS.iter().enumerate() {
         let disp = i18n::tr(label);
         let lw = text.measure_width(disp, UI_LOGICAL_PX, scale, FontRole::UiRegular);
@@ -947,11 +946,10 @@ pub fn render_frame(
     let mut preview_pill_rect = None;
 
     let pill_lpx = 8.5 * PT_TO_PX;
-    let (p_asc, p_desc, _) = text.line_metrics(pill_lpx, scale, FontRole::UiBold);
     let pill_h = s(17).min((menu_h - bdr_px - s(4)).max(s(10)));
     let pill_y = ((menu_h - bdr_px) - pill_h) / 2;
     let pill_rad = pill_h / 2;
-    let pill_ty = pill_y + (pill_h - (p_asc + p_desc)) / 2 + p_asc;
+    let pill_ty = text.optical_baseline_y(pill_y, pill_h, pill_lpx, scale, FontRole::UiBold);
 
     let plain_lbl = i18n::tr("Plain");
     let code_lbl = i18n::tr("Code");
@@ -1169,7 +1167,7 @@ pub fn render_frame(
             surf.stroke_rect(r.x, r.y, r.w, r.h, bdr_px, bdr);
             let tw = text.measure_width(lbl, UI_LOGICAL_PX, scale, FontRole::UiRegular);
             let tx = r.x + ((r.w - tw) / 2).max(s(4));
-            let ty = r.y + (r.h - (ui_asc + ui_desc)) / 2 + ui_asc;
+            let ty = text.optical_baseline_y(r.y, r.h, UI_LOGICAL_PX, scale, FontRole::UiRegular);
             surf.draw_text(
                 text,
                 tx,
@@ -1199,7 +1197,7 @@ pub fn render_frame(
                 bdr_px,
                 if focused { pal.accent } else { pal.inp_bdr },
             );
-            let ty = r.y + (r.h - (ui_asc + ui_desc)) / 2 + ui_asc;
+            let ty = text.optical_baseline_y(r.y, r.h, UI_LOGICAL_PX, scale, FontRole::UiRegular);
             let sel = focused && selected && !val.is_empty();
             if sel {
                 let tw = text.measure_width(val, UI_LOGICAL_PX, scale, FontRole::UiRegular);
@@ -1225,7 +1223,7 @@ pub fn render_frame(
 
         let r1_y = br.y + s(5);
         let bh = s(24);
-        let lbl_y1 = r1_y + (bh - (ui_asc + ui_desc)) / 2 + ui_asc;
+        let lbl_y1 = text.optical_baseline_y(r1_y, bh, UI_LOGICAL_PX, scale, FontRole::UiRegular);
 
         match ui.bar_mode {
             BarMode::Find | BarMode::Replace => {
@@ -1328,7 +1326,7 @@ pub fn render_frame(
 
                 if ui.bar_mode == BarMode::Replace {
                     let r2_y = br.y + s(36);
-                    let lbl_y2 = r2_y + (bh - (ui_asc + ui_desc)) / 2 + ui_asc;
+                    let lbl_y2 = text.optical_baseline_y(r2_y, bh, UI_LOGICAL_PX, scale, FontRole::UiRegular);
                     surf.draw_text(
                         text,
                         s(10),
@@ -1826,7 +1824,7 @@ pub fn render_frame(
         }
 
         let mut cx = w - s(16);
-        let st_ty = sr.y + (sr.h - (ui_asc + ui_desc)) / 2 + ui_asc;
+        let st_ty = text.optical_baseline_y(sr.y, sr.h, UI_LOGICAL_PX, scale, FontRole::UiRegular);
         for (key, txt, cw) in cell_specs {
             cx -= cw;
             let cr = Rect::new(cx, sr.y, cw, sr.h);

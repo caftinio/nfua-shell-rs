@@ -135,6 +135,10 @@ pub fn secure_boot_enabled(root_override: Option<&Path>) -> Option<bool> {
     None
 }
 
+pub fn is_active_nvidia_driver(driver: &str) -> bool {
+    matches!(driver, "nvidia" | "nvidia_rs")
+}
+
 pub fn nvidia_driver_status(root_override: Option<&Path>) -> GpuStatus {
     let gpus = pci_gpus(root_override);
     let nvidia_gpus: Vec<PciGpu> = gpus
@@ -144,7 +148,7 @@ pub fn nvidia_driver_status(root_override: Option<&Path>) -> GpuStatus {
         .collect();
     let inactive_gpus: Vec<PciGpu> = nvidia_gpus
         .iter()
-        .filter(|g| g.driver != "nvidia")
+        .filter(|g| !is_active_nvidia_driver(&g.driver))
         .cloned()
         .collect();
     let mut drivers = Vec::new();

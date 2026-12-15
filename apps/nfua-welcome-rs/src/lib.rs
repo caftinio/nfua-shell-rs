@@ -33,7 +33,7 @@ use system_setup::{DisplayChoice, PowerChoice, SystemChoice};
 use ui::UiOptions;
 
 const HELP_TEXT: &str = "\
-Welcome (NFUA OS): the first sign-in setup (display & power, look, apps & updates).
+Welcome (NFUA OS): the first sign-in setup (display & power, look, apps).
 Language and keyboard layouts come from the installer (Settings > Keyboard layouts).
 
     nfua-welcome                       open Welcome (also when it was done before)
@@ -619,6 +619,21 @@ mod tests {
         let st2 = gpu::nvidia_driver_status(Some(&dir));
         assert!(!st2.warning);
         assert!(st2.drivers.is_empty());
+
+        // Rebind to nvidia_rs -> warning stays clear (never flagged!)
+        let _ = fs::remove_file(dev.join("driver"));
+        let nvrs_drv = dir.join("sys/bus/pci/drivers/nvidia_rs");
+        fs::create_dir_all(&nvrs_drv).unwrap();
+        std::os::unix::fs::symlink(&nvrs_drv, dev.join("driver")).unwrap();
+        let st3 = gpu::nvidia_driver_status(Some(&dir));
+        assert!(!st3.warning, "nvidia_rs must be recognized as an active NVIDIA driver");
+        assert!(st3.drivers.is_empty());
+
+        // Unbound -> warning fires
+        let _ = fs::remove_file(dev.join("driver"));
+        let st4 = gpu::nvidia_driver_status(Some(&dir));
+        assert!(st4.warning);
+        assert_eq!(st4.drivers, vec!["unbound"]);
 
         let _ = fs::remove_dir_all(&dir);
     }

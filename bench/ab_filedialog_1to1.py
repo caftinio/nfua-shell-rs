@@ -21,7 +21,7 @@ from PIL import Image, ImageDraw, ImageFont
 
 ROOT = Path(__file__).resolve().parent.parent
 RUST_BIN = ROOT / "target/release/nfua-filedialog-rs"
-PY_PORTAL = Path.home() / "src/nfua-filedialog/portal.py"
+PY_PORTAL = Path.home() / "Claude/nfua-filedialog/portal.py"
 OUT_DIR = ROOT / "bench/out/filedialog_1to1"
 
 

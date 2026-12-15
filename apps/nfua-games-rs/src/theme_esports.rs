@@ -738,7 +738,7 @@ pub fn draw_chip(
 ) -> i32 {
     let pad = (5.0 * scale).round().max(3.0) as i32;
     let spacing = (1.0 * scale).round().max(1.0) as i32;
-    let (asc, _, lh) = text.line_metrics(9.0, scale, FontRole::UiBold);
+    let (_, _, lh) = text.line_metrics(9.0, scale, FontRole::UiBold);
     let tw = measure_spaced_text(text, label, 9.0, scale, FontRole::UiBold, spacing);
     let w = tw + pad * 2;
     let h = lh + (2.0 * scale).round().max(2.0) as i32;
@@ -760,11 +760,12 @@ pub fn draw_chip(
         );
     }
     if y >= clip.y0 && y + h <= clip.y1 {
+        let base = text.optical_baseline_y(y, h, 9.0, scale, FontRole::UiBold);
         draw_spaced_text(
             surf,
             text,
             x + pad,
-            y + (h - lh) / 2 + asc,
+            base,
             x + w - pad + 4,
             label,
             9.0,

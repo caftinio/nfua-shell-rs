@@ -2,13 +2,32 @@
 //! frame look shared with Welcome, Personalization and Settings (`~/.config/nfua/frames/config.json`).
 
 use crate::composite::Choice;
-use crate::frame::{ButtonSide, ButtonStyle, Rgb, TitleAlign, MAX_CORNER_LPX};
+use crate::frame::{ButtonSide, ButtonStyle, Rgb, TitleAlign, MAX_CORNER_LPX, MODERN_CORNER_RADIUS_LPX};
 use crate::organize::LayoutId;
 use crate::physics::PhysicsMode;
 use nfua_common_rs::cli::{KeySpec, KeyTable};
 use nfua_common_rs::paths;
+use nfua_common_rs::theme::UiStyle;
+use serde::{Deserialize, Deserializer};
 use serde_json::{Map, Value};
 use std::path::{Path, PathBuf};
+
+/// Minimum allowed window corner radius in logical px (`0.0` = razor-sharp 90°).
+pub const CORNER_RADIUS_MIN_LPX: f32 = 0.0;
+/// Maximum allowed window corner radius in logical px (`24.0` = lush G² rounding).
+pub const CORNER_RADIUS_MAX_LPX: f32 = MAX_CORNER_LPX as f32;
+/// Default Modern G² corner radius in logical px when `corner_radius_lpx` is omitted.
+pub const DEFAULT_CORNER_RADIUS_LPX: f32 = MODERN_CORNER_RADIUS_LPX as f32;
+
+/// Clamp a logical corner radius safely into `0.0..=24.0` lpx (non-finite falls back to default).
+#[inline]
+pub fn clamp_corner_radius_lpx(r: f32) -> f32 {
+    if r.is_finite() {
+        r.clamp(CORNER_RADIUS_MIN_LPX, CORNER_RADIUS_MAX_LPX)
+    } else {
+        DEFAULT_CORNER_RADIUS_LPX
+    }
+}
 
 /// `WM_CLASS` names (compared without case) of windows that flicker when shown through Present on
 /// the proprietary discrete GPU driver and stay still with plain copies (a game launcher's CEF
@@ -76,6 +95,8 @@ pub struct WmConfig {
     pub key_bindings: bool,
     /// Raw input watcher for the security window and the lone Super tap.
     pub raw_input_hooks: bool,
+    /// Outer G² corner radius for floating windows in logical px (`0.0..=24.0`).
+    pub corner_radius_lpx: f32,
 }
 
 pub fn path() -> PathBuf {
@@ -183,6 +204,15 @@ pub fn key_table() -> KeyTable {
         "raw_input_hooks",
         KeySpec::bool(live, "the lone Super tap, also over fullscreen programs (Ctrl+Alt+Del always works)"),
     );
+    t.insert(
+        "corner_radius_lpx",
+        KeySpec::Num {
+            default: f64::from(DEFAULT_CORNER_RADIUS_LPX),
+            min: f64::from(CORNER_RADIUS_MIN_LPX),
+            max: f64::from(CORNER_RADIUS_MAX_LPX),
+            help: "outer G2 corner radius of floating windows in logical px (0 = razor-sharp 90°, up to 24 = lush)".into(),
+        },
+    );
     t
 }
 
@@ -228,6 +258,11 @@ impl WmConfig {
             alt_drag: on("alt_drag"),
             key_bindings: on("key_bindings"),
             raw_input_hooks: on("raw_input_hooks"),
+            corner_radius_lpx: ["corner_radius_lpx", "corner_radius"]
+                .into_iter()
+                .find_map(|k| raw.get(k).and_then(as_radius_f32))
+                .map(clamp_corner_radius_lpx)
+                .unwrap_or(DEFAULT_CORNER_RADIUS_LPX),
         }
     }
 
@@ -258,6 +293,13 @@ impl Default for WmConfig {
     }
 }
 
+impl<'de> Deserialize<'de> for WmConfig {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let map = Map::<String, Value>::deserialize(deserializer)?;
+        Ok(Self::from_map(&map))
+    }
+}
+
 // -------------------------------------------------------------------------------------------------
 // Frame look
 // -------------------------------------------------------------------------------------------------
@@ -268,6 +310,11 @@ impl Default for WmConfig {
 pub struct FrameLook {
     /// Outer corner radius of floating windows in logical px, `0..=24`, 0 = square.
     pub corner_radius: i32,
+    /// Exact continuous corner radius in milli-logical-px (`0..=24_000`, e.g. `23.6 lpx -> 23_600`).
+    pub corner_radius_milli: i32,
+    /// True when a config file explicitly specified `corner_radius_lpx` or `corner_radius`
+    /// (so an explicit `0` produces razor-sharp 90° corners even in Modern mode).
+    pub corner_radius_explicit: bool,
     pub button_side: ButtonSide,
     /// `classic`, `modern` (pills) or `dots`; `classic` when unset (the look presets set it).
     pub button_style: ButtonStyle,
@@ -289,6 +336,8 @@ impl Default for FrameLook {
     fn default() -> Self {
         Self {
             corner_radius: 0,
+            corner_radius_milli: 0,
+            corner_radius_explicit: false,
             button_side: ButtonSide::Right,
             button_style: ButtonStyle::Classic,
             title_align: TitleAlign::Left,
@@ -316,10 +365,11 @@ pub fn look_watch_paths() -> Vec<PathBuf> {
     v
 }
 
-fn as_int(v: &Value) -> Option<i64> {
-    v.as_i64()
-        .or_else(|| v.as_f64().filter(|f| f.is_finite()).map(|f| f.round() as i64))
-        .or_else(|| v.as_str().and_then(|s| s.trim().parse::<i64>().ok()))
+fn as_radius_f32(v: &Value) -> Option<f32> {
+    v.as_f64()
+        .filter(|f| f.is_finite())
+        .map(|f| f as f32)
+        .or_else(|| v.as_str().and_then(|s| s.trim().parse::<f32>().ok()).filter(|f| f.is_finite()))
 }
 
 fn as_flag(v: &Value) -> Option<bool> {
@@ -373,11 +423,20 @@ impl FrameLook {
             ButtonSide::Right => TitleAlign::Left,
             ButtonSide::Left => TitleAlign::Center,
         };
+        let radius_f = first(maps, &["corner_radius_lpx", "corner_radius"], |v| {
+            as_radius_f32(v).map(|r| r.clamp(0.0, MAX_CORNER_LPX as f32))
+        });
+        let corner_radius_explicit = radius_f.is_some();
+        let corner_radius = radius_f
+            .map(|r| r.round() as i32)
+            .unwrap_or(d.corner_radius);
+        let corner_radius_milli = radius_f
+            .map(|r| (r * 1000.0).round() as i32)
+            .unwrap_or(corner_radius * 1000);
         Self {
-            corner_radius: first(maps, &["corner_radius"], |v| {
-                as_int(v).map(|n| n.clamp(0, i64::from(MAX_CORNER_LPX)) as i32)
-            })
-            .unwrap_or(d.corner_radius),
+            corner_radius,
+            corner_radius_milli,
+            corner_radius_explicit,
             button_side,
             button_style: first(maps, &["button_style"], |v| v.as_str().and_then(ButtonStyle::parse))
                 .unwrap_or(d.button_style),
@@ -394,6 +453,19 @@ impl FrameLook {
     pub fn read_from(paths: &[PathBuf]) -> Self {
         let maps: Vec<Map<String, Value>> = paths.iter().map(|p| nfua_common_rs::config::read(p)).collect();
         Self::from_maps(&maps)
+    }
+
+    /// Effective logical corner radius for `ui_style`, respecting explicit `0` in Modern mode.
+    pub fn effective_corner_radius_lpx(&self, ui_style: UiStyle) -> f32 {
+        if self.corner_radius_explicit {
+            crate::frame::effective_corner_radius_opt_f(ui_style, Some(self.corner_radius_milli as f32 / 1000.0))
+        } else if self.corner_radius_milli > 0 {
+            crate::frame::effective_corner_radius_f(ui_style, self.corner_radius_milli as f32 / 1000.0)
+        } else if self.corner_radius > 0 {
+            crate::frame::effective_corner_radius_f(ui_style, self.corner_radius as f32)
+        } else {
+            crate::frame::effective_corner_radius_opt_f(ui_style, None)
+        }
     }
 
     /// The live settings.
@@ -536,6 +608,7 @@ mod tests {
         assert_eq!(of(json!({"corner_radius": -3})).corner_radius, 0);
         assert_eq!(of(json!({"corner_radius": "12"})).corner_radius, 12);
         assert_eq!(of(json!({"corner_radius": 7.6})).corner_radius, 8);
+        assert_eq!(of(json!({"corner_radius": 23.6})).corner_radius_milli, 23_600);
         assert_eq!(of(json!({"corner_radius": "round"})).corner_radius, 0);
         assert_eq!(of(json!({"button_side": "LEFT"})).button_side, ButtonSide::Left);
         assert_eq!(of(json!({"button_side": "top"})).button_side, ButtonSide::Right);
@@ -632,7 +705,55 @@ mod tests {
         assert!(t.parse("snap_gap_px", &json!("25")).is_err());
         assert_eq!(t.parse("zone_preset", &json!("priority_center")).unwrap(), json!("priority_center"));
         assert!(t.parse("zone_preset", &json!("invalid")).is_err());
-        assert_eq!(t.names().len(), 21);
+        assert_eq!(t.parse("corner_radius_lpx", &json!("12")).unwrap(), json!(12.0));
+        assert!(t.parse("corner_radius_lpx", &json!("25")).is_err());
+        assert!(t.parse("corner_radius_lpx", &json!("-1")).is_err());
+        assert_eq!(t.names().len(), 22);
+    }
+
+    #[test]
+    fn wm_config_serde_backward_compat_and_corner_radius_clamping() {
+        // Legacy wm/config.json without `corner_radius_lpx` deserializes cleanly to the default.
+        let legacy: WmConfig = serde_json::from_str(r#"{"focus_mode": "sloppy", "workspaces": 6}"#).unwrap();
+        assert_eq!(legacy.focus_mode, FocusMode::Sloppy);
+        assert_eq!(legacy.workspaces, 6);
+        assert_eq!(legacy.corner_radius_lpx, DEFAULT_CORNER_RADIUS_LPX);
+
+        let empty: WmConfig = serde_json::from_str("{}").unwrap();
+        assert_eq!(empty.corner_radius_lpx, DEFAULT_CORNER_RADIUS_LPX);
+
+        // Explicit values clamp safely into 0.0..=24.0 lpx.
+        let sharp: WmConfig = serde_json::from_str(r#"{"corner_radius_lpx": 0}"#).unwrap();
+        assert_eq!(sharp.corner_radius_lpx, 0.0);
+        let neg: WmConfig = serde_json::from_str(r#"{"corner_radius_lpx": -7.5}"#).unwrap();
+        assert_eq!(neg.corner_radius_lpx, 0.0);
+        let mid: WmConfig = serde_json::from_str(r#"{"corner_radius_lpx": 12.5}"#).unwrap();
+        assert_eq!(mid.corner_radius_lpx, 12.5);
+        let over: WmConfig = serde_json::from_str(r#"{"corner_radius_lpx": 99.0}"#).unwrap();
+        assert_eq!(over.corner_radius_lpx, 24.0);
+        let bogus: WmConfig = serde_json::from_str(r#"{"corner_radius_lpx": "nope"}"#).unwrap();
+        assert_eq!(bogus.corner_radius_lpx, DEFAULT_CORNER_RADIUS_LPX);
+        assert_eq!(clamp_corner_radius_lpx(f32::NAN), DEFAULT_CORNER_RADIUS_LPX);
+        assert_eq!(clamp_corner_radius_lpx(f32::INFINITY), DEFAULT_CORNER_RADIUS_LPX);
+
+        // Explicit 0 in frames/config.json or wm/config.json produces razor-sharp 0.0 even in Modern mode.
+        let explicit_zero = FrameLook::from_maps(&[map(json!({"corner_radius": 0}))]);
+        assert!(explicit_zero.corner_radius_explicit);
+        assert_eq!(explicit_zero.effective_corner_radius_lpx(UiStyle::Modern), 0.0);
+        assert_eq!(explicit_zero.effective_corner_radius_lpx(UiStyle::Classic), 0.0);
+
+        // Omitted corner_radius falls back to Modern default (10.0) and Classic 0.0.
+        let unset = FrameLook::from_maps(&[map(json!({}))]);
+        assert!(!unset.corner_radius_explicit);
+        assert_eq!(unset.effective_corner_radius_lpx(UiStyle::Modern), DEFAULT_CORNER_RADIUS_LPX);
+        assert_eq!(unset.effective_corner_radius_lpx(UiStyle::Classic), 0.0);
+
+        // corner_radius_lpx in wm/config.json flows through FrameLook priority chain too.
+        let from_wm = FrameLook::from_maps(&[map(json!({})), map(json!({})), map(json!({"corner_radius_lpx": 18.0}))]);
+        assert!(from_wm.corner_radius_explicit);
+        assert_eq!(from_wm.corner_radius, 18);
+        assert_eq!(from_wm.corner_radius_milli, 18_000);
+        assert_eq!(from_wm.effective_corner_radius_lpx(UiStyle::Modern), 18.0);
     }
 
     #[test]
@@ -679,5 +800,33 @@ mod tests {
             map(json!({"title_active": "#0078d7"})),
         ]);
         assert_eq!(l.title_active, Some((0x00, 0x78, 0xd7)));
+    }
+
+    #[test]
+    fn ui02_corner_radius_lpx_precedence_and_legacy_explicit_zero() {
+        // Canonical corner_radius_lpx beats legacy corner_radius in the same map.
+        let both = FrameLook::from_maps(&[map(json!({
+            "corner_radius": 20,
+            "corner_radius_lpx": 0
+        }))]);
+        assert!(both.corner_radius_explicit);
+        assert_eq!(both.corner_radius, 0);
+        assert_eq!(both.corner_radius_milli, 0);
+        assert_eq!(both.effective_corner_radius_lpx(UiStyle::Modern), 0.0);
+
+        // Legacy explicit 0 without corner_radius_lpx still yields razor-sharp 0.0 in Modern mode.
+        let legacy_zero = FrameLook::from_maps(&[map(json!({"corner_radius": 0}))]);
+        assert!(legacy_zero.corner_radius_explicit);
+        assert_eq!(legacy_zero.effective_corner_radius_lpx(UiStyle::Modern), 0.0);
+
+        // Fractional string corner_radius_lpx never leaks lower-priority corner_radius into integer field.
+        let frac = FrameLook::from_maps(&[
+            map(json!({"corner_radius_lpx": "12.5"})),
+            map(json!({"corner_radius": 4})),
+        ]);
+        assert!(frac.corner_radius_explicit);
+        assert_eq!(frac.corner_radius, 13);
+        assert_eq!(frac.corner_radius_milli, 12_500);
+        assert_eq!(frac.effective_corner_radius_lpx(UiStyle::Modern), 12.5);
     }
 }

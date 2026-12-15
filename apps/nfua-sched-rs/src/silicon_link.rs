@@ -253,7 +253,22 @@ impl MappedLinkPage {
         if !self.is_live() {
             return 0;
         }
-        unsafe { std::ptr::read_volatile(&(*self.ptr).hot.hot_kaddr) }
+        let val = unsafe { std::ptr::read_volatile(&(*self.ptr).hot.hot_kaddr) };
+        if !self.is_live() {
+            return 0;
+        }
+        val
+    }
+
+    pub fn hot_flags(&self) -> u32 {
+        if !self.is_live() {
+            return 0;
+        }
+        let val = unsafe { std::ptr::read_volatile(&(*self.ptr).hot.flags) };
+        if !self.is_live() {
+            return 0;
+        }
+        val
     }
 
     pub fn state_seq(&self) -> u32 {
@@ -265,25 +280,29 @@ impl MappedLinkPage {
     }
 
     /// Read Cache Line 1 GPU telemetry with zero syscalls. Returns `None` if the page is no longer
-    /// live (`magic == 0` / unloading).
+    /// live (`magic == 0` / unloading) or if the seqlock remained contended across retries.
     pub fn read_gpu_telemetry(&self) -> Option<GpuTelemetrySnapshot> {
         if !self.is_live() {
             return None;
         }
-        let info = unsafe {
-            let mut tries = 0usize;
-            loop {
+        let mut info = None;
+        unsafe {
+            for _ in 0..SEQLOCK_MAX_RETRIES {
                 let s1 = std::ptr::read_volatile(&(*self.ptr).gpu.telemetry_seq);
+                if (s1 & 1) != 0 {
+                    continue;
+                }
                 fence(Ordering::Acquire);
                 let g = std::ptr::read_volatile(&(*self.ptr).gpu);
                 fence(Ordering::Acquire);
                 let s2 = std::ptr::read_volatile(&(*self.ptr).gpu.telemetry_seq);
-                if s1 == s2 || tries >= SEQLOCK_MAX_RETRIES {
-                    break g;
+                if s1 == s2 {
+                    info = Some(g);
+                    break;
                 }
-                tries += 1;
             }
-        };
+        }
+        let info = info?;
         if !self.is_live() {
             return None;
         }
@@ -496,6 +515,10 @@ impl SiliconLink {
         self.live.as_ref().map_or(0, |l| l.page.hot_kaddr())
     }
 
+    pub fn hot_flags(&self) -> u32 {
+        self.live.as_ref().map_or(0, |l| l.page.hot_flags())
+    }
+
     pub fn gpu_telemetry(&self) -> Option<GpuTelemetrySnapshot> {
         self.live.as_ref()?.page.read_gpu_telemetry()
     }
@@ -630,6 +653,12 @@ fn open_verified_link_file(path: &Path, require_root_owner: bool) -> io::Result<
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "not a regular file",
+        ));
+    }
+    if meta.len() > 0 && meta.len() < NV_RS_SCHED_LINK_PAGE_SIZE as u64 {
+        return Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "truncated link page",
         ));
     }
     if require_root_owner && meta.uid() != 0 {
@@ -866,5 +895,34 @@ mod tests {
         assert_eq!(link.handle_poll_event(POLLHUP), LinkPollAction::Unloaded);
         assert_eq!(link.status(), "absent");
         assert_eq!(link.hot_kaddr(), 0);
+    }
+
+    #[test]
+    fn rejects_truncated_page_and_contended_telemetry_seqlock() {
+        let root = FakeRoot::new("slink-edge");
+        let trunc_rel = "proc/driver/nvidia/trunc";
+        root.write(trunc_rel, "short");
+        let mut trunc = SiliconLink::with_path(&root.path(trunc_rel), false);
+        assert!(!trunc.try_open(), "truncated page must not be mmapped");
+
+        let rel = "proc/driver/nvidia/rs_sched_link";
+        let mut page = zeroed_page();
+        page.hot.magic = NV_RS_SCHED_LINK_MAGIC;
+        page.hot.abi_version = NV_RS_SCHED_LINK_ABI_VER;
+        page.hot.flags = NV_RS_FLAG_GSP_ACTIVE | NV_RS_FLAG_PERF_BOOST_ON;
+        page.gpu.telemetry_seq = 3; // Odd = writer in flight
+        page.gpu.gr_clk_mhz = 2600;
+        let path = write_page(&root, rel, &page);
+
+        let mut link = SiliconLink::with_path(&path, false);
+        assert!(link.try_open());
+        assert_eq!(link.hot_flags(), NV_RS_FLAG_GSP_ACTIVE | NV_RS_FLAG_PERF_BOOST_ON);
+        assert!(
+            link.gpu_telemetry().is_none(),
+            "odd seqlock seq must return None instead of torn telemetry"
+        );
+        page.gpu.telemetry_seq = 4;
+        write_page(&root, rel, &page);
+        assert_eq!(link.gpu_telemetry().unwrap().gr_clk_mhz, 2600);
     }
 }

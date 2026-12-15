@@ -970,22 +970,43 @@ impl AppUi {
         let content_w = if need_scroll { (inner_w - sb_w).max(px(100)) } else { inner_w };
         lo.table_body = Rect::new(inner_x, tb_y, content_w, tb_h);
 
-        // Column header rects
+        // Column header rects: strictly fit inside `content_w` so columns never
+        // overlap the vertical scrollbar or leak past the table right border.
         let vis_cols = self.visible_columns();
         let widths_dp = match self.view {
             ViewKind::Programs => &self.prog_widths_dp,
             ViewKind::Updates => &self.upd_widths_dp,
         };
-        let mut col_x = inner_x;
-        for (i, &cidx) in vis_cols.iter().enumerate() {
-            let is_last = i + 1 == vis_cols.len();
-            let cw = if is_last {
-                (inner_x + content_w - col_x).max(px(64))
-            } else {
-                px(widths_dp.get(cidx).copied().unwrap_or(100).max(40))
-            };
-            lo.col_rects.push((cidx, Rect::new(col_x, th_y, cw, th_h)));
-            col_x += cw;
+        let n_cols = vis_cols.len();
+        if n_cols == 1 {
+            lo.col_rects.push((vis_cols[0], Rect::new(inner_x, th_y, content_w, th_h)));
+        } else if n_cols > 1 {
+            let min_col_w = px(28).min((content_w / n_cols as i32).max(1)).max(1);
+            let min_last_w = px(48).min((content_w / n_cols as i32).max(1)).max(min_col_w);
+            let desired_non_last: Vec<i32> = vis_cols[..n_cols - 1]
+                .iter()
+                .map(|&cidx| px(widths_dp.get(cidx).copied().unwrap_or(100).max(40)).max(min_col_w))
+                .collect();
+            let avail_non_last = (content_w - min_last_w).max(min_col_w * (n_cols as i32 - 1));
+            let sum_desired: i32 = desired_non_last.iter().sum();
+
+            let mut col_x = inner_x;
+            for (i, &cidx) in vis_cols.iter().enumerate() {
+                let cw = if i + 1 == n_cols {
+                    (inner_x + content_w - col_x).max(0)
+                } else {
+                    let raw = if sum_desired > avail_non_last && sum_desired > 0 {
+                        ((desired_non_last[i] as i64 * avail_non_last as i64) / sum_desired as i64) as i32
+                    } else {
+                        desired_non_last[i]
+                    };
+                    let remaining_cols = (n_cols - 1 - i) as i32;
+                    let max_here = (inner_x + content_w - min_last_w - remaining_cols * min_col_w - col_x).max(min_col_w);
+                    raw.clamp(min_col_w, max_here)
+                };
+                lo.col_rects.push((cidx, Rect::new(col_x, th_y, cw, th_h)));
+                col_x += cw;
+            }
         }
 
         // Scrollbar track & thumb
@@ -2567,7 +2588,8 @@ fn draw_sidebar_nav_pill(
     let mut right_clip = rect.x + rect.w - px(10.0);
     if let Some(cnt) = badge_count {
         let cs = cnt.to_string();
-        let cw = text.measure_width(&cs, 10.5, scale, FontRole::UiBold) + px(12.0);
+        let tw = text.measure_width(&cs, 10.5, scale, FontRole::UiBold);
+        let cw = tw + px(12.0);
         let ch = px(18.0);
         let cx = rect.x + rect.w - cw - px(8.0);
         let cy = rect.y + (rect.h - ch) / 2;
@@ -2575,11 +2597,12 @@ fn draw_sidebar_nav_pill(
         let cfg = if active { pal.accent_ink } else { pal.text_dim };
         let brad = pal.radius(pal.tok.r_pill, cw, ch, scale);
         fill_rounded_rect(surf, cx, cy, cw, ch, brad, bg);
-        let (asc, desc, _) = text.line_metrics(10.5, scale, FontRole::UiBold);
+        let (asc, _, _) = text.line_metrics(10.5, scale, FontRole::UiBold);
+        let cap_h = (asc as f32 * 0.72).round() as i32;
         surf.draw_text(
             text,
-            cx + px(6.0),
-            cy + (ch + asc - desc) / 2,
+            cx + (cw - tw) / 2,
+            cy + (ch + cap_h) / 2,
             cx + cw,
             &cs,
             10.5,
@@ -2895,6 +2918,65 @@ mod qa_regression_tests {
                 assert!(ui.layout.list_card.w > 0 && ui.layout.list_card.h > 0);
                 assert!(ui.layout.row_h >= 30);
                 assert!(ui.layout.col_rects.iter().any(|(c, _)| *c == 5));
+            }
+        }
+    }
+
+    #[test]
+    fn columns_never_overflow_table_or_scrollbar_across_scales_and_widths() {
+        let mut inv = Inventory::new();
+        for i in 0..40 {
+            let mut p = Program::new("dpkg", format!("pkg-{i:02}"), format!("Program {i:02}"));
+            p.version = "1.2.3-4ubuntu1".into();
+            p.publisher = "Example Publisher".into();
+            inv.add(p);
+            inv.updates.push(crate::inventory::UpdateRow {
+                name: format!("very-long-package-name-for-update-{i:02}"),
+                version: "2.4.0-1".into(),
+                previous: "2.3.9-1".into(),
+                when: None,
+                installed_by: "apt-get".into(),
+            });
+        }
+        let mut text = TextEngine::new(None).unwrap();
+        let ctx = EnvCtx {
+            root: String::new(),
+            bin: String::new(),
+            home: "/tmp/nonexistent".into(),
+            shell_dir: "/tmp/nonexistent/shell".into(),
+            xdg_config_home: "/tmp/nonexistent/.config".into(),
+            xdg_data_home: "/tmp/nonexistent/.local/share".into(),
+        };
+        let mut ui = AppUi::new(false, false, 10, true);
+        for view in [ViewKind::Programs, ViewKind::Updates] {
+            ui.set_view(view, false, &inv);
+            for scale in [1.0_f32, 1.25, 1.5, 2.0] {
+                for lpx_w in [900, 1120, 1600] {
+                    let win_w = (lpx_w as f32 * scale).round() as i32;
+                    let win_h = (680.0 * scale).round() as i32;
+                    ui.compute_layout(win_w, win_h, scale, &mut text, &ctx, &inv);
+                    let sum_w: i32 = ui.layout.col_rects.iter().map(|(_, r)| r.w).sum();
+                    assert_eq!(
+                        sum_w, ui.layout.table_body.w,
+                        "view={view:?} scale={scale} lpx_w={lpx_w}: col sum {sum_w} != table_body.w {}",
+                        ui.layout.table_body.w
+                    );
+                    let body_right = ui.layout.table_body.x + ui.layout.table_body.w;
+                    for (cidx, cr) in &ui.layout.col_rects {
+                        assert!(
+                            cr.x + cr.w <= body_right,
+                            "col {cidx} right {} > body_right {body_right} (scale={scale}, lpx_w={lpx_w})",
+                            cr.x + cr.w
+                        );
+                        if ui.layout.scroll_track.w > 0 {
+                            assert!(
+                                cr.x + cr.w <= ui.layout.scroll_track.x,
+                                "col {cidx} overlaps scrollbar at {}",
+                                ui.layout.scroll_track.x
+                            );
+                        }
+                    }
+                }
             }
         }
     }

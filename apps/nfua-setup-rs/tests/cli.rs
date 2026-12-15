@@ -171,14 +171,12 @@ fn screenshot_steps_render_every_page_offscreen() {
     let dir = std::env::temp_dir().join(format!("nfua-setup-shots-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     // no display at all: the pages are drawn offscreen (never on a real screen)
-    let o = bin()
-        .env_remove("DISPLAY")
-        .env_remove("WAYLAND_DISPLAY")
-        .env_remove("GPUI_X11_SCALE_FACTOR")
-        .env("NFUA_SCALE_FACTOR", "1")
-        .args(["--demo-probe", &fx("probe-live-uefi.json"), "--dry-run", "--screenshot-steps", dir.to_str().unwrap()])
-        .output()
-        .unwrap();
+    let mut cmd = bin();
+    cmd.env_remove("DISPLAY")
+        .env_remove("WAYLAND_DISPLAY");
+    nfua_common_rs::test_env::command_with_scale(&mut cmd, "1")
+        .args(["--demo-probe", &fx("probe-live-uefi.json"), "--dry-run", "--screenshot-steps", dir.to_str().unwrap()]);
+    let o = cmd.output().unwrap();
     assert!(o.status.success(), "{}{}", out(&o), err(&o));
     for n in ["step1_welcome", "step2_region", "step3_disk", "step3_disk_shrink_luks", "step4_account", "step5_review", "step6_installing", "step6_done", "step6_failed"] {
         let f = dir.join(format!("{n}.png"));
@@ -187,7 +185,7 @@ fn screenshot_steps_render_every_page_offscreen() {
         // IHDR: width and height at bytes 16..24
         let w = u32::from_be_bytes(b[16..20].try_into().unwrap());
         let h = u32::from_be_bytes(b[20..24].try_into().unwrap());
-        assert_eq!((w, h), (920, 640), "{n}: logical 920 x 640 at 100 %");
+        assert_eq!((w, h), (960, 708), "{n}: logical 960 x 708 at 100 %");
     }
     let _ = std::fs::remove_dir_all(&dir);
     // the demo is for dry runs only

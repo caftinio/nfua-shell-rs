@@ -711,7 +711,7 @@ pub fn render_main(surf: &mut ShmSurface, engine: &mut TextEngine, st: &mut Main
     let text_origin_x = text_area.x - st.edit.scroll_x;
     let text_clip_x0 = text_area.x;
     let text_clip_x1 = text_area.x + text_area.w;
-    let text_base = combo.y + (combo.h + asc - desc) / 2;
+    let text_base = engine.optical_baseline_y(combo.y, combo.h, FONT_PX, s, FontRole::UiRegular);
     let sel_bg = if modern { tok.accent } else { pal.accent };
     let sel_ink = if modern { tok.accent_ink } else { pal.on_accent };
 
@@ -800,8 +800,8 @@ pub fn render_main(surf: &mut ShmSurface, engine: &mut TextEngine, st: &mut Main
         if combo_focused && st.caret_visible {
             let cx = text_origin_x + st.edit.char_x_phys(st.edit.cursor, engine, FONT_PX, s);
             if cx >= text_clip_x0 && cx < text_clip_x1 {
-                let ch = (asc + desc + l(2)).min(combo.h - 2 * b1 - l(2));
-                let cy = combo.y + (combo.h - ch) / 2;
+                let cap_h = engine.cap_height_phys(FONT_PX, s, FontRole::UiRegular);
+                let (cy, ch) = nfua_common_rs::text::caret_rect(text_base, cap_h);
                 surf.fill_rect(cx, cy, b1, ch, text_col);
             }
         }

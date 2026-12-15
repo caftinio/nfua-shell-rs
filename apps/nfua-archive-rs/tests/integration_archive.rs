@@ -228,28 +228,26 @@ fn run_viewer_at(scale: f32, dpi: u32, lang: &str, theme: &str) {
     let (d, _xvfb) = spawn_xvfb(dpi);
     let disp = format!(":{d}");
 
-    let mut viewer = ProcGuard(Some(
-        Command::new("prlimit")
-            .args(["--core=1:1", "--", env!("CARGO_BIN_EXE_nfua-archive-rs")])
-            .arg(&archive)
-            .env_clear()
-            .env("PATH", "/usr/local/bin:/usr/bin:/bin")
-            .env("DISPLAY", &disp)
-            .env("HOME", tmp.join("home"))
-            .env("XDG_CONFIG_HOME", tmp.join("home/.config"))
-            .env("XDG_DATA_HOME", tmp.join("home/.local/share"))
-            .env("XDG_CACHE_HOME", tmp.join("home/.cache"))
-            .env("XDG_RUNTIME_DIR", tmp.join("rt"))
-            .env("NFUA_SCALE_FACTOR", scale.to_string())
-            .env("NFUA_SHELL_FONT_SMOOTHING", "off")
-            .env("NFUA_LANG", lang)
-            .env("NFUA_SHELL_THEME", theme)
-            .env("LANG", "C.UTF-8")
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .expect("spawn viewer"),
-    ));
+    let mut viewer_cmd = Command::new("prlimit");
+    viewer_cmd
+        .args(["--core=1:1", "--", env!("CARGO_BIN_EXE_nfua-archive-rs")])
+        .arg(&archive)
+        .env_clear()
+        .env("PATH", "/usr/local/bin:/usr/bin:/bin")
+        .env("DISPLAY", &disp)
+        .env("HOME", tmp.join("home"))
+        .env("XDG_CONFIG_HOME", tmp.join("home/.config"))
+        .env("XDG_DATA_HOME", tmp.join("home/.local/share"))
+        .env("XDG_CACHE_HOME", tmp.join("home/.cache"))
+        .env("XDG_RUNTIME_DIR", tmp.join("rt"));
+    nfua_common_rs::test_env::command_with_scale(&mut viewer_cmd, &scale.to_string())
+        .env("NFUA_SHELL_FONT_SMOOTHING", "off")
+        .env("NFUA_LANG", lang)
+        .env("NFUA_SHELL_THEME", theme)
+        .env("LANG", "C.UTF-8")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    let mut viewer = ProcGuard(Some(viewer_cmd.spawn().expect("spawn viewer")));
 
     let (conn, screen_num) = RustConnection::connect(Some(&disp)).expect("connect to the private display");
     let root = conn.setup().roots[screen_num].root;

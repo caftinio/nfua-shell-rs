@@ -42,7 +42,7 @@ impl Lab {
 
     fn start_wm_with(&mut self, scale: &str, args: &[&str]) {
         let mut cmd = self.command(args);
-        cmd.env("NFUA_SCALE_FACTOR", scale);
+        nfua_common_rs::test_env::command_with_scale(&mut cmd, scale);
         let child = spawn(&mut cmd);
         let pid = child.id();
         self.wms.push(child);

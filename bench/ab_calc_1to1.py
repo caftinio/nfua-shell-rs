@@ -20,7 +20,7 @@ from PIL import Image, ImageDraw, ImageFont
 
 ROOT = Path(__file__).resolve().parent.parent
 RUST_BIN = ROOT / "target/release/nfua-calc-rs"
-PY_RUN = Path.home() / "src/nfua-calc/run.py"
+PY_RUN = Path.home() / "Claude/nfua-calc/run.py"
 OUT_DIR = ROOT / "bench/out/calc_1to1"
 
 

@@ -24,7 +24,7 @@ from PIL import Image, ImageDraw, ImageFont
 
 ROOT = Path(__file__).resolve().parent.parent
 RUST_BIN = ROOT / "target/release/nfua-programs-rs"
-PY_DIR = Path.home() / "src/nfua-programs"
+PY_DIR = Path.home() / "Claude/nfua-programs"
 PY_RUN = PY_DIR / "run.py"
 FIXTURE_PY = PY_DIR / "tests/fixture.py"
 OUT_DIR = ROOT / "bench/out/programs_1to1"

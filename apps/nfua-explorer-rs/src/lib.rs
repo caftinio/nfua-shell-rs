@@ -961,6 +961,9 @@ fn key_table() -> KeyTable {
     t.insert("details_pane", KeySpec::bool(false, "Show the Details / Preview pane"));
     t.insert("show_col_tags", KeySpec::bool(false, "Show Tags column in Details view"));
     t.insert("show_col_rating", KeySpec::bool(false, "Show Rating column in Details view"));
+    t.insert("qat_props", KeySpec::bool(true, "Show Properties in Quick Access Toolbar"));
+    t.insert("qat_new_folder", KeySpec::bool(true, "Show New folder in Quick Access Toolbar"));
+    t.insert("show_ribbon", KeySpec::bool(true, "Show Ribbon / Menubar tab row"));
     t.insert(
         "folder_icons",
         KeySpec::word("esports", &["classic", "esports"], "Folder icon set: classic or esports"),
@@ -999,6 +1002,9 @@ struct ExplorerConfig {
     details_pane: bool,
     show_col_tags: bool,
     show_col_rating: bool,
+    qat_props: bool,
+    qat_new_folder: bool,
+    show_ribbon: bool,
     folder_icons: String,
     menu_tools: bool,
     resolve_convert_menu: String,
@@ -1150,6 +1156,9 @@ impl ExplorerConfig {
             details_pane: get_b("details_pane", false),
             show_col_tags: get_b("show_col_tags", false),
             show_col_rating: get_b("show_col_rating", false),
+            qat_props: get_b("qat_props", true),
+            qat_new_folder: get_b("qat_new_folder", true),
+            show_ribbon: get_b("show_ribbon", true),
             folder_icons: get_s("folder_icons", "esports"),
             menu_tools: get_b("menu_tools", true),
             resolve_convert_menu: get_s("resolve_convert_menu", "auto"),
@@ -1221,6 +1230,9 @@ impl ExplorerConfig {
             "details_pane": self.details_pane,
             "show_col_tags": self.show_col_tags,
             "show_col_rating": self.show_col_rating,
+            "qat_props": self.qat_props,
+            "qat_new_folder": self.qat_new_folder,
+            "show_ribbon": self.show_ribbon,
             "folder_icons": self.folder_icons,
             "menu_tools": self.menu_tools,
             "resolve_convert_menu": self.resolve_convert_menu,
@@ -1250,6 +1262,9 @@ impl ExplorerConfig {
             "details_pane" => Some(json!(self.details_pane)),
             "show_col_tags" => Some(json!(self.show_col_tags)),
             "show_col_rating" => Some(json!(self.show_col_rating)),
+            "qat_props" => Some(json!(self.qat_props)),
+            "qat_new_folder" => Some(json!(self.qat_new_folder)),
+            "show_ribbon" => Some(json!(self.show_ribbon)),
             "folder_icons" => Some(json!(self.folder_icons)),
             "menu_tools" => Some(json!(self.menu_tools)),
             "resolve_convert_menu" => Some(json!(self.resolve_convert_menu)),
@@ -1474,6 +1489,30 @@ impl ExplorerConfig {
             "show_col_rating" => {
                 let b = parsed.as_bool().ok_or_else(|| "expected bool".to_string())?;
                 self.show_col_rating = b;
+                if persist {
+                    self.save_key(k, json!(b));
+                }
+                Ok((b.to_string(), false, false, None))
+            }
+            "qat_props" => {
+                let b = parsed.as_bool().ok_or_else(|| "expected bool".to_string())?;
+                self.qat_props = b;
+                if persist {
+                    self.save_key(k, json!(b));
+                }
+                Ok((b.to_string(), false, false, None))
+            }
+            "qat_new_folder" => {
+                let b = parsed.as_bool().ok_or_else(|| "expected bool".to_string())?;
+                self.qat_new_folder = b;
+                if persist {
+                    self.save_key(k, json!(b));
+                }
+                Ok((b.to_string(), false, false, None))
+            }
+            "show_ribbon" => {
+                let b = parsed.as_bool().ok_or_else(|| "expected bool".to_string())?;
+                self.show_ribbon = b;
                 if persist {
                     self.save_key(k, json!(b));
                 }
@@ -5157,6 +5196,9 @@ fn __nfua_orig_main() {
             status_notice: None,
             show_col_tags: cfg.show_col_tags,
             show_col_rating: cfg.show_col_rating,
+            qat_props: cfg.qat_props,
+            qat_new_folder: cfg.qat_new_folder,
+            show_ribbon: cfg.show_ribbon,
             details_pane: Some(&details_pane_state),
             secondary_tab: secondary_tab.as_ref(),
             active_pane,
@@ -6140,6 +6182,9 @@ fn __nfua_orig_main() {
                         status_notice: None,
                         show_col_tags: cfg.show_col_tags,
                         show_col_rating: cfg.show_col_rating,
+            qat_props: cfg.qat_props,
+            qat_new_folder: cfg.qat_new_folder,
+            show_ribbon: cfg.show_ribbon,
                         details_pane: Some(&details_pane_state),
                         secondary_tab: secondary_tab.as_ref(),
                         active_pane,
@@ -7315,6 +7360,13 @@ fn __nfua_orig_main() {
                                         pending_actions.push("props".into());
                                     } else if h.id == "qat:newfolder" {
                                         pending_actions.push("new_folder".into());
+                                    } else if h.id == "qat:customize" {
+                                        let items = build_qat_customize_menu(&cfg);
+                                        pending_ctx_menu = Some(PendingCtxMenu::plain(
+                                            items,
+                                            rx - mx + h.x,
+                                            ry - my + h.y + h.h,
+                                        ));
                                     } else if h.id == "tab:?" {
                                         pending_actions.push("about".into());
                                     } else if let Some(tname) = h.id.strip_prefix("tab:") {
@@ -7408,6 +7460,37 @@ fn __nfua_orig_main() {
                                                 dragging_col = Some((ci, mx, cfg.col_widths[ci]));
                                             }
                                         }
+                                    } else if h.id == "crumb_root" {
+                                        let mut root_items = vec![
+                                            MenuItem::action("goto_thispc", i18n::tr("This PC")),
+                                        ];
+                                        if !cfg.pins.is_empty() {
+                                            root_items.push(MenuItem::Separator);
+                                            for (i, p) in cfg.pins.iter().enumerate() {
+                                                let lbl = p
+                                                    .file_name()
+                                                    .map(|n| n.to_string_lossy().into_owned())
+                                                    .unwrap_or_else(|| p.display().to_string());
+                                                root_items.push(MenuItem::action(
+                                                    format!("goto_pin:{i}"),
+                                                    lbl,
+                                                ));
+                                            }
+                                        }
+                                        if !local_drives.is_empty() || !net_drives.is_empty() {
+                                            root_items.push(MenuItem::Separator);
+                                            for (di, d) in local_drives.iter().chain(net_drives.iter()).enumerate() {
+                                                root_items.push(MenuItem::action(
+                                                    format!("goto_drv:{di}"),
+                                                    d.name.clone(),
+                                                ));
+                                            }
+                                        }
+                                        pending_ctx_menu = Some(PendingCtxMenu::plain(
+                                            root_items,
+                                            rx - mx + h.x,
+                                            ry - my + h.y + h.h,
+                                        ));
                                     } else if h.id == "crumb_overflow" {
                                         let addr_t = pane_for_address(dual_pane, active_pane, &tabs[active_tab], secondary_tab.as_ref());
                                         let crumbs = render::build_breadcrumbs(&addr_t.loc, &local_drives, &net_drives);
@@ -9282,6 +9365,9 @@ fn __nfua_orig_main() {
                         status_notice: status_notice.as_ref().map(|x| x.0.as_str()),
                         show_col_tags: cfg.show_col_tags,
                         show_col_rating: cfg.show_col_rating,
+            qat_props: cfg.qat_props,
+            qat_new_folder: cfg.qat_new_folder,
+            show_ribbon: cfg.show_ribbon,
                         details_pane: Some(&details_pane_state),
                         secondary_tab: secondary_tab.as_ref(),
                         active_pane,
@@ -9381,6 +9467,9 @@ fn __nfua_orig_main() {
                     status_notice: status_notice.as_ref().map(|x| x.0.as_str()),
                     show_col_tags: cfg.show_col_tags,
                     show_col_rating: cfg.show_col_rating,
+            qat_props: cfg.qat_props,
+            qat_new_folder: cfg.qat_new_folder,
+            show_ribbon: cfg.show_ribbon,
                     details_pane: Some(&details_pane_state),
                     secondary_tab: secondary_tab.as_ref(),
                     active_pane,
@@ -12588,6 +12677,10 @@ fn __nfua_orig_main() {
                                     need_redraw = true;
                                 }
                             }
+                        } else if let Some(qat_k) = other.strip_prefix("qat_toggle:") {
+                            if apply_qat_toggle(&mut cfg, qat_k, true) {
+                                need_redraw = true;
+                            }
                         } else if let Some(hi_s) = other.strip_prefix("goto_addr_hist:") {
                             if let Ok(hi) = hi_s.parse::<usize>() {
                                 if let Some(typed) = cfg.address_history.get(hi).cloned() {
@@ -12995,6 +13088,9 @@ fn __nfua_orig_main() {
                 status_notice: status_notice.as_ref().map(|x| x.0.as_str()),
                 show_col_tags: cfg.show_col_tags,
                 show_col_rating: cfg.show_col_rating,
+            qat_props: cfg.qat_props,
+            qat_new_folder: cfg.qat_new_folder,
+            show_ribbon: cfg.show_ribbon,
                 details_pane: Some(&details_pane_state),
                 secondary_tab: secondary_tab.as_ref(),
                 active_pane,
@@ -13003,7 +13099,18 @@ fn __nfua_orig_main() {
                 autoscroll_anchor: autoscroll.as_ref().map(|a| (a.anchor_x, a.anchor_y)),
             };
             layout = render::render_window(&mut surf, &mut text, &mut icons, &pal, scale, &st, window_radius);
+            nfua_common_rs::scrollbar::VScrollbar::clamp_to_optional(&mut nav_scroll, layout.nav_sb.as_ref());
             nav_scroll = nav_scroll.clamp(0, layout.nav_max_scroll);
+            nfua_common_rs::scrollbar::VScrollbar::clamp_to_optional(
+                &mut tabs[active_tab].scroll,
+                layout.content_sb.as_ref(),
+            );
+            if let Some(ref mut tab2) = secondary_tab {
+                nfua_common_rs::scrollbar::VScrollbar::clamp_to_optional(
+                    &mut tab2.scroll,
+                    layout.pane2_sb.as_ref(),
+                );
+            }
             if !mapped {
                 let _ = surf.present_async(&conn, win, gc, depth);
                 let _ = conn.map_window(win);
@@ -14289,6 +14396,45 @@ fn handle_motion(
     }
 }
 
+fn build_qat_customize_menu(cfg: &ExplorerConfig) -> Vec<MenuItem> {
+    vec![
+        MenuItem::action("qat_toggle:props", i18n::t(MsgKey::Properties))
+            .with_mark(if cfg.qat_props { MenuMark::Check } else { MenuMark::None }),
+        MenuItem::action("qat_toggle:new_folder", i18n::tr("New folder"))
+            .with_mark(if cfg.qat_new_folder { MenuMark::Check } else { MenuMark::None }),
+        MenuItem::Separator,
+        MenuItem::action("qat_toggle:ribbon", "Show Ribbon")
+            .with_mark(if cfg.show_ribbon { MenuMark::Check } else { MenuMark::None }),
+    ]
+}
+
+fn apply_qat_toggle(cfg: &mut ExplorerConfig, kind: &str, persist: bool) -> bool {
+    match kind {
+        "props" => {
+            cfg.qat_props = !cfg.qat_props;
+            if persist {
+                cfg.save_key("qat_props", json!(cfg.qat_props));
+            }
+            true
+        }
+        "new_folder" => {
+            cfg.qat_new_folder = !cfg.qat_new_folder;
+            if persist {
+                cfg.save_key("qat_new_folder", json!(cfg.qat_new_folder));
+            }
+            true
+        }
+        "ribbon" => {
+            cfg.show_ribbon = !cfg.show_ribbon;
+            if persist {
+                cfg.save_key("show_ribbon", json!(cfg.show_ribbon));
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -14451,6 +14597,9 @@ mod tests {
             details_pane: false,
             show_col_tags: false,
             show_col_rating: false,
+            qat_props: true,
+            qat_new_folder: true,
+            show_ribbon: true,
             folder_icons: "classic".into(),
             menu_tools: true,
             resolve_convert_menu: "auto".into(),
@@ -15280,6 +15429,9 @@ mod tests {
             details_pane: false,
             show_col_tags: false,
             show_col_rating: false,
+            qat_props: true,
+            qat_new_folder: true,
+            show_ribbon: true,
             folder_icons: "classic".into(),
             menu_tools: true,
             resolve_convert_menu: "auto".into(),
@@ -15375,6 +15527,9 @@ mod tests {
             details_pane: false,
             show_col_tags: false,
             show_col_rating: false,
+            qat_props: true,
+            qat_new_folder: true,
+            show_ribbon: true,
             folder_icons: "classic".into(),
             menu_tools: true,
             resolve_convert_menu: "auto".into(),
@@ -15560,6 +15715,9 @@ mod tests {
             details_pane: false,
             show_col_tags: false,
             show_col_rating: false,
+            qat_props: true,
+            qat_new_folder: true,
+            show_ribbon: true,
             folder_icons: "classic".into(),
             menu_tools: true,
             resolve_convert_menu: "auto".into(),
@@ -15781,6 +15939,9 @@ mod tests {
             status_notice: None,
             show_col_tags: false,
             show_col_rating: false,
+            qat_props: true,
+            qat_new_folder: true,
+            show_ribbon: true,
             details_pane: None,
             secondary_tab: None,
             active_pane: 0,
@@ -15975,6 +16136,9 @@ mod tests {
             details_pane: false,
             show_col_tags: false,
             show_col_rating: false,
+            qat_props: true,
+            qat_new_folder: true,
+            show_ribbon: true,
             folder_icons: "classic".into(),
             menu_tools: true,
             resolve_convert_menu: "auto".into(),
@@ -16191,6 +16355,9 @@ mod tests {
                 status_notice: None,
                 show_col_tags: false,
                 show_col_rating: false,
+            qat_props: true,
+            qat_new_folder: true,
+            show_ribbon: true,
                 details_pane: None,
                 secondary_tab: None,
                 active_pane: 0,
@@ -17058,6 +17225,9 @@ mod tests {
             status_notice: None,
             show_col_tags: false,
             show_col_rating: false,
+            qat_props: true,
+            qat_new_folder: true,
+            show_ribbon: true,
             details_pane: None,
             secondary_tab: None,
             active_pane: 0,
@@ -17360,6 +17530,9 @@ mod tests {
             status_notice: None,
             show_col_tags: false,
             show_col_rating: false,
+            qat_props: true,
+            qat_new_folder: true,
+            show_ribbon: true,
             details_pane: None,
             secondary_tab: None,
             active_pane: 0,
@@ -17902,6 +18075,9 @@ mod tests {
             status_notice: None,
             show_col_tags: false,
             show_col_rating: false,
+            qat_props: true,
+            qat_new_folder: true,
+            show_ribbon: true,
             details_pane: None,
             secondary_tab: None,
             active_pane: 0,
@@ -18085,6 +18261,9 @@ mod tests {
             status_notice: None,
             show_col_tags: false,
             show_col_rating: false,
+            qat_props: true,
+            qat_new_folder: true,
+            show_ribbon: true,
             details_pane: None,
             secondary_tab: None,
             active_pane: 0,
@@ -18199,6 +18378,9 @@ mod tests {
             status_notice: None,
             show_col_tags: false,
             show_col_rating: false,
+            qat_props: true,
+            qat_new_folder: true,
+            show_ribbon: true,
             details_pane: None,
             secondary_tab: None,
             active_pane: 0,
@@ -18353,6 +18535,9 @@ mod tests {
                     status_notice: None,
                     show_col_tags: false,
                     show_col_rating: false,
+            qat_props: true,
+            qat_new_folder: true,
+            show_ribbon: true,
                     details_pane: None,
                     secondary_tab: None,
                     active_pane: 0,
@@ -19595,6 +19780,9 @@ mod tests {
                     status_notice: None,
                     show_col_tags: false,
                     show_col_rating: false,
+            qat_props: true,
+            qat_new_folder: true,
+            show_ribbon: true,
                     details_pane: None,
                     secondary_tab: None,
                     active_pane: 0,
@@ -19780,6 +19968,9 @@ mod tests {
                 status_notice: None,
                 show_col_tags: false,
                 show_col_rating: false,
+            qat_props: true,
+            qat_new_folder: true,
+            show_ribbon: true,
                 details_pane: None,
                 secondary_tab: None,
                 active_pane: 0,
@@ -19903,6 +20094,9 @@ mod tests {
                 status_notice: None,
                 show_col_tags: false,
                 show_col_rating: false,
+            qat_props: true,
+            qat_new_folder: true,
+            show_ribbon: true,
                 details_pane: None,
                 secondary_tab: None,
                 active_pane: 0,
@@ -19918,5 +20112,141 @@ mod tests {
         let code = src.split("\n#[cfg(test)]\nmod tests").next().unwrap();
         assert!(code.contains("WindowScale::attach(&conn, root, win, scale)"));
         assert!(code.contains("win_scale.on_event(&conn, &ev)"));
+    }
+
+    #[test]
+    fn test_qat_customize_hitrect_and_toggle_menu() {
+        let dir = std::env::temp_dir().join(format!("nfua_qat_cust_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.txt"), "hi").unwrap();
+        let mut cfg = ExplorerConfig {
+            show_hidden: false,
+            show_ext: false,
+            hide_empty_drives: false,
+            default_view: ViewMode::Details,
+            folders_first: true,
+            folder_previews: true,
+            nav_visible: false,
+            nav_width: 210,
+            confirm_trash: true,
+            index_search: true,
+            search_contents: false,
+            search_hidden: false,
+            autoscroll: false,
+            double_click_up: true,
+            open_to: "this_pc".into(),
+            open_new_window: false,
+            restore_session: false,
+            details_pane: false,
+            show_col_tags: false,
+            show_col_rating: false,
+            qat_props: true,
+            qat_new_folder: true,
+            show_ribbon: true,
+            folder_icons: "classic".into(),
+            menu_tools: true,
+            resolve_convert_menu: "auto".into(),
+            native_frame: false,
+            pins: vec![],
+            address_history: vec![],
+            letters: HashMap::new(),
+            drive_names: HashMap::new(),
+            hosts: HashMap::new(),
+            mapped: vec![],
+            map_history: vec![],
+            col_widths: [240, 120, 120, 80],
+            collapsed_groups: HashSet::new(),
+            menu_custom: menu_order::MenuCustomization::default(),
+            trash_limits: HashMap::new(),
+        };
+
+        let menu0 = build_qat_customize_menu(&cfg);
+        assert_eq!(menu0.len(), 4);
+        assert!(apply_qat_toggle(&mut cfg, "props", false));
+        assert!(!cfg.qat_props);
+        assert!(apply_qat_toggle(&mut cfg, "ribbon", false));
+        assert!(!cfg.show_ribbon);
+        let menu1 = build_qat_customize_menu(&cfg);
+        match &menu1[0] {
+            MenuItem::Action { mark, .. } => assert_eq!(*mark, MenuMark::None),
+            _ => panic!("expected action item"),
+        }
+        match &menu1[1] {
+            MenuItem::Action { mark, .. } => assert_eq!(*mark, MenuMark::Check),
+            _ => panic!("expected action item"),
+        }
+        match &menu1[3] {
+            MenuItem::Action { mark, .. } => assert_eq!(*mark, MenuMark::None),
+            _ => panic!("expected action item"),
+        }
+
+        let tab = ExplorerTab::new(Location::Dir(dir.clone()), false, ViewMode::Details, SortBy::Name, false, true);
+        let tabs = [tab];
+        let mut surf = ShmSurface::new_offscreen(1600, 1000);
+        let mut text = nfua_common_rs::text::TextEngine::new(None).unwrap();
+        let mut icons = ExplorerIcons::new("classic");
+        let pal = ExplorerPalette::for_style(false, "#0078D7", nfua_common_rs::theme::UiStyle::Modern);
+        let frames = theme_pal::FramesSettings::default();
+        let addr_edit = LineEditState::default();
+        let search_edit = LineEditState::default();
+        let collapsed = HashSet::new();
+        let cut = HashSet::new();
+        let st = RenderState {
+            tabs: &tabs,
+            active_tab: 0,
+            pins: &[],
+            local_drives: &[],
+            net_drives: &[],
+            collapsed_groups: &collapsed,
+            nav_visible: false,
+            nav_width_log: 210,
+            nav_scroll: 0,
+            col_widths_log: [240, 120, 120, 80],
+            native_frame: false,
+            maximized: false,
+            active_window: true,
+            frames: &frames,
+            hover_id: Some("qat:customize"),
+            open_menu_tab: None,
+            selected_drive_key: None,
+            cut_paths: &cut,
+            show_ext: false,
+            folder_previews: true,
+            qa_expanded: true,
+            pc_expanded: true,
+            addr_editing: false,
+            addr_edit: &addr_edit,
+            search_focused: false,
+            search_edit: &search_edit,
+            search_loading: false,
+            quick_filter_open: false,
+            quick_filter: "",
+            type_ahead_badge: None,
+            inline_rename: None,
+            dragging_zoom: false,
+            dragging_nav_scroll: false,
+            dragging_content_scroll: false,
+            rubber_band: None,
+            status_notice: None,
+            show_col_tags: false,
+            show_col_rating: false,
+            qat_props: cfg.qat_props,
+            qat_new_folder: cfg.qat_new_folder,
+            show_ribbon: cfg.show_ribbon,
+            details_pane: None,
+            secondary_tab: None,
+            active_pane: 0,
+            ntfs_banner: None,
+            quick_look: None,
+            autoscroll_anchor: None,
+        };
+        let out = render::render_explorer(&mut surf, &mut text, &mut icons, &pal, 2.0, &st);
+        assert!(out.hits.iter().any(|h| h.id == "qat:customize"), "missing qat:customize HitRect");
+        assert!(!out.hits.iter().any(|h| h.id == "qat:props"), "qat:props should hide when toggled off");
+        assert!(out.hits.iter().any(|h| h.id == "qat:newfolder"), "qat:newfolder should remain visible");
+        assert!(!out.hits.iter().any(|h| h.id == "tab:File"), "ribbon row should hide when show_ribbon=false");
+        assert!(out.hits.iter().any(|h| h.id == "crumb_root"), "leading breadcrumb chevron should have crumb_root HitRect");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

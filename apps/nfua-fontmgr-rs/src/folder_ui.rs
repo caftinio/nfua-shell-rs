@@ -946,8 +946,7 @@ impl FontsFolderWin {
                 },
             );
             let crumbs = self.crumbs_ui();
-            let (asc, desc, _) = text_eng.line_metrics(12.0, scale, FontRole::UiRegular);
-            let cy_base = addr_rect.y + (addr_rect.h + asc - desc) / 2;
+            let cy_base = text_eng.optical_baseline_y(addr_rect.y, addr_rect.h, 12.0, scale, FontRole::UiRegular);
             let mut cx = addr_rect.x + px(8.0);
             let max_cx = addr_rect.x + addr_rect.w - px(8.0);
             let bw = self.surf.width();
@@ -1044,7 +1043,7 @@ impl FontsFolderWin {
 
         // ---- 2. Left Task Pane ----
         let mut link_rects: Vec<(&'static str, Rect)> = Vec::new();
-        let (asc12, desc12, lh12) = text_eng.line_metrics(12.0, scale, FontRole::UiRegular);
+        let (asc12, _desc12, lh12) = text_eng.line_metrics(12.0, scale, FontRole::UiRegular);
         let mut top_links: Vec<(&'static str, &'static str)> = vec![
             ("home", i18n::tr("Control Panel Home")),
             ("settings", i18n::tr("Font settings")),
@@ -1090,7 +1089,7 @@ impl FontsFolderWin {
                 modern_ui::fill_rounded_rect(&mut self.surf, r.x, r.y, r.w, r.h, lr, pal.cmd_hover);
             }
             let col = if hov { pal.cp_link_hover } else { pal.cp_link };
-            let base = r.y + (r.h + asc12 - desc12) / 2;
+            let base = text_eng.optical_baseline_y(r.y, r.h, 12.0, scale, FontRole::UiRegular);
             text_eng.draw_line_bgra(
                 self.surf.pixels_mut(),
                 bw,
@@ -1133,7 +1132,7 @@ impl FontsFolderWin {
                 modern_ui::fill_rounded_rect(&mut self.surf, r.x, r.y, r.w, r.h, lr, pal.cmd_hover);
             }
             let col = if hov { pal.cp_link_hover } else { pal.cp_link };
-            let base = r.y + (r.h + asc12 - desc12) / 2;
+            let base = text_eng.optical_baseline_y(r.y, r.h, 12.0, scale, FontRole::UiRegular);
             text_eng.draw_line_bgra(
                 self.surf.pixels_mut(),
                 bw,
@@ -1225,13 +1224,13 @@ impl FontsFolderWin {
             modern_ui::stroke_rounded_rect(&mut self.surf, fr.x, fr.y, fr.w, fr.h, r, bdr, bdr_col);
             let flbl = f.display_label();
             let tw = text_eng.measure_width(flbl, 11.5, scale, FontRole::UiBold);
-            let (asc_p, desc_p, _) = text_eng.line_metrics(11.5, scale, FontRole::UiBold);
+            let f_base = text_eng.optical_baseline_y(fr.y, fr.h, 11.5, scale, FontRole::UiBold);
             text_eng.draw_line_bgra(
                 self.surf.pixels_mut(),
                 bw,
                 bh,
                 fr.x + (fr.w - tw) / 2,
-                fr.y + (fr.h + asc_p - desc_p) / 2,
+                f_base,
                 fr.x + fr.w - px(4.0),
                 flbl,
                 11.5,
@@ -1309,12 +1308,13 @@ impl FontsFolderWin {
             };
             modern_ui::fill_rounded_rect(surf, r.x, r.y, r.w, r.h, brad, bg);
             modern_ui::stroke_rounded_rect(surf, r.x, r.y, r.w, r.h, brad, bdr, bcol);
+            let b_base = text_eng.optical_baseline_y(r.y, r.h, 12.0, scale, FontRole::UiRegular);
             text_eng.draw_line_bgra(
                 surf.pixels_mut(),
                 bw,
                 bh,
-                r.x + px(10.0),
-                r.y + (r.h + asc12 - desc12) / 2,
+                r.x + (r.w - tw) / 2,
+                b_base,
                 r.x + r.w - px(6.0),
                 label,
                 12.0,
@@ -1399,12 +1399,13 @@ impl FontsFolderWin {
                 .fill_rect(content_x, cy + pbh - bdr, content_w, bdr, pal.cmdbar_line);
             let lbl = i18n::tr("Preview text:");
             let lw = text_eng.measure_width(lbl, 12.0, scale, FontRole::UiRegular);
+            let p_base = text_eng.optical_baseline_y(cy, pbh, 12.0, scale, FontRole::UiRegular);
             text_eng.draw_line_bgra(
                 self.surf.pixels_mut(),
                 bw,
                 bh,
                 content_x + px(12.0),
-                cy + (pbh + asc12 - desc12) / 2,
+                p_base,
                 content_x + px(14.0) + lw,
                 lbl,
                 12.0,
@@ -1656,10 +1657,12 @@ impl FontsFolderWin {
                 self.last_sb = sb;
 
                 let sb_w = sb.map(|g| g.track.w).unwrap_or(0);
+                let max_col_right = header_rect.x + (content_w - sb_w).max(1);
                 let avail_log = (content_w - sb_w).max(1) as f32 / scale;
                 let mut col_x = header_rect.x;
                 for cw_log in fit_col_widths_ui(avail_log, text_eng, scale) {
-                    let cw = px(cw_log);
+                    let rem = (max_col_right - col_x).max(0);
+                    let cw = px(cw_log).min(rem);
                     header_cols.push(Rect::new(col_x, header_rect.y, cw, hdr_h));
                     col_x += cw;
                 }
@@ -1777,12 +1780,13 @@ impl FontsFolderWin {
                             scale,
                             FontRole::UiRegular,
                         );
+                        let r_base = text_eng.optical_baseline_y(ry, row_h, 12.0, scale, FontRole::UiRegular);
                         text_eng.draw_line_bgra(
                             self.surf.pixels_mut(),
                             bw,
                             bh,
                             cell_x,
-                            ry + (row_h + asc12 - desc12) / 2,
+                            r_base,
                             cell_x + avail_w,
                             &elided,
                             12.0,
@@ -1828,12 +1832,13 @@ impl FontsFolderWin {
                         scale,
                         FontRole::UiBold,
                     );
+                    let h_base = text_eng.optical_baseline_y(cr.y, cr.h, 11.5, scale, FontRole::UiBold);
                     text_eng.draw_line_bgra(
                         self.surf.pixels_mut(),
                         bw,
                         bh,
                         cr.x + px(6.0),
-                        cr.y + (cr.h + asc12 - desc12) / 2,
+                        h_base,
                         cr.x + cw - px(2.0),
                         &elided,
                         11.5,
@@ -4142,6 +4147,11 @@ fn fit_col_widths_ui(avail: f32, text_eng: &mut TextEngine, scale: f32) -> Vec<f
     let total: f32 = prefs.iter().sum();
     if avail >= total {
         return prefs;
+    }
+    let min_total: f32 = mins.iter().sum();
+    if avail < min_total && min_total > 0.01 {
+        let factor = (avail / min_total).max(0.0);
+        return mins.into_iter().map(|m| (m * factor).floor().max(1.0)).collect();
     }
     let slack: f32 = prefs.iter().zip(&mins).map(|(p, m)| (p - m).max(0.0)).sum();
     if slack <= 0.01 {

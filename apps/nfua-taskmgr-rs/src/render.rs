@@ -5,10 +5,11 @@
 //! performance curves, draggable 17px scrollbars, and returns complete hit-test regions for
 //! every interactive button, tab, menu, header, row, chevron, sidebar card, and scrollbar!
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use nfua_common_rs::i18n;
 use nfua_common_rs::icon_loader::IconLoader;
+use nfua_common_rs::scrollbar::VScrollbar;
 use nfua_common_rs::shm_surface::ShmSurface;
 use nfua_common_rs::modern_ui::mix_rgb;
 use nfua_ui::widgets::{self, ButtonKind, WidgetState};
@@ -17,6 +18,7 @@ use tiny_skia::{Color, Paint, PathBuilder, Pixmap, Stroke, Transform};
 
 use crate::memtools::{self, FreeRamState, Str};
 use crate::nvml::{GPU_HAS_CLOCK_GFX, GPU_HAS_CLOCK_MEM, GPU_HAS_ENGINES, GPU_HAS_FAN, GPU_HAS_PCIE, GPU_HAS_POWER, GPU_HAS_POWER_LIMIT, GPU_HAS_SHARED, GPU_HAS_TEMP, GPU_HAS_VRAM};
+use crate::proc_tree::{self, FlattenedTreeRow, ProcTree};
 use crate::telemetry::{
     fmt_bytes, fmt_epoch_local, fmt_hms, fmt_net_col, fmt_net_peak, fmt_net_rate, fmt_power_label,
     snap_net_peak_kbps,
@@ -173,6 +175,7 @@ pub enum HitTarget {
     AppHistRow { key: String, name: String },
     SectionToggle(ProcSection),
     GroupChevron(String),
+    ProcTreeChevron(u32),
     ProcRow { key: String, pid: u32 },
     DetailRow { pid: u32 },
     StartupRow(usize),
@@ -216,8 +219,13 @@ pub struct HitRect {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SelectableRow {
-    ProcGroup { key: String, pid: u32 },
-    ProcChild { pid: u32 },
+    ProcGroup { key: String, pid: u32, expandable: bool },
+    ProcChild {
+        pid: u32,
+        group_key: String,
+        parent_pid: Option<u32>,
+        has_children: bool,
+    },
     Detail { pid: u32 },
     Startup(usize),
     Service(usize),
@@ -226,6 +234,20 @@ pub enum SelectableRow {
     UserGroup { uid: u32, key: String, pid: u32 },
     UserProc { pid: u32 },
     Fewer(u32),
+}
+
+impl SelectableRow {
+    pub fn pid(&self) -> Option<u32> {
+        match self {
+            Self::ProcGroup { pid, .. }
+            | Self::ProcChild { pid, .. }
+            | Self::Detail { pid }
+            | Self::UserGroup { pid, .. }
+            | Self::UserProc { pid }
+            | Self::Fewer(pid) => (*pid > 0).then_some(*pid),
+            Self::Startup(_) | Self::Service(_) | Self::AppHist(_) | Self::User(_) => None,
+        }
+    }
 }
 
 pub struct UiState {
@@ -253,6 +275,8 @@ pub struct UiState {
     pub bg_expanded: bool,
     pub sys_expanded: bool,
     pub expanded_groups: HashSet<String>,
+    /// PIDs of sub-parent processes folded inside expanded groups.
+    pub collapsed_pids: HashSet<u32>,
     pub expanded_users: HashSet<u32>,
     pub users_auto_expanded: bool,
     pub expanded_user_groups: HashSet<String>,
@@ -274,6 +298,7 @@ pub struct UiState {
     pub scroll_track_h: i32,
     pub last_total_rows: usize,
     pub last_vis_rows: usize,
+    pub last_vscroll: Option<VScrollbar>,
     pub perf_card_ids: Vec<String>,
     pub perf_side_y: i32,
     pub perf_card_h: i32,
@@ -338,6 +363,7 @@ impl Default for UiState {
             bg_expanded: true,
             sys_expanded: true,
             expanded_groups: HashSet::new(),
+            collapsed_pids: HashSet::new(),
             expanded_users: HashSet::new(),
             users_auto_expanded: false,
             expanded_user_groups: HashSet::new(),
@@ -358,6 +384,7 @@ impl Default for UiState {
             scroll_track_h: 1,
             last_total_rows: 0,
             last_vis_rows: 1,
+            last_vscroll: None,
             perf_card_ids: Vec::new(),
             perf_side_y: 0,
             perf_card_h: 124,
@@ -644,7 +671,7 @@ impl UiState {
             SelectableRow::ProcGroup { key, .. } => {
                 self.selected_proc_key.as_deref() == Some(key.as_str())
             }
-            SelectableRow::ProcChild { pid } => {
+            SelectableRow::ProcChild { pid, .. } => {
                 self.selected_proc_key.is_none() && self.selected_pid == Some(*pid)
             }
             SelectableRow::Detail { pid } | SelectableRow::Fewer(pid) => {
@@ -668,11 +695,11 @@ impl UiState {
 
     fn apply_row_selection(&mut self, row: &SelectableRow) {
         match row {
-            SelectableRow::ProcGroup { key, pid } => {
+            SelectableRow::ProcGroup { key, pid, .. } => {
                 self.selected_proc_key = Some(key.clone());
                 self.selected_pid = Some(*pid);
             }
-            SelectableRow::ProcChild { pid } => {
+            SelectableRow::ProcChild { pid, .. } => {
                 self.selected_proc_key = None;
                 self.selected_pid = Some(*pid);
             }
@@ -749,14 +776,367 @@ impl UiState {
         self.scroll_row = self.scroll_row.min(max_sc);
         true
     }
+
+    /// Select a specific row index in `rendered_rows` and scroll it into view.
+    fn select_rendered_index(&mut self, row_idx: usize) -> bool {
+        let Some(Some(row)) = self.rendered_rows.get(row_idx).cloned() else {
+            return false;
+        };
+        self.apply_row_selection(&row);
+        let vis = self.last_vis_rows.max(1);
+        if row_idx < self.scroll_row {
+            self.scroll_row = row_idx;
+        } else if row_idx >= self.scroll_row + vis {
+            self.scroll_row = row_idx + 1 - vis;
+        }
+        let max_sc = self.last_total_rows.saturating_sub(vis);
+        self.scroll_row = self.scroll_row.min(max_sc);
+        true
+    }
+
+    /// Handle keyboard `Left` (`expand == false`) / `Right` (`expand == true`) tree folding
+    /// on the Processes tab. Returns `true` when the key expanded, collapsed, or jumped to parent.
+    pub fn handle_tree_key(&mut self, expand: bool) -> bool {
+        if self.tab != MainTab::Processes || self.fewer {
+            return false;
+        }
+        let cur_idx = self.rendered_rows.iter().position(|r| {
+            r.as_ref().is_some_and(|row| self.row_matches_selection(row))
+        });
+        let Some(idx) = cur_idx else {
+            return false;
+        };
+        let Some(row) = self.rendered_rows[idx].clone() else {
+            return false;
+        };
+        match row {
+            SelectableRow::ProcGroup { key, expandable, .. } => {
+                if !expandable {
+                    return false;
+                }
+                if expand {
+                    if !self.expanded_groups.contains(&key) {
+                        self.expanded_groups.insert(key);
+                        true
+                    } else {
+                        self.step_row_selection(1)
+                    }
+                } else {
+                    self.expanded_groups.remove(&key)
+                }
+            }
+            SelectableRow::ProcChild {
+                pid,
+                group_key,
+                parent_pid,
+                has_children,
+            } => {
+                if expand {
+                    if has_children && self.collapsed_pids.remove(&pid) {
+                        true
+                    } else if has_children {
+                        self.step_row_selection(1)
+                    } else {
+                        false
+                    }
+                } else if has_children && !self.collapsed_pids.contains(&pid) {
+                    self.collapsed_pids.insert(pid);
+                    true
+                } else {
+                    // Jump cleanly to parent node (or parent group row).
+                    if let Some(ppid) = parent_pid {
+                        if let Some(pidx) = self.rendered_rows.iter().position(|r| {
+                            matches!(r, Some(SelectableRow::ProcChild { pid: p, .. }) if *p == ppid)
+                        }) {
+                            return self.select_rendered_index(pidx);
+                        }
+                    }
+                    if let Some(gidx) = self.rendered_rows.iter().position(|r| {
+                        matches!(r, Some(SelectableRow::ProcGroup { key, .. }) if *key == group_key)
+                    }) {
+                        return self.select_rendered_index(gidx);
+                    }
+                    false
+                }
+            }
+            _ => false,
+        }
+    }
+
+    pub fn is_pid_visible_in_rendered_rows(&self, pid: u32) -> bool {
+        pid > 0 && self.rendered_rows.iter().flatten().any(|r| r.pid() == Some(pid))
+    }
+
+    pub fn visible_selected_row(&self) -> Option<&SelectableRow> {
+        self.rendered_rows
+            .iter()
+            .flatten()
+            .find(|r| self.row_matches_selection(r))
+    }
+
+    pub fn visible_selected_pid(&self) -> Option<u32> {
+        self.visible_selected_row().and_then(SelectableRow::pid)
+    }
+
+    pub fn visible_selected_proc_key(&self) -> Option<&str> {
+        match self.visible_selected_row()? {
+            SelectableRow::ProcGroup { key, .. } | SelectableRow::UserGroup { key, .. } => {
+                Some(key.as_str())
+            }
+            _ => None,
+        }
+    }
+
+    pub fn has_visible_selected_task(&self) -> bool {
+        self.visible_selected_pid().is_some() || self.visible_selected_proc_key().is_some()
+    }
+
+    /// Toggle a process-tree parent node and move selection to the collapsed parent
+    /// (or clear if not visible) whenever a descendant PID was selected.
+    pub fn toggle_proc_tree_collapse(&mut self, pid: u32) {
+        if self.collapsed_pids.remove(&pid) {
+            return;
+        }
+        self.collapsed_pids.insert(pid);
+        if self.selected_proc_key.is_some() {
+            return;
+        }
+        let Some(sel_pid) = self.selected_pid else {
+            return;
+        };
+        if sel_pid == pid {
+            return;
+        }
+        let mut cur = sel_pid;
+        let mut steps = 0usize;
+        let mut is_descendant = false;
+        while steps < 64 {
+            let parent = self.rendered_rows.iter().flatten().find_map(|r| match r {
+                SelectableRow::ProcChild {
+                    pid: p,
+                    parent_pid,
+                    ..
+                } if *p == cur => Some(*parent_pid),
+                _ => None,
+            });
+            let Some(Some(ppid)) = parent else {
+                break;
+            };
+            if ppid == pid {
+                is_descendant = true;
+                break;
+            }
+            cur = ppid;
+            steps += 1;
+        }
+        if is_descendant {
+            if self
+                .rendered_rows
+                .iter()
+                .flatten()
+                .any(|r| matches!(r, SelectableRow::ProcChild { pid: p, .. } if *p == pid))
+            {
+                self.selected_pid = Some(pid);
+                self.selected_proc_key = None;
+            } else if let Some(key) = self.rendered_rows.iter().flatten().find_map(|r| match r {
+                SelectableRow::ProcGroup { key, pid: gp, .. } if *gp == pid => Some(key.clone()),
+                _ => None,
+            }) {
+                self.selected_proc_key = Some(key);
+                self.selected_pid = Some(pid);
+            } else {
+                self.selected_pid = None;
+                self.selected_proc_key = None;
+            }
+        }
+    }
+
+    /// Toggle an app group and move child selection up to the collapsed group row.
+    pub fn toggle_group_collapse(&mut self, group_key: &str) {
+        if !self.expanded_groups.remove(group_key) {
+            self.expanded_groups.insert(group_key.to_string());
+            return;
+        }
+        if self.selected_proc_key.is_some() {
+            return;
+        }
+        let Some(sel_pid) = self.selected_pid else {
+            return;
+        };
+        let in_group = self.rendered_rows.iter().flatten().any(|r| {
+            matches!(
+                r,
+                SelectableRow::ProcChild { pid, group_key: gk, .. }
+                    if *pid == sel_pid && gk == group_key
+            )
+        });
+        if in_group {
+            if let Some(gpid) = self.rendered_rows.iter().flatten().find_map(|r| match r {
+                SelectableRow::ProcGroup { key, pid, .. } if key == group_key => Some(*pid),
+                _ => None,
+            }) {
+                self.selected_proc_key = Some(group_key.to_string());
+                self.selected_pid = Some(gpid);
+            } else {
+                self.selected_proc_key = None;
+                self.selected_pid = None;
+            }
+        }
+    }
+
+    pub fn collapse_all_groups(&mut self) {
+        if self.selected_proc_key.is_none() {
+            if let Some(sel_pid) = self.selected_pid {
+                let gk = self.rendered_rows.iter().flatten().find_map(|r| match r {
+                    SelectableRow::ProcChild { pid, group_key, .. } if *pid == sel_pid => {
+                        Some(group_key.clone())
+                    }
+                    _ => None,
+                });
+                if let Some(group_key) = gk {
+                    if let Some(gpid) = self.rendered_rows.iter().flatten().find_map(|r| match r {
+                        SelectableRow::ProcGroup { key, pid, .. } if *key == group_key => Some(*pid),
+                        _ => None,
+                    }) {
+                        self.selected_proc_key = Some(group_key);
+                        self.selected_pid = Some(gpid);
+                    } else {
+                        self.selected_pid = None;
+                    }
+                }
+            }
+        }
+        self.expanded_groups.clear();
+        self.collapsed_pids.clear();
+    }
+
+    pub fn toggle_section_collapse(&mut self, sec: ProcSection, tel: &Telemetry) {
+        let now_expanded = match sec {
+            ProcSection::Apps => {
+                self.apps_expanded = !self.apps_expanded;
+                self.apps_expanded
+            }
+            ProcSection::Background => {
+                self.bg_expanded = !self.bg_expanded;
+                self.bg_expanded
+            }
+            ProcSection::System => {
+                self.sys_expanded = !self.sys_expanded;
+                self.sys_expanded
+            }
+        };
+        if !now_expanded {
+            let in_sec = tel.groups.iter().any(|g| {
+                g.section == sec
+                    && (self.selected_proc_key.as_deref() == Some(g.key.as_str())
+                        || (self.selected_proc_key.is_none()
+                            && self
+                                .selected_pid
+                                .is_some_and(|sp| g.children.iter().any(|c| c.pid == sp))))
+            });
+            if in_sec {
+                self.selected_pid = None;
+                self.selected_proc_key = None;
+            }
+        }
+    }
+
+    pub fn toggle_user_collapse(&mut self, uid: u32) {
+        if !self.expanded_users.remove(&uid) {
+            self.expanded_users.insert(uid);
+            return;
+        }
+        if self.selected_user_uid == Some(uid) && self.selected_user_group.is_some() {
+            self.selected_user_group = None;
+            self.selected_pid = None;
+        } else if self.selected_user_uid == Some(uid) {
+            self.selected_pid = None;
+        }
+    }
+
+    pub fn toggle_user_group_collapse(&mut self, group_key: &str) {
+        if !self.expanded_user_groups.remove(group_key) {
+            self.expanded_user_groups.insert(group_key.to_string());
+            return;
+        }
+        if self.selected_user_group.is_none() {
+            if let Some(sel_pid) = self.selected_pid {
+                if self.rendered_rows.iter().flatten().any(|r| {
+                    matches!(r, SelectableRow::UserProc { pid } if *pid == sel_pid)
+                }) {
+                    if let Some((uid, gpid)) = self.rendered_rows.iter().flatten().find_map(|r| match r {
+                        SelectableRow::UserGroup { uid, key, pid } if key == group_key => {
+                            Some((*uid, *pid))
+                        }
+                        _ => None,
+                    }) {
+                        self.selected_user_uid = Some(uid);
+                        self.selected_user_group = Some(group_key.to_string());
+                        self.selected_pid = Some(gpid);
+                    } else {
+                        self.selected_pid = None;
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn reconcile_processes_selection(tel: &Telemetry, ui: &mut UiState) {
+    if ui.selected_pid.is_none() && ui.selected_proc_key.is_none() {
+        return;
+    }
+    if ui.visible_selected_row().is_some() {
+        return;
+    }
+    if ui.selected_proc_key.is_none() {
+        if let Some(sel_pid) = ui.selected_pid {
+            for g in &tel.groups {
+                if !g.children.iter().any(|c| c.pid == sel_pid) {
+                    continue;
+                }
+                let ppid_by_pid: HashMap<u32, u32> =
+                    g.children.iter().map(|c| (c.pid, c.ppid)).collect();
+                let mut cur = sel_pid;
+                let mut steps = 0usize;
+                while steps < 64 {
+                    let Some(&ppid) = ppid_by_pid.get(&cur) else {
+                        break;
+                    };
+                    if ppid == 0 || ppid == cur {
+                        break;
+                    }
+                    if ui.rendered_rows.iter().flatten().any(|r| {
+                        matches!(r, SelectableRow::ProcChild { pid, .. } if *pid == ppid)
+                    }) {
+                        ui.selected_pid = Some(ppid);
+                        ui.selected_proc_key = None;
+                        return;
+                    }
+                    cur = ppid;
+                    steps += 1;
+                }
+                if let Some(gpid) = ui.rendered_rows.iter().flatten().find_map(|r| match r {
+                    SelectableRow::ProcGroup { key, pid, .. } if *key == g.key => Some(*pid),
+                    _ => None,
+                }) {
+                    ui.selected_proc_key = Some(g.key.clone());
+                    ui.selected_pid = Some(gpid);
+                    return;
+                }
+            }
+        }
+    }
+    ui.selected_pid = None;
+    ui.selected_proc_key = None;
 }
 
 #[derive(Clone)]
 enum FlatProcRow<'a> {
     Spacer,
     Section { title: String, section: ProcSection, expanded: bool },
-    Group(&'a ProcGroup),
-    Child(&'a ProcEntry),
+    Group { g: &'a ProcGroup, expanded: bool },
+    Child { group_key: &'a str, row: FlattenedTreeRow<'a> },
 }
 
 fn pt_in(x: i32, y: i32, rx: i32, ry: i32, rw: i32, rh: i32) -> bool {
@@ -941,11 +1321,15 @@ pub(crate) struct GpuStatsLayout {
     /// Details table origin: `pairs_x`, and `pairs_dy` below the top of the tiles.
     pub pairs_x: i32,
     pub pairs_dy: i32,
-    /// Offset of the value column from `pairs_x`.
+    /// Offset of the value column from `pairs_x` (unused when `right_align_pairs` is true).
     pub val_dx: i32,
+    /// Row vertical step in physical pixels.
+    pub pair_row: i32,
     /// Narrow pane: bit `i` puts label `i` above its value (word-wrapped at the pane edge);
     /// the other rows stay side by side.
     pub split: u32,
+    /// Right-align 1-line pair values to the pane edge when a shared `val_dx` would force extra splits.
+    pub right_align_pairs: bool,
     /// `false` when the pane is too narrow for the table even below the tiles.
     pub show_pairs: bool,
     /// Table moved below the tiles (too narrow for a third column).
@@ -956,65 +1340,104 @@ pub(crate) struct GpuStatsLayout {
 
 pub(crate) const GPU_PAIR_PT: f32 = 8.8;
 pub(crate) const GPU_PAIR_ROW: i32 = 19;
-/// Height of the stat tiles themselves (third row at 88, 32 tall): a third column stays within it.
-const GPU_TILES_INK_H: i32 = 120;
 const GPU_TILE_LBL_PT: f32 = 8.5;
+/// Minimum Column 3 width (logical px) before stacking details below the tiles.
+const GPU_COL3_MIN_LOG_W: i32 = 130;
 
-/// Fit the details table into a column `max_w` wide: `(split mask, value offset, line count)`.
+struct GpuPairFlow {
+    split: u32,
+    val_dx: i32,
+    lines: i32,
+    right_align: bool,
+}
+
+/// Fit the details table into a column `max_w` wide.
 /// `None` when a label or a single word of a value cannot fit at all.
-fn gpu_pair_flow(text: &mut TextEngine, pairs: &[(&str, String)], max_w: i32, scale: f32) -> Option<(u32, i32, i32)> {
+fn gpu_pair_flow(text: &mut TextEngine, pairs: &[(&str, String)], max_w: i32, scale: f32) -> Option<GpuPairFlow> {
     let s = |v: i32| (v as f32 * scale).round() as i32;
     let px = scale * PT_TO_PX;
-    let mut meas = |t: &str| text.measure_width(t, GPU_PAIR_PT, px, FontRole::UiRegular);
-    let widths: Vec<(i32, i32)> = pairs.iter().map(|(k, v)| (meas(k), meas(v))).collect();
-    // One value column for the rows that stay side by side.
-    let val_dx = widths.iter().filter(|(k, v)| k + s(8) + v <= max_w).map(|(k, _)| k + s(8)).max().unwrap_or(0);
+    let widths: Vec<(i32, i32)> = pairs
+        .iter()
+        .map(|(k, v)| {
+            (
+                text.measure_width(k, GPU_PAIR_PT, px, FontRole::UiRegular),
+                text.measure_width(v, GPU_PAIR_PT, px, FontRole::UiRegular),
+            )
+        })
+        .collect();
+    let min_gap = s(6);
+
+    // Prefer a single shared value column when every 1-line row can use it without extra splits;
+    // otherwise right-align 1-line values to `max_w` so only genuinely long rows split.
+    let mut shared_dx = None;
+    for gap in [s(8), min_gap] {
+        let cand = widths.iter().filter(|(k, v)| k + gap + v <= max_w).map(|(k, _)| k + gap).max().unwrap_or(0);
+        let all_fit = widths
+            .iter()
+            .filter(|(k, v)| k + min_gap + v <= max_w)
+            .all(|(k, v)| k + gap + v <= max_w && cand + v <= max_w);
+        if all_fit {
+            shared_dx = Some(cand);
+            break;
+        }
+    }
+    let (right_align, val_dx) = match shared_dx {
+        Some(dx) => (false, dx),
+        None => (true, 0),
+    };
+
     let (mut split, mut lines) = (0u32, 0i32);
     for (i, ((_, v), (kw, vw))) in pairs.iter().zip(&widths).enumerate() {
-        if kw + s(8) + vw <= max_w && val_dx + vw <= max_w {
+        let fits_one_line = if right_align {
+            kw + min_gap + vw <= max_w
+        } else {
+            kw + min_gap + vw <= max_w && val_dx + vw <= max_w
+        };
+        if fits_one_line {
             lines += 1;
             continue;
         }
-        if *kw > max_w || v.split_whitespace().any(|w| meas(w) > max_w) {
+        if *kw > max_w
+            || v.split_whitespace()
+                .any(|w| text.measure_width(w, GPU_PAIR_PT, px, FontRole::UiRegular) > max_w)
+        {
             return None;
         }
         split |= 1 << i;
-        let mut cur = String::new();
-        let mut wrapped = 1;
-        for word in v.split_whitespace() {
-            let cand = if cur.is_empty() { word.to_string() } else { format!("{cur} {word}") };
-            if cur.is_empty() || meas(&cand) <= max_w {
-                cur = cand;
-            } else {
-                cur = word.to_string();
-                wrapped += 1;
-            }
-        }
+        let wrapped = wrap_words(text, v, max_w, GPU_PAIR_PT, px).len().max(1) as i32;
         lines += 1 + wrapped;
     }
-    Some((split, val_dx, lines))
+    Some(GpuPairFlow { split, val_dx, lines, right_align })
 }
 
-/// Lay out the GPU stats block so every details value renders in full (never `...`). The table is
-/// the third column, top-aligned with the tiles and no taller than them, so the graphs keep the
-/// height: label and value side by side, with only the pairs too long for that split onto a label
-/// line and value lines. Only a pane too narrow for a third column moves it below the tiles.
+/// Lay out the GPU stats block so every value and details row renders in full (never `...`).
+/// Measures both tile labels and formatted values for col1/col2 so wide clock strings like
+/// `2610 / 10501 MHz` always keep >= 16 lpx breathing gap before col3. Keeps the details table
+/// in col3 unless col3 literally has < 130 lpx.
 pub(crate) fn gpu_stats_layout(
     text: &mut TextEngine,
     scale: f32,
     rx: i32,
     rw: i32,
     tile_labels: [&str; 6],
+    tile_values: [&str; 6],
     pairs: &[(&str, String)],
 ) -> GpuStatsLayout {
     let s = |v: i32| (v as f32 * scale).round() as i32;
     let px = scale * PT_TO_PX;
     let mut meas = |t: &str, pt: f32| text.measure_width(t, pt, px, FontRole::UiRegular);
     // Tile columns: [Utilization, GPU Temperature, Fan speed] then [memory, Power draw, Clock speeds].
-    let c1_max = tile_labels[..3].iter().map(|l| meas(l, GPU_TILE_LBL_PT)).max().unwrap_or(0);
-    let c2_max = tile_labels[3..].iter().map(|l| meas(l, GPU_TILE_LBL_PT)).max().unwrap_or(0);
-    let col2 = rx + s(116).max(c1_max + s(12));
-    let col3 = col2 + s(164).max(c2_max + s(12));
+    let c1_max = (0..3)
+        .map(|i| meas(tile_labels[i], GPU_TILE_LBL_PT).max(meas(tile_values[i], PT_BIG)))
+        .max()
+        .unwrap_or(0);
+    let c2_max = (3..6)
+        .map(|i| meas(tile_labels[i], GPU_TILE_LBL_PT).max(meas(tile_values[i], PT_BIG)))
+        .max()
+        .unwrap_or(0);
+    let tile_gap = s(16);
+    let col2 = rx + s(116).max(c1_max + tile_gap);
+    let col3 = col2 + s(164).max(c2_max + tile_gap);
     let key_w = pairs.iter().map(|(k, _)| meas(k, GPU_PAIR_PT)).max().unwrap_or(0);
     let val_w = pairs.iter().map(|(_, v)| meas(v, GPU_PAIR_PT)).max().unwrap_or(0);
     let val_dx = s(122).max(key_w + s(8));
@@ -1026,7 +1449,9 @@ pub(crate) fn gpu_stats_layout(
         pairs_x: col3,
         pairs_dy: 0,
         val_dx,
+        pair_row: s(GPU_PAIR_ROW),
         split: 0,
+        right_align_pairs: false,
         show_pairs: true,
         stacked: false,
         block_h: tiles_h,
@@ -1034,23 +1459,38 @@ pub(crate) fn gpu_stats_layout(
     if col3 + val_dx + val_w <= right {
         return l;
     }
-    if let Some((split, dx, lines)) = gpu_pair_flow(text, pairs, right - col3, scale) {
-        if lines * s(GPU_PAIR_ROW) <= s(GPU_TILES_INK_H) {
-            (l.split, l.val_dx) = (split, dx);
+    let col3_w = right - col3;
+    if col3_w >= s(GPU_COL3_MIN_LOG_W) {
+        if let Some(flow) = gpu_pair_flow(text, pairs, col3_w, scale) {
+            let row_log = if flow.lines <= 6 {
+                GPU_PAIR_ROW
+            } else if flow.lines == 7 {
+                18
+            } else {
+                17
+            };
+            l.pair_row = s(row_log);
+            l.split = flow.split;
+            l.val_dx = flow.val_dx;
+            l.right_align_pairs = flow.right_align;
+            let needed_h = (flow.lines - 1).max(0) * l.pair_row + s(28);
+            l.block_h = tiles_h.max(needed_h);
             return l;
         }
     }
-    // Below the third tile row (`y + 88`, 32 px tall) with an 8 px gap.
+    // Truly ultra-narrow (< 130 lpx for col3): stack below the third tile row with clean bottom clearance.
     l.stacked = true;
     l.pairs_x = rx;
     l.pairs_dy = s(128);
     if rx + val_dx + val_w <= right {
-        l.block_h = l.pairs_dy + (pairs.len() as i32) * s(GPU_PAIR_ROW) + s(20);
+        l.block_h = l.pairs_dy + (pairs.len() as i32) * l.pair_row + s(20);
         return l;
     }
-    if let Some((split, dx, lines)) = gpu_pair_flow(text, pairs, rw, scale) {
-        (l.split, l.val_dx) = (split, dx);
-        l.block_h = l.pairs_dy + lines * s(GPU_PAIR_ROW) + s(20);
+    if let Some(flow) = gpu_pair_flow(text, pairs, rw, scale) {
+        l.split = flow.split;
+        l.val_dx = flow.val_dx;
+        l.right_align_pairs = flow.right_align;
+        l.block_h = l.pairs_dy + flow.lines * l.pair_row + s(20);
         return l;
     }
     l.stacked = false;
@@ -1339,6 +1779,65 @@ fn draw_hscrollbar(
             h,
             target: HitTarget::HScrollbarTrack,
         });
+    }
+}
+
+/// Crisp optically-centered vector `▸` (collapsed) / `▾` (expanded) disclosure triangle
+/// rendered via signed-distance subpixel coverage so edges stay razor-sharp at 100%-200% HiDPI.
+fn draw_disclosure_triangle(
+    surf: &mut ShmSurface,
+    cx: f32,
+    cy: f32,
+    size_px: f32,
+    expanded: bool,
+    col: Rgb,
+) {
+    let bw = surf.width() as i32;
+    let bh = surf.height() as i32;
+    let buf = surf.pixels_mut();
+    let half = (size_px * 0.5).max(2.5);
+    // Optical centroid offset so right-pointing `▸` and down-pointing `▾` visually center on `(cx, cy)`.
+    let (v0, v1, v2) = if expanded {
+        let oy = cy + half * 0.08;
+        (
+            (cx - half, oy - half * 0.52),
+            (cx + half, oy - half * 0.52),
+            (cx, oy + half * 0.62),
+        )
+    } else {
+        let ox = cx + half * 0.08;
+        (
+            (ox - half * 0.52, cy - half),
+            (ox + half * 0.62, cy),
+            (ox - half * 0.52, cy + half),
+        )
+    };
+    let min_x = (v0.0.min(v1.0).min(v2.0).floor() as i32 - 1).max(0);
+    let max_x = (v0.0.max(v1.0).max(v2.0).ceil() as i32 + 1).min(bw - 1);
+    let min_y = (v0.1.min(v1.1).min(v2.1).floor() as i32 - 1).max(0);
+    let max_y = (v0.1.max(v1.1).max(v2.1).ceil() as i32 + 1).min(bh - 1);
+
+    // Ensure consistent winding for inside test.
+    let area = (v1.0 - v0.0) * (v2.1 - v0.1) - (v1.1 - v0.1) * (v2.0 - v0.0);
+    let sign = if area >= 0.0 { 1.0 } else { -1.0 };
+
+    for py in min_y..=max_y {
+        let fy = py as f32 + 0.5;
+        for px in min_x..=max_x {
+            let fx = px as f32 + 0.5;
+            let e0 = ((v1.0 - v0.0) * (fy - v0.1) - (v1.1 - v0.1) * (fx - v0.0)) * sign;
+            let e1 = ((v2.0 - v1.0) * (fy - v1.1) - (v2.1 - v1.1) * (fx - v1.0)) * sign;
+            let e2 = ((v0.0 - v2.0) * (fy - v2.1) - (v0.1 - v2.1) * (fx - v2.0)) * sign;
+            let inside = e0 >= 0.0 && e1 >= 0.0 && e2 >= 0.0;
+            let d = sdf_segment(fx, fy, v0.0, v0.1, v1.0, v1.1)
+                .min(sdf_segment(fx, fy, v1.0, v1.1, v2.0, v2.1))
+                .min(sdf_segment(fx, fy, v2.0, v2.1, v0.0, v0.1));
+            let signed_d = if inside { -d } else { d };
+            let alpha = (0.5 - signed_d).clamp(0.0, 1.0);
+            if alpha > 0.002 {
+                blend_pixel_f(buf, bw, bh, px, py, col, alpha);
+            }
+        }
     }
 }
 
@@ -1713,23 +2212,27 @@ fn draw_scrollbar(
     pal: &TmPalette,
     hover_xy: (i32, i32),
     hits: &mut Vec<HitRect>,
-) {
+) -> Option<VScrollbar> {
     surf.fill_rect(x, y, w, h, pal.scroll_bg);
     if total_rows > vis_rows && h > 16 {
         let scale = (w as f32 / 17.0).max(1.0);
-        let (thumb_y, thumb_h) = scrollbar_thumb(
+        let min_thumb = VScrollbar::min_thumb_px(w, h);
+        let sb = VScrollbar::from_counts(
+            x,
             y,
+            w,
             h,
-            scroll_row as i64,
-            total_rows.saturating_sub(vis_rows) as i64,
-            vis_rows as f64,
-            total_rows as f64,
-        );
-        let hov = pt_in(hover_xy.0, hover_xy.1, x, thumb_y, w, thumb_h);
+            vis_rows as i32,
+            total_rows as i32,
+            scroll_row as i32,
+            min_thumb,
+            w,
+        )?;
+        let hov = pt_in(hover_xy.0, hover_xy.1, x, sb.thumb_y, w, sb.thumb_h);
         if pal.modern {
-            widgets::draw_scroll_thumb(surf, x + w / 6, thumb_y + 2, w - w / 3, (thumb_h - 4).max(4), &pal.tok, hov, scale);
+            widgets::draw_scroll_thumb(surf, x + w / 6, sb.thumb_y + 2, w - w / 3, (sb.thumb_h - 4).max(4), &pal.tok, hov, scale);
         } else {
-            surf.fill_rect(x + 1, thumb_y, (w - 2).max(2), thumb_h, if hov { pal.scroll_hover } else { pal.scroll_handle });
+            surf.fill_rect(x + 1, sb.thumb_y, (w - 2).max(2), sb.thumb_h, if hov { pal.scroll_hover } else { pal.scroll_handle });
         }
         hits.push(HitRect {
             x,
@@ -1738,7 +2241,9 @@ fn draw_scrollbar(
             h,
             target: HitTarget::ScrollbarTrack,
         });
+        return Some(sb);
     }
+    None
 }
 
 /// Test helper: [`render_frame_into`] returning a newly allocated `Vec<HitRect>`.
@@ -2235,7 +2740,7 @@ pub(crate) fn cmp_shown(a: f64, b: f64, quantum: f64) -> std::cmp::Ordering {
     qa.partial_cmp(&qb).unwrap_or(std::cmp::Ordering::Equal)
 }
 
-fn directed(ord: std::cmp::Ordering, asc: bool) -> std::cmp::Ordering {
+pub(crate) fn directed(ord: std::cmp::Ordering, asc: bool) -> std::cmp::Ordering {
     if asc {
         ord
     } else {
@@ -2305,6 +2810,29 @@ pub(crate) fn cmp_group_name(a: &ProcGroup, b: &ProcGroup) -> std::cmp::Ordering
         .then_with(|| a.key.cmp(&b.key))
 }
 
+fn push_group_and_tree<'a>(
+    flat: &mut Vec<FlatProcRow<'a>>,
+    g: &'a ProcGroup,
+    ui: &UiState,
+    q: &str,
+) {
+    let has_kids = g.children.len() > 1;
+    let group_name_matched = !q.is_empty() && g.display_name.to_lowercase().contains(q);
+    let auto_exp = proc_tree::group_should_auto_expand(&g.children, q);
+    let expanded = has_kids && (ui.expanded_groups.contains(&g.key) || auto_exp);
+    flat.push(FlatProcRow::Group { g, expanded });
+    if expanded {
+        let tree = ProcTree::build(&g.children, ui.sort_col, ui.sort_asc);
+        let rows = tree.flatten(&ui.collapsed_pids, q, group_name_matched);
+        for row in rows {
+            flat.push(FlatProcRow::Child {
+                group_key: g.key.as_str(),
+                row,
+            });
+        }
+    }
+}
+
 fn build_processes_flat<'a>(tel: &'a Telemetry, cfg: &TaskMgrConfig, ui: &UiState) -> Vec<FlatProcRow<'a>> {
     let q = ui.search_text.trim().to_lowercase();
     let filter_group = |g: &&ProcGroup| -> bool {
@@ -2312,9 +2840,7 @@ fn build_processes_flat<'a>(tel: &'a Telemetry, cfg: &TaskMgrConfig, ui: &UiStat
             return true;
         }
         g.display_name.to_lowercase().contains(&q)
-            || g.children
-                .iter()
-                .any(|c| c.pid.to_string().contains(&q) || c.name.to_lowercase().contains(&q))
+            || g.children.iter().any(|c| proc_tree::proc_matches_query(c, &q))
     };
     let cmp_group = |a: &&ProcGroup, b: &&ProcGroup| -> std::cmp::Ordering {
         directed(cmp_group_metric(a, b, ui.sort_col), ui.sort_asc).then_with(|| cmp_group_name(a, b))
@@ -2368,19 +2894,15 @@ fn build_processes_flat<'a>(tel: &'a Telemetry, cfg: &TaskMgrConfig, ui: &UiStat
                 // Clean vertical breathing room between Apps / Background / System matching C++ 1:1!
                 flat.push(FlatProcRow::Spacer);
             }
+            let effective_exp = exp || (!q.is_empty() && !list.is_empty());
             flat.push(FlatProcRow::Section {
                 title,
                 section: sec,
-                expanded: exp,
+                expanded: effective_exp,
             });
-            if exp {
+            if effective_exp {
                 for g in list {
-                    flat.push(FlatProcRow::Group(g));
-                    if g.children.len() > 1 && ui.expanded_groups.contains(&g.key) {
-                        for c in &g.children {
-                            flat.push(FlatProcRow::Child(c));
-                        }
-                    }
+                    push_group_and_tree(&mut flat, g, ui, &q);
                 }
             }
         }
@@ -2390,12 +2912,7 @@ fn build_processes_flat<'a>(tel: &'a Telemetry, cfg: &TaskMgrConfig, ui: &UiStat
         all.extend(syss);
         all.sort_by(cmp_group);
         for g in all {
-            flat.push(FlatProcRow::Group(g));
-            if g.children.len() > 1 && ui.expanded_groups.contains(&g.key) {
-                for c in &g.children {
-                    flat.push(FlatProcRow::Child(c));
-                }
-            }
+            push_group_and_tree(&mut flat, g, ui, &q);
         }
     }
     flat
@@ -2597,26 +3114,55 @@ fn render_processes(
         .iter()
         .map(|row| match row {
             FlatProcRow::Spacer | FlatProcRow::Section { .. } => None,
-            FlatProcRow::Group(g) => Some(SelectableRow::ProcGroup {
+            FlatProcRow::Group { g, .. } => Some(SelectableRow::ProcGroup {
                 key: g.key.clone(),
                 pid: g.children.first().map(|c| c.pid).unwrap_or(0),
+                expandable: g.children.len() > 1,
             }),
-            FlatProcRow::Child(c) => Some(SelectableRow::ProcChild { pid: c.pid }),
+            FlatProcRow::Child { group_key, row } => Some(SelectableRow::ProcChild {
+                pid: row.proc.pid,
+                group_key: (*group_key).to_string(),
+                parent_pid: row.parent_pid,
+                has_children: row.has_children,
+            }),
         })
         .collect();
+    reconcile_processes_selection(tel, ui);
     ui.scroll_track_y = list_y;
     ui.scroll_track_h = list_h;
     ui.hscroll_track_x = 0;
     ui.hscroll_track_w = table_w;
-    let max_scroll = total_rows.saturating_sub(vis_rows);
-    if ui.scroll_row > max_scroll {
-        ui.scroll_row = max_scroll;
-    }
+    let min_thumb_px = VScrollbar::min_thumb_px(sb_w, list_h);
+    let pre_sb = VScrollbar::from_counts(
+        table_w,
+        list_y,
+        sb_w,
+        list_h,
+        vis_rows as i32,
+        total_rows as i32,
+        ui.scroll_row as i32,
+        min_thumb_px,
+        sb_w,
+    );
+    let mut scroll_clamped = ui.scroll_row as i32;
+    VScrollbar::clamp_to_optional(&mut scroll_clamped, pre_sb.as_ref());
+    ui.scroll_row = scroll_clamped.max(0) as usize;
 
     let (ra, _, rlh) = text.line_metrics(9.2, scale * PT_TO_PX, FontRole::UiRegular);
     let (sa, _, slh) = text.line_metrics(10.0, scale * PT_TO_PX, FontRole::UiRegular);
+    let (ba_b, _, blh_b) = text.line_metrics(8.2, scale * PT_TO_PX, FontRole::UiRegular);
     let mem_tot_kb = (tel.mem_total_kb.max(1)) as f64;
     let name_col_r = (x_name + c_name).min(table_w);
+    let guide_col = mix_rgb(pal.bg, pal.border, if pal.light { 0.72 } else { 0.58 });
+    let badge_bg = if pal.light {
+        mix_rgb(pal.bg, pal.border, 0.28)
+    } else {
+        mix_rgb(pal.bg, pal.border, 0.45)
+    };
+    let badge_bdr = mix_rgb(pal.bg, pal.border, if pal.light { 0.85 } else { 0.75 });
+    let badge_pad_x = s(5).max(3);
+    let badge_gap = s(5).max(3);
+    let badge_h = (blh_b + s(4)).min(row_h - s(4)).max(blh_b);
 
     for (slot, row) in flat.iter().skip(ui.scroll_row).take(vis_rows + 1).enumerate() {
         let ry = list_y + (slot as i32) * row_h;
@@ -2661,7 +3207,7 @@ fn render_processes(
                     target: HitTarget::SectionToggle(*section),
                 });
             }
-            FlatProcRow::Group(g) => {
+            FlatProcRow::Group { g, expanded } => {
                 let first_pid = g.children.first().map(|c| c.pid).unwrap_or(0);
                 let sel = ui.selected_proc_key.as_deref() == Some(g.key.as_str());
                 let hov = pt_in(ui.hover_xy.0, ui.hover_xy.1, 0, ry, table_w, rh);
@@ -2674,9 +3220,16 @@ fn render_processes(
                 }
                 let chev_x = x_name + s(12);
                 if g.children.len() > 1 {
-                    let exp = ui.expanded_groups.contains(&g.key);
-                    if chev_x - s(4) >= 0 && chev_x + s(4) < name_col_r {
-                        draw_chevron(surf, chev_x, ry + row_h / 2, s(6), if exp { 1 } else { 0 }, pal.grey);
+                    let tri_sz = (6.5 * scale).max(6.0);
+                    if chev_x - s(5) >= 0 && chev_x + s(5) < name_col_r {
+                        draw_disclosure_triangle(
+                            surf,
+                            chev_x as f32,
+                            (ry + row_h / 2) as f32,
+                            tri_sz,
+                            *expanded,
+                            pal.grey,
+                        );
                     }
                     if let Some((chx, chw)) = clip_rect_x(x_name, s(24), 0, name_col_r) {
                         hits.push(HitRect {
@@ -2694,24 +3247,70 @@ fn render_processes(
                     draw_item_icon(surf, icons, &g.icon_key, &g.display_name, ic_x, ry + (row_h - ic_sz) / 2, ic_sz, pal);
                 }
                 let gname = i18n::tr_dyn(&g.display_name);
-                let lbl = if g.children.len() > 1 {
-                    format!("{gname} ({})", g.children.len())
+                let name_x0 = x_name + s(44);
+                let name_limit_x = (x_status - s(6)).min(name_col_r - s(4));
+                if g.children.len() > 1 {
+                    let badge_txt = format!("({})", g.children.len());
+                    let name_w = text.measure_width(&gname, 9.2, scale * PT_TO_PX, FontRole::UiRegular);
+                    let badge_tw = text.measure_width(&badge_txt, 8.2, scale * PT_TO_PX, FontRole::UiRegular);
+                    let nb = proc_tree::layout_name_and_badge(
+                        name_x0,
+                        name_limit_x,
+                        name_w,
+                        badge_tw,
+                        badge_pad_x,
+                        badge_gap,
+                        s(28),
+                    );
+                    draw_cell_text_left(
+                        surf,
+                        text,
+                        name_x0,
+                        base_y,
+                        nb.name_max_x,
+                        table_w,
+                        &gname,
+                        9.2,
+                        scale * PT_TO_PX,
+                        FontRole::UiRegular,
+                        pal.text,
+                    );
+                    if let Some((bx, bw)) = nb.badge_rect {
+                        if let Some((cbx, cbw)) = clip_rect_x(bx, bw, 0, name_col_r) {
+                            let by = ry + (row_h - badge_h) / 2;
+                            surf.fill_rect(cbx, by, cbw, badge_h, badge_bg);
+                            surf.stroke_rect(cbx, by, cbw, badge_h, 1, badge_bdr);
+                            let b_base_y = by + (badge_h - blh_b) / 2 + ba_b;
+                            draw_cell_text_left(
+                                surf,
+                                text,
+                                nb.badge_text_x,
+                                b_base_y,
+                                bx + bw - badge_pad_x + 2,
+                                name_col_r,
+                                &badge_txt,
+                                8.2,
+                                scale * PT_TO_PX,
+                                FontRole::UiRegular,
+                                pal.dim,
+                            );
+                        }
+                    }
                 } else {
-                    gname.into_owned()
-                };
-                draw_cell_text_left(
-                    surf,
-                    text,
-                    x_name + s(44),
-                    base_y,
-                    x_status - s(6),
-                    table_w,
-                    &lbl,
-                    9.2,
-                    scale * PT_TO_PX,
-                    FontRole::UiRegular,
-                    pal.text,
-                );
+                    draw_cell_text_left(
+                        surf,
+                        text,
+                        name_x0,
+                        base_y,
+                        name_limit_x,
+                        table_w,
+                        &gname,
+                        9.2,
+                        scale * PT_TO_PX,
+                        FontRole::UiRegular,
+                        pal.text,
+                    );
+                }
                 let g_st = group_status_label(g);
                 if !g_st.is_empty() && c_status > 0 {
                     let st_disp = i18n::tr_dyn(g_st);
@@ -2814,7 +3413,8 @@ fn render_processes(
                     });
                 }
             }
-            FlatProcRow::Child(c) => {
+            FlatProcRow::Child { row: tr, .. } => {
+                let c = tr.proc;
                 let sel = ui.selected_pid == Some(c.pid) && ui.selected_proc_key.is_none();
                 let hov = pt_in(ui.hover_xy.0, ui.hover_xy.1, 0, ry, table_w, rh);
                 if let Some((bx, bw)) = clip_rect_x(x_name, c_name + c_status, 0, table_w) {
@@ -2824,24 +3424,132 @@ fn render_processes(
                         surf.fill_rect(bx, ry, bw, rh, pal.hover);
                     }
                 }
-                let ic_x = x_name + s(38);
+
+                // Subtle 1 phys px hairline tree guides + responsive depth indentation.
+                let indent_step = s(14).max(10);
+                let max_indent = (c_name - s(88)).max(0);
+                let clamped_depth = tr.depth.min(8);
+                let base_guide_x = x_name + s(18);
+                let mid_y = ry + row_h / 2;
+
+                // Vertical trunk lines for continuing ancestors (1 phys px wide).
+                for d in 0..clamped_depth {
+                    if (tr.ancestor_guides_mask & (1u64 << d)) != 0 {
+                        let gx = base_guide_x + ((d as i32) * indent_step).min(max_indent);
+                        if gx >= 0 && gx < name_col_r {
+                            surf.fill_rect(gx, ry, 1, rh, guide_col);
+                        }
+                    }
+                }
+                // Current node connector: vertical stem + 1 phys px horizontal branch.
+                let cur_gx = base_guide_x + ((clamped_depth as i32) * indent_step).min(max_indent);
+                let stem_h = if tr.is_last_sibling {
+                    (mid_y - ry + 1).clamp(1, rh)
+                } else {
+                    rh
+                };
+                if cur_gx >= 0 && cur_gx < name_col_r {
+                    surf.fill_rect(cur_gx, ry, 1, stem_h, guide_col);
+                }
+                let branch_len = s(8).max(5);
+                if let Some((hx, hw)) = clip_rect_x(cur_gx, branch_len, 0, name_col_r) {
+                    if mid_y >= ry && mid_y < ry + rh {
+                        surf.fill_rect(hx, mid_y, hw, 1, guide_col);
+                    }
+                }
+
+                let mut cursor_x = cur_gx + branch_len + s(2);
+                let mut child_chev_hit: Option<(i32, i32)> = None;
+                if tr.has_children {
+                    let chev_cx = cursor_x + s(5);
+                    let tri_sz = (6.0 * scale).max(5.5);
+                    if chev_cx - s(4) >= 0 && chev_cx + s(4) < name_col_r {
+                        draw_disclosure_triangle(
+                            surf,
+                            chev_cx as f32,
+                            mid_y as f32,
+                            tri_sz,
+                            tr.expanded,
+                            pal.grey,
+                        );
+                    }
+                    if let Some((chx, chw)) = clip_rect_x(cursor_x - s(2), s(16), 0, name_col_r) {
+                        child_chev_hit = Some((chx, chw));
+                    }
+                    cursor_x += s(14);
+                }
+
+                let ic_x = cursor_x;
                 let ic_sz = s(14);
                 if ic_x + ic_sz > 0 && ic_x + ic_sz <= name_col_r {
                     draw_generic_app_icon(surf, ic_x, ry + (row_h - ic_sz) / 2, ic_sz, pal);
                 }
-                draw_cell_text_left(
-                    surf,
-                    text,
-                    x_name + s(58),
-                    base_y,
-                    x_status - s(6),
-                    table_w,
-                    &format!("{} ({})", c.name, c.pid),
-                    9.0,
-                    scale * PT_TO_PX,
-                    FontRole::UiRegular,
-                    pal.dim,
-                );
+                let text_x0 = ic_x + ic_sz + s(5);
+                let name_limit_x = (x_status - s(6)).min(name_col_r - s(4));
+                let child_lbl = format!("{} ({})", c.name, c.pid);
+                if tr.has_children {
+                    let badge_txt = format!("({})", tr.descendant_count);
+                    let name_w = text.measure_width(&child_lbl, 9.0, scale * PT_TO_PX, FontRole::UiRegular);
+                    let badge_tw = text.measure_width(&badge_txt, 8.2, scale * PT_TO_PX, FontRole::UiRegular);
+                    let nb = proc_tree::layout_name_and_badge(
+                        text_x0,
+                        name_limit_x,
+                        name_w,
+                        badge_tw,
+                        badge_pad_x,
+                        badge_gap,
+                        s(24),
+                    );
+                    draw_cell_text_left(
+                        surf,
+                        text,
+                        text_x0,
+                        base_y,
+                        nb.name_max_x,
+                        table_w,
+                        &child_lbl,
+                        9.0,
+                        scale * PT_TO_PX,
+                        FontRole::UiRegular,
+                        if tr.matched_search { pal.text } else { pal.dim },
+                    );
+                    if let Some((bx, bw)) = nb.badge_rect {
+                        if let Some((cbx, cbw)) = clip_rect_x(bx, bw, 0, name_col_r) {
+                            let by = ry + (row_h - badge_h) / 2;
+                            surf.fill_rect(cbx, by, cbw, badge_h, badge_bg);
+                            surf.stroke_rect(cbx, by, cbw, badge_h, 1, badge_bdr);
+                            let b_base_y = by + (badge_h - blh_b) / 2 + ba_b;
+                            draw_cell_text_left(
+                                surf,
+                                text,
+                                nb.badge_text_x,
+                                b_base_y,
+                                bx + bw - badge_pad_x + 2,
+                                name_col_r,
+                                &badge_txt,
+                                8.2,
+                                scale * PT_TO_PX,
+                                FontRole::UiRegular,
+                                pal.dim,
+                            );
+                        }
+                    }
+                } else {
+                    draw_cell_text_left(
+                        surf,
+                        text,
+                        text_x0,
+                        base_y,
+                        name_limit_x,
+                        table_w,
+                        &child_lbl,
+                        9.0,
+                        scale * PT_TO_PX,
+                        FontRole::UiRegular,
+                        if tr.matched_search { pal.text } else { pal.dim },
+                    );
+                }
+
                 let c_st = proc_status_label(c);
                 if !c_st.is_empty() && c_status > 0 {
                     let st_disp = i18n::tr_dyn(c_st);
@@ -2880,13 +3588,13 @@ fn render_processes(
                     );
                 }
                 for (cx, cw, hf, val, ralign) in [
-                    (x_cpu, c_cpu, c.cpu_pct as f64 / 50.0, crate::telemetry::loc_units(format!("{:.1}%", c.cpu_pct)), true),
-                    (x_mem, c_mem, (c.mem_kb as f64 / mem_tot_kb) * 4.0, crate::telemetry::loc_units(format!("{:.1} MB", c.mem_kb as f64 / 1024.0)), true),
-                    (x_disk, c_disk, c.disk_bps / (60.0 * 1024.0 * 1024.0), crate::telemetry::loc_units(format!("{:.1} MB/s", c.disk_bps / (1024.0 * 1024.0))), true),
-                    (x_net, c_net, c.net_bps / (6.0 * 1024.0 * 1024.0), fmt_net_col(c.net_bps, cfg.net_unit), true),
-                    (x_gpu, c_gpu, c.gpu_pct as f64 / 70.0, format!("{}%", c.gpu_pct.round() as u32), true),
-                    (x_pwr, c_pwr, power_heat(c.power_score), i18n::tr(fmt_power_label(c.power_score)).into(), false),
-                    (x_trd, c_trd, power_heat(c.power_trend_score), i18n::tr(fmt_power_label(c.power_trend_score)).into(), false),
+                    (x_cpu, c_cpu, tr.display_cpu_pct as f64 / 50.0, crate::telemetry::loc_units(format!("{:.1}%", tr.display_cpu_pct)), true),
+                    (x_mem, c_mem, (tr.display_mem_kb as f64 / mem_tot_kb) * 4.0, crate::telemetry::loc_units(format!("{:.1} MB", tr.display_mem_kb as f64 / 1024.0)), true),
+                    (x_disk, c_disk, tr.display_disk_bps / (60.0 * 1024.0 * 1024.0), crate::telemetry::loc_units(format!("{:.1} MB/s", tr.display_disk_bps / (1024.0 * 1024.0))), true),
+                    (x_net, c_net, tr.display_net_bps / (6.0 * 1024.0 * 1024.0), fmt_net_col(tr.display_net_bps, cfg.net_unit), true),
+                    (x_gpu, c_gpu, tr.display_gpu_pct as f64 / 70.0, format!("{}%", tr.display_gpu_pct.round() as u32), true),
+                    (x_pwr, c_pwr, power_heat(tr.display_power_score), i18n::tr(fmt_power_label(tr.display_power_score)).into(), false),
+                    (x_trd, c_trd, power_heat(tr.display_power_trend_score), i18n::tr(fmt_power_label(tr.display_power_trend_score)).into(), false),
                 ] {
                     if cw <= 1 {
                         continue;
@@ -2933,11 +3641,21 @@ fn render_processes(
                     h: rh,
                     target: HitTarget::DetailRow { pid: c.pid },
                 });
+                // Push child disclosure chevron hit rect AFTER row so reverse hit_at prioritizes it.
+                if let Some((chx, chw)) = child_chev_hit {
+                    hits.push(HitRect {
+                        x: chx,
+                        y: ry,
+                        w: chw,
+                        h: rh,
+                        target: HitTarget::ProcTreeChevron(c.pid),
+                    });
+                }
             }
         }
     }
 
-    draw_scrollbar(
+    ui.last_vscroll = draw_scrollbar(
         surf,
         table_w,
         list_y,
@@ -3118,7 +3836,7 @@ fn draw_gpu_graphs_area(
     let gap = s(10);
     let gw = ((rw - gap) / 2).max(s(40));
     let cap_h = s(16);
-    let eng_h = ((avail_h - cap_h * 4 - s(24)) / 4).clamp(s(36), s(160));
+    let eng_h = ((avail_h - cap_h * 4 - s(24)) / 4).clamp(s(28), s(160));
     let sub_h = eng_h;
     let mut y = ry;
 
@@ -4259,24 +4977,9 @@ fn render_performance(
                         (i18n::tr("Shared GPU memory"), "—".into())
                     }
                 };
-                let l_g_util = i18n::tr("Utilization");
-                let l_g_temp = i18n::tr("GPU Temperature");
-                let l_g_fan = i18n::tr("Fan speed");
-                let l_g_pwr = i18n::tr("Power draw");
-                let l_g_clk = i18n::tr("Clock speeds");
-                let tile_labels = [l_g_util, l_g_temp, l_g_fan, mem_lbl, l_g_pwr, l_g_clk];
-                let gl = gpu_stats_layout(text, scale, rx, rw, tile_labels, &gpu_pairs);
-
-                let bottom_stats_h = gl.block_h;
-                let avail_g_h = (body_h - s(30 + 18) - bottom_stats_h).max(s(176));
-                y = draw_gpu_graphs_area(surf, text, tel, cfg, ui, pal, gi, rx, y, rw, avail_g_h, span, scale, hits);
-
-                // Time span footer under bottom GPU graph
-                surf.draw_text(text, rx, y + cap_a, rx + s(120), &span_label, 8.5, scale * PT_TO_PX, FontRole::UiRegular, pal.grey);
-                draw_text_right(surf, text, rx + rw, y + cap_a, rx + rw - s(30), "0", 8.5, scale * PT_TO_PX, FontRole::UiRegular, pal.grey);
-                y += s(18);
-
-                // Bottom GPU telemetry — UNIFORM PT_BIG = 15.0pt across ALL tiles!
+                // Bottom GPU telemetry values — UNIFORM PT_BIG = 15.0pt across ALL tiles;
+                // formatted before `gpu_stats_layout` so wide strings like `2610 / 10501 MHz`
+                // are measured and keep >= 16 lpx breathing gap before col3!
                 let util_max = g.util_3d.max(g.util_enc).max(g.util_dec);
                 let util_txt = if g.asleep {
                     i18n::tr("Asleep").into()
@@ -4312,24 +5015,51 @@ fn render_performance(
                     "—".into()
                 };
 
+                let l_g_util = i18n::tr("Utilization");
+                let l_g_temp = i18n::tr("GPU Temperature");
+                let l_g_fan = i18n::tr("Fan speed");
+                let l_g_pwr = i18n::tr("Power draw");
+                let l_g_clk = i18n::tr("Clock speeds");
+                let tile_labels = [l_g_util, l_g_temp, l_g_fan, mem_lbl, l_g_pwr, l_g_clk];
+                let tile_values = [
+                    util_txt.as_str(),
+                    temp_txt.as_str(),
+                    fan_txt.as_str(),
+                    mem_txt.as_str(),
+                    pwr_txt.as_str(),
+                    clk_txt.as_str(),
+                ];
+                let gl = gpu_stats_layout(text, scale, rx, rw, tile_labels, tile_values, &gpu_pairs);
+
+                let bottom_stats_h = gl.block_h;
+                let avail_g_h = (body_h - s(12 + 30 + 18) - bottom_stats_h).max(s(176));
+                y = draw_gpu_graphs_area(surf, text, tel, cfg, ui, pal, gi, rx, y, rw, avail_g_h, span, scale, hits);
+
+                // Time span footer under bottom GPU graph
+                surf.draw_text(text, rx, y + cap_a, rx + s(120), &span_label, 8.5, scale * PT_TO_PX, FontRole::UiRegular, pal.grey);
+                draw_text_right(surf, text, rx + rw, y + cap_a, rx + rw - s(30), "0", 8.5, scale * PT_TO_PX, FontRole::UiRegular, pal.grey);
+                y += s(18);
+
                 let (col2, col3) = (gl.col2, gl.col3);
-                surf.draw_text(text, rx, y + lbl_a, col2 - s(4), l_g_util, 8.5, scale * PT_TO_PX, FontRole::UiRegular, pal.grey);
-                surf.draw_text(text, rx, y + s(14) + big_a, col2 - s(4), &util_txt, PT_BIG, scale * PT_TO_PX, FontRole::UiRegular, pal.text);
-                surf.draw_text(text, col2, y + lbl_a, col3 - s(4), mem_lbl, 8.5, scale * PT_TO_PX, FontRole::UiRegular, pal.grey);
-                surf.draw_text(text, col2, y + s(14) + big_a, col3 - s(4), &mem_txt, PT_BIG, scale * PT_TO_PX, FontRole::UiRegular, pal.text);
+                let c1_max_x = (col2 - s(4)).min(rx + rw);
+                let c2_max_x = (col3 - s(4)).min(rx + rw);
+                surf.draw_text(text, rx, y + lbl_a, c1_max_x, l_g_util, 8.5, scale * PT_TO_PX, FontRole::UiRegular, pal.grey);
+                surf.draw_text(text, rx, y + s(14) + big_a, c1_max_x, &util_txt, PT_BIG, scale * PT_TO_PX, FontRole::UiRegular, pal.text);
+                surf.draw_text(text, col2, y + lbl_a, c2_max_x, mem_lbl, 8.5, scale * PT_TO_PX, FontRole::UiRegular, pal.grey);
+                surf.draw_text(text, col2, y + s(14) + big_a, c2_max_x, &mem_txt, PT_BIG, scale * PT_TO_PX, FontRole::UiRegular, pal.text);
 
                 let y2 = y + s(44);
-                surf.draw_text(text, rx, y2 + lbl_a, col2 - s(4), l_g_temp, 8.5, scale * PT_TO_PX, FontRole::UiRegular, pal.grey);
-                surf.draw_text(text, rx, y2 + s(14) + big_a, col2 - s(4), &temp_txt, PT_BIG, scale * PT_TO_PX, FontRole::UiRegular, pal.text);
-                surf.draw_text(text, col2, y2 + lbl_a, col3 - s(4), l_g_pwr, 8.5, scale * PT_TO_PX, FontRole::UiRegular, pal.grey);
-                surf.draw_text(text, col2, y2 + s(14) + big_a, col3 - s(4), &pwr_txt, PT_BIG, scale * PT_TO_PX, FontRole::UiRegular, pal.text);
+                surf.draw_text(text, rx, y2 + lbl_a, c1_max_x, l_g_temp, 8.5, scale * PT_TO_PX, FontRole::UiRegular, pal.grey);
+                surf.draw_text(text, rx, y2 + s(14) + big_a, c1_max_x, &temp_txt, PT_BIG, scale * PT_TO_PX, FontRole::UiRegular, pal.text);
+                surf.draw_text(text, col2, y2 + lbl_a, c2_max_x, l_g_pwr, 8.5, scale * PT_TO_PX, FontRole::UiRegular, pal.grey);
+                surf.draw_text(text, col2, y2 + s(14) + big_a, c2_max_x, &pwr_txt, PT_BIG, scale * PT_TO_PX, FontRole::UiRegular, pal.text);
 
                 let y3 = y + s(88);
                 if y3 + s(32) <= body_y + body_h {
-                    surf.draw_text(text, rx, y3 + lbl_a, col2 - s(4), l_g_fan, 8.5, scale * PT_TO_PX, FontRole::UiRegular, pal.grey);
-                    surf.draw_text(text, rx, y3 + s(14) + big_a, col2 - s(4), &fan_txt, PT_BIG, scale * PT_TO_PX, FontRole::UiRegular, pal.text);
-                    surf.draw_text(text, col2, y3 + lbl_a, col3 - s(4), l_g_clk, 8.5, scale * PT_TO_PX, FontRole::UiRegular, pal.grey);
-                    surf.draw_text(text, col2, y3 + s(14) + big_a, col3 - s(4), &clk_txt, PT_BIG, scale * PT_TO_PX, FontRole::UiRegular, pal.text);
+                    surf.draw_text(text, rx, y3 + lbl_a, c1_max_x, l_g_fan, 8.5, scale * PT_TO_PX, FontRole::UiRegular, pal.grey);
+                    surf.draw_text(text, rx, y3 + s(14) + big_a, c1_max_x, &fan_txt, PT_BIG, scale * PT_TO_PX, FontRole::UiRegular, pal.text);
+                    surf.draw_text(text, col2, y3 + lbl_a, c2_max_x, l_g_clk, 8.5, scale * PT_TO_PX, FontRole::UiRegular, pal.grey);
+                    surf.draw_text(text, col2, y3 + s(14) + big_a, c2_max_x, &clk_txt, PT_BIG, scale * PT_TO_PX, FontRole::UiRegular, pal.text);
                 }
 
                 if gl.show_pairs {
@@ -4340,15 +5070,22 @@ fn render_performance(
                         if sy + s(14) > body_y + body_h { break; }
                         if gl.split & (1 << i) != 0 {
                             surf.draw_text(text, px0, sy + lbl_a, rx + rw, k, GPU_PAIR_PT, scale * PT_TO_PX, FontRole::UiRegular, pal.grey);
-                            sy += s(GPU_PAIR_ROW);
+                            sy += gl.pair_row;
                             for line in wrap_words(text, v, rx + rw - px0, GPU_PAIR_PT, scale * PT_TO_PX) {
+                                if sy + s(14) > body_y + body_h { break; }
                                 surf.draw_text(text, px0, sy + lbl_a, rx + rw, &line, GPU_PAIR_PT, scale * PT_TO_PX, FontRole::UiRegular, pal.text);
-                                sy += s(GPU_PAIR_ROW);
+                                sy += gl.pair_row;
                             }
+                        } else if gl.right_align_pairs {
+                            let vw = text.measure_width(v, GPU_PAIR_PT, scale * PT_TO_PX, FontRole::UiRegular);
+                            let k_max_x = (rx + rw - vw - s(4)).max(px0);
+                            surf.draw_text(text, px0, sy + lbl_a, k_max_x, k, GPU_PAIR_PT, scale * PT_TO_PX, FontRole::UiRegular, pal.grey);
+                            draw_text_right(surf, text, rx + rw, sy + lbl_a, k_max_x, v, GPU_PAIR_PT, scale * PT_TO_PX, FontRole::UiRegular, pal.text);
+                            sy += gl.pair_row;
                         } else {
                             surf.draw_text(text, px0, sy + lbl_a, vx - s(4), k, GPU_PAIR_PT, scale * PT_TO_PX, FontRole::UiRegular, pal.grey);
                             surf.draw_text(text, vx, sy + lbl_a, rx + rw, v, GPU_PAIR_PT, scale * PT_TO_PX, FontRole::UiRegular, pal.text);
-                            sy += s(GPU_PAIR_ROW);
+                            sy += gl.pair_row;
                         }
                     }
                 }
@@ -4592,7 +5329,7 @@ fn render_details(
         }
         hits.push(HitRect { x: 0, y: ry, w: tw, h: rh, target: HitTarget::DetailRow { pid: p.pid } });
     }
-    draw_scrollbar(surf, tw, list_y, sb_w, list_h, ui.scroll_row, rows.len(), vis_rows, pal, ui.hover_xy, hits);
+    ui.last_vscroll = draw_scrollbar(surf, tw, list_y, sb_w, list_h, ui.scroll_row, rows.len(), vis_rows, pal, ui.hover_xy, hits);
     if layout.has_hscroll {
         draw_hscrollbar(surf, 0, list_y + list_h, tw, hsb_h, ui.h_scroll, layout.total_w_log, layout.view_w_log, pal, ui.hover_xy, hits);
         surf.fill_rect(tw, list_y + list_h, sb_w, hsb_h, pal.scroll_bg);
@@ -4741,7 +5478,7 @@ fn render_services(
         draw_cell_text_left(surf, text, x_stype + s(6), by, x_stype + c_stype - s(4), tw, &sv_stype, 9.0, scale * PT_TO_PX, FontRole::UiRegular, tcol);
         hits.push(HitRect { x: 0, y: ry, w: tw, h: rh, target: HitTarget::ServiceRow(*orig_i) });
     }
-    draw_scrollbar(surf, tw, list_y, sb_w, list_h, ui.scroll_row, rows.len(), vis_rows, pal, ui.hover_xy, hits);
+    ui.last_vscroll = draw_scrollbar(surf, tw, list_y, sb_w, list_h, ui.scroll_row, rows.len(), vis_rows, pal, ui.hover_xy, hits);
     if layout.has_hscroll {
         draw_hscrollbar(surf, 0, list_y + list_h, tw, hsb_h, ui.h_scroll, layout.total_w_log, layout.view_w_log, pal, ui.hover_xy, hits);
         surf.fill_rect(tw, list_y + list_h, sb_w, hsb_h, pal.scroll_bg);
@@ -4869,7 +5606,7 @@ fn render_startup(
         draw_cell_text_left(surf, text, x_imp + s(8), by, x_imp + c_imp - s(6), tw, &imp_disp, 9.0, scale * PT_TO_PX, FontRole::UiRegular, pal.dim);
         hits.push(HitRect { x: 0, y: ry, w: tw, h: rh, target: HitTarget::StartupRow(*orig_i) });
     }
-    draw_scrollbar(surf, tw, list_y, sb_w, list_h, ui.scroll_row, rows.len(), vis_rows, pal, ui.hover_xy, hits);
+    ui.last_vscroll = draw_scrollbar(surf, tw, list_y, sb_w, list_h, ui.scroll_row, rows.len(), vis_rows, pal, ui.hover_xy, hits);
     if layout.has_hscroll {
         draw_hscrollbar(surf, 0, list_y + list_h, tw, hsb_h, ui.h_scroll, layout.total_w_log, layout.view_w_log, pal, ui.hover_xy, hits);
         surf.fill_rect(tw, list_y + list_h, sb_w, hsb_h, pal.scroll_bg);
@@ -5026,7 +5763,7 @@ fn render_app_history(
             target: HitTarget::AppHistRow { key: (*k).clone(), name: r.name.clone() },
         });
     }
-    draw_scrollbar(surf, tw, list_y, sb_w, list_h, ui.scroll_row, rows.len(), vis_rows, pal, ui.hover_xy, hits);
+    ui.last_vscroll = draw_scrollbar(surf, tw, list_y, sb_w, list_h, ui.scroll_row, rows.len(), vis_rows, pal, ui.hover_xy, hits);
     if layout.has_hscroll {
         draw_hscrollbar(surf, 0, list_y + list_h, tw, hsb_h, ui.h_scroll, layout.total_w_log, layout.view_w_log, pal, ui.hover_xy, hits);
         surf.fill_rect(tw, list_y + list_h, sb_w, hsb_h, pal.scroll_bg);
@@ -5340,7 +6077,7 @@ fn render_users(
             }
         }
     }
-    draw_scrollbar(surf, tw, list_y, sb_w, list_h, ui.scroll_row, flat.len(), vis_rows, pal, ui.hover_xy, hits);
+    ui.last_vscroll = draw_scrollbar(surf, tw, list_y, sb_w, list_h, ui.scroll_row, flat.len(), vis_rows, pal, ui.hover_xy, hits);
     if layout.has_hscroll {
         draw_hscrollbar(surf, 0, list_y + list_h, tw, hsb_h, ui.h_scroll, layout.total_w_log, layout.view_w_log, pal, ui.hover_xy, hits);
         surf.fill_rect(tw, list_y + list_h, sb_w, hsb_h, pal.scroll_bg);
@@ -5414,16 +6151,16 @@ pub fn auto_fit_column(
             let flat = build_processes_flat(tel, cfg, ui);
             for row in flat.iter().skip(ui.scroll_row).take(vis_n) {
                 match row {
-                    FlatProcRow::Group(g) => {
+                    FlatProcRow::Group { g, .. } => {
                         let w = match col {
                             0 => {
                                 let gname = i18n::tr_dyn(&g.display_name);
-                                let lbl = if g.children.len() > 1 {
-                                    format!("{gname} ({})", g.children.len())
+                                let badge_extra = if g.children.len() > 1 {
+                                    s(16) + meas(&format!("({})", g.children.len()), 8.2)
                                 } else {
-                                    gname.into_owned()
+                                    0
                                 };
-                                s(52) + meas(&lbl, 9.2)
+                                s(52) + meas(&gname, 9.2) + badge_extra
                             }
                             1 => pad + meas(&i18n::tr_dyn(group_status_label(g)), 9.0),
                             2 => pad + meas(&crate::telemetry::loc_units(format!("{:.1}%", g.cpu_pct)), 9.2),
@@ -5438,18 +6175,28 @@ pub fn auto_fit_column(
                         };
                         max_px = max_px.max(w);
                     }
-                    FlatProcRow::Child(c) => {
+                    FlatProcRow::Child { row: tr, .. } => {
+                        let c = tr.proc;
                         let w = match col {
-                            0 => s(66) + meas(&format!("{} ({})", c.name, c.pid), 9.0),
+                            0 => {
+                                let indent = (tr.depth.min(8) as i32) * s(14);
+                                let chev = if tr.has_children { s(14) } else { 0 };
+                                let badge = if tr.has_children {
+                                    s(16) + meas(&format!("({})", tr.descendant_count), 8.2)
+                                } else {
+                                    0
+                                };
+                                s(52) + indent + chev + meas(&format!("{} ({})", c.name, c.pid), 9.0) + badge
+                            }
                             1 => pad + meas(&i18n::tr_dyn(proc_status_label(c)), 8.8),
-                            2 => pad + meas(&crate::telemetry::loc_units(format!("{:.1}%", c.cpu_pct)), 9.0),
-                            3 => pad + meas(&crate::telemetry::loc_units(format!("{:.1} MB", c.mem_kb as f64 / 1024.0)), 9.0),
-                            4 => pad + meas(&crate::telemetry::loc_units(format!("{:.1} MB/s", c.disk_bps / (1024.0 * 1024.0))), 9.0),
-                            5 => pad + meas(&fmt_net_col(c.net_bps, cfg.net_unit), 9.0),
-                            6 => pad + meas(&format!("{}%", c.gpu_pct.round() as u32), 9.0),
+                            2 => pad + meas(&crate::telemetry::loc_units(format!("{:.1}%", tr.display_cpu_pct)), 9.0),
+                            3 => pad + meas(&crate::telemetry::loc_units(format!("{:.1} MB", tr.display_mem_kb as f64 / 1024.0)), 9.0),
+                            4 => pad + meas(&crate::telemetry::loc_units(format!("{:.1} MB/s", tr.display_disk_bps / (1024.0 * 1024.0))), 9.0),
+                            5 => pad + meas(&fmt_net_col(tr.display_net_bps, cfg.net_unit), 9.0),
+                            6 => pad + meas(&format!("{}%", tr.display_gpu_pct.round() as u32), 9.0),
                             7 => pad + meas(&i18n::tr_dyn(&c.gpu_engine), 8.8),
-                            8 => pad + meas(i18n::tr(fmt_power_label(c.power_score)), 8.8),
-                            9 => pad + meas(i18n::tr(fmt_power_label(c.power_trend_score)), 8.8),
+                            8 => pad + meas(i18n::tr(fmt_power_label(tr.display_power_score)), 8.8),
+                            9 => pad + meas(i18n::tr(fmt_power_label(tr.display_power_trend_score)), 8.8),
                             _ => 0,
                         };
                         max_px = max_px.max(w);
@@ -5730,7 +6477,7 @@ fn render_footer(
         let (btn_lbl, enabled) = if !ui.fewer && ui.tab == MainTab::Startup {
             (i18n::tr("Disable / Enable"), ui.selected_startup.is_some())
         } else {
-            (i18n::tr("End task"), ui.selected_pid.is_some() || ui.selected_proc_key.is_some())
+            (i18n::tr("End task"), ui.has_visible_selected_task())
         };
         let bw = text.measure_width(btn_lbl, 9.5, scale * PT_TO_PX, FontRole::UiRegular).max(s(66)) + s(28);
         let bh = s(24);
@@ -5867,5 +6614,313 @@ mod perf_grid_tests {
             }
         }
         assert!(grid_col_xs(300, 60, 0, 3).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod proc_tree_render_tests {
+    use super::*;
+
+    fn mk_entry(pid: u32, ppid: u32, name: &str, cpu: f32, mem_kb: u64) -> ProcEntry {
+        ProcEntry {
+            pid,
+            ppid,
+            name: name.to_string(),
+            group_key: "Chrome".to_string(),
+            icon_key: "chrome".to_string(),
+            cgroup_unit: String::new(),
+            cmdline: format!("/opt/chrome/{name}"),
+            exe_path: format!("/opt/chrome/{name}"),
+            uid: 1000,
+            user: "user".to_string(),
+            status: "Running".to_string(),
+            is_app: true,
+            is_kthread: false,
+            cpu_pct: cpu,
+            mem_kb,
+            rss_kb: mem_kb,
+            rss_anon_kb: mem_kb,
+            rss_shmem_kb: 0,
+            vsize_kb: mem_kb * 2,
+            disk_bps: 0.0,
+            net_bps: 0.0,
+            gpu_pct: 0.0,
+            gpu_engine: String::new(),
+            power_score: 0.0,
+            power_trend_score: 0.0,
+            threads: 2,
+            nice: 0,
+            start_ticks: 100,
+            cpu_ticks: 50,
+            priority: "Normal".to_string(),
+        }
+    }
+
+    fn mk_telemetry_with_chrome_tree() -> Telemetry {
+        let mut tel = Telemetry::new();
+        tel.mem_total_kb = 16 * 1024 * 1024;
+        let kids = vec![
+            mk_entry(1000, 1, "chrome", 4.0, 200_000),
+            mk_entry(1001, 1000, "chrome-zygote", 1.0, 50_000),
+            mk_entry(1002, 1001, "chrome-renderer", 15.0, 300_000),
+            mk_entry(1003, 1000, "chrome-gpu", 5.0, 100_000),
+        ];
+        tel.groups.push(ProcGroup {
+            key: "app:Chrome".to_string(),
+            display_name: "Chrome".to_string(),
+            icon_key: "chrome".to_string(),
+            section: ProcSection::Apps,
+            cpu_pct: 25.0,
+            mem_kb: 650_000,
+            disk_bps: 0.0,
+            net_bps: 0.0,
+            gpu_pct: 0.0,
+            gpu_engine: String::new(),
+            power_score: 0.0,
+            power_trend_score: 0.0,
+            children: kids,
+        });
+        tel
+    }
+
+    #[test]
+    fn disclosure_triangles_render_distinct_collapsed_and_expanded_shapes() {
+        let mut surf = ShmSurface::new_offscreen(80, 40);
+        surf.fill_rect(0, 0, 80, 40, (255, 255, 255));
+        draw_disclosure_triangle(&mut surf, 20.0, 20.0, 12.0, false, (20, 20, 20));
+        draw_disclosure_triangle(&mut surf, 60.0, 20.0, 12.0, true, (20, 20, 20));
+
+        let px = surf.pixels();
+        let count_ink = |x0: usize, x1: usize| -> usize {
+            let mut n = 0;
+            for y in 8..32 {
+                for x in x0..x1 {
+                    if px[(y * 80 + x) * 4 + 2] < 200 {
+                        n += 1;
+                    }
+                }
+            }
+            n
+        };
+        assert!(count_ink(10, 30) > 25, "collapsed ▸ triangle must render crisp pixels");
+        assert!(count_ink(50, 70) > 25, "expanded ▾ triangle must render crisp pixels");
+    }
+
+    #[test]
+    fn expand_collapse_hit_testing_keyboard_navigation_and_search_auto_expand() {
+        let tel = mk_telemetry_with_chrome_tree();
+        let cfg = TaskMgrConfig::default();
+        let pal = TmPalette::for_mode(false);
+        let mut ui = UiState::default();
+        let mut text = TextEngine::new(None).unwrap();
+        let mut icons = IconLoader::new();
+        let mut surf = ShmSurface::new_offscreen(1200, 700);
+
+        // 1. Collapsed by default: GroupChevron present, no child rows yet
+        let hits = render_frame_with(&mut surf, &mut text, &mut icons, &tel, &cfg, &mut ui, &pal, 1.0);
+        let g_chev = hits
+            .iter()
+            .find(|h| matches!(&h.target, HitTarget::GroupChevron(k) if k == "app:Chrome"))
+            .expect("collapsed multi-process group must expose GroupChevron hit rect");
+        assert!(g_chev.w > 0 && g_chev.h > 0);
+        assert!(
+            !hits.iter().any(|h| matches!(h.target, HitTarget::ProcTreeChevron(_))),
+            "collapsed group must not expose child chevrons"
+        );
+
+        // 2. Select group row and press Right -> expands group!
+        ui.selected_proc_key = Some("app:Chrome".to_string());
+        ui.selected_pid = Some(1000);
+        assert!(ui.handle_tree_key(true), "Right on collapsed group must expand");
+        assert!(ui.expanded_groups.contains("app:Chrome"));
+
+        let hits_exp = render_frame_with(&mut surf, &mut text, &mut icons, &tel, &cfg, &mut ui, &pal, 1.0);
+        // Sub-parents 1000 (chrome) and 1001 (chrome-zygote) expose ProcTreeChevron hit rects
+        let chev_1001 = hits_exp
+            .iter()
+            .rev()
+            .find(|h| h.target == HitTarget::ProcTreeChevron(1001))
+            .expect("expanded sub-parent zygote (1001) must expose ProcTreeChevron");
+        // Verify reverse hit-test priority: clicking the center of chev_1001 hits ProcTreeChevron, NOT DetailRow!
+        let cx = chev_1001.x + chev_1001.w / 2;
+        let cy = chev_1001.y + chev_1001.h / 2;
+        let top_hit = hits_exp
+            .iter()
+            .rev()
+            .find(|r| cx >= r.x && cx < r.x + r.w && cy >= r.y && cy < r.y + r.h)
+            .unwrap();
+        assert_eq!(top_hit.target, HitTarget::ProcTreeChevron(1001));
+
+        // 3. Select zygote (1001) and press Left -> folds 1001 (hides renderer 1002); press Left again -> jumps to parent 1000!
+        ui.selected_proc_key = None;
+        ui.selected_pid = Some(1001);
+        assert!(ui.handle_tree_key(false), "Left on expanded sub-parent must collapse it");
+        assert!(ui.collapsed_pids.contains(&1001));
+        let hits_sub_folded = render_frame_with(&mut surf, &mut text, &mut icons, &tel, &cfg, &mut ui, &pal, 1.0);
+        assert!(
+            !hits_sub_folded.iter().any(|h| h.target == HitTarget::DetailRow { pid: 1002 }),
+            "folded sub-parent must hide grandchild 1002"
+        );
+        assert!(ui.handle_tree_key(false), "Left on already-collapsed child must jump to parent");
+        assert_eq!(ui.selected_pid, Some(1000));
+
+        // 4. Collapse whole group, then search for "renderer" -> auto-expands group AND zygote (1001) to show 1002!
+        ui.expanded_groups.clear();
+        ui.search_text = "renderer".to_string();
+        let hits_search = render_frame_with(&mut surf, &mut text, &mut icons, &tel, &cfg, &mut ui, &pal, 1.0);
+        assert!(
+            hits_search.iter().any(|h| h.target == HitTarget::DetailRow { pid: 1002 }),
+            "search query matching grandchild must auto-expand collapsed group and sub-parent"
+        );
+        // Clearing search restores collapsed state cleanly
+        ui.search_clear();
+        let hits_cleared = render_frame_with(&mut surf, &mut text, &mut icons, &tel, &cfg, &mut ui, &pal, 1.0);
+        assert!(!hits_cleared.iter().any(|h| h.target == HitTarget::DetailRow { pid: 1002 }));
+    }
+
+    #[test]
+    fn narrow_pane_zero_clipping_and_vscrollbar_min_thumb_and_clamp() {
+        let mut tel = mk_telemetry_with_chrome_tree();
+        // Add 40 extra groups to force vertical overflow and verify VScrollbar min_thumb_px >= 24 & clamp_to_optional.
+        for i in 0..40u32 {
+            let pid = 2000 + i;
+            let p = mk_entry(pid, 1, &format!("very-long-background-worker-name-{i}"), 0.2, 10_000);
+            tel.groups.push(ProcGroup {
+                key: format!("app:Worker{i}"),
+                display_name: format!("Very Long Application Display Name Number {i}"),
+                icon_key: "app".to_string(),
+                section: ProcSection::Background,
+                cpu_pct: 0.2,
+                mem_kb: 10_000,
+                disk_bps: 0.0,
+                net_bps: 0.0,
+                gpu_pct: 0.0,
+                gpu_engine: String::new(),
+                power_score: 0.0,
+                power_trend_score: 0.0,
+                children: vec![p],
+            });
+        }
+        let cfg = TaskMgrConfig::default();
+        let pal = TmPalette::for_mode(true);
+        let mut text = TextEngine::new(None).unwrap();
+        let mut icons = IconLoader::new();
+
+        for scale in [1.0f32, 1.5, 2.0] {
+            let w = (420.0 * scale).round() as u32;
+            let h = (320.0 * scale).round() as u32;
+            let mut surf = ShmSurface::new_offscreen(w, h);
+            let mut ui = UiState::default();
+            ui.expanded_groups.insert("app:Chrome".to_string());
+            ui.scroll_row = 9999; // Oversized scroll offset must be clamped cleanly via VScrollbar::clamp_to_optional!
+
+            let hits = render_frame_with(&mut surf, &mut text, &mut icons, &tel, &cfg, &mut ui, &pal, scale);
+            let sb = ui.last_vscroll.expect("overflowing process list must produce active VScrollbar");
+            assert!(
+                sb.thumb_h >= VScrollbar::MIN_THUMB_PX.min(sb.track_h),
+                "scale={scale}: thumb_h={} must respect min_thumb_px >= 24",
+                sb.thumb_h
+            );
+            assert!(ui.scroll_row <= sb.max_scroll as usize);
+            // Every chevron hit rect must lie strictly within surface bounds (zero overflow clipping).
+            for hr in &hits {
+                if matches!(hr.target, HitTarget::GroupChevron(_) | HitTarget::ProcTreeChevron(_)) {
+                    assert!(hr.x >= 0 && hr.x + hr.w <= w as i32, "chevron overflow at scale={scale}: {hr:?}");
+                    assert!(hr.y >= 0 && hr.y + hr.h <= h as i32, "chevron y overflow at scale={scale}: {hr:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn tm01_collapse_moves_child_selection_to_parent_and_blocks_hidden_pid_kill() {
+        let tel = mk_telemetry_with_chrome_tree();
+        let cfg = TaskMgrConfig::default();
+        let pal = TmPalette::for_mode(false);
+        let mut ui = UiState::default();
+        ui.expanded_groups.insert("app:Chrome".to_string());
+        let mut text = TextEngine::new(None).unwrap();
+        let mut icons = IconLoader::new();
+        let mut surf = ShmSurface::new_offscreen(1200, 700);
+
+        // 1. Render expanded tree and select grandchild 1002 (child of 1001, child of 1000).
+        let _ = render_frame_with(&mut surf, &mut text, &mut icons, &tel, &cfg, &mut ui, &pal, 1.0);
+        ui.selected_proc_key = None;
+        ui.selected_pid = Some(1002);
+        let hits = render_frame_with(&mut surf, &mut text, &mut icons, &tel, &cfg, &mut ui, &pal, 1.0);
+        assert!(ui.has_visible_selected_task());
+        assert_eq!(ui.visible_selected_pid(), Some(1002));
+        assert!(ui.is_pid_visible_in_rendered_rows(1002));
+        assert!(hits.iter().any(|h| h.target == HitTarget::FooterAction));
+
+        // 2. Collapse parent 1001 -> selection immediately moves to collapsed parent 1001.
+        ui.toggle_proc_tree_collapse(1001);
+        assert!(ui.collapsed_pids.contains(&1001));
+        assert_eq!(ui.selected_pid, Some(1001));
+        assert_eq!(ui.selected_proc_key, None);
+
+        let hits_folded = render_frame_with(&mut surf, &mut text, &mut icons, &tel, &cfg, &mut ui, &pal, 1.0);
+        assert!(!ui.is_pid_visible_in_rendered_rows(1002), "hidden child 1002 must not be in rendered_rows");
+        assert_eq!(ui.visible_selected_pid(), Some(1001));
+        assert!(hits_folded.iter().any(|h| h.target == HitTarget::FooterAction));
+
+        // 3. Even if selected_pid were forcefully left at hidden 1002, visible validation MUST reject it.
+        ui.selected_pid = Some(1002);
+        ui.selected_proc_key = None;
+        assert!(!ui.has_visible_selected_task());
+        assert_eq!(ui.visible_selected_pid(), None);
+        assert!(!ui.is_pid_visible_in_rendered_rows(1002));
+
+        // Next render reconciles stale hidden child back to visible parent 1001.
+        let _ = render_frame_with(&mut surf, &mut text, &mut icons, &tel, &cfg, &mut ui, &pal, 1.0);
+        assert_eq!(ui.selected_pid, Some(1001));
+
+        // 4. Collapsing the whole group moves child selection to the ProcGroup row.
+        ui.toggle_group_collapse("app:Chrome");
+        assert_eq!(ui.selected_proc_key.as_deref(), Some("app:Chrome"));
+        assert_eq!(ui.selected_pid, Some(1000));
+        let _ = render_frame_with(&mut surf, &mut text, &mut icons, &tel, &cfg, &mut ui, &pal, 1.0);
+        assert!(!ui.is_pid_visible_in_rendered_rows(1001));
+        assert!(!ui.is_pid_visible_in_rendered_rows(1002));
+        assert_eq!(ui.visible_selected_pid(), Some(1000));
+
+        // 5. Collapsing the Apps section clears selection and disables End task button.
+        ui.toggle_section_collapse(ProcSection::Apps, &tel);
+        assert_eq!(ui.selected_pid, None);
+        assert_eq!(ui.selected_proc_key, None);
+        let hits_sec_folded = render_frame_with(&mut surf, &mut text, &mut icons, &tel, &cfg, &mut ui, &pal, 1.0);
+        assert!(!ui.has_visible_selected_task());
+        assert!(!hits_sec_folded.iter().any(|h| h.target == HitTarget::FooterAction));
+    }
+
+    #[test]
+    fn search_autoexpand_reveals_matches_inside_collapsed_sections() {
+        let tel = mk_telemetry_with_chrome_tree();
+        let cfg = TaskMgrConfig::default();
+        let pal = TmPalette::for_mode(false);
+        let mut ui = UiState {
+            apps_expanded: false,
+            bg_expanded: false,
+            sys_expanded: false,
+            ..UiState::default()
+        };
+        let mut text = TextEngine::new(None).unwrap();
+        let mut icons = IconLoader::new();
+        let mut surf = ShmSurface::new_offscreen(1200, 700);
+
+        let hits_collapsed = render_frame_with(&mut surf, &mut text, &mut icons, &tel, &cfg, &mut ui, &pal, 1.0);
+        assert!(!hits_collapsed.iter().any(|h| matches!(h.target, HitTarget::ProcRow { .. } | HitTarget::DetailRow { .. })));
+
+        ui.search_text = "renderer".to_string();
+        let hits_search = render_frame_with(&mut surf, &mut text, &mut icons, &tel, &cfg, &mut ui, &pal, 1.0);
+        assert!(
+            hits_search.iter().any(|h| h.target == HitTarget::DetailRow { pid: 1002 }),
+            "search must reveal matching process inside collapsed section"
+        );
+        assert!(!ui.apps_expanded, "auto-expand must not mutate user's section collapse state");
+
+        ui.search_clear();
+        let hits_cleared = render_frame_with(&mut surf, &mut text, &mut icons, &tel, &cfg, &mut ui, &pal, 1.0);
+        assert!(!hits_cleared.iter().any(|h| h.target == HitTarget::DetailRow { pid: 1002 }));
     }
 }

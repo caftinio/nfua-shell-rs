@@ -1933,7 +1933,7 @@ fn draw_checkbox(
     }
 
     let tx = x + sz + px(7, scale);
-    let ty = y + (row_h - lm.line_height_phys) / 2 + lm.ascent_phys;
+    let ty = text.optical_baseline_y(y, row_h, lpx, scale, FontRole::UiRegular);
     let fg = if enabled { pal.text } else { pal.disabled_text };
     let el = elide_dots(text, label, (max_x - tx).max(0), lpx, scale, FontRole::UiRegular);
     surf.draw_text(text, tx, ty, max_x, &el, lpx, scale, FontRole::UiRegular, fg);
@@ -2000,7 +2000,7 @@ fn draw_radio(
     }
 
     let tx = x + sz + px(7, scale);
-    let ty = y + (row_h - lm.line_height_phys) / 2 + lm.ascent_phys;
+    let ty = text.optical_baseline_y(y, row_h, lpx, scale, FontRole::UiRegular);
     let fg = if enabled { pal.text } else { pal.disabled_text };
     let el = elide_dots(text, label, (max_x - tx).max(0), lpx, scale, FontRole::UiRegular);
     surf.draw_text(text, tx, ty, max_x, &el, lpx, scale, FontRole::UiRegular, fg);
@@ -2068,7 +2068,7 @@ fn render_writer_window(
     let field_bw = if st.focus_path && !st.writing { two } else { one };
     fill_rounded_rect(surf, path_r, field_rad, pal.field_bg);
     stroke_rounded_rect(surf, path_r, field_rad, field_bw, field_bdr);
-    let path_ty = path_r.y + (path_r.h - lm.line_height_phys) / 2 + lm.ascent_phys;
+    let path_ty = text.optical_baseline_y(path_r.y, path_r.h, lpx, scale, FontRole::UiRegular);
     if st.path_text.is_empty() {
         let ph = elide_dots(
             text,
@@ -2147,7 +2147,7 @@ fn render_writer_window(
 
     fill_rounded_rect(surf, sha_r, field_rad, pal.card2_bg);
     stroke_rounded_rect(surf, sha_r, field_rad, one, pal.field_border);
-    let sha_ty = sha_r.y + (sha_r.h - lm.line_height_phys) / 2 + lm.ascent_phys;
+    let sha_ty = text.optical_baseline_y(sha_r.y, sha_r.h, lpx, scale, FontRole::UiRegular);
     let (sha_disp, sha_col) = if st.sha_text.is_empty() {
         (
             elide_dots(
@@ -2242,7 +2242,7 @@ fn render_writer_window(
         scale,
         FontRole::UiRegular,
     );
-    let combo_ty = combo_r.y + (combo_r.h - lm.line_height_phys) / 2 + lm.ascent_phys;
+    let combo_ty = text.optical_baseline_y(combo_r.y, combo_r.h, lpx, scale, FontRole::UiRegular);
     surf.draw_text(
         text,
         combo_r.x + px(6, scale),
@@ -2717,7 +2717,7 @@ fn show_confirm_erase(
             let fr = Rect::new(pad, y, inner_w, px(28, scale));
             fill_rounded_rect(surf, fr, px(8, scale), pal.field_bg);
             stroke_rounded_rect(surf, fr, px(8, scale), one, pal.accent);
-            let fty = fr.y + (fr.h - lm_r.line_height_phys) / 2 + lm_r.ascent_phys;
+            let fty = text.optical_baseline_y(fr.y, fr.h, lpx, scale, FontRole::UiRegular);
             if typed.is_empty() {
                 surf.draw_text(
                     text,

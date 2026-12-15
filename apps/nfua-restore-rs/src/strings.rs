@@ -23,6 +23,62 @@ pub const UK: &[(&str, &str)] = &[
         "The restore to {when} runs when the computer starts. Restart now?",
         "Відновлення до {when} виконається під час запуску комп'ютера. Перезапустити зараз?",
     ),
+    (
+        "Disposable Sandbox Boot",
+        "Одноразова пісочниця завантаження",
+    ),
+    (
+        "Boot into a writable throwaway Btrfs copy of your system. The next restart returns cleanly to your untouched real system.",
+        "Завантажтеся у тимчасову Btrfs-копію системи із записом. Наступне перезавантаження поверне вас до незміненої основної системи.",
+    ),
+    (
+        "Requires a Btrfs @ root subvolume to create a disposable sandbox session.",
+        "Потрібен кореневий Btrfs-підтом @ для створення одноразової пісочниці.",
+    ),
+    (
+        "Boot into Sandbox...",
+        "Увійти в пісочницю...",
+    ),
+    (
+        "Running inside a disposable sandbox session. Changes made here are discarded on the next restart unless promoted.",
+        "Запущено всередині одноразової пісочниці. Усі зміни буде скинуто після перезавантаження, якщо їх не закріпити.",
+    ),
+    (
+        "Discard & Reboot",
+        "Скинути й перезавантажити",
+    ),
+    (
+        "Keep / Promote...",
+        "Зберегти / Закріпити...",
+    ),
+    (
+        "Start a 1-click disposable Btrfs sandbox?",
+        "Запустити одноразову Btrfs-пісочницю?",
+    ),
+    (
+        "Creates a writable @sandbox snapshot and arms a one-shot next-boot entry without changing your default boot entry. Rebooting again returns to your untouched system and cleans up the sandbox.",
+        "Створить записуваний знімок @sandbox і налаштує одноразовий пункт завантаження, не змінюючи основний пункт завантаження. Наступне перезавантаження поверне вас до незміненої системи та прибере пісочницю.",
+    ),
+    (
+        "Discard all sandbox changes and reboot to your real system?",
+        "Скинути всі зміни в пісочниці та повернутися до основної системи?",
+    ),
+    (
+        "All system changes made in this disposable sandbox will be discarded and the temporary snapshot will be cleaned up automatically on your next normal boot.",
+        "Усі зміни системи в цій пісочниці буде скасовано, а тимчасовий знімок автоматично видалиться під час наступного звичайного завантаження.",
+    ),
+    (
+        "Promote disposable sandbox to replace your real system?",
+        "Закріпити пісочницю замість основної системи?",
+    ),
+    (
+        "WARNING: Promoting this sandbox replaces your live @ root subvolume. Back up important files first. Your previous @ root will be archived as a @pre-sandbox backup so you can still roll back.",
+        "УВАГА: закріплення цієї пісочниці замінить основний кореневий підтом @. Спершу зробіть резервну копію важливих файлів. Попередній підтом @ буде заархівовано як резервну копію @pre-sandbox для можливого відкату.",
+    ),
+    (
+        "Yes, promote sandbox",
+        "Так, закріпити пісочницю",
+    ),
 ];
 
 /// Translate `en` for `locale`.

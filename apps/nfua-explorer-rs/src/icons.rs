@@ -593,14 +593,19 @@ impl ExplorerIcons {
     }
 }
 
-/// Skip empty files and absurdly large sources (pictures over 64 MiB, videos/PDFs over 8 GiB).
+/// Skip empty files and absurdly large non-video sources (pictures over 64 MiB, PDFs/other over 8 GiB).
+/// Videos have no upper size cap because `ffmpeg` seeks the container index and decodes 1 frame with timeout.
 fn thumb_source_size_ok(ext: &str, len: u64) -> bool {
-    let max_bytes: u64 = if fs_ops::is_image_ext(ext) {
-        64 * 1024 * 1024
-    } else {
-        8 * 1024 * 1024 * 1024
-    };
-    len > 0 && len <= max_bytes
+    if len == 0 {
+        return false;
+    }
+    if fs_ops::is_image_ext(ext) {
+        return len <= 64 * 1024 * 1024;
+    }
+    if fs_ops::is_video_ext(ext) {
+        return true;
+    }
+    len <= 8 * 1024 * 1024 * 1024
 }
 
 pub fn is_thumbable_ext(ext: &str) -> bool {
@@ -625,7 +630,7 @@ fn thumb_cache_file(path: &Path, mtime: i64, size: u64, px: u32) -> PathBuf {
     // never read again.
     let ext = path.extension().and_then(|e| e.to_str()).map(|e| e.to_ascii_lowercase()).unwrap_or_default();
     let is_video = fs_ops::is_video_ext(&ext);
-    let ver = if is_video { "film4" } else { "v2" };
+    let ver = if is_video { "film4_v2" } else { "v2" };
     let key_s = format!("{ver}|{}|{}|{}|{}", path.to_string_lossy(), mtime, size, px);
     let h = fnv1a64(key_s.as_bytes());
     thumb_cache_dir().join(format!("{h:016x}.png"))
@@ -1006,7 +1011,10 @@ pub fn decode_media_thumb(path: &Path, target_px: u32) -> Option<IconPixmap> {
     }
     let is_video = fs_ops::is_video_ext(&ext);
     let vf = ffmpeg_thumb_vf(&ext, sz);
-    let png_bytes = ffmpeg_frame_png(path, &vf, is_video)?;
+    if is_video {
+        return ffmpeg_best_video_frame(path, &vf, |b| icon_loader::decode_png_bytes(b, sz));
+    }
+    let png_bytes = ffmpeg_frame_png_at(path, &vf, None)?;
     icon_loader::decode_png_bytes(&png_bytes, sz)
 }
 
@@ -1014,31 +1022,82 @@ pub fn decode_media_thumb(path: &Path, target_px: u32) -> Option<IconPixmap> {
 /// narrow sprocket bars (see `nfua_common_rs::filmstrip`).
 pub fn decode_video_strip(path: &Path, strip_w: u32) -> Option<IconPixmap> {
     let g = filmstrip::geometry_for_width(strip_w);
-    let png_bytes = ffmpeg_frame_png(path, &filmstrip::ffmpeg_frame_vf(&g), true)?;
-    // Decoded at its own 16:9 size: a fit-into-square decode would pad it.
-    let frame = icon_loader::decode_png_bytes_native(&png_bytes)?;
+    let frame = ffmpeg_best_video_frame(
+        path,
+        &filmstrip::ffmpeg_frame_vf(&g),
+        icon_loader::decode_png_bytes_native,
+    )?;
     Some(filmstrip::compose(&frame, &g))
 }
 
-/// One frame of `path` through the ffmpeg filter `vf`, as PNG bytes. Videos are sampled at
-/// 1 s (falling back to the first frame for very short clips). Time-limited.
-fn ffmpeg_frame_png(path: &Path, vf: &str, is_video: bool) -> Option<Vec<u8>> {
-    let run_ffmpeg = |seek_sec: Option<&str>| -> Option<Vec<u8>> {
-        let mut cmd = Command::new("ffmpeg");
-        cmd.args(["-loglevel", "error", "-nostdin"]);
-        if let Some(ss) = seek_sec {
-            cmd.args(["-ss", ss]);
-        }
-        cmd.args(["-protocol_whitelist", "file", "-i"])
-            .arg(path)
-            .args(["-frames:v", "1", "-vf", vf, "-f", "image2pipe", "-vcodec", "png", "-"]);
-        run_capture_with_timeout(cmd, EXTERNAL_DECODER_TIMEOUT)
-    };
-    if is_video {
-        run_ffmpeg(Some("00:00:01")).or_else(|| run_ffmpeg(Some("00:00:00")))
-    } else {
-        run_ffmpeg(None)
+fn frame_luma_stats(pix: &IconPixmap) -> (f32, u8) {
+    let (pixels, _) = pix.rgba.as_chunks::<4>();
+    let mut min_y = u8::MAX;
+    let mut max_y = 0u8;
+    let mut sum_y: u64 = 0;
+    let mut count: u64 = 0;
+    for &[r, g, b, _] in pixels.iter().step_by(4) {
+        let y = ((77 * r as u32 + 150 * g as u32 + 29 * b as u32) >> 8) as u8;
+        min_y = min_y.min(y);
+        max_y = max_y.max(y);
+        sum_y += y as u64;
+        count += 1;
     }
+    if count == 0 {
+        return (0.0, 0);
+    }
+    (sum_y as f32 / count as f32, max_y.saturating_sub(min_y))
+}
+
+fn frame_is_mostly_dark_or_flat(pix: &IconPixmap) -> bool {
+    let (mean_y, range_y) = frame_luma_stats(pix);
+    mean_y < 14.0 || range_y < 18
+}
+
+fn ffmpeg_best_video_frame(
+    path: &Path,
+    vf: &str,
+    decode: impl Fn(&[u8]) -> Option<IconPixmap>,
+) -> Option<IconPixmap> {
+    const SEEKS: &[&str] = &[
+        "00:01:00",
+        "00:03:00",
+        "00:00:15",
+        "00:00:03",
+        "00:00:01",
+        "00:00:00",
+    ];
+    let mut best: Option<((u8, u32), IconPixmap)> = None;
+    for &ss in SEEKS {
+        let Some(bytes) = ffmpeg_frame_png_at(path, vf, Some(ss)) else {
+            continue;
+        };
+        let Some(pix) = decode(&bytes) else {
+            continue;
+        };
+        if !frame_is_mostly_dark_or_flat(&pix) {
+            return Some(pix);
+        }
+        let (mean_y, range_y) = frame_luma_stats(&pix);
+        let score = (range_y, mean_y as u32);
+        if best.as_ref().is_none_or(|(s, _)| score > *s) {
+            best = Some((score, pix));
+        }
+    }
+    best.map(|(_, pix)| pix)
+}
+
+/// One frame of `path` through the ffmpeg filter `vf`, as PNG bytes. Time-limited.
+fn ffmpeg_frame_png_at(path: &Path, vf: &str, seek_sec: Option<&str>) -> Option<Vec<u8>> {
+    let mut cmd = Command::new("ffmpeg");
+    cmd.args(["-loglevel", "error", "-nostdin"]);
+    if let Some(ss) = seek_sec {
+        cmd.args(["-ss", ss]);
+    }
+    cmd.args(["-protocol_whitelist", "file", "-i"])
+        .arg(path)
+        .args(["-frames:v", "1", "-vf", vf, "-f", "image2pipe", "-vcodec", "png", "-"]);
+    run_capture_with_timeout(cmd, EXTERNAL_DECODER_TIMEOUT)
 }
 
 fn build_folder_preview(dir: &Path, px: u32, folder_set: &str, base: &IconPixmap) -> Option<IconPixmap> {
@@ -1755,5 +1814,64 @@ mod tests {
         assert!(include_str!("icons.rs").contains("\"-protocol_whitelist\", \"file\""));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_thumb_source_size_ok() {
+        const MIB_64: u64 = 64 * 1024 * 1024;
+        const GIB_8: u64 = 8 * 1024 * 1024 * 1024;
+        const GIB_56: u64 = 56 * 1024 * 1024 * 1024;
+        const GIB_120: u64 = 120 * 1024 * 1024 * 1024;
+
+        // 0 bytes rejected for image/video/pdf
+        assert!(!thumb_source_size_ok("png", 0));
+        assert!(!thumb_source_size_ok("mkv", 0));
+        assert!(!thumb_source_size_ok("mp4", 0));
+        assert!(!thumb_source_size_ok("pdf", 0));
+
+        // 64 MiB image accepted, 64 MiB + 1 rejected
+        assert!(thumb_source_size_ok("jpg", MIB_64));
+        assert!(!thumb_source_size_ok("jpg", MIB_64 + 1));
+
+        // Large 4K remuxes (56 GiB, 120 GiB) accepted for video
+        assert!(thumb_source_size_ok("mkv", GIB_56));
+        assert!(thumb_source_size_ok("mp4", GIB_120));
+
+        // 8 GiB PDF accepted, 8 GiB + 1 rejected
+        assert!(thumb_source_size_ok("pdf", GIB_8));
+        assert!(!thumb_source_size_ok("pdf", GIB_8 + 1));
+    }
+
+    #[test]
+    fn test_frame_is_mostly_dark_or_flat() {
+        let make_solid = |r: u8, g: u8, b: u8| IconPixmap {
+            w: 16,
+            h: 16,
+            rgba: [r, g, b, 255].repeat(256),
+        };
+        assert!(frame_is_mostly_dark_or_flat(&make_solid(0, 0, 0)));
+        assert!(frame_is_mostly_dark_or_flat(&make_solid(8, 8, 8)));
+        assert!(frame_is_mostly_dark_or_flat(&make_solid(120, 120, 120)));
+
+        let mut contrast_rgba = Vec::with_capacity(16 * 16 * 4);
+        for i in 0..(16 * 16) {
+            let v = if i % 8 < 4 { 20 } else { 220 };
+            contrast_rgba.extend_from_slice(&[v, v, v, 255]);
+        }
+        let normal = IconPixmap {
+            w: 16,
+            h: 16,
+            rgba: contrast_rgba,
+        };
+        assert!(!frame_is_mostly_dark_or_flat(&normal));
+    }
+
+    #[test]
+    fn test_video_thumb_cache_key_bumped() {
+        let p = Path::new("/tmp/movie.mkv");
+        let new_key = thumb_cache_file(p, 1700000000, 123456, 96);
+        let old_h = fnv1a64(format!("film4|{}|{}|{}|{}", p.to_string_lossy(), 1700000000, 123456, 96).as_bytes());
+        let old_key = thumb_cache_dir().join(format!("{old_h:016x}.png"));
+        assert_ne!(new_key, old_key);
     }
 }

@@ -58,6 +58,7 @@ pub enum Tool {
     Loginctl,
     SystemdRun,
     Conntrack,
+    GpuBoot,
 }
 
 impl Tool {
@@ -110,6 +111,7 @@ impl Tool {
             Tool::Loginctl => "/usr/bin/loginctl",
             Tool::SystemdRun => "/usr/bin/systemd-run",
             Tool::Conntrack => "/usr/sbin/conntrack",
+            Tool::GpuBoot => "/usr/local/sbin/nfua-gpu-boot",
         }
     }
 
@@ -142,7 +144,7 @@ impl Tool {
             | Tool::DpkgDeb
             | Tool::LocaleDef => 60,
             Tool::Umount | Tool::UdevReload | Tool::Mount | Tool::SmbStatus | Tool::Blkid => 30,
-            Tool::Locale | Tool::Findmnt | Tool::GpuSmi | Tool::Loginctl => 30,
+            Tool::Locale | Tool::Findmnt | Tool::GpuSmi | Tool::Loginctl | Tool::GpuBoot => 30,
             Tool::Ip | Tool::Iw => 10,
         })
     }
@@ -412,10 +414,41 @@ fn write_stdin<S: Write + AsRawFd + Send + 'static>(
     rx
 }
 
-/// Whether process group `pgid` still has a member.
+fn pid_state_and_pgrp(pid: libc::pid_t) -> Option<(char, libc::pid_t)> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let after = stat.rsplit_once(')')?.1;
+    let mut fields = after.split_whitespace();
+    let state = fields.next()?.chars().next()?;
+    let _ppid = fields.next()?;
+    let pgrp: libc::pid_t = fields.next()?.parse().ok()?;
+    Some((state, pgrp))
+}
+
+/// Whether process group `pgid` still has a non-zombie member.
+/// A killed orphan reparented to a busy subreaper stays `<defunct>` (`Z`/`X`) until reaped, so
+/// `kill(-pgid, 0)` still returns 0 even though the process is dead.
 fn group_alive(pgid: libc::pid_t) -> bool {
     // SAFETY: signal 0 only checks; a negative pid names the group.
-    unsafe { libc::kill(-pgid, 0) == 0 }
+    if unsafe { libc::kill(-pgid, 0) } != 0 {
+        return false;
+    }
+    let Ok(entries) = std::fs::read_dir("/proc") else {
+        return true;
+    };
+    let mut saw_proc = false;
+    for entry in entries.flatten() {
+        let fname = entry.file_name();
+        let Some(pid) = fname.to_str().and_then(|s| s.parse::<libc::pid_t>().ok()) else {
+            continue;
+        };
+        saw_proc = true;
+        if let Some((state, pgrp)) = pid_state_and_pgrp(pid) {
+            if pgrp == pgid && !matches!(state, 'Z' | 'X') {
+                return true;
+            }
+        }
+    }
+    !saw_proc
 }
 
 /// End every process of group `pgid` (its leader already reaped): `SIGTERM`, up to `grace` to go,
@@ -635,7 +668,9 @@ mod tests {
         end_group(pgid, Duration::from_millis(200));
         assert!(!group_alive(pgid));
         // SAFETY: signal 0 only checks.
-        assert_ne!(unsafe { libc::kill(member, 0) }, 0, "the member is gone");
+        let member_gone = unsafe { libc::kill(member, 0) != 0 }
+            || pid_state_and_pgrp(member).is_some_and(|(s, p)| p != pgid || matches!(s, 'Z' | 'X'));
+        assert!(member_gone, "the member is gone");
         assert!(t0.elapsed() < Duration::from_secs(5));
         // An empty group (or nonsense) is a no-op.
         end_group(pgid, Duration::from_millis(10));

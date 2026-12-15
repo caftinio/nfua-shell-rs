@@ -278,7 +278,7 @@ pub(crate) fn draw_button(
     let shown = elide_dots(text, label, max_tw, lpx, scale, role);
     let lm = text.layout_line(&shown, lpx, scale, role);
     let tx = r.x + ((r.w - lm.width_phys) / 2).max(px(6, scale));
-    let ty = r.y + (r.h - lm.line_height_phys) / 2 + lm.ascent_phys;
+    let ty = text.optical_baseline_y(r.y, r.h, lpx, scale, role);
     surf.draw_text(
         text,
         tx,
@@ -341,7 +341,7 @@ fn draw_pill_tab_strip(
         let shown = elide_dots(text, t, (r.w - px(10, scale)).max(12), 11.5, scale, role);
         let lm = text.layout_line(&shown, 11.5, scale, role);
         let tx = r.x + ((r.w - lm.width_phys) / 2).max(px(4, scale));
-        let ty = r.y + (r.h - lm.line_height_phys) / 2 + lm.ascent_phys;
+        let ty = text.optical_baseline_y(r.y, r.h, 11.5, scale, role);
         surf.draw_text(text, tx, ty, r.right() - px(4, scale), &shown, 11.5, scale, role, fg);
         rects.push(r);
     }
@@ -1006,7 +1006,7 @@ pub fn show_confirm_tier_b(
         let inp_r = Rect::new(pad, y, inner_w, inp_h);
         fill_rounded_rect(surf, inp_r, px(8, scale), pal.field_bg);
         stroke_rounded_rect(surf, inp_r, px(8, scale), one, pal.accent);
-        let inp_ty = inp_r.y + (inp_r.h - lm_r.line_height_phys) / 2 + lm_r.ascent_phys;
+        let inp_ty = text.optical_baseline_y(inp_r.y, inp_r.h, 12.0, scale, FontRole::UiRegular);
         if typed.is_empty() {
             surf.draw_text(
                 text,
@@ -3231,10 +3231,11 @@ pub fn show_resize_dialog(
             let bw = blm.width_phys + px(14, scale);
             let br = Rect::new(w as i32 - pad - bw, pad + px(2, scale), bw, px(20, scale));
             fill_rounded_rect(surf, br, px(4, scale), bbg);
+            let fs_ty = text.optical_baseline_y(br.y, br.h, 10.5, scale, FontRole::UiBold);
             surf.draw_text(
                 text,
-                br.x + px(7, scale),
-                br.y + (br.h - blm.line_height_phys) / 2 + blm.ascent_phys,
+                br.x + (br.w - blm.width_phys) / 2,
+                fs_ty,
                 br.right(),
                 &fs_name,
                 10.5,
@@ -3412,10 +3413,11 @@ pub fn show_resize_dialog(
             let role = if active { FontRole::UiBold } else { FontRole::UiRegular };
             let shown_lbl = elide_dots(text, lbl, (pr.w - px(8, scale)).max(8), 11.5, scale, role);
             let plm = text.layout_line(&shown_lbl, 11.5, scale, role);
+            let pr_ty = text.optical_baseline_y(pr.y, pr.h, 11.5, scale, role);
             surf.draw_text(
                 text,
                 pr.x + (pr.w - plm.width_phys) / 2,
-                pr.y + (pr.h - plm.line_height_phys) / 2 + plm.ascent_phys,
+                pr_ty,
                 pr.right() - px(4, scale),
                 &shown_lbl,
                 11.5,
@@ -3445,7 +3447,7 @@ pub fn show_resize_dialog(
             one,
             if input_err.is_some() { pal.bad } else { pal.accent },
         );
-        let ity = inp_r.y + (inp_r.h - lm.line_height_phys) / 2 + lm.ascent_phys;
+        let ity = text.optical_baseline_y(inp_r.y, inp_r.h, 12.0, scale, FontRole::UiRegular);
         let tw = surf.draw_text(
             text,
             inp_r.x + px(8, scale),
@@ -4110,16 +4112,18 @@ pub fn show_new_volume_dialog(
             };
             fill_rounded_rect(surf, pr, px(5, scale), bg);
             stroke_rounded_rect(surf, pr, px(5, scale), one, brd);
-            let plm = text.layout_line(plbl, 11.0, scale, if act { FontRole::UiBold } else { FontRole::UiRegular });
+            let role = if act { FontRole::UiBold } else { FontRole::UiRegular };
+            let plm = text.layout_line(plbl, 11.0, scale, role);
+            let pr_ty = text.optical_baseline_y(pr.y, pr.h, 11.0, scale, role);
             surf.draw_text(
                 text,
                 pr.x + (pr.w - plm.width_phys) / 2,
-                pr.y + (pr.h - plm.line_height_phys) / 2 + plm.ascent_phys,
+                pr_ty,
                 pr.right(),
                 plbl,
                 11.0,
                 scale,
-                if act { FontRole::UiBold } else { FontRole::UiRegular },
+                role,
                 fg,
             );
         }
@@ -4156,16 +4160,18 @@ pub fn show_new_volume_dialog(
             fill_rounded_rect(surf, fr, px(5, scale), if act { pal.accent } else { pal.pill_bg });
             stroke_rounded_rect(surf, fr, px(5, scale), one, if act { pal.accent } else { pal.pill_border });
             let fl = fs_disp_new(f);
-            let flm = text.layout_line(fl, 11.5, scale, if act { FontRole::UiBold } else { FontRole::UiRegular });
+            let frole = if act { FontRole::UiBold } else { FontRole::UiRegular };
+            let flm = text.layout_line(fl, 11.5, scale, frole);
+            let fr_ty = text.optical_baseline_y(fr.y, fr.h, 11.5, scale, frole);
             surf.draw_text(
                 text,
                 fr.x + (fr.w - flm.width_phys) / 2,
-                fr.y + (fr.h - flm.line_height_phys) / 2 + flm.ascent_phys,
+                fr_ty,
                 fr.right(),
                 fl,
                 11.5,
                 scale,
-                if act { FontRole::UiBold } else { FontRole::UiRegular },
+                frole,
                 if act { pal.on_accent } else { pal.text },
             );
             fs_rects.push((f.to_string(), fr));
