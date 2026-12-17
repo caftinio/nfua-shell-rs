@@ -1,7 +1,0 @@
-# Cross-compiling the portable Windows probe from Linux:
-#   cargo build --manifest-path apps/nfua-latency-probe-win/Cargo.toml --target x86_64-pc-windows-gnu --release
-# The CRT, libgcc and winpthread are linked statically so the .exe needs only DLLs that ship
-# with Windows (the crate's build.rs passes the same link flags, in case RUSTFLAGS overrides these).
-[target.x86_64-pc-windows-gnu]
-linker = "x86_64-w64-mingw32-gcc"
-rustflags = ["-C", "target-feature=+crt-static"]
