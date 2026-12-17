@@ -582,9 +582,6 @@ const CORE: &[(&str, &str)] = &[
     // Hands over to its own guarded unit and returns.
     ("nfua-power", "nfua-power --start"),
     ("nfua-polkit-agent", "nfua-polkit-agent --daemon"),
-    // One-shot, last so the desktop is already up: undoes a Potato Mode left over from before
-    // a reboot (wallpaper, icons, Game Mode), then exits. Does nothing otherwise.
-    ("nfua-potato-recover", "nfua-potato --recover"),
 ];
 /// Window managers tried in order when none is configured.
 const WINDOW_MANAGERS: &[&str] = &["nfua-wm", "xfwm4"];
@@ -596,9 +593,7 @@ pub const KILL_GRACE: Duration = Duration::from_secs(5);
 /// An essential service that crashed too often is tried again after this long instead of never.
 pub const ESSENTIAL_RETRY: Duration = Duration::from_secs(300);
 /// Starts and hands over to its own guarded unit, then returns: a one-shot starter.
-const ONE_SHOT_STARTERS: &[&str] = &["nfua-power", "nfua-potato-recover"];
-/// Capture daemon, supervised when capture is switched on in its settings.
-pub const CAPTURE: &str = "nfua-capture-d";
+const ONE_SHOT_STARTERS: &[&str] = &["nfua-power"];
 /// Name of the window manager service.
 pub const WM: &str = "window-manager";
 
@@ -826,22 +821,6 @@ pub fn apply_optional_service_skips(
     }
 }
 
-/// Capture is switched on: its hotkeys or the automatic Instant Replay are enabled in
-/// `~/.config/nfua/capture/config.conf`.
-pub fn capture_wanted(conf: &Path) -> bool {
-    fs::read_to_string(conf).is_ok_and(|t| {
-        let c = nfua_capture_proto::config::CaptureConfig::parse(&t);
-        c.hotkeys_enabled || c.replay_auto
-    })
-}
-
-/// The capture daemon answers on its socket (it is ready, or another copy of it runs).
-pub fn capture_answers() -> bool {
-    // SAFETY: geteuid cannot fail.
-    let name = nfua_capture_proto::sock::abstract_name(unsafe { libc::geteuid() });
-    nfua_capture_proto::sock::connect(&name, true).is_ok()
-}
-
 /// The ordered service list for these settings. Not installed services are kept as `Missing`.
 pub fn build_services(cfg: &SessionConfig, dirs: &[PathBuf]) -> Vec<Service> {
     let wm_argv = match cfg.text("window_manager").trim() {
@@ -1061,7 +1040,6 @@ impl Supervisor {
             &user_autostart,
             &systemd_user_unit_active,
         );
-        self.add_capture(cfg, &nfua_capture_proto::config::default_path());
         if cfg.flag("autostart") {
             self.autostart = scan_autostart(&autostart_dirs(), desktops, &self.dirs);
             // The shell's own services have autostart files for other sessions, too.
@@ -1088,21 +1066,6 @@ impl Supervisor {
         self.phase = Phase::WaitWm(now + wait);
     }
 
-    /// Supervise the capture daemon when capture is switched on and it is installed.
-    fn add_capture(&mut self, cfg: &SessionConfig, conf: &Path) {
-        if self.services.iter().any(|s| s.name == CAPTURE)
-            || cfg.services.iter().any(|o| o.name == CAPTURE && !o.enabled)
-            || !capture_wanted(conf)
-        {
-            return;
-        }
-        let mut s = Service::new(CAPTURE, vec![CAPTURE.to_string()], Restart::Always);
-        if find_program(CAPTURE, &self.dirs).is_none() {
-            s.state = State::Missing;
-        }
-        self.services.push(s);
-    }
-
     /// Start a program for a hotkey.
     pub fn run_app(&mut self, argv: &[String]) -> io::Result<i32> {
         let pid = spawn(argv, &self.dirs, None)?;
@@ -1125,12 +1088,6 @@ impl Supervisor {
     fn launch(&mut self, i: usize, now: Instant) {
         let Some(s) = self.services.get_mut(i) else { return };
         if !matches!(s.state, State::Waiting | State::Backoff(_)) {
-            return;
-        }
-        if s.name == CAPTURE && capture_answers() {
-            // Started by hand (or a copy from before): it owns the socket, a second one cannot.
-            s.state = State::Stopped;
-            s.last_exit = Some("another copy answers on the capture socket".into());
             return;
         }
         let core_dirs = core_program_dirs(paths::install_kind(), &self.dirs);
@@ -1496,10 +1453,6 @@ impl Supervisor {
                         Restart::Never => "never",
                     },
                 });
-                if s.name == CAPTURE && s.state == State::Running {
-                    // Ready once its listener answers.
-                    v["ready"] = json!(capture_answers());
-                }
                 v
             })
             .collect();
@@ -1831,17 +1784,6 @@ mod tests {
     }
 
     #[test]
-    fn potato_recovery_runs_once_right_after_the_desktop() {
-        let names: Vec<&str> = CORE.iter().map(|(n, _)| *n).collect();
-        let at = names.iter().position(|n| *n == "nfua-potato-recover").expect("in CORE");
-        let desktop = names.iter().position(|n| *n == "nfua-desktop").unwrap();
-        assert!(at > desktop);
-        assert_eq!(CORE[at].1, "nfua-potato --recover");
-        assert_eq!(default_restart("nfua-potato-recover"), Restart::OnFailure);
-        assert!(!is_essential_service("nfua-potato-recover"));
-    }
-
-    #[test]
     fn wm_readiness_releases_the_services_at_once() {
         let mut sup = Supervisor::new(&cfg(json!({"wm_wait_ms": 2000, "autostart_delay_ms": 500})));
         sup.services = vec![missing(WM), missing("nfua-taskbar")];
@@ -2110,7 +2052,7 @@ mod tests {
         t.program("nfua-wm");
         let list = build_services(&cfg(json!({})), &[t.0.join("bin")]);
         for s in &list {
-            let want = if matches!(s.name.as_str(), "nfua-power" | "nfua-potato-recover") {
+            let want = if s.name == "nfua-power" {
                 Restart::OnFailure
             } else {
                 Restart::Always
@@ -2147,29 +2089,6 @@ mod tests {
         assert!(sup.restart_service("nope", now).is_err());
         sup.services[1].state = State::Running;
         assert!(sup.restart_service("nfua-osd", now).is_err(), "running");
-    }
-
-    #[test]
-    fn capture_is_supervised_only_when_switched_on() {
-        let t = Tmp::new("capture");
-        let conf = t.0.join("capture.conf");
-        assert!(!capture_wanted(&conf));
-        fs::write(&conf, "hotkeys_enabled=false\nreplay_auto=false\n").unwrap();
-        assert!(!capture_wanted(&conf));
-        fs::write(&conf, "hotkeys_enabled=true\n").unwrap();
-        assert!(capture_wanted(&conf));
-        fs::write(&conf, "replay_auto=true\n").unwrap();
-        assert!(capture_wanted(&conf));
-        let mut sup = Supervisor::new(&cfg(json!({})));
-        sup.dirs = vec![t.0.join("bin")];
-        sup.add_capture(&cfg(json!({})), &conf);
-        assert_eq!(sup.services.len(), 1);
-        assert_eq!((sup.services[0].restart, sup.services[0].state), (Restart::Always, State::Missing));
-        sup.add_capture(&cfg(json!({})), &conf);
-        assert_eq!(sup.services.len(), 1, "once");
-        let mut off = Supervisor::new(&cfg(json!({})));
-        off.add_capture(&cfg(json!({"services": [{"name": CAPTURE, "enabled": false}]})), &conf);
-        assert!(off.services.is_empty(), "switched off in the session settings");
     }
 
     /// A real child in its own process group, booked like a service.
@@ -2274,4 +2193,4 @@ mod tests {
         assert!(!sup.app_running(pid));
         assert_eq!(sup.next_deadline(now), None);
     }
-}
+               }
