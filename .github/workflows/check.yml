@@ -9,6 +9,10 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - name: Find all leftover deleted crate/app refs
+        run: |
+          echo "=== Cargo.toml references ==="
+          grep -rnE "nfua-(cap|capture-proto|mux|bpf|btrfs-rs|recorder|capture-d|latency-probe|backup|restore|gamemode|games|hud|overlay|bench|potato|phonelink|voice|macros|keybinder|sticky|paint)" --include="Cargo.toml" . || echo "CLEAN!"
       - name: Install system deps
         run: sudo apt-get update && sudo apt-get install -y clang bpftool pkg-config libfreetype-dev libfontconfig-dev
       - uses: dtolnay/rust-toolchain@stable
