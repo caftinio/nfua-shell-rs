@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 authors.workspace = true
-description = "Unified polkit-gated system D-Bus helper for NFUA OS"
+description = "Unified polkit-gated system D-Bus helper for VemakuiaOS"
 build = "build.rs"
 
 [lib]
@@ -15,14 +15,8 @@ path = "src/lib.rs"
 name = "nfua-helperd"
 path = "src/main.rs"
 
-[[bin]]
-name = "nfua-snapshot"
-path = "src/bin/nfua-snapshot.rs"
-
 [dependencies]
 libc.workspace = true
-nfua-btrfs-rs = { path = "../../crates/nfua-btrfs-rs" }
-nfua-bpf = { path = "../../crates/nfua-bpf" }
 nfua-common-rs = { path = "../../crates/nfua-common-rs" }
 serde.workspace = true
 serde_json.workspace = true
