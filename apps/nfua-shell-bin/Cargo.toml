@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 authors.workspace = true
-description = "BusyBox-style multi-call binary linking all 78 NFUA OS Rust apps and daemons"
+description = "BusyBox-style multi-call binary linking NFUA OS Rust apps and daemons"
 
 [[bin]]
 name = "nfua-shell-bin"
@@ -19,8 +19,6 @@ nfua-actioncenter-rs = { path = "../nfua-actioncenter-rs" }
 nfua-alttab-rs = { path = "../nfua-alttab-rs" }
 nfua-arcworker-rs = { path = "../nfua-arcworker-rs" }
 nfua-archive-rs = { path = "../nfua-archive-rs" }
-nfua-backup-rs = { path = "../nfua-backup-rs" }
-nfua-bench-rs = { path = "../nfua-bench-rs" }
 nfua-cad-rs = { path = "../nfua-cad-rs" }
 nfua-calc-rs = { path = "../nfua-calc-rs" }
 nfua-cleanup-rs = { path = "../nfua-cleanup-rs" }
@@ -38,35 +36,25 @@ nfua-explorer-rs = { path = "../nfua-explorer-rs" }
 nfua-filedialog-rs = { path = "../nfua-filedialog-rs" }
 nfua-firewall-rs = { path = "../nfua-firewall-rs" }
 nfua-fontmgr-rs = { path = "../nfua-fontmgr-rs" }
-nfua-gamemode-rs = { path = "../nfua-gamemode-rs" }
-nfua-games-rs = { path = "../nfua-games-rs" }
 nfua-greeter-rs = { path = "../nfua-greeter-rs" }
 nfua-hwsetup-rs = { path = "../nfua-hwsetup-rs" }
 nfua-import-rs = { path = "../nfua-import-rs" }
 nfua-install-rs = { path = "../nfua-install-rs" }
-nfua-keybinder-rs = { path = "../nfua-keybinder-rs" }
-nfua-latency-probe-rs = { path = "../nfua-latency-probe-rs" }
 nfua-lockscreen-rs = { path = "../nfua-lockscreen-rs" }
-nfua-macros-rs = { path = "../nfua-macros-rs" }
 nfua-msinfo-rs = { path = "../nfua-msinfo-rs" }
 nfua-network-agent-rs = { path = "../nfua-network-agent-rs" }
 nfua-network-rs = { path = "../nfua-network-rs" }
 nfua-notepad-rs = { path = "../nfua-notepad-rs" }
 nfua-osd-rs = { path = "../nfua-osd-rs" }
-nfua-overlay-rs = { path = "../nfua-overlay-rs" }
-nfua-paint-rs = { path = "../nfua-paint-rs" }
 nfua-pdf-rs = { path = "../nfua-pdf-rs" }
-nfua-phonelink-rs = { path = "../nfua-phonelink-rs" }
 nfua-photoviewer-rs = { path = "../nfua-photoviewer-rs" }
 nfua-polkit-agent-rs = { path = "../nfua-polkit-agent-rs" }
 nfua-power-rs = { path = "../nfua-power-rs" }
 nfua-presets-rs = { path = "../nfua-presets-rs" }
 nfua-programs-rs = { path = "../nfua-programs-rs" }
 nfua-project-rs = { path = "../nfua-project-rs" }
-nfua-recorder-rs = { path = "../nfua-recorder-rs" }
 nfua-regedit-rs = { path = "../nfua-regedit-rs" }
 nfua-resmon-rs = { path = "../nfua-resmon-rs" }
-nfua-restore-rs = { path = "../nfua-restore-rs" }
 nfua-run-rs = { path = "../nfua-run-rs" }
 nfua-search-ui-rs = { path = "../nfua-search-ui-rs" }
 nfua-searchd-rs = { path = "../nfua-searchd-rs" }
@@ -79,7 +67,6 @@ nfua-snip-rs = { path = "../nfua-snip-rs" }
 nfua-sound-rs = { path = "../nfua-sound-rs" }
 nfua-startmenu-rs = { path = "../nfua-startmenu-rs" }
 nfua-startup-rs = { path = "../nfua-startup-rs" }
-nfua-sticky-rs = { path = "../nfua-sticky-rs" }
 nfua-studio-rs = { path = "../nfua-studio-rs" }
 nfua-syscheck-rs = { path = "../nfua-syscheck-rs" }
 nfua-sysprop-rs = { path = "../nfua-sysprop-rs" }
@@ -88,6 +75,5 @@ nfua-taskmgr-rs = { path = "../nfua-taskmgr-rs" }
 nfua-tasksched-rs = { path = "../nfua-tasksched-rs" }
 nfua-terminal-rs = { path = "../nfua-terminal-rs" }
 nfua-tray-rs = { path = "../nfua-tray-rs" }
-nfua-voice-rs = { path = "../nfua-voice-rs" }
 nfua-welcome-rs = { path = "../nfua-welcome-rs" }
 nfua-window-memory-rs = { path = "../nfua-window-memory-rs" }
