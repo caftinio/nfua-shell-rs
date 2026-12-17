@@ -1,9 +1,0 @@
-[package]
-name = "nfua-mux"
-version.workspace = true
-edition.workspace = true
-license.workspace = true
-authors.workspace = true
-description = "MP4 / MKV writers, codec config records and the Instant Replay packet ring"
-
-[dependencies]
