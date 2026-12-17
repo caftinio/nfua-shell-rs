@@ -2,11 +2,8 @@
 resolver = "2"
 members = [
     "crates/nfua-common-rs",
-    "crates/nfua-cap",
     "crates/nfua-ui",
     "crates/nfua-bootlogo",
-    "crates/nfua-btrfs-rs",
-    "crates/nfua-bpf",
     "crates/nfua-archive-core",
     "crates/nfua-probe-core",
     "apps/nfua-osd-rs",
@@ -27,7 +24,6 @@ members = [
     "apps/nfua-search-ui-rs",
     "apps/nfua-polkit-agent-rs",
     "apps/nfua-network-agent-rs",
-    "apps/nfua-phonelink-rs",
     "apps/nfua-explorer-rs",
     "apps/nfua-settings-rs",
     "apps/nfua-terminal-rs",
@@ -35,15 +31,10 @@ members = [
     "apps/nfua-run-rs",
     "apps/nfua-notepad-rs",
     "apps/nfua-calc-rs",
-    "apps/nfua-overlay-rs",
-    "apps/nfua-gamemode-rs",
-    "apps/nfua-games-rs",
     "apps/nfua-install-rs",
     "apps/nfua-greeter-rs",
     "apps/nfua-dm-rs",
-    "apps/nfua-paint-rs",
     "apps/nfua-clock-rs",
-    "apps/nfua-sticky-rs",
     "apps/nfua-sound-rs",
     "apps/nfua-commander-rs",
     "apps/nfua-resmon-rs",
@@ -63,28 +54,21 @@ members = [
     "apps/nfua-compmgmt-rs",
     "apps/nfua-power-rs",
     "apps/nfua-cleanup-rs",
-    "apps/nfua-backup-rs",
-    "apps/nfua-restore-rs",
     "apps/nfua-welcome-rs",
     "apps/nfua-edge-grab-rs",
     "apps/nfua-window-memory-rs",
-    "apps/nfua-macros-rs",
     "apps/nfua-devices-rs",
     "apps/nfua-network-rs",
     "apps/nfua-security-rs",
     "apps/nfua-startup-rs",
     "apps/nfua-studio-rs",
-    "apps/nfua-keybinder-rs",
     "apps/nfua-import-rs",
     "apps/nfua-hwsetup-rs",
     "apps/nfua-syscheck-rs",
     "apps/nfua-shell-rs",
     "apps/nfua-shell-bin",
-    "apps/nfua-bench-rs",
-    "apps/nfua-voice-rs",
     "apps/nfua-lockscreen-rs",
     "apps/nfua-tray-rs",
-    "apps/nfua-recorder-rs",
     "apps/nfua-pdf-rs",
     "apps/nfua-wm-rs",
     "apps/nfua-session-rs",
@@ -92,17 +76,10 @@ members = [
     "apps/nfua-dispatcher-rs",
     "apps/nfua-setup-rs",
     "apps/nfua-sched-rs",
-    "apps/nfua-hud-rs",
-    "apps/nfua-hud-settings-rs",
     "apps/nfua-splash-rs",
     "apps/nfua-bootctl-rs",
-    "crates/nfua-capture-proto",
-    "crates/nfua-mux",
-    "apps/nfua-capture-d",
-    "apps/nfua-latency-probe-rs",
     "apps/nfua-arcworker-rs",
     "apps/nfua-archive-rs",
-    "apps/nfua-potato-rs",
 ]
 
 [workspace.package]
@@ -161,9 +138,6 @@ opt-level = 3
 opt-level = 3
 
 [profile.release.package.nfua-sched-rs]
-opt-level = 3
-
-[profile.release.package.nfua-hud-rs]
 opt-level = 3
 
 [profile.release.package.nfua-greeter-rs]
